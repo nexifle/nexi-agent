@@ -84,8 +84,9 @@ fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> 
 
 fn main() -> anyhow::Result<()> {
     let session = session::Session::load()?;
-    let _terminal = Terminal::enter()?;
+    let terminal = Terminal::enter()?;
     let mut chat = Chat::default();
+    chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
     chat.status = session.as_ref().map(|s| s.status.clone());
     chat.workdir = std::env::current_dir()?.display().to_string();
     if let Some(session) = &session {

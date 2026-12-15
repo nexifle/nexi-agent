@@ -61,6 +61,8 @@ Paste lebih dari 30 baris atau 4.000 karakter tampil sebagai satu lampiran teks,
 
 Gunakan **Ctrl+←** untuk menuju awal kata dan **Ctrl+→** untuk menuju akhir kata. Navigasi ini bisa melewati pergantian baris dan memperlakukan setiap lampiran sebagai satu kata. Jika terminal menangkap pintasan tersebut, coba **Alt+← / →** atau **Alt+B / Alt+F**.
 
+Tekan **Ctrl+Backspace** atau **Alt+Backspace** untuk menghapus sampai awal kata sebelumnya. **Ctrl+W** juga bisa digunakan jika terminal mengirim kode yang sama untuk Ctrl+Backspace dan Backspace biasa. **Ctrl+Delete** atau **Alt+Delete** menghapus sampai akhir kata berikutnya. Setiap lampiran dihitung sebagai satu kata.
+
 Gunakan **Ctrl+Z** untuk membatalkan perubahan dan **Ctrl+Y** untuk mengulanginya. **Ctrl+Shift+Z** juga bisa digunakan untuk redo jika terminal membedakannya dari Ctrl+Z. Ketikan berurutan dikelompokkan per kata. Paste dan penghapusan seluruh draft dengan **Ctrl+C** masing-masing bisa dibatalkan dalam satu langkah, termasuk lampiran dan posisi kursor. Riwayat undo dihapus saat draft dikirim.
 
 Tekan **Ctrl+K** untuk menghapus seluruh baris tempat kursor berada, termasuk lampiran di baris itu. Teks yang terbungkus otomatis tetap dianggap satu baris sampai ada pemisah baris.
@@ -87,9 +89,11 @@ Scrollbar muncul di sisi kanan saat riwayat melebihi ruang chat. Composer tetap 
 | ↑ / ↓ | Gulir satu baris chat saat draft kosong atau satu baris |
 | Roda mouse | Gulir tiga baris pada terminal dengan dukungan mouse SGR |
 | Klik atau seret scrollbar | Lompat ke posisi yang dipilih atau geser dengan tombol kiri mouse |
-| Page Up / Page Down | Gulir satu halaman dengan satu baris yang tetap terlihat |
-| Ctrl+Home / Ctrl+End | Ke awal atau akhir riwayat |
-| Home / End | Ke awal atau akhir teks di composer |
+| Home / End | Ke awal atau akhir baris aktif, termasuk bagian yang terbungkus otomatis |
+| Ctrl+Home / Ctrl+End | Ke awal atau akhir draft. Saat draft kosong, ke awal atau akhir riwayat chat |
+| Ctrl+A / Ctrl+E | Ke awal atau akhir draft |
+| Page Up / Page Down | Pindah satu halaman di composer jika ada baris tersembunyi. Jika seluruh draft terlihat, gulir riwayat chat |
+| Ctrl+Page Up / Ctrl+Page Down | Gulir satu halaman riwayat chat meski composer bisa digulir |
 
 Untuk memilih teks dengan mouse, tahan Shift jika terminal mendukungnya.
 

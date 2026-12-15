@@ -49,25 +49,33 @@ pub enum Scroll {
     Release,
 }
 
-enum Movement {
+enum Command {
     Vertical(isize),
     Left,
     Right,
     WordLeft,
     WordRight,
+    Delete,
+    DeleteWord,
+    Home,
+    End,
+    DraftStart,
+    DraftEnd,
+    Page(isize),
+    HistoryPage(isize),
 }
 
-fn movement(sequence: &[u8]) -> Option<Movement> {
+fn command(sequence: &[u8]) -> Option<Command> {
     match sequence {
-        b"\x1bb" => return Some(Movement::WordLeft),
-        b"\x1bf" => return Some(Movement::WordRight),
+        b"\x1bb" => return Some(Command::WordLeft),
+        b"\x1bf" => return Some(Command::WordRight),
         _ => {}
     }
     let data = sequence
         .strip_prefix(b"\x1b[")
         .or_else(|| sequence.strip_prefix(b"\x1bO"))?;
     let (&end, params) = data.split_last()?;
-    if !matches!(end, b'A'..=b'D' | b'u') {
+    if !matches!(end, b'A'..=b'D' | b'H' | b'F' | b'~' | b'u') {
         return None;
     }
     let mut fields = std::str::from_utf8(params).ok()?.split(';');
@@ -77,23 +85,38 @@ fn movement(sequence: &[u8]) -> Option<Movement> {
     if flags.next() == Some("3") {
         return None;
     }
-    let direction = match (end, key) {
+    let key = match (end, key) {
+        (b'~', "1" | "7") | (b'u', "57356") => b'H',
+        (b'~', "4" | "8") | (b'u', "57357") => b'F',
+        (b'~', "5") | (b'u', "57354") => b'5',
+        (b'~', "6") | (b'u', "57355") => b'6',
+        (b'~', "3") | (b'u', "57349") => b'3',
         (b'u', "57350") => b'D',
         (b'u', "57351") => b'C',
         (b'u', "57352") => b'A',
         (b'u', "57353") => b'B',
         (b'u', "98") if modifiers == 2 => b'D',
         (b'u', "102") if modifiers == 2 => b'C',
-        (b'A'..=b'D', "" | "1") => end,
+        (b'A'..=b'D' | b'H' | b'F', "" | "1") => end,
         _ => return None,
     };
-    match (direction, modifiers) {
-        (b'A', 0) => Some(Movement::Vertical(-1)),
-        (b'B', 0) => Some(Movement::Vertical(1)),
-        (b'C', 0) => Some(Movement::Right),
-        (b'D', 0) => Some(Movement::Left),
-        (b'C', 2 | 4) => Some(Movement::WordRight),
-        (b'D', 2 | 4) => Some(Movement::WordLeft),
+    match (key, modifiers) {
+        (b'H', 0) => Some(Command::Home),
+        (b'F', 0) => Some(Command::End),
+        (b'H', 4) => Some(Command::DraftStart),
+        (b'F', 4) => Some(Command::DraftEnd),
+        (b'5', 0) => Some(Command::Page(-1)),
+        (b'6', 0) => Some(Command::Page(1)),
+        (b'5', 4) => Some(Command::HistoryPage(-1)),
+        (b'6', 4) => Some(Command::HistoryPage(1)),
+        (b'3', 0) => Some(Command::Delete),
+        (b'3', 2 | 4) => Some(Command::DeleteWord),
+        (b'A', 0) => Some(Command::Vertical(-1)),
+        (b'B', 0) => Some(Command::Vertical(1)),
+        (b'C', 0) => Some(Command::Right),
+        (b'D', 0) => Some(Command::Left),
+        (b'C', 2 | 4) => Some(Command::WordRight),
+        (b'D', 2 | 4) => Some(Command::WordLeft),
         _ => None,
     }
 }
@@ -125,9 +148,10 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
         (13, 0) => Some(b'\r'),
         (13, 1) | (10, 0) => Some(b'\n'),
         (8 | 127, 0) => Some(127),
+        (8 | 127, 2 | 4) => Some(23), // Ctrl+W
         (b'a'..=b'z' | b'A'..=b'Z', 4) => Some(key & 0x1f),
         (b'z' | b'Z' | 26, 5) => Some(25), // Ctrl+Shift+Z maps to Ctrl+Y
-        (3 | 4 | 10 | 11 | 25 | 26, 4) => Some(key),
+        (3 | 4 | 10 | 11 | 23 | 25 | 26, 4) => Some(key),
         _ => None,
     }
 }
@@ -225,6 +249,7 @@ pub struct Chat {
     pub draft: String,
     pub cursor: usize,
     pub composer: Composer,
+    pub backspace_is_bs: bool,
     pending: Vec<u8>,
     paste: Option<Vec<u8>>,
     attachments: Vec<Attachment>,
@@ -358,6 +383,7 @@ impl Chat {
     }
 
     fn vertical(&mut self, step: isize) {
+        self.composer.manual = false;
         let width = if self.composer.width == 0 {
             usize::MAX
         } else {
@@ -438,38 +464,67 @@ impl Chat {
         self.snap(pos, true)
     }
 
-    fn move_cursor(&mut self, movement: Movement) {
-        self.composer.manual = false;
-        if !matches!(movement, Movement::Vertical(_)) {
-            self.composer.preferred_column = None;
+    fn word_left(&self) -> usize {
+        let pos = self.draft[..self.cursor]
+            .unicode_word_indices()
+            .next_back()
+            .map_or(0, |(start, _)| start);
+        self.snap(pos, false)
+    }
+
+    fn word_right(&self) -> usize {
+        let pos = self.draft[self.cursor..]
+            .unicode_word_indices()
+            .next()
+            .map_or(self.draft.len(), |(start, word)| {
+                self.cursor + start + word.len()
+            });
+        self.snap(pos, true)
+    }
+
+    fn line_start(&self) -> usize {
+        self.draft[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.draft[self.cursor..]
+            .find('\n')
+            .map_or(self.draft.len(), |i| self.cursor + i)
+    }
+
+    fn run_command(&mut self, command: Command) {
+        match command {
+            Command::HistoryPage(step) => return self.scroll.push(Scroll::Page(step)),
+            Command::Page(step) if self.composer.max_top == 0 => {
+                return self.scroll.push(Scroll::Page(step));
+            }
+            Command::DraftStart if self.draft.is_empty() => return self.scroll.push(Scroll::Top),
+            Command::DraftEnd if self.draft.is_empty() => return self.scroll.push(Scroll::Bottom),
+            Command::Left => self.cursor = self.left(),
+            Command::Right => self.cursor = self.right(),
+            Command::WordLeft => self.cursor = self.word_left(),
+            Command::WordRight => self.cursor = self.word_right(),
+            Command::Home => self.cursor = self.line_start(),
+            Command::End => self.cursor = self.line_end(),
+            Command::DraftStart => self.cursor = 0,
+            Command::DraftEnd => self.cursor = self.draft.len(),
+            Command::Delete => self.edit(self.cursor..self.right(), ""),
+            Command::DeleteWord => self.edit(self.cursor..self.word_right(), ""),
+            Command::Vertical(step) => return self.vertical(step),
+            Command::Page(step) => {
+                let page = self.composer.area.len().saturating_sub(1).max(1);
+                return self.vertical(step * page as isize);
+            }
         }
-        self.cursor = match movement {
-            Movement::Left => self.left(),
-            Movement::Right => self.right(),
-            Movement::WordLeft => {
-                let pos = self.draft[..self.cursor]
-                    .unicode_word_indices()
-                    .next_back()
-                    .map_or(0, |(start, _)| start);
-                self.snap(pos, false)
-            }
-            Movement::WordRight => {
-                let pos = self.draft[self.cursor..]
-                    .unicode_word_indices()
-                    .next()
-                    .map_or(self.draft.len(), |(start, word)| {
-                        self.cursor + start + word.len()
-                    });
-                self.snap(pos, true)
-            }
-            Movement::Vertical(step) => return self.vertical(step),
-        };
+        self.composer.manual = false;
+        self.composer.preferred_column = None;
     }
 
     fn delete_line(&mut self) {
-        let start = self.draft[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
-        if let Some(offset) = self.draft[self.cursor..].find('\n') {
-            self.edit(start..self.cursor + offset + 1, "");
+        let start = self.line_start();
+        let end = self.line_end();
+        if end < self.draft.len() {
+            self.edit(start..end + 1, "");
         } else {
             // The last line owns the separator before it.
             self.edit(start.saturating_sub(1)..self.draft.len(), "");
@@ -515,6 +570,13 @@ impl Chat {
                 }
                 continue;
             }
+            // Legacy terminals send Alt+Backspace as ESC followed by BS or DEL.
+            if matches!(byte, 8 | 127) && self.pending == [27] {
+                self.pending.clear();
+                byte = 23;
+            } else if byte == 8 && !self.backspace_is_bs {
+                byte = 23;
+            }
             if byte >= 0x20 && self.pending.first() == Some(&27) {
                 self.pending.push(byte);
                 if matches!(byte, b'u' | b'~')
@@ -524,8 +586,8 @@ impl Chat {
                     byte = control;
                 } else {
                     let seq = self.pending.as_slice();
-                    if let Some(action) = movement(seq) {
-                        self.move_cursor(action);
+                    if let Some(action) = command(seq) {
+                        self.run_command(action);
                         self.pending.clear();
                         continue;
                     }
@@ -537,10 +599,6 @@ impl Chat {
                     match self.pending.as_slice() {
                         b"\x1b[" | b"\x1bO" => continue,
                         b"\x1b[200~" => self.paste = Some(Vec::new()),
-                        b"\x1b[5~" => self.scroll.push(Scroll::Page(-1)),
-                        b"\x1b[6~" => self.scroll.push(Scroll::Page(1)),
-                        b"\x1b[1;5H" => self.scroll.push(Scroll::Top),
-                        b"\x1b[1;5F" => self.scroll.push(Scroll::Bottom),
                         seq if seq.starts_with(b"\x1b[<") && matches!(byte, b'M' | b'm') => {
                             match pointer(seq) {
                                 Some(Scroll::Press { col, row })
@@ -553,11 +611,6 @@ impl Chat {
                                 Some(action) => self.scroll.push(action),
                                 None => {}
                             }
-                        }
-                        b"\x1b[H" | b"\x1bOH" => self.cursor = 0,
-                        b"\x1b[F" | b"\x1bOF" => self.cursor = self.draft.len(),
-                        b"\x1b[3~" => {
-                            self.edit(self.cursor..self.right(), "");
                         }
                         _ if self.pending.len() < 32 && (0x20..=0x3f).contains(&byte) => continue,
                         _ => {}
@@ -587,6 +640,7 @@ impl Chat {
                 13 => self.submit(),
                 10 => self.edit(self.cursor..self.cursor, "\n"),
                 11 => self.delete_line(),
+                23 => self.edit(self.word_left()..self.cursor, ""),
                 8 | 127 => {
                     let start = self.left();
                     self.edit(start..self.cursor, "");
@@ -618,6 +672,75 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_backspace_variants_and_undo() {
+        for key in [
+            "\x08",
+            "\x17",
+            "\x1b\x7f",
+            "\x1b\x08",
+            "\x1b[127;5u",
+            "\x1b[127;131u",
+            "\x1b[27;5;127~",
+            "\x1b[27;3;8~",
+        ] {
+            let mut chat = Chat::default();
+            chat.input("satu naïve  ".as_bytes());
+            for byte in key.bytes() {
+                assert!(chat.input(&[byte]));
+            }
+            assert_eq!(chat.draft, "satu ", "{key:?}");
+            chat.input(b"\x1a");
+            assert_eq!(chat.draft, "satu naïve  ");
+        }
+        let mut chat = Chat {
+            backspace_is_bs: true,
+            ..Chat::default()
+        };
+        chat.input(b"word\x08");
+        assert_eq!(chat.draft, "wor");
+        chat.input(b"\x1b\x08");
+        assert!(chat.draft.is_empty());
+    }
+
+    #[test]
+    fn word_deletion_preserves_attachment_boundaries() {
+        let mut chat = Chat::default();
+        let data = "foo\n".repeat(40);
+        chat.input(format!("a\x1b[200~{data}\x1b[201~b\x1b[D\x17").as_bytes());
+        assert_eq!(chat.draft, "ab");
+        chat.input(b"\x1a\x1b[D\x1b[3;5~");
+        assert_eq!(chat.draft, "ab");
+        chat.input(b"\x1a");
+        assert_eq!(chat.prompt(), format!("a{data}b"));
+    }
+
+    #[test]
+    fn home_end_variants_target_logical_lines() {
+        for (home, end) in [
+            ("\x1b[H", "\x1b[F"),
+            ("\x1bOH", "\x1bOF"),
+            ("\x1b[7~", "\x1b[8~"),
+            ("\x1b[1~", "\x1b[4~"),
+            ("\x1b[57356;129u", "\x1b[57357;129u"),
+            ("\x1b[1;65H", "\x1b[1;65F"),
+        ] {
+            let mut chat = Chat::default();
+            chat.composer.width = 3;
+            chat.input("abc\n界long\nxyz\x1b[D\x1b[D\x1b[D\x1b[D".as_bytes());
+            for b in home.bytes() {
+                chat.input(&[b]);
+            }
+            assert_eq!(chat.cursor, 4, "{home:?}");
+            chat.input(end.as_bytes());
+            assert_eq!(chat.cursor, "abc\n界long".len());
+            chat.input(b"\x1b[1;5~");
+            assert_eq!(chat.cursor, 0);
+            chat.input(b"\x1b[4;5~");
+            assert_eq!(chat.cursor, chat.draft.len());
+        }
+    }
     #[test]
     fn undo_cursor_is_stable_across_navigation_and_redo() {
         let mut chat = Chat::default();
@@ -687,7 +810,7 @@ mod tests {
         let a = "first\n".repeat(31);
         let b = "second\n".repeat(31);
         chat.input(format!("\x1b[200~{a}\x1b[201~\n\x1b[200~{b}\x1b[201~").as_bytes());
-        chat.input(b"\x1b[H\x0b\x1a");
+        chat.input(b"\x1b[1;5H\x0b\x1a");
         assert_eq!(chat.prompt(), format!("{a}\n{b}"));
         chat.input(b"\x19");
         assert_eq!(chat.prompt(), b);
@@ -701,7 +824,7 @@ mod tests {
         for key in ["\x0b", "\x1b[107;5u", "\x1b[107;197u", "\x1b[27;5;107~"] {
             let mut chat = Chat::default();
             chat.composer.width = 4;
-            chat.input("one\n界long line\n\nlast\x1b[H\x1b[B\x1b[C".as_bytes());
+            chat.input("one\n界long line\n\nlast\x1b[1;5H\x1b[B\x1b[C".as_bytes());
             for byte in key.bytes() {
                 assert!(chat.input(&[byte]));
             }
@@ -724,7 +847,7 @@ mod tests {
         let mut chat = Chat::default();
         let data = "x\n".repeat(31);
         chat.input(
-            format!("old\x1b[200~{data}\x1b[201~\nkeep\x1b[200~{data}\x1b[201~\x1b[H\x0b")
+            format!("old\x1b[200~{data}\x1b[201~\nkeep\x1b[200~{data}\x1b[201~\x1b[1;5H\x0b")
                 .as_bytes(),
         );
         assert_eq!(chat.cursor, 0);
@@ -833,7 +956,7 @@ mod tests {
         assert_eq!(chat.draft, "X[#255 lines]\n[#255 lines]");
         chat.input(b"\x1b[D\x7f\x1b[D!\x1b[C\n");
         assert_eq!(chat.draft, "X![#255 lines]\n[#255 lines]");
-        chat.input(b"\x1b[H[#255 lines]\r");
+        chat.input(b"\x1b[1;5H[#255 lines]\r");
         assert_eq!(chat.submission.unwrap(), format!("[#255 lines]X!{a}\n{b}"));
         assert_eq!(
             chat.messages[0].1,
@@ -849,7 +972,7 @@ mod tests {
         assert_eq!(chat.draft, "[#1 line][#1 line]");
         chat.input(b"\x7f");
         assert_eq!(chat.draft, "[#1 line]");
-        chat.input(b"\x1b[H\x1b[3~");
+        chat.input(b"\x1b[1;5H\x1b[3~");
         assert!(chat.draft.is_empty());
     }
     #[test]

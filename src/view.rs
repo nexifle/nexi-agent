@@ -544,6 +544,23 @@ impl Renderer {
 mod tests {
     use super::*;
     #[test]
+    fn page_keys_move_in_overflowing_composer_and_leave_history_alone() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.input(b"aa\nbb\ncc\ndd\nee\nff");
+        r.render(&mut chat, (60, 16));
+        chat.input(b"\x1b[5;129~");
+        assert_eq!(chat.cursor, 11);
+        r.render(&mut chat, (60, 16));
+        chat.input(b"\x1b[57354u");
+        assert_eq!(chat.cursor, 5);
+        chat.input(b"\x1b[6~\x1b[57355u");
+        assert_eq!(chat.cursor, chat.draft.len());
+        assert!(chat.scroll.is_empty());
+        chat.input(b"\x1b[5;5~\x1b[6;5~");
+        assert_eq!(chat.scroll, [Scroll::Page(-1), Scroll::Page(1)]);
+    }
+    #[test]
     fn composer_grows_with_terminal_height_before_scrolling() {
         let mut chat = Chat::default();
         let mut r = Renderer::default();
