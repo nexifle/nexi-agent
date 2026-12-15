@@ -1,3 +1,4 @@
+use crate::usage::Reply;
 use crate::{
     config::Config,
     llm::{Image, Llm, Message},
@@ -11,8 +12,10 @@ use std::{
 
 pub struct Session {
     prompts: Sender<String>,
-    replies: Receiver<Result<String>>,
+    replies: Receiver<Result<Reply>>,
     pub status: String,
+    pub effort: Option<String>,
+    pub context_window: Option<u64>,
 }
 
 impl Session {
@@ -48,6 +51,12 @@ impl Session {
         };
         let (provider, id) = config.select(model.as_deref())?;
         let client = Llm::new(provider, id)?;
+        let effort = client.effort.clone();
+        let context_window = provider
+            .settings
+            .get(id)
+            .and_then(|s| s.context_window)
+            .map(|n| n.get());
         let mut images = Vec::new();
         for path in paths {
             let bytes = fs::read(&path).with_context(|| path.clone())?;
@@ -69,7 +78,7 @@ impl Session {
                 });
                 let result = client.complete(&history);
                 match &result {
-                    Ok(reply) => history.push(Message::Assistant(reply.clone())),
+                    Ok(reply) => history.push(Message::Assistant(reply.text.clone())),
                     Err(_) => {
                         if let Some(Message::User { images: retry, .. }) = history.pop() {
                             images = retry;
@@ -85,6 +94,8 @@ impl Session {
             prompts,
             replies,
             status,
+            effort,
+            context_window,
         }))
     }
 
@@ -92,7 +103,7 @@ impl Session {
         self.prompts.send(prompt).context("Koneksi LLM terputus")
     }
 
-    pub fn poll(&self) -> Result<Option<Result<String>>> {
+    pub fn poll(&self) -> Result<Option<Result<Reply>>> {
         match self.replies.try_recv() {
             Ok(reply) => Ok(Some(reply)),
             Err(TryRecvError::Empty) => Ok(None),

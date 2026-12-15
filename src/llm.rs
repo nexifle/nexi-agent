@@ -1,4 +1,5 @@
 use crate::config::Provider;
+use crate::usage::{Reply, Usage};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Url, blocking::Client, redirect::Policy};
@@ -138,6 +139,7 @@ pub struct Llm {
     key: Option<String>,
     api: Api,
     model: String,
+    pub effort: Option<String>,
 }
 
 impl Llm {
@@ -174,17 +176,26 @@ impl Llm {
             key,
             api: provider.api,
             model: model.to_owned(),
+            effort: provider
+                .settings
+                .get(model)
+                .and_then(|s| s.reasoning_effort.clone()),
         })
     }
 
-    pub fn complete(&self, history: &[Message]) -> Result<String> {
+    pub fn complete(&self, history: &[Message]) -> Result<Reply> {
         let mut request = self.http.post(self.endpoint.clone());
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
-        let response = request
-            .json(&self.api.request(&self.model, history))
-            .send()?;
+        let mut body = self.api.request(&self.model, history);
+        if let Some(effort) = &self.effort {
+            match self.api {
+                Api::Responses => body["reasoning"] = json!({"effort":effort}),
+                Api::ChatCompletions => body["reasoning_effort"] = json!(effort),
+            }
+        }
+        let response = request.json(&body).send()?;
         let status = response.status();
         if !status.is_success() {
             let body = response.json::<Value>().unwrap_or_default();
@@ -193,7 +204,15 @@ impl Llm {
                 .unwrap_or("Permintaan gagal");
             bail!("HTTP {status}: {message}");
         }
-        self.api.reply(&response.json()?)
+        let body: Value = response.json()?;
+        Ok(Reply {
+            text: self.api.reply(&body)?,
+            usage: Usage::parse(&body["usage"]),
+            effort: body["reasoning"]["effort"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| self.effort.clone()),
+        })
     }
 }
 
@@ -206,7 +225,7 @@ mod tests {
         let server = Server::http("127.0.0.1:0").unwrap();
         let provider: Provider = serde_json::from_value(json!({
             "base_url":format!("http://{}/v1/", server.server_addr()),
-            "api":api,"models":["test"]
+            "api":api,"models":["test"],"settings":{"test":{"reasoning_effort":"medium"}}
         }))
         .unwrap();
         let mut client = Llm::new(&provider, "test").unwrap();
@@ -241,8 +260,11 @@ mod tests {
         let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
         req.respond(Response::from_string(reply.to_string()))
             .unwrap();
-        assert_eq!(worker.join().unwrap().unwrap(), "satu\ndua");
+        assert_eq!(worker.join().unwrap().unwrap().text, "satu\ndua");
         assert_eq!(body["model"], "test");
+        if api == "chat-completions" {
+            assert_eq!(body["reasoning_effort"], "medium");
+        }
         body
     }
 
@@ -281,6 +303,7 @@ mod tests {
             }),
         );
         assert_eq!(body["store"], false);
+        assert_eq!(body["reasoning"]["effort"], "medium");
         assert_eq!(
             body["input"][1],
             json!({"role":"assistant","content":"jawab"})

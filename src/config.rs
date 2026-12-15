@@ -16,7 +16,15 @@ pub struct Provider {
     pub api: Api,
     pub base_url: String,
     pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub settings: HashMap<String, ModelSettings>,
     models: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSettings {
+    pub reasoning_effort: Option<String>,
+    pub context_window: Option<std::num::NonZeroU64>,
 }
 
 impl Config {

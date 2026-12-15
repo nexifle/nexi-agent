@@ -2,6 +2,7 @@ mod chat;
 mod config;
 mod llm;
 mod session;
+mod usage;
 mod view;
 
 use chat::Chat;
@@ -23,7 +24,7 @@ impl Terminal {
         raw.special_codes[SpecialCodeIndex::VTIME] = 2;
         termios::tcsetattr(stdin(), OptionalActions::Now, &raw)?;
         let terminal = Self(original);
-        stdout().write_all(b"\x1b[?1049h\x1b[?1006h\x1b[?1000h")?;
+        stdout().write_all(b"\x1b[?1049h\x1b[?1006h\x1b[?1002h")?;
         stdout().flush()?;
         Ok(terminal)
     }
@@ -32,7 +33,7 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = termios::tcsetattr(stdin(), OptionalActions::Now, &self.0);
-        let _ = stdout().write_all(b"\x1b[0m\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l");
+        let _ = stdout().write_all(b"\x1b[0m\x1b[?1002l\x1b[?1006l\x1b[?25h\x1b[?1049l");
         let _ = stdout().flush();
     }
 }
@@ -42,6 +43,11 @@ fn main() -> anyhow::Result<()> {
     let _terminal = Terminal::enter()?;
     let mut chat = Chat::default();
     chat.status = session.as_ref().map(|s| s.status.clone());
+    chat.workdir = std::env::current_dir()?.display().to_string();
+    if let Some(session) = &session {
+        chat.effort = session.effort.clone();
+        chat.context_window = session.context_window;
+    }
     let mut renderer = view::Renderer::default();
     let mut previous_size = None;
     let mut buffer = [0u8; 4096];

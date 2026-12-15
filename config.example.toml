@@ -11,3 +11,14 @@ api = "chat-completions"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 models = ["gpt-4.1-mini", "gpt-4.1"]
+
+# Pengaturan opsional per model. Sesuaikan kapasitas dengan endpoint Anda.
+[providers.openai.settings."gpt-4.1-mini"]
+context_window = 1047576
+
+[providers.openai-chat.settings."gpt-4.1-mini"]
+context_window = 1047576
+
+# Untuk model reasoning yang juga terdaftar di models:
+# [providers.openai.settings."ID-MODEL"]
+# reasoning_effort = "medium"

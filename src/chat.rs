@@ -1,3 +1,4 @@
+use crate::usage::{Reply, Usage};
 use unicode_segmentation::UnicodeSegmentation;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scroll {
@@ -5,13 +6,23 @@ pub enum Scroll {
     Page(isize),
     Top,
     Bottom,
+    Press { col: usize, row: usize },
+    Drag(usize),
+    Release,
 }
-
-fn wheel(sequence: &[u8]) -> Option<Scroll> {
-    let params = sequence.strip_prefix(b"\x1b[<")?.strip_suffix(b"M")?;
-    match params.split(|&b| b == b';').next()? {
-        b"64" => Some(Scroll::Lines(-3)),
-        b"65" => Some(Scroll::Lines(3)),
+fn pointer(sequence: &[u8]) -> Option<Scroll> {
+    let params = sequence.strip_prefix(b"\x1b[<")?;
+    let (&end, params) = params.split_last()?;
+    let mut fields = std::str::from_utf8(params).ok()?.split(';');
+    let button = fields.next()?;
+    let col = fields.next()?.parse::<u16>().ok()? as usize;
+    let row = (fields.next()?.parse::<u16>().ok()? as usize).checked_sub(1)?;
+    match (end, button) {
+        (b'm', _) => Some(Scroll::Release),
+        (b'M', "0") => Some(Scroll::Press { col, row }),
+        (b'M', "32") => Some(Scroll::Drag(row)),
+        (b'M', "64") => Some(Scroll::Lines(-3)),
+        (b'M', "65") => Some(Scroll::Lines(3)),
         _ => None,
     }
 }
@@ -28,6 +39,10 @@ pub struct Chat {
     pub messages: Vec<(char, String)>,
     pub scroll: Vec<Scroll>,
     pub status: Option<String>,
+    pub effort: Option<String>,
+    pub context_window: Option<u64>,
+    pub workdir: String,
+    pub usage: Usage,
     pub waiting: bool,
     pub submission: Option<String>,
     pub draft: String,
@@ -36,10 +51,14 @@ pub struct Chat {
 }
 
 impl Chat {
-    pub fn finish(&mut self, result: anyhow::Result<String>) {
+    pub fn finish(&mut self, result: anyhow::Result<Reply>) {
         self.waiting = false;
         let (mark, text) = match result {
-            Ok(text) => ('●', text),
+            Ok(reply) => {
+                self.usage = reply.usage;
+                self.effort = reply.effort;
+                ('●', reply.text)
+            }
             Err(error) => ('!', error.to_string()),
         };
         self.messages.push((mark, clean(&text)));
@@ -99,8 +118,8 @@ impl Chat {
                     b"\x1b[6~" => self.scroll.push(Scroll::Page(1)),
                     b"\x1b[1;5H" => self.scroll.push(Scroll::Top),
                     b"\x1b[1;5F" => self.scroll.push(Scroll::Bottom),
-                    seq if seq.starts_with(b"\x1b[<") && byte == b'M' => {
-                        if let Some(action) = wheel(seq) {
+                    seq if seq.starts_with(b"\x1b[<") && matches!(byte, b'M' | b'm') => {
+                        if let Some(action) = pointer(seq) {
                             self.scroll.push(action);
                         }
                     }

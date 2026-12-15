@@ -59,11 +59,33 @@ Scrollbar muncul di sisi kanan saat riwayat melebihi ruang chat. Composer tetap 
 | --- | --- |
 | ↑ / ↓ | Gulir satu baris |
 | Roda mouse | Gulir tiga baris pada terminal dengan dukungan mouse SGR |
+| Klik atau seret scrollbar | Lompat ke posisi yang dipilih atau geser dengan tombol kiri mouse |
 | Page Up / Page Down | Gulir satu halaman dengan satu baris yang tetap terlihat |
 | Ctrl+Home / Ctrl+End | Ke awal atau akhir riwayat |
 | Home / End | Ke awal atau akhir teks di composer |
 
 Untuk memilih teks dengan mouse, tahan Shift jika terminal mendukungnya.
+
+## Status sesi
+
+Di bawah composer, Nexi menampilkan model, thinking effort, direktori kerja dan penggunaan token dari permintaan terakhir yang berhasil. `local` berarti belum ada koneksi LLM. Nilai `default` berarti provider menentukan effort dan belum melaporkan nilainya.
+
+| Indikator | Arti |
+| --- | --- |
+| `ctx` | Estimasi porsi konteks dari total token dibagi kapasitas model. Persentase tampil jika kapasitas model diketahui. |
+| `in` / `out` | Token masukan dan keluaran |
+| `total` | Total token untuk satu permintaan, termasuk riwayat yang dikirim ulang |
+| `cache` | Persentase token masukan yang berasal dari cache provider |
+
+Nexi hanya menampilkan statistik yang tersedia, termasuk nilai nol. Statistik sejajar dengan model dan thinking effort, lalu turun ke baris berikutnya saat ruang tidak cukup. Footer disembunyikan jika terminal lebih kecil dari 28 kolom atau 8 baris.
+
+Tambahkan pengaturan di bawah ini untuk model yang terdaftar di provider. Ganti `ID-MODEL` dan kapasitas sesuai endpoint. Isi `reasoning_effort` hanya jika model mendukungnya. Nilai tersebut ikut dikirim ke API.
+
+```toml
+[providers.openai.settings."ID-MODEL"]
+context_window = 128000
+reasoning_effort = "medium"
+```
 
 ## Mengukur renderer
 
