@@ -1,4 +1,20 @@
 use unicode_segmentation::UnicodeSegmentation;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scroll {
+    Lines(isize),
+    Page(isize),
+    Top,
+    Bottom,
+}
+
+fn wheel(sequence: &[u8]) -> Option<Scroll> {
+    let params = sequence.strip_prefix(b"\x1b[<")?.strip_suffix(b"M")?;
+    match params.split(|&b| b == b';').next()? {
+        b"64" => Some(Scroll::Lines(-3)),
+        b"65" => Some(Scroll::Lines(3)),
+        _ => None,
+    }
+}
 
 pub fn clean(text: &str) -> String {
     text.replace('\t', "    ")
@@ -10,6 +26,7 @@ pub fn clean(text: &str) -> String {
 #[derive(Default)]
 pub struct Chat {
     pub messages: Vec<(char, String)>,
+    pub scroll: Vec<Scroll>,
     pub status: Option<String>,
     pub waiting: bool,
     pub submission: Option<String>,
@@ -49,6 +66,7 @@ impl Chat {
         let message = self.draft.trim();
         if !message.is_empty() {
             self.messages.push(('›', message.to_owned()));
+            self.scroll.push(Scroll::Bottom);
             if self.status.is_some() {
                 self.submission = Some(message.to_owned());
                 self.waiting = true;
@@ -75,6 +93,17 @@ impl Chat {
                 match self.pending.as_slice() {
                     b"\x1b[" | b"\x1bO" => continue,
                     b"\x1b[D" | b"\x1bOD" => self.cursor = self.left(),
+                    b"\x1b[A" | b"\x1bOA" => self.scroll.push(Scroll::Lines(-1)),
+                    b"\x1b[B" | b"\x1bOB" => self.scroll.push(Scroll::Lines(1)),
+                    b"\x1b[5~" => self.scroll.push(Scroll::Page(-1)),
+                    b"\x1b[6~" => self.scroll.push(Scroll::Page(1)),
+                    b"\x1b[1;5H" => self.scroll.push(Scroll::Top),
+                    b"\x1b[1;5F" => self.scroll.push(Scroll::Bottom),
+                    seq if seq.starts_with(b"\x1b[<") && byte == b'M' => {
+                        if let Some(action) = wheel(seq) {
+                            self.scroll.push(action);
+                        }
+                    }
                     b"\x1b[C" | b"\x1bOC" => self.cursor = self.right(),
                     b"\x1b[H" | b"\x1bOH" => self.cursor = 0,
                     b"\x1b[F" | b"\x1bOF" => self.cursor = self.draft.len(),

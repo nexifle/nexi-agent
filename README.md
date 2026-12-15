@@ -50,3 +50,30 @@ Gunakan `--model local/model-a` atau ubah `default_model` di bagian atas TOML. N
 - `src/llm.rs` menangani HTTP, format pesan, dan konversi byte gambar melalui `Image::from_bytes`.
 
 Jalankan `cargo test` untuk menguji TUI, konfigurasi, dan kedua protokol dengan server HTTP lokal tanpa API key.
+
+## Navigasi chat
+
+Scrollbar muncul di sisi kanan saat riwayat melebihi ruang chat. Composer tetap di bawah. Saat Anda membaca pesan lama, jawaban baru tidak menggeser posisi baca. Kirim pesan atau kembali ke bawah untuk mengikuti pesan terbaru.
+
+| Kontrol | Fungsi |
+| --- | --- |
+| ↑ / ↓ | Gulir satu baris |
+| Roda mouse | Gulir tiga baris pada terminal dengan dukungan mouse SGR |
+| Page Up / Page Down | Gulir satu halaman dengan satu baris yang tetap terlihat |
+| Ctrl+Home / Ctrl+End | Ke awal atau akhir riwayat |
+| Home / End | Ke awal atau akhir teks di composer |
+
+Untuk memilih teks dengan mouse, tahan Shift jika terminal mendukungnya.
+
+## Mengukur renderer
+
+Jalankan benchmark di mode release. Setiap skenario menggunakan 10.000 pesan sintetis pada terminal 120 × 40. Waktu mencakup pemrosesan input dan pembuatan ANSI di memori. Benchmark tidak menulis frame ke terminal dan tidak menghubungi LLM.
+
+```sh
+cargo build --release --example render
+for scenario in typing long scroll resize; do
+    /usr/bin/time -f 'CPU %U + %S s, RSS %M KiB' target/release/examples/render "$scenario"
+done
+```
+
+`cold` mengukur frame pertama. `steady` menunjukkan rata-rata per frame setelah indeks terbentuk. Skenario `long` menambahkan pesan Unicode panjang, sedangkan `resize` bergantian antara 119 dan 120 kolom tanpa mengubah pembungkusan teks. Jika lebar baru mengubah pembungkusan, renderer menghitung ulang indeks baris.
