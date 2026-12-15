@@ -1,7 +1,9 @@
 mod chat;
 mod config;
 mod llm;
+mod markdown;
 mod session;
+mod storage;
 mod usage;
 mod view;
 
@@ -82,10 +84,31 @@ fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> 
     Ok(true)
 }
 
+fn open_image(path: &std::path::Path) -> io::Result<()> {
+    use std::process::{Command, Stdio};
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = Command::new(opener)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
+    let directory = storage::SessionDir::open()?;
     let session = session::Session::load()?;
     let terminal = Terminal::enter()?;
     let mut chat = Chat::default();
+    chat.directory = Some(directory);
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
     chat.status = session.as_ref().map(|s| s.status.clone());
     chat.workdir = std::env::current_dir()?.display().to_string();
@@ -94,6 +117,9 @@ fn main() -> anyhow::Result<()> {
         chat.context_window = session.context_window;
     }
     let mut renderer = view::Renderer::default();
+    // X11 owns clipboard data only while the handle stays alive.
+    let mut clipboard = None;
+    let mut feedback_until = None;
     let mut previous_size = None;
     let mut buffer = [0u8; 4096];
     loop {
@@ -102,6 +128,11 @@ fn main() -> anyhow::Result<()> {
             && let Some(reply) = session.poll()?
         {
             chat.finish(reply);
+            previous_size = None;
+        }
+        if feedback_until.is_some_and(|end| std::time::Instant::now() >= end) {
+            feedback_until = None;
+            renderer.feedback = None;
             previous_size = None;
         }
         let size = termios::tcgetwinsize(stdout())?;
@@ -118,6 +149,26 @@ fn main() -> anyhow::Result<()> {
         } else {
             if !read_input(&stdin(), &mut chat, &buffer[..count])? {
                 return Ok(());
+            }
+            if let Some(id) = renderer.copy_target(&mut chat) {
+                let handle = clipboard.get_or_insert_with(arboard::Clipboard::new);
+                let success = handle
+                    .as_mut()
+                    .is_ok_and(|c| c.set_text(chat.copy_text(id)).is_ok());
+                if !success {
+                    clipboard = None;
+                }
+                renderer.feedback = Some((id, success));
+                feedback_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
+            }
+            if let Some((col, row)) = chat.link_click.take()
+                && let Some(path) = renderer.image_at(col, row)
+                && let Err(error) = open_image(path)
+            {
+                chat.messages
+                    .push(('!', format!("Gagal membuka gambar ({error})")));
+                chat.scroll.push(chat::Scroll::Bottom);
             }
             if let (Some(session), Some(prompt)) = (&session, chat.submission.take()) {
                 session.send(prompt)?;

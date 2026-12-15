@@ -1,14 +1,30 @@
 use crate::chat::{Chat, Scroll, clean, draft_rows, wrap};
-use std::fmt::Write;
+use crate::markdown::{self, Document};
+use std::collections::BTreeMap;
+use std::{
+    fmt::Write,
+    ops::Range,
+    path::{Path, PathBuf},
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+const TEXT_COL: usize = 4;
+const COPY_GUTTER: usize = 3;
+
+fn copy_column(cols: usize) -> Option<usize> {
+    (cols >= 16).then(|| cols - 2)
+}
 const BASE: &str = "\x1b[48;2;18;14;12;38;2;229;218;205m";
 const USER: &str = "\x1b[48;2;57;43;35;38;2;236;221;202m";
 const COMPOSER: &str = "\x1b[48;2;42;33;28;38;2;236;223;208m";
 const ACCENT: &str = "\x1b[38;2;209;174;141m";
 const MUTED: &str = "\x1b[38;2;169;148;131m";
 const RESET: &str = "\x1b[0m";
+
+fn prompt(frame: &mut String, base: &str) {
+    write!(frame, " {ACCENT}›{base} ").unwrap();
+}
 
 // Build the footer only when the session data or terminal dimensions change.
 fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) -> usize {
@@ -113,6 +129,8 @@ struct History {
     // Largest unwrapped paragraph. Wider terminals can reuse the same offsets.
     max_width: usize,
     indexed: usize,
+    parsed: usize,
+    documents: BTreeMap<usize, Document>,
     // Each message already implies one line. Only continuations need offsets.
     extra: Vec<(usize, usize)>,
     // None follows the live end. Otherwise keep the first visible line pinned.
@@ -158,10 +176,29 @@ impl History {
         self.width = width;
         self.padded = padded;
         for (id, (mark, text)) in chat.messages.iter().enumerate().skip(self.indexed) {
-            // Index user bubbles as if surrounded by newlines, without copying the text.
+            if (id >= self.parsed || self.documents.get(&id).is_some_and(|d| d.has_table))
+                && matches!(mark, '›' | '●')
+            {
+                if let Some(doc) =
+                    markdown::parse(text, width, chat.images(Some(id)).map(|(range, _)| range))
+                {
+                    self.documents.insert(id, doc);
+                } else {
+                    self.documents.remove(&id);
+                }
+            }
+            let text = self
+                .documents
+                .get(&id)
+                .map_or(text.as_str(), |d| d.text.as_str());
             if padded && *mark == '›' {
-                self.max_width = self.max_width.max(text.len() + 3);
-                wrap(text, width - 3, |start| self.extra.push((id, start + 1)));
+                // The next bubble's implicit first row replaces the trailing
+                // padding of the previous one, even across incremental updates.
+                if id > 0 && chat.messages[id - 1].0 == '›' {
+                    self.extra.pop();
+                }
+                self.max_width = self.max_width.max(text.len());
+                wrap(text, width, |start| self.extra.push((id, start + 1)));
                 self.extra.push((id, text.len() + 2));
                 continue;
             }
@@ -177,6 +214,7 @@ impl History {
             });
         }
         self.indexed = chat.messages.len();
+        self.parsed = self.indexed;
         if let Some(anchor) = anchor {
             self.top = Some(anchor.0 + self.extra.partition_point(|&line| line <= anchor));
         }
@@ -201,9 +239,9 @@ impl History {
                     composer.manual = true;
                     continue;
                 }
-                Scroll::Press { col, row } => {
+                Scroll::Press { col, row, .. } => {
                     self.grab = None;
-                    if col != self.width + 4 {
+                    if col != composer.width + TEXT_COL {
                         continue;
                     }
                     let in_draft = draft_area.contains(&row);
@@ -266,16 +304,41 @@ impl History {
         (top, total)
     }
 
-    fn line<'a>(&self, chat: &'a Chat, i: usize) -> (char, &'a str) {
+    fn copy_row(&self, chat: &Chat, id: usize, start: usize, row: usize) -> bool {
+        let Some((role, source)) = chat.messages.get(id) else {
+            return false;
+        };
+        if !matches!(role, '›' | '●') {
+            return false;
+        }
+        if self.padded && *role == '›' {
+            let len = self
+                .documents
+                .get(&id)
+                .map_or(source.len(), |d| d.text.len());
+            if start == 0 || start == len + 2 {
+                return false;
+            }
+            return start == 1 || row == 0;
+        }
+        start == 0 || row == 0
+    }
+
+    fn line<'a>(&'a self, chat: &'a Chat, i: usize) -> (char, &'a str) {
         let (id, start) = self.start(i);
         let Some((mark, text)) = chat.messages.get(id) else {
             return ('…', "");
         };
+        let text = self
+            .documents
+            .get(&id)
+            .map_or(text.as_str(), |d| d.text.as_str());
+        let padded = self.padded && *mark == '›';
         let end = match self.extra.get(i - id) {
             Some(&(next, offset)) if next == id => offset,
-            _ => text.len(),
+            _ => text.len() + usize::from(padded),
         };
-        if self.padded && *mark == '›' {
+        if padded {
             if start == 0 || start == text.len() + 2 {
                 return (' ', "");
             }
@@ -308,30 +371,102 @@ fn thumb(top: usize, total: usize, height: usize) -> std::ops::Range<usize> {
     let start = (height - size) * top / (total - height);
     start..start + size
 }
+// Rows are zero-based and columns one-based, like decoded mouse events.
+struct ImageLink {
+    row: usize,
+    columns: Range<usize>,
+    path: PathBuf,
+}
+
+fn linked_text<'a>(
+    frame: &mut String,
+    links: &mut Vec<ImageLink>,
+    (row, col, base): (usize, usize, &str),
+    text: &str,
+    offset: usize,
+    images: impl Iterator<Item = (&'a Range<usize>, &'a Path)>,
+    document: Option<&Document>,
+) {
+    let mut written = 0;
+    let draw = |frame: &mut String, range: Range<usize>| {
+        if let Some(doc) = document {
+            doc.draw(frame, &text[range.clone()], offset + range.start, base);
+        } else {
+            frame.push_str(&text[range]);
+        }
+    };
+    for (index, (raw_range, path)) in images.enumerate() {
+        let range = document.map_or(raw_range, |d| &d.images[index]);
+        if range.start >= offset + text.len() {
+            break;
+        }
+        if range.end <= offset {
+            continue;
+        }
+        let start = range.start.saturating_sub(offset);
+        let end = (range.end - offset).min(text.len());
+        let Ok(url) = reqwest::Url::from_file_path(path) else {
+            continue;
+        };
+        draw(frame, written..start);
+        let label = &text[start..end];
+        write!(
+            frame,
+            "{ACCENT}\x1b[4m\x1b]8;;{url}\x1b\\{label}\x1b]8;;\x1b\\{RESET}{base}"
+        )
+        .unwrap();
+        let column = col + text[..start].width();
+        links.push(ImageLink {
+            row,
+            columns: column..column + label.width(),
+            path: path.to_owned(),
+        });
+        written = end;
+    }
+    draw(frame, written..text.len());
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Viewport {
     top: usize,
     total: usize,
     height: usize,
     waiting: bool,
+    feedback: Option<(usize, bool)>,
 }
 
 impl Viewport {
-    fn draw(self, previous: Self, cols: usize, history: &History, chat: &Chat, frame: &mut String) {
+    fn draw(
+        self,
+        previous: Self,
+        cols: usize,
+        history: &History,
+        chat: &Chat,
+        frame: &mut String,
+        links: &mut Vec<ImageLink>,
+    ) {
         let Self {
             top, total, height, ..
         } = self;
         let blank = height.saturating_sub(total);
         let bar = thumb(top, total, height);
         let old_bar = thumb(previous.top, previous.total, previous.height);
-        // Scroll only the chat region. Retained rows need at most a scrollbar correction.
+        // Repaint the old and new top rows so a clipped message keeps one copy icon.
         let delta = top as isize - previous.top as isize;
         let shift = previous.height == height
             && previous.total == total
             && previous.waiting == self.waiting
+            && previous.feedback == self.feedback
             && delta != 0
             && delta.unsigned_abs() < height;
         if shift {
+            links.retain_mut(|link| {
+                if link.row == 0 {
+                    return false;
+                }
+                link.row = link.row.wrapping_add_signed(-delta);
+                link.row > 0 && link.row < height
+            });
             let op = if delta > 0 { 'S' } else { 'T' };
             write!(
                 frame,
@@ -339,10 +474,12 @@ impl Viewport {
                 delta.unsigned_abs()
             )
             .unwrap();
+        } else {
+            links.clear();
         }
         for row in 0..height {
             let old = row.wrapping_add_signed(delta);
-            if shift && old < height {
+            if shift && old < height && old != 0 && row != 0 {
                 if old_bar.contains(&old) == bar.contains(&row) {
                     continue;
                 }
@@ -354,18 +491,51 @@ impl Viewport {
                 }
                 let index = top + row - blank;
                 let (mark, text) = history.line(chat, index);
-                let user =
-                    mark == '›' || (mark == ' ' && chat.messages[history.start(index).0].0 == '›');
+                let (id, start) = history.start(index);
+                let doc = history.documents.get(&id);
+                let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
                 if user {
-                    let inset = if history.padded { "  " } else { " " };
-                    write!(frame, "{USER}\x1b[K{inset}{mark} {text}{RESET}").unwrap();
+                    write!(frame, "{USER}\x1b[K").unwrap();
+                    if mark == '›' {
+                        prompt(frame, USER);
+                    } else {
+                        frame.push_str("   ");
+                    }
+
+                    let offset = start.saturating_sub(usize::from(history.padded));
+                    linked_text(
+                        frame,
+                        links,
+                        (row, TEXT_COL, USER),
+                        text,
+                        offset,
+                        chat.images(Some(id)),
+                        doc,
+                    );
+                    frame.push_str(RESET);
                 } else {
                     let color = if mark == '!' {
                         "\x1b[38;2;219;150;129m"
                     } else {
                         ACCENT
                     };
-                    write!(frame, " {color}{mark}{BASE} {text}").unwrap();
+                    write!(frame, " {color}{mark}{BASE} ").unwrap();
+                    if let Some(doc) = doc {
+                        doc.draw(frame, text, start, BASE)
+                    } else {
+                        frame.push_str(text)
+                    }
+                }
+                if let Some(col) = copy_column(cols)
+                    && history.copy_row(chat, id, start, row)
+                {
+                    let base = if user { USER } else { BASE };
+                    let (color, icon) = match self.feedback {
+                        Some((target, true)) if target == id => ("\x1b[38;2;175;200;154m", '✓'),
+                        Some((target, false)) if target == id => ("\x1b[38;2;219;150;129m", '×'),
+                        _ => (MUTED, '⧉'),
+                    };
+                    write!(frame, "\x1b[{col}G{base}{color}{icon}{RESET}").unwrap();
                 }
                 if bar.is_empty() {
                     continue;
@@ -385,10 +555,12 @@ impl Viewport {
 #[derive(Default)]
 pub struct Renderer {
     history: History,
+    links: Vec<ImageLink>,
     frame: String,
     draft: Vec<usize>,
     size: (usize, usize),
     viewport: Viewport,
+    pub feedback: Option<(usize, bool)>,
     usage: crate::usage::Usage,
     footer_lines: usize,
     hidden: (usize, usize),
@@ -405,6 +577,39 @@ fn composer_limit(rows: usize) -> usize {
 }
 
 impl Renderer {
+    // Resolve clicks against the frame the user saw, before processing scroll.
+    pub fn copy_target(&self, chat: &mut Chat) -> Option<usize> {
+        let latest = std::mem::take(&mut chat.copy_latest);
+        let view = self.viewport;
+        let first = view.height.saturating_sub(view.total);
+        let message = |row: usize| {
+            if !(first..view.height).contains(&row) {
+                return None;
+            }
+            let (id, start) = self.history.start(view.top + row - first);
+            self.history.copy_row(chat, id, start, row).then_some(id)
+        };
+        if latest {
+            return (first..view.height).rev().find_map(message);
+        }
+        let col = copy_column(self.size.0)?;
+        chat.scroll.iter().rev().find_map(|action| match *action {
+            Scroll::Press {
+                col: x,
+                row,
+                ctrl: false,
+            } if x.abs_diff(col) <= 1 => message(row),
+            _ => None,
+        })
+    }
+
+    pub fn image_at(&self, col: usize, row: usize) -> Option<&Path> {
+        self.links
+            .iter()
+            .find(|link| link.row == row && link.columns.contains(&col))
+            .map(|link| link.path.as_path())
+    }
+
     pub fn render(&mut self, chat: &mut Chat, size: (usize, usize)) -> &str {
         let (cols, rows) = size;
         let frame = &mut self.frame;
@@ -413,6 +618,7 @@ impl Renderer {
         self.size = size;
         frame.push_str("\x1b[?25l");
         if resized {
+            self.links.clear();
             frame.push_str(BASE);
             frame.push_str("\x1b[H\x1b[2J");
             frame.push_str(RESET);
@@ -420,12 +626,12 @@ impl Renderer {
         if cols < 8 || rows < 3 {
             return frame;
         }
-        let width = cols - 4;
+        let width = cols - TEXT_COL;
         let draft = &mut self.draft;
         chat.composer.width = width;
         draft_rows(&chat.draft, width, draft);
         let line = draft.partition_point(|&start| start <= chat.cursor) - 1;
-        let column = 4 + chat.draft[draft[line]..chat.cursor].width();
+        let column = TEXT_COL + chat.draft[draft[line]..chat.cursor].width();
         let height = draft.len().min(composer_limit(rows));
         let old_lines = self.footer_lines;
         if resized || self.usage != chat.usage || self.effort != chat.effort {
@@ -449,7 +655,13 @@ impl Renderer {
         let visible = divider - 1 - pad;
         let layout_changed =
             resized || old_lines != self.footer_lines || self.viewport.height != visible;
-        self.history.update(chat, width, rows >= 8 && cols >= 10);
+        let chat_width = if copy_column(cols).is_some() {
+            width - COPY_GUTTER
+        } else {
+            width
+        };
+        self.history
+            .update(chat, chat_width, rows >= 8 && cols >= 10);
         let (top, total) = self
             .history
             .position(chat, visible, divider..divider + height);
@@ -460,14 +672,17 @@ impl Renderer {
             total,
             height: visible,
             waiting: chat.waiting,
+            feedback: self.feedback,
         };
+        // Draft rows are always redrawn. History links move with retained scroll rows.
+        self.links.retain(|link| link.row < self.viewport.height);
         if resized || self.viewport != viewport {
             let previous = if resized {
                 Viewport::default()
             } else {
                 self.viewport
             };
-            viewport.draw(previous, cols, &self.history, chat, frame);
+            viewport.draw(previous, cols, &self.history, chat, frame, &mut self.links);
             self.viewport = viewport;
         }
         if layout_changed && pad > 0 {
@@ -508,14 +723,23 @@ impl Renderer {
             let end = draft.get(i + 1).copied().unwrap_or(chat.draft.len());
             write!(frame, "\x1b[{};1H{COMPOSER}\x1b[K", divider + 1 + i - first).unwrap();
             if i == first {
-                write!(frame, " {ACCENT}❯ \x1b[38;2;236;223;208m").unwrap();
+                prompt(frame, COMPOSER);
             } else {
                 frame.push_str("   ");
             }
             if chat.draft.is_empty() && width >= 15 {
                 frame.push_str("\x1b[38;2;171;151;133mTulis pesan…");
             } else {
-                frame.push_str(chat.draft[draft[i]..end].trim_end_matches('\n'));
+                let text = chat.draft[draft[i]..end].trim_end_matches('\n');
+                linked_text(
+                    frame,
+                    &mut self.links,
+                    (divider + i - first, TEXT_COL, COMPOSER),
+                    text,
+                    draft[i],
+                    chat.images(None),
+                    None,
+                );
             }
             if !bar.is_empty() {
                 let glyph = if bar.contains(&(i - first)) {
@@ -543,6 +767,162 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_targets_only_message_icons_and_shows_feedback() {
+        let mut chat = Chat::default();
+        chat.input(b"**test**\r");
+        chat.messages.push(('●', "hello\nworld".into()));
+        chat.messages.push(('!', "error".into()));
+        let mut r = Renderer::default();
+        let size = (50, 20);
+        assert_eq!(r.render(&mut chat, size).matches('⧉').count(), 2);
+        let first = r.viewport.height - r.viewport.total;
+        for (offset, col, expected) in [
+            (1, 48, Some(0)),
+            (2, 48, None),
+            (3, 47, Some(1)),
+            (3, 50, None),
+            (4, 48, None),
+            (5, 48, None),
+        ] {
+            chat.input(
+                format!(
+                    "\x1b[<0;{col};{}M\x1b[<0;{col};{}m",
+                    first + offset + 1,
+                    first + offset + 1
+                )
+                .as_bytes(),
+            );
+            assert_eq!(r.copy_target(&mut chat), expected);
+            r.render(&mut chat, size);
+        }
+        assert_eq!(chat.copy_text(0), "**test**");
+        assert_eq!(chat.copy_text(1), "hello\nworld");
+        r.feedback = Some((1, true));
+        let frame = r.render(&mut chat, size);
+        assert_eq!(frame.matches('✓').count(), 1);
+        assert_eq!(frame.matches('⧉').count(), 1);
+        r.feedback = Some((0, false));
+        assert!(r.render(&mut chat, size).contains('×'));
+        r.feedback = None;
+        assert_eq!(r.render(&mut chat, size).matches('⧉').count(), 2);
+    }
+
+    #[test]
+    fn copy_scrolled_message_includes_full_paste_and_preserves_image_label() {
+        let mut chat = Chat::default();
+        let pasted = "a\n".repeat(40);
+        chat.insert_paste(pasted.clone().into_bytes());
+        chat.attach_image(1, "/tmp/a.png".into());
+        chat.input(b"\r");
+        chat.messages.push(('●', "test\n".repeat(40)));
+        let mut r = Renderer::default();
+        assert_eq!(r.render(&mut chat, (40, 15)).matches('⧉').count(), 1);
+        chat.input(b"\x1b[<0;38;1M");
+        assert_eq!(r.copy_target(&mut chat), Some(1));
+        chat.scroll.push(Scroll::Top);
+        r.render(&mut chat, (40, 15));
+        chat.input(b"\x1b[<0;38;2M");
+        assert_eq!(r.copy_target(&mut chat), Some(0));
+        assert_eq!(chat.copy_text(0), format!("{pasted}[#image 1]"));
+        r.render(&mut chat, (40, 15));
+        for key in ["\x07", "\x1b[103;5u", "\x1b[27;5;103~"] {
+            chat.input(key.as_bytes());
+            assert_eq!(r.copy_target(&mut chat), Some(1));
+        }
+    }
+
+    #[test]
+    fn tables_resize_for_both_roles_with_bubble_padding() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        for role in ['›', '●'] {
+            chat.messages.push((
+                role,
+                "Name | Result\n---|---\n`abcdefghijk` | **Done**".into(),
+            ));
+        }
+        for cols in [60, 22, 14, 60] {
+            renderer.render(&mut chat, (cols, 32));
+            for id in 0..2 {
+                let doc = &renderer.history.documents[&id];
+                assert_eq!(doc.text.contains('┼'), cols != 14);
+                if cols != 14 {
+                    assert_eq!(
+                        doc.text.lines().next().unwrap().width(),
+                        20.min(cols - TEXT_COL - COPY_GUTTER)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_formats_both_roles_without_changing_the_prompt() {
+        let mut chat = Chat::default();
+        chat.status = Some("test".into());
+        let mut r = Renderer::default();
+        chat.input(b"**hello**");
+        assert!(r.render(&mut chat, (60, 24)).contains("**hello**"));
+        chat.input(b"\r");
+        assert_eq!(chat.submission.as_ref().unwrap().text, "**hello**");
+        chat.waiting = false;
+        chat.messages.push(('●', "*jawaban*".into()));
+        let frame = r.render(&mut chat, (60, 24));
+        assert!(frame.contains(&format!("\x1b[1mhello{RESET}{USER}")));
+        assert!(frame.contains(&format!("\x1b[3mjawaban{RESET}{BASE}")));
+        assert_eq!(chat.messages[1].1, "*jawaban*");
+    }
+
+    #[test]
+    fn image_scroll_keeps_the_click_target_on_the_label() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.messages.push(('●', "line\n".repeat(30)));
+        chat.attach_image(1, "/tmp/image.png".into());
+        chat.input(b"\r");
+        r.render(&mut chat, (60, 24));
+        let row = r.links[0].row;
+        chat.scroll.push(Scroll::Lines(-1));
+        r.render(&mut chat, (60, 24));
+        assert!(r.image_at(4, row).is_none());
+        assert_eq!(r.image_at(4, row + 1), Some(Path::new("/tmp/image.png")));
+    }
+
+    #[test]
+    fn image_hitboxes_follow_markdown_wrap_and_resize() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        let path = Path::new("/tmp/a #b.png");
+        chat.input("**界** ".as_bytes());
+        chat.attach_image(1, path.into());
+        chat.input(b" [#image 1]");
+        assert!(
+            r.render(&mut chat, (60, 24))
+                .contains("file:///tmp/a%20%23b.png")
+        );
+        assert_eq!(r.links.len(), 1);
+        assert_eq!(r.frame.matches("\x1b[4m").count(), 1);
+        assert!(r.frame.contains(&format!("{RESET}{COMPOSER} [#image 1]")));
+        assert_eq!(r.links[0].columns, 11..21);
+        chat.input(b"\r");
+        r.render(&mut chat, (60, 24));
+        assert_eq!(r.links.len(), 1);
+        assert_eq!(r.frame.matches("\x1b[4m").count(), 1);
+        assert!(r.frame.contains(&format!("{RESET}{USER} [#image 1]")));
+        assert_eq!(r.links[0].columns, 7..17);
+        let row = r.links[0].row;
+        assert_eq!(r.image_at(17, row), None);
+        chat.input(format!("\x1b[<16;7;{}M", row + 1).as_bytes());
+        let (col, row) = chat.link_click.unwrap();
+        assert_eq!(r.image_at(col, row), Some(path));
+        r.render(&mut chat, (13, 24));
+        assert!(r.links.len() > 1);
+        assert_eq!(r.links.iter().map(|l| l.columns.len()).sum::<usize>(), 10);
+        r.render(&mut chat, (6, 2));
+        assert!(r.links.is_empty());
+    }
     #[test]
     fn page_keys_move_in_overflowing_composer_and_leave_history_alone() {
         let mut chat = Chat::default();
@@ -637,7 +1017,10 @@ mod tests {
             let frame = r.render(&mut chat, (50, 24));
             assert!(!frame.contains('\n'));
             chat.input(b"\r");
-            assert_eq!(chat.submission.as_deref(), Some("  hello\n\n  世界"));
+            assert_eq!(
+                chat.submission.as_ref().map(|p| p.text.as_str()),
+                Some("  hello\n\n  世界")
+            );
             assert_eq!(chat.messages.len(), 1);
             let frame = r.render(&mut chat, (50, 24));
             assert!(!frame.contains('\n'));
@@ -689,19 +1072,61 @@ mod tests {
         assert_eq!(chat.cursor, 8);
     }
     #[test]
+    fn adjacent_user_messages_share_one_padding_row() {
+        let mut chat = Chat::default();
+        let mut history = History::default();
+        for (mark, text) in [
+            ('›', "abc界"),
+            ('›', "b\nc"),
+            ('›', "d"),
+            ('●', "ok"),
+            ('›', "e"),
+        ] {
+            chat.messages.push((mark, text.into()));
+            history.update(&chat, 10, true);
+        }
+        for width in [10, 4, 10] {
+            history.update(&chat, width, true);
+            let lines: Vec<_> = (0..history.indexed + history.extra.len())
+                .map(|row| history.line(&chat, row))
+                .collect();
+            let mut expected = vec![(' ', "")];
+            if width == 4 {
+                expected.extend([('›', "abc"), (' ', "界")]);
+            } else {
+                expected.push(('›', "abc界"));
+            }
+            expected.extend([
+                (' ', ""),
+                ('›', "b"),
+                (' ', "c"),
+                (' ', ""),
+                ('›', "d"),
+                (' ', ""),
+                ('●', "ok"),
+                (' ', ""),
+                ('›', "e"),
+                (' ', ""),
+            ]);
+            assert_eq!(lines, expected);
+        }
+    }
+
+    #[test]
     fn bubble_padding_wraps_once_and_leaves_original_message_intact() {
         let mut chat = Chat::default();
-        chat.input("abc界d\r".as_bytes());
+        chat.input("abcde界d\r".as_bytes());
         let mut r = Renderer::default();
-        let frame = r.render(&mut chat, (11, 12));
-        assert_eq!(frame.matches(USER).count(), 4);
-        assert!(frame.contains("  › abc"));
+        let frame = r.render(&mut chat, (10, 12));
+        assert_eq!(frame.matches(&format!("{USER}\x1b[K")).count(), 4);
+        assert!(frame.contains(&format!("\x1b[K {ACCENT}›{USER} abcde")));
+        assert!(frame.contains(&format!("\x1b[K {ACCENT}›{COMPOSER} ")));
         assert_eq!(r.history.line(&chat, 0), (' ', ""));
         assert_eq!(r.history.line(&chat, 2), (' ', "界d"));
         assert_eq!(r.history.line(&chat, 3), (' ', ""));
         r.render(&mut chat, (80, 12));
         assert_eq!(r.viewport.total, 3);
-        assert_eq!(chat.messages[0].1, "abc界d");
+        assert_eq!(chat.messages[0].1, "abcde界d");
     }
     #[test]
     fn footer_wraps_whole_fields_and_preserves_reported_zeroes() {
@@ -732,7 +1157,7 @@ mod tests {
         }
         let size = (80, 17);
         r.render(&mut chat, size);
-        assert_eq!(r.viewport.top, 12);
+        assert_eq!(r.viewport.top, 5);
         chat.input(b"\x1b[<0;80;9M\x1b[<32;73;3M");
         r.render(&mut chat, size);
         assert_eq!(r.viewport.top, 0);
@@ -741,7 +1166,7 @@ mod tests {
         assert_eq!(r.viewport.top, 0);
         chat.input(b"\x1b[<0;80;12M");
         r.render(&mut chat, size);
-        assert_eq!(r.viewport.top, 12);
+        assert_eq!(r.viewport.top, 5);
         assert!(chat.draft.is_empty());
     }
 

@@ -1,5 +1,10 @@
+use crate::storage::{Paste, SessionDir};
 use crate::usage::{Reply, Usage};
-use std::{collections::VecDeque, ops::Range};
+use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ops::Range,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 // Report byte offsets so wrapped lines can borrow the original message.
@@ -44,7 +49,7 @@ pub enum Scroll {
     Page(isize),
     Top,
     Bottom,
-    Press { col: usize, row: usize },
+    Press { col: usize, row: usize, ctrl: bool },
     Drag(usize),
     Release,
 }
@@ -147,11 +152,12 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
     match (key, modifiers) {
         (13, 0) => Some(b'\r'),
         (13, 1) | (10, 0) => Some(b'\n'),
+        (b'v' | b'V', 2) => Some(22),
         (8 | 127, 0) => Some(127),
         (8 | 127, 2 | 4) => Some(23), // Ctrl+W
         (b'a'..=b'z' | b'A'..=b'Z', 4) => Some(key & 0x1f),
         (b'z' | b'Z' | 26, 5) => Some(25), // Ctrl+Shift+Z maps to Ctrl+Y
-        (3 | 4 | 10 | 11 | 23 | 25 | 26, 4) => Some(key),
+        (3 | 4 | 7 | 10 | 11 | 22 | 23 | 25 | 26, 4) => Some(key),
         _ => None,
     }
 }
@@ -164,7 +170,11 @@ fn pointer(sequence: &[u8]) -> Option<Scroll> {
     let row = (fields.next()?.parse::<u16>().ok()? as usize).checked_sub(1)?;
     match (end, button) {
         (b'm', _) => Some(Scroll::Release),
-        (b'M', "0") => Some(Scroll::Press { col, row }),
+        (b'M', "0" | "16") => Some(Scroll::Press {
+            col,
+            row,
+            ctrl: button == "16",
+        }),
         (b'M', "32") => Some(Scroll::Drag(row)),
         (b'M', "64") => Some(Scroll::Wheel { row, delta: -3 }),
         (b'M', "65") => Some(Scroll::Wheel { row, delta: 3 }),
@@ -195,7 +205,18 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 // label stays literal, even when several attachments have identical labels.
 struct Attachment {
     range: Range<usize>,
-    text: String,
+    body: Body,
+}
+
+enum Body {
+    Text(String),
+    Image(PathBuf),
+}
+
+#[derive(Default)]
+pub struct Prompt {
+    pub text: String,
+    pub images: Vec<PathBuf>,
 }
 
 // A reversible replacement owns only the removed text and attachments.
@@ -208,7 +229,15 @@ struct Edit {
 
 impl Edit {
     fn bytes(&self) -> usize {
-        self.text.len() + self.attachments.iter().map(|a| a.text.len()).sum::<usize>()
+        self.text.len()
+            + self
+                .attachments
+                .iter()
+                .map(|a| match &a.body {
+                    Body::Text(text) => text.len(),
+                    Body::Image(path) => path.as_os_str().len(),
+                })
+                .sum::<usize>()
     }
 }
 
@@ -238,6 +267,9 @@ impl History {
 #[derive(Default)]
 pub struct Chat {
     pub messages: Vec<(char, String)>,
+    message_attachments: BTreeMap<usize, Vec<Attachment>>,
+    pub copy_latest: bool,
+    pub link_click: Option<(usize, usize)>,
     pub scroll: Vec<Scroll>,
     pub status: Option<String>,
     pub effort: Option<String>,
@@ -245,7 +277,8 @@ pub struct Chat {
     pub workdir: String,
     pub usage: Usage,
     pub waiting: bool,
-    pub submission: Option<String>,
+    pub submission: Option<Prompt>,
+    pub directory: Option<SessionDir>,
     pub draft: String,
     pub cursor: usize,
     pub composer: Composer,
@@ -346,29 +379,87 @@ impl Chat {
         let start = self.cursor;
         if lines > 30 || text.chars().count() > 4000 {
             let unit = if lines == 1 { "line" } else { "lines" };
-            self.edit(start..start, &format!("[#{lines} {unit}]"));
-            let index = self.attachments.partition_point(|a| a.range.start < start);
-            self.attachments.insert(
-                index,
-                Attachment {
-                    range: start..self.cursor,
-                    text,
-                },
-            );
+            self.attach(&format!("[#{lines} {unit}]"), Body::Text(text));
         } else {
             self.edit(start..start, &text.replace('\t', "    "));
         }
     }
 
-    fn prompt(&self) -> String {
-        let mut prompt = String::new();
+    pub fn images(&self, message: Option<usize>) -> impl Iterator<Item = (&Range<usize>, &Path)> {
+        let attachments = match message {
+            Some(id) => self
+                .message_attachments
+                .get(&id)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            None => &self.attachments,
+        };
+        attachments.iter().filter_map(|a| match &a.body {
+            Body::Image(path) => Some((&a.range, path.as_path())),
+            Body::Text(_) => None,
+        })
+    }
+
+    fn attach(&mut self, label: &str, body: Body) {
+        let start = self.cursor;
+        self.edit(start..start, label);
+        let index = self.attachments.partition_point(|a| a.range.start < start);
+        self.attachments.insert(
+            index,
+            Attachment {
+                range: start..self.cursor,
+                body,
+            },
+        );
+    }
+
+    pub(crate) fn attach_image(&mut self, number: usize, path: PathBuf) {
+        self.attach(&format!("[#image {number}]"), Body::Image(path));
+    }
+
+    fn paste_clipboard(&mut self) {
+        let Some(directory) = &mut self.directory else {
+            return;
+        };
+        match directory.paste() {
+            Ok(Paste::Text(text)) => self.insert_paste(text.into_bytes()),
+            Ok(Paste::Image { number, path }) => {
+                self.attach_image(number, path);
+            }
+            Err(error) => {
+                self.messages.push(('!', clean(&error.to_string())));
+                self.scroll.push(Scroll::Bottom);
+            }
+        }
+    }
+
+    pub fn copy_text(&self, id: usize) -> String {
+        let source = &self.messages[id].1;
+        let mut text = String::with_capacity(source.len());
+        let mut offset = 0;
+        for attachment in self.message_attachments.get(&id).into_iter().flatten() {
+            if let Body::Text(body) = &attachment.body {
+                text.push_str(&source[offset..attachment.range.start]);
+                text.push_str(body);
+                offset = attachment.range.end;
+            }
+        }
+        text.push_str(&source[offset..]);
+        text
+    }
+
+    fn prompt(&self) -> Prompt {
+        let mut prompt = Prompt::default();
         let mut offset = 0;
         for a in &self.attachments {
-            prompt.push_str(&self.draft[offset..a.range.start]);
-            prompt.push_str(&a.text);
+            prompt.text.push_str(&self.draft[offset..a.range.start]);
+            match &a.body {
+                Body::Text(text) => prompt.text.push_str(text),
+                Body::Image(path) => prompt.images.push(path.clone()),
+            }
             offset = a.range.end;
         }
-        prompt.push_str(&self.draft[offset..]);
+        prompt.text.push_str(&self.draft[offset..]);
         prompt
     }
 
@@ -543,6 +634,12 @@ impl Chat {
                 self.submission = Some(self.prompt());
                 self.waiting = true;
             }
+            if !self.attachments.is_empty() {
+                self.message_attachments.insert(
+                    self.messages.len() - 1,
+                    std::mem::take(&mut self.attachments),
+                );
+            }
         }
         self.undo = History::default();
         self.redo = History::default();
@@ -571,7 +668,10 @@ impl Chat {
                 continue;
             }
             // Legacy terminals send Alt+Backspace as ESC followed by BS or DEL.
-            if matches!(byte, 8 | 127) && self.pending == [27] {
+            if byte == b'v' && self.pending == [27] {
+                self.pending.clear();
+                byte = 22;
+            } else if matches!(byte, 8 | 127) && self.pending == [27] {
                 self.pending.clear();
                 byte = 23;
             } else if byte == 8 && !self.backspace_is_bs {
@@ -601,10 +701,18 @@ impl Chat {
                         b"\x1b[200~" => self.paste = Some(Vec::new()),
                         seq if seq.starts_with(b"\x1b[<") && matches!(byte, b'M' | b'm') => {
                             match pointer(seq) {
-                                Some(Scroll::Press { col, row })
-                                    if row + self.composer.padding >= self.composer.area.start
-                                        && row < self.composer.area.end + self.composer.padding
-                                        && col < self.composer.width + 4 =>
+                                Some(Scroll::Press {
+                                    col,
+                                    row,
+                                    ctrl: true,
+                                }) => self.link_click = Some((col, row)),
+                                Some(Scroll::Press {
+                                    col,
+                                    row,
+                                    ctrl: false,
+                                }) if row + self.composer.padding >= self.composer.area.start
+                                    && row < self.composer.area.end + self.composer.padding
+                                    && col < self.composer.width + 4 =>
                                 {
                                     self.click(col, row)
                                 }
@@ -634,12 +742,14 @@ impl Chat {
                     self.typing = false;
                     self.pending.push(byte);
                 }
+                7 => self.copy_latest = true,
                 3 => self.edit(0..self.draft.len(), ""),
                 26 => self.restore(true),
                 25 => self.restore(false),
                 13 => self.submit(),
                 10 => self.edit(self.cursor..self.cursor, "\n"),
                 11 => self.delete_line(),
+                22 => self.paste_clipboard(),
                 23 => self.edit(self.word_left()..self.cursor, ""),
                 8 | 127 => {
                     let start = self.left();
@@ -672,6 +782,58 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pasted_images_follow_draft_order_and_undo_without_sending_labels() {
+        let mut chat = Chat {
+            status: Some("test".into()),
+            ..Chat::default()
+        };
+        let first = PathBuf::from("image-1.png");
+        let second = PathBuf::from("image-2.png");
+        chat.input(b"literal [#image 1]\n");
+        chat.attach("[#image 1]", Body::Image(first.clone()));
+        chat.input(b"\x1b[D");
+        chat.attach("[#image 2]", Body::Image(second.clone()));
+        chat.input(b"\x7f");
+        assert_eq!(chat.prompt().images, std::slice::from_ref(&first));
+        chat.input(b"\x1a\x03\x1a\r");
+        assert_eq!(
+            chat.messages[0].1,
+            "literal [#image 1]\n[#image 2][#image 1]"
+        );
+        let prompt = chat.submission.unwrap();
+        assert_eq!(prompt.text, "literal [#image 1]\n");
+        assert_eq!(prompt.images, [second, first]);
+    }
+
+    #[test]
+    fn image_only_and_next_message_have_independent_attachments() {
+        let mut chat = Chat {
+            status: Some("test".into()),
+            ..Chat::default()
+        };
+        chat.attach("[#image 1]", Body::Image("image-1.png".into()));
+        chat.input(b"\r");
+        let prompt = chat.submission.take().unwrap();
+        assert!(prompt.text.is_empty());
+        assert_eq!(prompt.images.len(), 1);
+        chat.waiting = false;
+        chat.input(b"next\r");
+        assert!(chat.submission.unwrap().images.is_empty());
+    }
+
+    #[test]
+    fn extended_clipboard_keys_ignore_release_and_locks() {
+        for seq in [
+            "\x1b[118;5u",
+            "\x1b[118;133u",
+            "\x1b[118;3u",
+            "\x1b[27;5;118~",
+        ] {
+            assert_eq!(control_byte(seq.as_bytes()), Some(22));
+        }
+        assert_eq!(control_byte(b"\x1b[118;5:3u"), None);
+    }
 
     #[test]
     fn word_backspace_variants_and_undo() {
@@ -713,7 +875,7 @@ mod tests {
         chat.input(b"\x1a\x1b[D\x1b[3;5~");
         assert_eq!(chat.draft, "ab");
         chat.input(b"\x1a");
-        assert_eq!(chat.prompt(), format!("a{data}b"));
+        assert_eq!(chat.prompt().text, format!("a{data}b"));
     }
 
     #[test]
@@ -763,7 +925,7 @@ mod tests {
         assert!(chat.draft.is_empty());
         assert_eq!(chat.cursor, 0);
         chat.input(b"\x1a");
-        assert_eq!(chat.prompt(), format!("start\n{data}end"));
+        assert_eq!(chat.prompt().text, format!("start\n{data}end"));
         assert_eq!(chat.cursor, pos);
         chat.input(b"\x19");
         assert!(chat.draft.is_empty());
@@ -811,11 +973,11 @@ mod tests {
         let b = "second\n".repeat(31);
         chat.input(format!("\x1b[200~{a}\x1b[201~\n\x1b[200~{b}\x1b[201~").as_bytes());
         chat.input(b"\x1b[1;5H\x0b\x1a");
-        assert_eq!(chat.prompt(), format!("{a}\n{b}"));
+        assert_eq!(chat.prompt().text, format!("{a}\n{b}"));
         chat.input(b"\x19");
-        assert_eq!(chat.prompt(), b);
+        assert_eq!(chat.prompt().text, b);
         chat.input(b"\x1b[3~\x1a\x1a");
-        assert_eq!(chat.prompt(), format!("{a}\n{b}"));
+        assert_eq!(chat.prompt().text, format!("{a}\n{b}"));
         chat.input(b"\x19\x19");
         assert!(chat.draft.is_empty());
     }
@@ -851,7 +1013,7 @@ mod tests {
                 .as_bytes(),
         );
         assert_eq!(chat.cursor, 0);
-        assert_eq!(chat.prompt(), format!("keep{data}"));
+        assert_eq!(chat.prompt().text, format!("keep{data}"));
         assert_eq!(chat.attachments.len(), 1);
     }
 
@@ -933,7 +1095,7 @@ mod tests {
         assert_eq!(chat.draft, "X[#31 lines]\nabc");
         chat.input(b"\x1b[<0;8;2MY\x1b[C!");
         assert_eq!(chat.draft, "XY[#31 lines]!\nabc");
-        assert_eq!(chat.prompt(), format!("XY{}!\nabc", "a\n".repeat(31)));
+        assert_eq!(chat.prompt().text, format!("XY{}!\nabc", "a\n".repeat(31)));
     }
 
     #[test]
@@ -957,7 +1119,10 @@ mod tests {
         chat.input(b"\x1b[D\x7f\x1b[D!\x1b[C\n");
         assert_eq!(chat.draft, "X![#255 lines]\n[#255 lines]");
         chat.input(b"\x1b[1;5H[#255 lines]\r");
-        assert_eq!(chat.submission.unwrap(), format!("[#255 lines]X!{a}\n{b}"));
+        assert_eq!(
+            chat.submission.unwrap().text,
+            format!("[#255 lines]X!{a}\n{b}")
+        );
         assert_eq!(
             chat.messages[0].1,
             "[#255 lines]X![#255 lines]\n[#255 lines]"

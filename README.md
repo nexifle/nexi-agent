@@ -8,6 +8,22 @@ cargo run
 
 Tanpa konfigurasi, chat berjalan lokal dan pesan hanya tampil selama sesi. Enter mengirim pesan. Ctrl+D keluar. Ctrl+C mengosongkan draft atau keluar jika draft sudah kosong.
 
+## Markdown di chat
+
+Pesan pengguna dan balasan model mendukung judul, teks tebal, miring, coret, kutipan, daftar, kotak centang, tabel, tautan, serta kode inline dan blok kode. Composer menampilkan sumber Markdown dan model menerima teks aslinya. Nexi menampilkan alamat tautan di samping judulnya. Kode inline memakai teks tebal dengan latar karamel. Tabel mengikuti perataan kolom Markdown. Sel panjang membungkus teks dan tabel yang terlalu lebar beralih ke tampilan vertikal. Blok kode mempertahankan indentasi dan memakai latar berbeda.
+
+Nexi memakai `pulldown-cmark` tanpa fitur bawaan untuk membaca Markdown. Hasilnya disimpan dan pesan bertabel ditata ulang saat lebar terminal berubah. Renderer ANSI Nexi mengatur gaya dan pemenggalan baris sesuai lebar terminal.
+
+## Gambar dan folder sesi
+
+Salin gambar atau tangkapan layar, lalu tekan **Ctrl+V** atau **Alt+V** di composer. Nexi mengambil gambar dari clipboard desktop dan menyimpannya sebagai PNG. Jika clipboard berisi teks, Nexi memasukkannya ke draft. Pintasan paste bawaan terminal seperti Ctrl+Shift+V biasanya hanya meneruskan teks. Akses clipboard memerlukan sesi desktop yang tersedia bagi proses Nexi, termasuk saat menggunakan tmux.
+
+Setiap gambar muncul sebagai satu lampiran, misalnya `[#image 1]` dan `[#image 2]`. Nomornya mengikuti urutan paste dalam sesi. Anda bisa memindahkan kursor melewati lampiran, menghapusnya, serta memakai undo dan redo. Tekan Enter untuk mengirim gambar dengan atau tanpa teks. Model menerima gambar sesuai urutannya di draft. Menghapus lampiran dari draft membatalkan pengiriman gambar itu. File PNG tetap tersimpan di folder sesi.
+
+Tekan **Ctrl+klik** pada label gambar bergaris bawah di composer atau riwayat untuk membuka PNG dengan aplikasi desktop. Label yang diketik sendiri tidak membuka file. Nexi menyediakan tautan OSC 8 dan juga menangani Ctrl+klik jika terminal meneruskan input mouse SGR. Beberapa terminal memakai pintasan sendiri untuk membuka tautan. Jika keduanya tidak tersedia, buka file langsung dari folder sesi.
+
+Setiap kali CLI dijalankan, termasuk dalam mode lokal, Nexi membuat folder baru di `~/.nexi-agent/sessions/YYYY-MM-DD/<uuid>/` dengan tanggal lokal. Gambar disimpan sebagai `image-1.png`, `image-2.png`, dan seterusnya. Nexi juga memeriksa sesi lama setiap kali dijalankan. Hanya folder UUID kosong dengan tanggal minimal tujuh hari kalender yang lalu yang dihapus. Folder yang berisi file tetap disimpan. Riwayat percakapan belum ditulis ke JSONL.
+
 ## Konfigurasi LLM
 
 Salin [contoh konfigurasi](config.example.toml) dan isi variabel lingkungan `OPENAI_API_KEY` di shell sebelum menjalankan Nexi.
@@ -79,6 +95,12 @@ Klik teks untuk memindahkan kursor. Indikator `↑ 2 baris` dan `↓ 3 baris` me
 | 20 ke atas | 40% dari tinggi terminal, dibulatkan ke bawah |
 
 Composer tumbuh mengikuti isi draft. Pada terminal setinggi 24, 43, dan 60 baris, batasnya masing-masing 9, 17, dan 24 baris teks.
+
+## Menyalin pesan
+
+Klik **⧉** di kanan atas pesan pengguna atau balasan model. Ikon berubah selama sekitar 1,5 detik menjadi **✓** jika berhasil atau **×** jika gagal. **Ctrl+G** menyalin pesan paling bawah yang terlihat. Pintasan ini juga tersedia saat lebar terminal kurang dari 16 kolom dan ikon disembunyikan.
+
+Nexi menyalin Markdown asli dan isi lengkap lampiran teks. Gambar tetap berupa label seperti `[#image 1]`. Fitur ini memerlukan akses ke clipboard desktop tempat Nexi berjalan.
 
 ## Navigasi chat
 

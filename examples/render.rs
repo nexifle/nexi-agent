@@ -2,6 +2,10 @@
 #![allow(dead_code)]
 #[path = "../src/chat.rs"]
 mod chat;
+#[path = "../src/markdown.rs"]
+mod markdown;
+#[path = "../src/storage.rs"]
+mod storage;
 #[path = "../src/usage.rs"]
 mod usage;
 #[path = "../src/view.rs"]

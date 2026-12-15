@@ -1,3 +1,4 @@
+use crate::chat::Prompt;
 use crate::usage::Reply;
 use crate::{
     config::Config,
@@ -11,7 +12,7 @@ use std::{
 };
 
 pub struct Session {
-    prompts: Sender<String>,
+    prompts: Sender<Prompt>,
     replies: Receiver<Result<Reply>>,
     pub status: String,
     pub effort: Option<String>,
@@ -66,15 +67,35 @@ impl Session {
         if !images.is_empty() {
             status.push_str(&format!(" · {} gambar", images.len()));
         }
-        let (prompts, requests) = mpsc::channel();
+        let (prompts, requests) = mpsc::channel::<Prompt>();
         let (responses, replies) = mpsc::channel();
         // Keep network I/O and the full multimodal history off the UI thread.
         thread::spawn(move || {
             let mut history = Vec::new();
-            for text in requests {
+            for prompt in requests {
+                let pasted = prompt
+                    .images
+                    .iter()
+                    .map(|path| {
+                        Image::from_bytes(&fs::read(path)?)
+                            .with_context(|| format!("Gagal memuat {}", path.display()))
+                    })
+                    .collect::<Result<Vec<_>>>();
+                let pasted = match pasted {
+                    Ok(pasted) => pasted,
+                    Err(error) => {
+                        if responses.send(Err(error)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let initial = images.len();
+                let mut attached = std::mem::take(&mut images);
+                attached.extend(pasted);
                 history.push(Message::User {
-                    text,
-                    images: std::mem::take(&mut images),
+                    text: prompt.text,
+                    images: attached,
                 });
                 let result = client.complete(&history);
                 match &result {
@@ -82,6 +103,7 @@ impl Session {
                     Err(_) => {
                         if let Some(Message::User { images: retry, .. }) = history.pop() {
                             images = retry;
+                            images.truncate(initial);
                         }
                     }
                 }
@@ -99,7 +121,7 @@ impl Session {
         }))
     }
 
-    pub fn send(&self, prompt: String) -> Result<()> {
+    pub fn send(&self, prompt: Prompt) -> Result<()> {
         self.prompts.send(prompt).context("Koneksi LLM terputus")
     }
 
