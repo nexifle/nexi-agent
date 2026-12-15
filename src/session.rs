@@ -235,12 +235,22 @@ mod tests {
 
     #[test]
     fn a_configuration_that_resolves_to_nothing_opens_local_mode() {
-        // Rule: an empty `default_model` is valid in every situation.
-        for default_model in ["", "acme/missing", "ghost/m1", "no-slash"] {
+        // An empty `default_model` is valid in every situation.
+        let empty_default = config("", &["m1"]);
+        empty_default
+            .validate()
+            .expect("an empty default_model is valid");
+        assert!(resolve_selection(&empty_default, None).unwrap().is_none());
+
+        // A non-empty value that names nothing is rejected by `validate` (the
+        // wizard then refuses the save) but startup still falls back to local
+        // mode instead of aborting.
+        for default_model in ["acme/missing", "ghost/m1", "no-slash"] {
             let config = config(default_model, &["m1"]);
-            config
-                .validate()
-                .unwrap_or_else(|error| panic!("{default_model:?} must validate: {error}"));
+            assert!(
+                config.validate().is_err(),
+                "{default_model:?} must be rejected by validate"
+            );
             assert!(
                 resolve_selection(&config, None).unwrap().is_none(),
                 "{default_model:?} must open local mode instead of failing"

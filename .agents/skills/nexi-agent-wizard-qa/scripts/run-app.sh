@@ -4,6 +4,10 @@
 # Called by wizard-drive.sh start, but usable directly:
 #   NEXI_QA_HOME=/tmp/qa-home NEXI_QA_DIR=/tmp/qa-home/out run-app.sh [-- args]
 #
+# NEXI_QA_XDG_CONFIG_HOME overrides the exported `XDG_CONFIG_HOME` (default
+# `$NEXI_QA_HOME/.config`). Point it somewhere else to prove the app honours
+# the variable instead of hard-coding `$HOME/.config`.
+#
 # It dumps `stty -a` before the binary starts and after it exits, and records
 # the exit code, so terminal restore and "exited 0" are assertable from files.
 set -uo pipefail
@@ -17,7 +21,7 @@ NEXI_QA_DIR="${NEXI_QA_DIR:-$NEXI_QA_HOME/out}"
 mkdir -p "$NEXI_QA_DIR" "$NEXI_QA_HOME/work"
 
 export HOME="$NEXI_QA_HOME"
-export XDG_CONFIG_HOME="$NEXI_QA_HOME/.config"
+export XDG_CONFIG_HOME="${NEXI_QA_XDG_CONFIG_HOME:-$NEXI_QA_HOME/.config}"
 export XDG_STATE_HOME="$NEXI_QA_HOME/.local/state"
 export XDG_CACHE_HOME="$NEXI_QA_HOME/.cache"
 export TERM="${NEXI_QA_TERM:-xterm-256color}"

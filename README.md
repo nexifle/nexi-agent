@@ -75,6 +75,14 @@ Ketik `/provider` di composer untuk membuka wizard. Pilih `Tambah provider` untu
 
 Jalankan `cargo test` untuk menguji TUI, konfigurasi, dan kedua protokol dengan server HTTP lokal tanpa API key.
 
+## How to verify
+
+The release checks and the manual QA walkthrough live in two versioned procedures, so you do not need any agent tooling to find or run them. They are plain `SKILL.md` documents that a human can follow step by step (no pi required).
+
+- `.agents/skills/nexi-agent-preflight/SKILL.md` — the gate sequence: `cargo fmt -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test`, then a release build.
+- `.agents/skills/nexi-agent-wizard-qa/SKILL.md` — interactive QA: a scratch `HOME`, a mock OpenAI-compatible server, a tmux pane walk through the wizard, and assertions on the written config.
+- `AGENTS.md` — the cross-terminal rules (Kitty/xterm key protocols, tmux, resize handling, terminal restore) that every change must keep working.
+
 ## Composer
 
 Tekan **Enter** untuk mengirim seluruh draft. Gunakan **Shift+Enter** atau **Ctrl+J** untuk membuat baris baru. Jika terminal mengirim kode yang sama untuk Shift+Enter dan Enter, gunakan Ctrl+J. Nexi mengenali protokol keyboard Kitty dan xterm modifyOtherKeys.

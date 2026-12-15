@@ -22,7 +22,7 @@ pub use components::Key;
 
 use crate::config::Config;
 use components::{KeyParser, Row, RowView, Select, fit, pad};
-use provider::{ManageFlow, ProviderFlow};
+use provider::{ManageFlow, ModelFlow, ProviderFlow};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -78,8 +78,35 @@ pub enum Page {
     DeletePick,
     /// Delete confirmation, defaulting to `Cancel`; payload is the map key.
     DeleteConfirm { id: String },
-    /// Read-only model list; payload is the provider map key.
+    /// Read-only model list; payload is the provider map key. `Enter` on a row
+    /// opens its model detail page.
     Models(String),
+    /// Model detail settings list; payload is `(provider key, model id)`.
+    ModelDetail { id: String, model: String },
+    /// Token limits of a model.
+    ModelLimits { id: String, model: String },
+    /// Thinking support, efforts, mapping, format and budget.
+    ModelThinking { id: String, model: String },
+    /// Multi-select of the supported reasoning efforts.
+    ModelEfforts { id: String, model: String },
+    /// One row per supported effort: the wire value it maps to.
+    ModelMapping { id: String, model: String },
+    /// Two-section modality picker (`Input`, `Output`).
+    ModelModalities { id: String, model: String },
+    /// Six tristate capability rows.
+    ModelCapabilities { id: String, model: String },
+    /// USD price per million tokens.
+    ModelPricing { id: String, model: String },
+    /// Sampling, retries, timeout and the nested editors.
+    ModelAdvanced { id: String, model: String },
+    /// Custom request headers of a model.
+    ModelHeaders { id: String, model: String },
+    /// Extra request body parameters of a model.
+    ModelParams { id: String, model: String },
+    /// Protocol compatibility switches.
+    ModelCompatibility { id: String, model: String },
+    /// `Delete model` confirmation, defaulting to `Cancel`.
+    ModelDelete { id: String, model: String },
     /// Add flow, step 1: pick the API protocol.
     AddProtocol,
     /// Add flow, step 2: provider display name.
@@ -133,6 +160,8 @@ pub struct Wizard {
     add: ProviderFlow,
     /// Retained state of the manage-provider pages.
     manage: ManageFlow,
+    /// Retained state of the model detail pages.
+    model: ModelFlow,
     config: Config,
     path: PathBuf,
     saved: Option<Config>,
@@ -142,6 +171,10 @@ pub struct Wizard {
     tick: u64,
     /// Terminal height the renderer last reported, used to clamp `lines`.
     rows: usize,
+    /// Set once a page two levels below a root action was pushed (a provider
+    /// detail's own sub-page, a model page, …): the root then reopens at the top
+    /// of the menu instead of restoring the last action.
+    root_deep: bool,
 }
 
 impl Wizard {
@@ -153,12 +186,14 @@ impl Wizard {
             root: Select::default(),
             add: ProviderFlow::new(),
             manage: ManageFlow::default(),
+            model: ModelFlow::default(),
             config,
             path,
             saved: None,
             status: None,
             tick: 0,
             rows: UNBOUNDED_ROWS,
+            root_deep: false,
         };
         wizard.rebuild_root();
         wizard
@@ -329,18 +364,34 @@ impl Wizard {
 
     /// Push a page, keeping the current one (and its retained state) below it.
     pub(crate) fn push(&mut self, page: Page) {
+        // `root`, an action page and one level below it keep the root cursor;
+        // anything deeper means the user walked away from the action itself.
+        if self.pages.len() >= 3 {
+            self.root_deep = true;
+        }
         self.pages.push(page);
     }
 
     /// Pop the current page. Returns `false` when already at the root (the
     /// caller then decides whether to close the wizard).
     pub(crate) fn pop(&mut self) -> bool {
-        if self.pages.len() > 1 {
-            self.pages.pop();
-            true
-        } else {
-            false
+        if self.pages.len() <= 1 {
+            return false;
         }
+        let left = self.pages.pop();
+        // The root remembers the action the user left it through, so `Esc` from
+        // `Manage provider` returns to the same row. Coming back from a deeper
+        // page (provider detail, a model page, the add flow) restarts at the top
+        // of the menu: the menu then always opens predictably.
+        if self.pages.len() == 1 {
+            let keep =
+                !self.root_deep && matches!(left, Some(Page::Manage) | Some(Page::DeletePick));
+            self.root_deep = false;
+            if !keep {
+                self.root.click(0, VISIBLE);
+            }
+        }
+        true
     }
 
     /// Pop back until `page` is the current page (used by `Edit configuration`).
@@ -415,6 +466,19 @@ impl Wizard {
             | Page::DetailHeaderName { .. }
             | Page::DetailHeaderValue { .. }
             | Page::Models(_) => self.handle_manage(key),
+            Page::ModelDetail { .. }
+            | Page::ModelLimits { .. }
+            | Page::ModelThinking { .. }
+            | Page::ModelEfforts { .. }
+            | Page::ModelMapping { .. }
+            | Page::ModelModalities { .. }
+            | Page::ModelCapabilities { .. }
+            | Page::ModelPricing { .. }
+            | Page::ModelAdvanced { .. }
+            | Page::ModelHeaders { .. }
+            | Page::ModelParams { .. }
+            | Page::ModelCompatibility { .. }
+            | Page::ModelDelete { .. } => self.handle_model(key),
             Page::DeletePick | Page::DeleteConfirm { .. } => self.handle_delete(key),
             _ => self.handle_add(key),
         }

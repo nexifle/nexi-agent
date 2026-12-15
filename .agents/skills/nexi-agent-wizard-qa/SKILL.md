@@ -23,6 +23,12 @@ as `<REDACTED>` in every artifact, and never paste a frame or a request log
 before checking that the token is not in it. `mock_openai.py` masks
 `Authorization` as `Bearer <REDACTED>` in its own log.
 
+Keep the fixture short: the sibling `nexi-agent-preflight` greps tracked files
+for `sk-[A-Za-z0-9_-]{20,}`, so a fixture of 20+ characters **after** `sk-`
+makes that gate fail with a false positive (a longer earlier fixture did).
+`sk-qa-scratch-fixture` is 18 characters and stays clean; never quote a
+longer sample value in this file or in an artifact.
+
 ## Step 0: anchors and scratch environment
 
 ```sh
@@ -32,7 +38,7 @@ SKILL_DIR="$REPO_ROOT/.agents/skills/nexi-agent-wizard-qa"
 QA=$(mktemp -d "${TMPDIR:-/tmp}/nexi-qa.XXXXXX")
 export NEXI_QA_HOME="$QA/home"
 export NEXI_QA_DIR="$QA/out"
-export NEXI_QA_KEY="sk-qa-scratch-synthetic-key"
+export NEXI_QA_KEY="sk-qa-scratch-fixture"
 export NEXI_BIN="$REPO_ROOT/target/release/nexi"
 mkdir -p "$NEXI_QA_HOME" "$NEXI_QA_DIR"
 export NEXI_QA_SOCKET="nexi-qa-$$"
@@ -46,7 +52,10 @@ From a neutral shell, set the anchor first:
 (`$XDG_CONFIG_HOME/nexi-agent/config.toml`, default
 `$HOME/.config/nexi-agent/config.toml`), the session/image folder
 (`$HOME/.nexi-agent/sessions/…`). The `XDG_*` variables are set by
-`run-app.sh` so nothing leaks into the real user profile either.
+`run-app.sh` so nothing leaks into the real user profile either;
+`NEXI_QA_XDG_CONFIG_HOME` overrides `$XDG_CONFIG_HOME` (step 8d).
+`seed-config.sh` and `check-config.sh` take the config path as their first
+argument, so they follow the XDG move without hard-coded `$HOME` paths.
 
 ## Step 1: mock server (127.0.0.1 only)
 
@@ -170,7 +179,7 @@ default_model = "qa-mock-provider/mock-model-1"
 name = "QA Mock Provider"
 api = "chat-completions"
 base_url = "http://127.0.0.1:<port>/v1"
-api_key = "sk-qa-scratch-<REDACTED>"
+api_key = "sk-qa-<REDACTED>"
 models = ["mock-model-1"]
 ```
 
@@ -333,7 +342,203 @@ sent):
    line two
 ```
 
-## Step 8: cleanup
+## Step 8: startup paths, XDG and narrow terminals
+
+Five checks the wizard pages never reach. Each one uses its own scratch
+`HOME`; none of them writes into the `$QA` tree from step 0. Set
+`export D="$SKILL_DIR/scripts/wizard-drive.sh"` and re-export
+`NEXI_QA_HOME`/`NEXI_QA_DIR` per block.
+
+### (a) degraded local mode
+
+A config that resolves to no model must open instead of failing:
+
+```sh
+LO=$(mktemp -d)
+mkdir -p "$LO/home/.config/nexi-agent"
+printf 'default_model = ""\n\n[providers.local-demo]\nname = "Local Demo"\napi = "chat-completions"\nbase_url = "http://127.0.0.1:9/v1"\nmodels = []\n' \
+  >"$LO/home/.config/nexi-agent/config.toml"
+chmod 600 "$LO/home/.config/nexi-agent/config.toml"
+sha256sum "$LO/home/.config/nexi-agent/config.toml" >"$LO/sha.txt"
+export NEXI_QA_HOME="$LO/home" NEXI_QA_DIR="$LO/out"
+$D start; $D wait "›" 15; $D frame "$LO/frame.txt"
+```
+
+Expected: the footer starts with `local`, and exactly one hint line is shown:
+
+```
+ › No model configured — run /provider to add one
+
+  local                                                           <home>/work
+```
+
+`/provider` still opens, Ctrl+D still exits, and nothing was rewritten:
+
+```sh
+$D type "/provider"; $D submit; $D wait "Providers" 10
+$D send C-d            # swallowed while the wizard owns the keyboard
+$D status              # still running -> exit 1
+$D send Escape
+$D send C-d            # 0
+$D stty                # STTY_IDENTICAL
+sha256sum -c "$LO/sha.txt"   # OK: a start plus a wizard visit never writes
+$D stop
+```
+
+The wizard swallowing `C-c`/`C-d` is deliberate (it owns every key while open);
+record it instead of treating it as a lost keybinding — the chat view still
+exits on `C-d` (step 7).
+
+### (b) a legacy `~/.local/nexi-agent/config.toml` is migrated once
+
+```sh
+LG=$(mktemp -d); mkdir -p "$LG/home/.local/nexi-agent"
+printf 'default_model = "legacy-demo/legacy-model"\n\n[providers.legacy-demo]\nname = "Legacy Demo"\napi = "chat-completions"\nbase_url = "http://127.0.0.1:9/v1"\nmodels = ["legacy-model"]\n' \
+  >"$LG/home/.local/nexi-agent/config.toml"
+chmod 644 "$LG/home/.local/nexi-agent/config.toml"   # hand-written, not 0600
+sha256sum "$LG/home/.local/nexi-agent/config.toml" >"$LG/legacy-sha.txt"
+export NEXI_QA_HOME="$LG/home" NEXI_QA_DIR="$LG/out"
+$D start; $D wait "›" 15; $D frame "$LG/frame.txt"; $D send C-d; $D status
+find "$LG/home" -maxdepth 3 -name config.toml -printf '%p %m\n'
+sha256sum "$LG/home/.config/nexi-agent/config.toml"
+test -e "$LG/home/.local/nexi-agent/config.toml" && echo LEGACY_STILL_PRESENT \
+  || echo LEGACY_GONE
+$D stop
+```
+
+Expected: the session line resolves the legacy model
+(`legacy-demo/legacy-model · thinking default`), the only config is
+`$HOME/.config/nexi-agent/config.toml` with mode `600`, its sha256 equals the
+legacy sha (byte-identical move, only the mode is tightened), and
+`LEGACY_GONE`.
+
+### (c) a misspelt `--model` is a hard error, never silent local mode
+
+```sh
+export NEXI_QA_HOME="$LG/home" NEXI_QA_DIR="$LG/out-model"
+$D start --model nope/nothing; sleep 1; $D status      # 1
+$D stop
+HOME="$LG/home" XDG_CONFIG_HOME="$LG/home/.config" \
+  script -qec "./target/release/nexi --model nope/nothing" /dev/null
+```
+
+Expected: exit `1` and, on a real tty,
+`Error: --model harus menunjuk provider/model yang terdaftar` /
+`Provider tidak dikenal: nope`. The Indonesian wording is the crate's existing
+CLI error style; wizard-page strings stay English.
+
+### (d) `XDG_CONFIG_HOME` is honoured, not hard-coded to `$HOME/.config`
+
+Without this check every earlier step still passes if the code ignored the
+variable, because `run-app.sh` happens to point it at `$HOME/.config`.
+
+```sh
+XG=$(mktemp -d); mkdir -p "$XG/home/xdg-alt/nexi-agent" "$XG/home/.config/nexi-agent"
+printf 'default_model = "xdg-alt/from-xdg"\n\n[providers.xdg-alt]\napi = "chat-completions"\nbase_url = "http://127.0.0.1:9/v1"\nmodels = ["from-xdg"]\n' \
+  >"$XG/home/xdg-alt/nexi-agent/config.toml"
+printf 'default_model = "decoy/from-home"\n\n[providers.decoy]\napi = "chat-completions"\nbase_url = "http://127.0.0.1:9/v1"\nmodels = ["from-home"]\n' \
+  >"$XG/home/.config/nexi-agent/config.toml"      # decoy
+chmod 600 "$XG/home/xdg-alt/nexi-agent/config.toml" "$XG/home/.config/nexi-agent/config.toml"
+export NEXI_QA_HOME="$XG/home" NEXI_QA_DIR="$XG/out"
+export NEXI_QA_XDG_CONFIG_HOME="$XG/home/xdg-alt"
+$D start; $D wait "›" 15; $D frame "$XG/frame.txt"; $D send C-d; $D status
+unset NEXI_QA_XDG_CONFIG_HOME; $D stop
+```
+
+Expected: the footer shows `xdg-alt/from-xdg` (so the alt path won), never
+`decoy/from-home`, and no `.tmp` appears under either directory.
+
+### (e) narrow terminals at a page with muted notes
+
+Resize rather than restart, so the same list is repainted at every width:
+
+```sh
+export NEXI_QA_HOME="$XG/home" NEXI_QA_DIR="$XG/out"   # any home will do
+$D start; ... walk to a page that shows muted notes (e.g. Thinking / Mapping:
+seven rows reading `…Unsupported…`) ...
+for cols in 15 8 5 100; do
+  $D resize "${cols}x30"
+  tmux -L "$NEXI_QA_SOCKET" display-message -p -t app \
+    '#{pane_dead} #{pane_width} #{pane_height}'
+  $D frame "$XG/frame-w$cols.txt"
+  grep -ci panic "$XG/frame-w$cols.txt" || true
+done
+```
+
+Expected per width: `0 <cols> 30` (`pane_dead=0`, the app never dies), no
+`panic` match, and every line truncated with a single `…`. Below 8 columns the
+composer deliberately renders nothing: `view.rs` returns as soon as
+`cols < 8 || rows < 3`, so an empty 5-column frame is the documented guard, not
+a crash. Restore `100x30` and confirm the page is intact before exiting.
+
+## Step 9: the model detail family (B2)
+
+The group editors are pure list pages, so drive them by row index. The detail
+list is fixed:
+
+```
+0 Display name   1 Model ID      2 API protocol   3 Enabled    4 Description
+5 Token limits   6 Thinking      7 Modalities     8 Capabilities   9 Pricing
+10 Advanced     11 Set as default 12 Duplicate model 13 Delete model
+```
+
+Reach a detail page from a config that has a provider and at least one model:
+
+```sh
+$D start; $D wait "›" 15
+$D type "/provider"; $D submit; $D wait "Providers" 10
+$D send Down; $D submit; $D wait "Providers / Manage" 10
+$D submit; $D wait "Test connection" 10       # first provider's detail page
+$D send Down Down Down Down Down; $D submit      # row 5 = Models
+$D wait "View models" 10; $D submit              # first model -> detail
+$D wait "Token limits" 10; $D frame "$QA/frame-detail.txt"
+```
+
+Expected breadcrumb `Providers / <provider name> / <model id>` with the rows
+above; `Esc` returns to `View models` and the cursor returns to the row the
+sub-page was opened from. Every group below saves on `Enter` and writes the
+file immediately — `cat "$CONFIG"` after each one.
+
+| group | keys from the detail page | frame you must see | TOML it writes |
+| --- | --- | --- | --- |
+| Token limits | `Down`×5 `Enter`, then `Enter` `type 200k` `submit`, `Down Down` `Enter` `type 128k` `submit`, `Down` `Enter` `type 16k` `submit` | `204,800` / `131,072` / `16,384`, status `… saved` | `context_window = 204800`, `max_output_tokens = 131072`, `default_output_tokens = 16384` |
+| Thinking | `Down`×6 `Enter`, `Enter` (Auto→Enabled), `Down` `Enter` `Down`×5 `Enter` (High), `Down` `Enter` `Down`×4 `Space` `submit` (efforts), `Down` `Enter` `Enter` `type 4096` `submit` (mapping), `Down` `Enter` `Down`×3 `Enter` (Thinking budget) | `Thinking support Enabled`, `Default effort High`, `Supported efforts 1`, `High 4096`, `Request format Thinking budget` | `support = "enabled"`, `default_effort = "high"`, `efforts = ["high"]`, `format = "thinking-budget"`, `[….thinking.mapping] high = 4096` |
+| Modalities | `Down`×7 `Enter`, `Space` `Down` `Space`, `submit` | `Input` section with `Text`+`Image` checked, `Output` empty | `input_modalities = ["text", "image"]` and **no** `output_modalities` (an empty section is `None`, not `[]`) |
+| Pricing | `Down`×9 `Enter`, `Enter` `type $2.00` `submit` | title `Cost per 1M tokens · USD`, `Input $2.00` | `input_per_million = 2.0` |
+| Advanced | `Down`×10 `Enter`, `Enter` `type 0.7` `submit`, `Down`×4 `Enter` `Enter` `type X-QA-Header` `submit` `type qa-value` `submit` | `Temperature 0.7`, `Custom headers 1`, header row `X-QA-Header … qa-value` | `[….advanced] temperature = 0.7` and `[….advanced.headers] X-QA-Header = "qa-value"` |
+| Capabilities | `Down`×8 `Enter`, `Enter` | `Tool calling Enabled` | `[….capabilities] tool_calling = "enabled"` |
+
+A rejected cross-field edit must leave the file byte-identical — prove it with
+a hash, never by eyeball:
+
+```sh
+sha256sum "$CONFIG" >"$QA/sha-before.txt"
+# cursor on `Default output limit`, enter 999k (> Max output tokens)
+$D submit; $D type 999k; $D submit; $D frame "$QA/frame-rejected.txt"
+sha256sum -c "$QA/sha-before.txt"     # OK
+find "$(dirname "$CONFIG")" -maxdepth 1 -name '*.tmp' -print   # nothing
+```
+
+Expected status (English, truncated to the line width):
+`provider 'qa-mock' model 'mock-model-1': default_output_tokens must not exceed max_output_tok…`
+and the row still shows the old value.
+
+`Duplicate model` (row 12) appends `-copy`, then `-copy-2`, … to `models` and
+copies the whole settings table; `Set as default` (row 11) rewrites
+`default_model`; `Delete model` (row 13) opens a confirmation whose default is
+**Cancel** — press `submit` first and check the file sha is unchanged and the
+model still listed, then `submit` `Down` `submit` to really delete and confirm
+`check-config.sh` still passes and `default_model` was repaired:
+
+```sh
+$D send Down Down Down Down      # from Capabilities back to Duplicate model
+$D submit; grep -n '^models' "$CONFIG"        # …"mock-model-1-copy"]
+$D send Up; $D submit; grep -n '^default_model' "$CONFIG"
+$D send Down Down; $D submit; $D frame "$QA/frame-delete-confirm.txt"
+# `› Cancel` is selected here
+```
+
+## Step 10: cleanup
 
 ```sh
 $D stop

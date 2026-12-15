@@ -21,7 +21,10 @@ use super::components::{
     TextInput, fit, pad, width_of,
 };
 use super::{Key, Page, Wizard, row_line};
-use crate::config::{Config, Provider, validate_base_url};
+use crate::config::{
+    Advanced, Budget, Capabilities, Compatibility, Config, Effort, EffortValue, Modality,
+    ModelSettings, Pricing, Provider, RequestFormat, Thinking, Tristate, validate_base_url,
+};
 use crate::llm::Api;
 use reqwest::{
     blocking::Client,
@@ -31,6 +34,7 @@ use reqwest::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -100,6 +104,65 @@ const CONFIRM_TOP: usize = 6;
 /// Mask shown instead of an inline API key. A fixed run of bullets keeps the
 /// secret's length out of the frame as well.
 const BULLETS: &str = "••••••••••••";
+
+/// Rows visible on the reasoning effort multi-select.
+const EFFORT_VISIBLE: usize = 7;
+
+/// Rows visible on the header and parameter editors.
+const KEY_ROW_VISIBLE: usize = 9;
+
+/// Index of the first action row of the model detail list (after the five
+/// value rows).
+const MODEL_DETAIL_ACTION: usize = 5;
+
+/// 1-based terminal row of the first `Cancel` / `Delete model` action.
+const DELETE_MODEL_TOP: usize = 6;
+
+/// Rows of the modality picker: five input plus four output modalities.
+const MODALITY_ROWS: usize = 9;
+
+/// Row of the modality picker that starts the `Output` section.
+const MODALITY_OUTPUT: usize = 5;
+
+/// Title line of the pricing page.
+const PRICING_TITLE: &str = "Cost per 1M tokens · USD";
+
+/// Hints of the model detail family (every page is a settings list).
+const MODEL_HINTS: &str = "↑↓ select    enter edit    esc back";
+
+/// Hints of the header/parameter editors, which also remove rows.
+const KEY_HINTS: &str = "↑↓ select    enter edit    del remove    esc back";
+
+/// Hints of the multi-select pages.
+const MULTI_HINTS: &str = "↑↓ select    space toggle    enter save    esc back";
+
+/// Hints of the delete confirmation.
+const CONFIRM_HINTS: &str = "↑↓ select    enter confirm    esc back";
+
+/// Modalities a model can accept, in display order.
+const INPUT_MODALITIES: [Modality; 5] = [
+    Modality::Text,
+    Modality::Image,
+    Modality::Audio,
+    Modality::Video,
+    Modality::File,
+];
+
+/// Modalities a model can produce, in display order.
+const OUTPUT_MODALITIES: [Modality; 4] = [
+    Modality::Text,
+    Modality::Image,
+    Modality::Audio,
+    Modality::Video,
+];
+
+/// Status messages of the four token limit rows, in row order.
+const LIMIT_MESSAGES: [&str; 4] = [
+    "Context window saved",
+    "Max input tokens saved",
+    "Max output tokens saved",
+    "Default output limit saved",
+];
 
 /// Breadcrumb, step counter, muted title and hints of one provider page.
 pub(crate) struct Frame {
@@ -255,7 +318,68 @@ fn manage_frame(page: &Page, config: &Config) -> Option<Frame> {
         Page::Models(id) => (
             format!("Providers / {} / View models", detail_name(config, id)),
             Some("View models"),
-            "↑↓ scroll    esc back",
+            "↑↓ select    enter open    esc back",
+        ),
+        Page::ModelDetail { id, model } => (model_crumb(config, id, model, ""), None, MODEL_HINTS),
+        Page::ModelLimits { id, model } => (
+            model_crumb(config, id, model, "Token limits"),
+            None,
+            MODEL_HINTS,
+        ),
+        Page::ModelThinking { id, model } => (
+            model_crumb(config, id, model, "Thinking"),
+            None,
+            MODEL_HINTS,
+        ),
+        Page::ModelEfforts { id, model } => (
+            model_crumb(config, id, model, "Thinking / Efforts"),
+            None,
+            MULTI_HINTS,
+        ),
+        Page::ModelMapping { id, model } => (
+            model_crumb(config, id, model, "Thinking / Mapping"),
+            None,
+            MODEL_HINTS,
+        ),
+        Page::ModelModalities { id, model } => (
+            model_crumb(config, id, model, "Modalities"),
+            None,
+            MULTI_HINTS,
+        ),
+        Page::ModelCapabilities { id, model } => (
+            model_crumb(config, id, model, "Capabilities"),
+            None,
+            MODEL_HINTS,
+        ),
+        Page::ModelPricing { id, model } => (
+            model_crumb(config, id, model, "Pricing"),
+            Some(PRICING_TITLE),
+            MODEL_HINTS,
+        ),
+        Page::ModelAdvanced { id, model } => (
+            model_crumb(config, id, model, "Advanced"),
+            None,
+            MODEL_HINTS,
+        ),
+        Page::ModelHeaders { id, model } => (
+            model_crumb(config, id, model, "Advanced / Headers"),
+            None,
+            KEY_HINTS,
+        ),
+        Page::ModelParams { id, model } => (
+            model_crumb(config, id, model, "Advanced / Parameters"),
+            None,
+            KEY_HINTS,
+        ),
+        Page::ModelCompatibility { id, model } => (
+            model_crumb(config, id, model, "Advanced / Compatibility"),
+            None,
+            MODEL_HINTS,
+        ),
+        Page::ModelDelete { id, model } => (
+            model_crumb(config, id, model, "Delete"),
+            None,
+            CONFIRM_HINTS,
         ),
         _ => return None,
     };
@@ -1056,6 +1180,18 @@ fn detail_name(config: &Config, id: &str) -> String {
         .unwrap_or_else(|| id.to_owned())
 }
 
+/// Breadcrumb of a model page: `Providers / {provider} / {model}[ / {tail}]`.
+/// The model id is used verbatim (never the display name), so a renamed model
+/// keeps the page mapped by the ticket.
+fn model_crumb(config: &Config, id: &str, model: &str, tail: &str) -> String {
+    let base = format!("Providers / {} / {model}", detail_name(config, id));
+    if tail.is_empty() {
+        base
+    } else {
+        format!("{base} / {tail}")
+    }
+}
+
 /// Short protocol label shown inline on the detail page (matches the sample).
 fn protocol_value(api: Api) -> &'static str {
     match api {
@@ -1098,6 +1234,114 @@ fn parse_ids(text: &str) -> Vec<String> {
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// Model pages render every row; the shared `window()` clamps the frame to the
+/// terminal height and scrolls to the focused row.
+fn render_all(len: usize) -> usize {
+    len.max(1)
+}
+
+/// Rows of a settings list with an optional inline editor on one row.
+fn settings_lines(
+    list: &SettingsList,
+    visible: usize,
+    width: usize,
+    inline: Option<(usize, String)>,
+) -> Vec<String> {
+    let start = list.scroll_top();
+    list.view(visible)
+        .into_iter()
+        .enumerate()
+        .map(|(offset, mut view)| {
+            if let Some((row, text)) = &inline
+                && start + offset == *row
+            {
+                view.note = text.clone();
+            }
+            row_line(&view, width)
+        })
+        .collect()
+}
+
+/// One list row whose value column may be muted (an unsupported mapping).
+///
+/// The row is assembled from display widths, never by splitting the rendered
+/// line: at a narrow terminal the note is truncated or dropped and the head is
+/// fitted into what is left, so no width (1 cell and up), note length or
+/// multi-byte content can panic or overflow the requested width.
+fn row_line_note(view: &RowView, width: usize, muted: bool) -> String {
+    if !muted || view.note.is_empty() || width <= 2 {
+        return row_line(view, width);
+    }
+    let inner = width - 2;
+    // Keep one cell for the gap between the label and the note.
+    let note = fit(&view.note, inner.saturating_sub(1));
+    let note_width = width_of(&note);
+    let mut head_view = view.clone();
+    head_view.note.clear();
+    let head = head_view
+        .line(inner.saturating_sub(note_width))
+        .trim_end()
+        .to_owned();
+    let gap = inner.saturating_sub(width_of(&head) + note_width);
+    format!(
+        "  {head}{}{}{note}{}",
+        " ".repeat(gap),
+        super::MUTED,
+        super::RESET
+    )
+}
+
+/// Shared navigation of a [`SettingsList`] page.
+fn settings_nav(list: &mut SettingsList, key: Key, visible: usize) -> bool {
+    match key {
+        Key::Up | Key::MouseWheelUp => list.up(visible),
+        Key::Down | Key::MouseWheelDown => list.down(visible),
+        Key::PageUp => list.page(-1, visible),
+        Key::PageDown => list.page(1, visible),
+        Key::Home => list.home(),
+        Key::End => list.end(),
+        _ => return false,
+    }
+    true
+}
+
+/// Shared navigation of a [`Select`] page.
+fn select_nav(list: &mut Select, key: Key, visible: usize) -> bool {
+    match key {
+        Key::Up | Key::MouseWheelUp => list.up(visible),
+        Key::Down | Key::MouseWheelDown => list.down(visible),
+        Key::PageUp => list.page(-1, visible),
+        Key::PageDown => list.page(1, visible),
+        Key::Home => list.home(),
+        Key::End => list.end(),
+        _ => return false,
+    }
+    true
+}
+
+/// Index of the list row a click landed on for a page whose first body row is
+/// terminal row `top` (1-based) and has no blank separators.
+fn simple_click(top: usize, row: usize, len: usize) -> Option<usize> {
+    row.checked_sub(top).filter(|index| *index < len)
+}
+
+/// Model detail click mapping: title + blank precede the rows, and a blank line
+/// separates the value rows from the commands.
+fn detail_click(row: usize, start: usize, len: usize) -> Option<usize> {
+    let body = row.checked_sub(3)?;
+    let blank = MODEL_DETAIL_ACTION.saturating_sub(start);
+    let index = if MODEL_DETAIL_ACTION < start {
+        start + body
+    } else if body == blank {
+        return None;
+    } else if body < blank {
+        start + body
+    } else {
+        start + body - 1
+    };
+    (index < len).then_some(index)
 }
 
 /// One list row drawn with the shared margin + accent marker treatment.
@@ -1297,6 +1541,19 @@ impl Wizard {
             }
             Page::DeleteConfirm { .. } => self.delete_body(width),
             Page::Models(_) => self.models_body(width),
+            Page::ModelDetail { .. }
+            | Page::ModelLimits { .. }
+            | Page::ModelThinking { .. }
+            | Page::ModelEfforts { .. }
+            | Page::ModelMapping { .. }
+            | Page::ModelModalities { .. }
+            | Page::ModelCapabilities { .. }
+            | Page::ModelPricing { .. }
+            | Page::ModelAdvanced { .. }
+            | Page::ModelHeaders { .. }
+            | Page::ModelParams { .. }
+            | Page::ModelCompatibility { .. }
+            | Page::ModelDelete { .. } => self.model_body(width),
             Page::AddProtocol => list_lines(&self.add.protocol, PROTOCOLS.len(), width),
             Page::AddName => vec![row_line(
                 &input_view(caret(self.add.name.value(), self.add.name.cursor)),
@@ -1390,30 +1647,12 @@ impl Wizard {
         body
     }
 
-    /// Configured model ids and the muted "later milestone" note.
+    /// Configured model ids; `Enter` opens the model detail page.
     fn models_body(&self, width: usize) -> Vec<String> {
-        let mut body = Vec::new();
         if self.manage.models.is_empty() {
-            body.push(muted_line("  No models configured", width));
-        } else {
-            body.extend(self.manage.models.view(MODEL_VISIBLE).iter().map(|view| {
-                row_line(
-                    &RowView {
-                        marker: false,
-                        checkbox: view.checkbox,
-                        label: view.label.clone(),
-                        note: view.note.clone(),
-                    },
-                    width,
-                )
-            }));
+            return vec![muted_line("  No models configured", width)];
         }
-        body.push(String::new());
-        body.push(muted_line(
-            "  Per-model settings are a later milestone",
-            width,
-        ));
-        body
+        list_lines(&self.manage.models, MODEL_VISIBLE, width)
     }
 
     /// Authentication sub-page: the current kind, the masked key when one is
@@ -1532,6 +1771,217 @@ impl Wizard {
         body
     }
 
+    /// Body of the current model page.
+    fn model_body(&self, width: usize) -> Vec<String> {
+        if let Some(choice) = self.model.choice {
+            return choice
+                .options()
+                .iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    row_line(
+                        &RowView {
+                            marker: index == self.model.chosen,
+                            checkbox: None,
+                            label: (*label).to_owned(),
+                            note: String::new(),
+                        },
+                        width,
+                    )
+                })
+                .collect();
+        }
+        match self.current() {
+            Page::ModelDetail { .. } => {
+                let start = self.model.detail.scroll_top();
+                let inline = self.inline(self.model.detail.selected);
+                let mut body = Vec::new();
+                for (offset, mut view) in self
+                    .model
+                    .detail
+                    .view(render_all(self.model.detail.len()))
+                    .into_iter()
+                    .enumerate()
+                {
+                    let index = start + offset;
+                    if index == MODEL_DETAIL_ACTION {
+                        body.push(String::new());
+                    }
+                    if let Some((row, text)) = &inline
+                        && index == *row
+                    {
+                        view.note = text.clone();
+                    }
+                    body.push(row_line(&view, width));
+                }
+                body
+            }
+            Page::ModelLimits { .. } => settings_lines(
+                &self.model.limits,
+                render_all(self.model.limits.len()),
+                width,
+                self.inline(self.model.limits.selected),
+            ),
+            Page::ModelThinking { .. } => settings_lines(
+                &self.model.thinking,
+                render_all(self.model.thinking.len()),
+                width,
+                self.inline(self.model.thinking.selected),
+            ),
+            Page::ModelEfforts { .. } => fetch_rows(&self.model.efforts, EFFORT_VISIBLE, width),
+            Page::ModelMapping { .. } => self.mapping_body(width),
+            Page::ModelModalities { .. } => self.modality_body(width),
+            Page::ModelCapabilities { .. } => settings_lines(
+                &self.model.capabilities,
+                render_all(self.model.capabilities.len()),
+                width,
+                None,
+            ),
+            Page::ModelPricing { .. } => settings_lines(
+                &self.model.pricing,
+                render_all(self.model.pricing.len()),
+                width,
+                self.inline(self.model.pricing.selected),
+            ),
+            Page::ModelAdvanced { .. } => settings_lines(
+                &self.model.advanced,
+                render_all(self.model.advanced.len()),
+                width,
+                self.inline(self.model.advanced.selected),
+            ),
+            Page::ModelHeaders { .. } => self.key_rows_body(&self.model.headers, width),
+            Page::ModelParams { .. } => self.key_rows_body(&self.model.params, width),
+            Page::ModelCompatibility { .. } => settings_lines(
+                &self.model.compatibility,
+                render_all(self.model.compatibility.len()),
+                width,
+                None,
+            ),
+            Page::ModelDelete { .. } => self.delete_model_body(width),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Effort mapping: the `Unsupported` value column is muted.
+    fn mapping_body(&self, width: usize) -> Vec<String> {
+        let Some((id, model)) = self.model_key() else {
+            return Vec::new();
+        };
+        let thinking = self
+            .model_settings_of(&id, &model)
+            .thinking
+            .unwrap_or_default();
+        let efforts = supported_efforts(&thinking);
+        let start = self.model.mapping.scroll_top();
+        let inline = self.inline(self.model.mapping.selected);
+        self.model
+            .mapping
+            .view(render_all(self.model.mapping.len()))
+            .into_iter()
+            .enumerate()
+            .map(|(offset, mut view)| {
+                if let Some((row, text)) = &inline
+                    && start + offset == *row
+                {
+                    view.note = text.clone();
+                    return row_line(&view, width);
+                }
+                let muted = efforts
+                    .get(start + offset)
+                    .is_some_and(|effort| effort_value_is_unsupported(&thinking, *effort));
+                row_line_note(&view, width, muted)
+            })
+            .collect()
+    }
+
+    /// Two labelled sections of checkboxes in one page.
+    fn modality_body(&self, width: usize) -> Vec<String> {
+        let mut body = vec![muted_line("  Input", width)];
+        for (index, modality) in INPUT_MODALITIES.iter().enumerate() {
+            body.push(self.modality_row(index, *modality, width));
+        }
+        body.push(String::new());
+        body.push(muted_line("  Output", width));
+        for (offset, modality) in OUTPUT_MODALITIES.iter().enumerate() {
+            body.push(self.modality_row(MODALITY_OUTPUT + offset, *modality, width));
+        }
+        body
+    }
+
+    fn modality_row(&self, index: usize, modality: Modality, width: usize) -> String {
+        row_line(
+            &RowView {
+                marker: index == self.model.modalities.selected,
+                checkbox: Some(self.model.modalities.checked[index]),
+                label: modality_label(modality).to_owned(),
+                note: String::new(),
+            },
+            width,
+        )
+    }
+
+    /// Header/parameter rows plus the add action, with the inline editor.
+    fn key_rows_body(&self, rows: &Select, width: usize) -> Vec<String> {
+        let start = rows.scroll_top();
+        let last = rows.len().saturating_sub(1);
+        let mut body = Vec::new();
+        for (offset, mut view) in rows.view(render_all(rows.len())).into_iter().enumerate() {
+            let index = start + offset;
+            if index == last && last > 0 {
+                body.push(String::new());
+            }
+            if self.model.editing && index == rows.selected {
+                let text = caret(self.model.edit.value(), self.model.edit.cursor);
+                if index == last {
+                    match &self.model.pending {
+                        Some(name) => {
+                            view.label = name.clone();
+                            view.note = text;
+                        }
+                        None => {
+                            view.label = text;
+                            view.note.clear();
+                        }
+                    }
+                } else {
+                    view.note = text;
+                }
+            }
+            body.push(row_line(&view, width));
+        }
+        body
+    }
+
+    /// `Delete model` confirmation; `Cancel` is the default.
+    fn delete_model_body(&self, width: usize) -> Vec<String> {
+        let Some((id, model)) = self.model_key() else {
+            return Vec::new();
+        };
+        let mut body = vec![
+            fit(&format!("  {model}"), width),
+            muted_line(
+                &format!(
+                    "  Removes this model from {}.",
+                    detail_name(&self.config, &id)
+                ),
+                width,
+            ),
+            String::new(),
+        ];
+        for (index, label) in ["Cancel", "Delete model"].iter().enumerate() {
+            body.push(row_line(
+                &RowView {
+                    marker: index == self.model.confirm.selected(),
+                    checkbox: None,
+                    label: (*label).to_owned(),
+                    note: String::new(),
+                },
+                width,
+            ));
+        }
+        body
+    }
+
     /// Body of the model-fetch page: spinner while loading, searchable
     /// multi-select on success, title + error + actions on failure.
     fn fetch_body(&self, width: usize) -> Vec<String> {
@@ -1597,6 +2047,106 @@ impl Wizard {
         self.manage.rebuild_list(&self.config);
     }
 
+    /// The `(provider, model)` the current model page points at.
+    fn model_key(&self) -> Option<(String, String)> {
+        match self.current() {
+            Page::ModelDetail { id, model }
+            | Page::ModelLimits { id, model }
+            | Page::ModelThinking { id, model }
+            | Page::ModelEfforts { id, model }
+            | Page::ModelMapping { id, model }
+            | Page::ModelModalities { id, model }
+            | Page::ModelCapabilities { id, model }
+            | Page::ModelPricing { id, model }
+            | Page::ModelAdvanced { id, model }
+            | Page::ModelHeaders { id, model }
+            | Page::ModelParams { id, model }
+            | Page::ModelCompatibility { id, model }
+            | Page::ModelDelete { id, model } => Some((id.clone(), model.clone())),
+            _ => None,
+        }
+    }
+
+    /// Settings of `model`, cloned so a rejected edit cannot mutate the live
+    /// configuration.
+    fn model_settings_of(&self, id: &str, model: &str) -> ModelSettings {
+        self.config
+            .model_settings(id, model)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Rebuild every model list of the current page from the live config.
+    fn rebuild_model_pages(&mut self) {
+        if let Some((id, model)) = self.model_key() {
+            self.model.rebuild(&self.config, &id, &model);
+        }
+    }
+
+    /// The single write path of the wizard: validate the candidate, then save it
+    /// atomically and publish it to the host. Nothing reaches the disk when
+    /// validation fails; the status line carries the English error.
+    fn commit_config(&mut self, next: Config, message: &str) -> bool {
+        if let Err(error) = next.validate() {
+            self.set_status(Some(error.to_string()));
+            return false;
+        }
+        match next.save(&self.path) {
+            Ok(()) => {
+                self.set_status((!message.is_empty()).then(|| message.to_owned()));
+                self.apply_saved(next);
+                true
+            }
+            Err(error) => {
+                self.set_status(Some(format!("Unable to save configuration: {error}")));
+                false
+            }
+        }
+    }
+
+    /// Apply `edit` to a copy of the settings of `model`, then validate and save.
+    fn edit_settings<F>(&mut self, id: &str, model: &str, message: &str, edit: F)
+    where
+        F: FnOnce(&mut ModelSettings),
+    {
+        let mut next = self.config.clone();
+        edit(next.model_settings_mut(id, model));
+        if self.commit_config(next, message) {
+            self.rebuild_model_pages();
+        }
+    }
+
+    /// Open the inline text editor seeded with `text`.
+    fn start_edit(&mut self, text: String) {
+        self.model.edit.set(text);
+        self.model.editing = true;
+        self.set_status(None);
+    }
+
+    /// Row index and caret text of the open inline editor, for the renderer.
+    fn inline(&self, selected: usize) -> Option<(usize, String)> {
+        self.model.editing.then(|| {
+            (
+                selected,
+                caret(self.model.edit.value(), self.model.edit.cursor),
+            )
+        })
+    }
+
+    /// Open a model sub-page and fill its lists from the live config.
+    fn open_model_page(&mut self, page: Page) {
+        self.set_status(None);
+        self.push(page);
+        self.rebuild_model_pages();
+    }
+
+    /// Open an inline choice list with the cursor on `chosen`.
+    fn open_choice(&mut self, choice: Choice, chosen: usize) {
+        self.model.choice = Some(choice);
+        self.model.chosen = chosen.min(choice.options().len().saturating_sub(1));
+        self.set_status(None);
+    }
+
     /// Route one key press for the `Manage provider` pages.
     pub(crate) fn handle_manage(&mut self, key: Key) -> bool {
         let page = self.current().clone();
@@ -1619,7 +2169,757 @@ impl Wizard {
         }
     }
 
-    /// Rebuild the `Delete provider` selection list from the current config.
+    /// Route one key press for the model detail family.
+    pub(crate) fn handle_model(&mut self, key: Key) -> bool {
+        let page = self.current().clone();
+        let Some((id, model)) = self.model_key() else {
+            return true;
+        };
+        if let Some(choice) = self.model.choice {
+            return self.handle_model_choice(key, choice, &id, &model);
+        }
+        if self.model.editing {
+            return self.handle_model_edit(key, &id, &model);
+        }
+        match page {
+            Page::ModelDetail { .. } => self.handle_model_detail(key, &id, &model),
+            Page::ModelLimits { .. } => self.handle_model_limits(key, &id, &model),
+            Page::ModelThinking { .. } => self.handle_model_thinking(key, &id, &model),
+            Page::ModelEfforts { .. } => self.handle_model_efforts(key, &id, &model),
+            Page::ModelMapping { .. } => self.handle_model_mapping(key, &id, &model),
+            Page::ModelModalities { .. } => self.handle_model_modalities(key, &id, &model),
+            Page::ModelCapabilities { .. } => self.handle_model_capabilities(key, &id, &model),
+            Page::ModelPricing { .. } => self.handle_model_pricing(key, &id, &model),
+            Page::ModelAdvanced { .. } => self.handle_model_advanced(key, &id, &model),
+            Page::ModelHeaders { .. } => self.handle_model_keys(key, KeyRows::Headers, &id, &model),
+            Page::ModelParams { .. } => self.handle_model_keys(key, KeyRows::Params, &id, &model),
+            Page::ModelCompatibility { .. } => self.handle_model_compatibility(key, &id, &model),
+            Page::ModelDelete { .. } => self.handle_model_delete(key, &id, &model),
+            _ => true,
+        };
+        true
+    }
+
+    fn handle_model_detail(&mut self, key: Key, id: &str, model: &str) -> bool {
+        if settings_nav(&mut self.model.detail, key, MODEL_VISIBLE) {
+            return true;
+        }
+        match key {
+            Key::Enter => {
+                let Some(row) = self
+                    .model
+                    .detail
+                    .selected_row()
+                    .map(|row| row.label.clone())
+                else {
+                    return true;
+                };
+                self.open_model_row(&row, id, model);
+            }
+            Key::Click { row, .. } => {
+                let start = self.model.detail.scroll_top();
+                let len = self.model.detail.len();
+                if let Some(index) = detail_click(row, start, len) {
+                    self.model.detail.click(index, MODEL_VISIBLE);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.set_status(None);
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// `Enter` on a detail row: open the editor, the group page or the action.
+    fn open_model_row(&mut self, row: &str, id: &str, model: &str) {
+        let settings = self.model_settings_of(id, model);
+        match row {
+            "Display name" => self.start_edit(settings.display_name.unwrap_or_default()),
+            "Model ID" => self.set_status(Some("The model id is fixed".to_owned())),
+            "API protocol" => {
+                let chosen = match settings.api {
+                    None => 0,
+                    Some(Api::ChatCompletions) => 1,
+                    Some(Api::Responses) => 2,
+                };
+                self.open_choice(Choice::Protocol, chosen);
+            }
+            "Enabled" => {
+                let next = if settings.enabled == Some(false) {
+                    Some(true)
+                } else {
+                    Some(false)
+                };
+                let message = if next == Some(true) {
+                    "Model enabled"
+                } else {
+                    "Model disabled"
+                };
+                self.edit_settings(id, model, message, |settings| settings.enabled = next);
+            }
+            "Description" => self.start_edit(settings.description.unwrap_or_default()),
+            "Token limits" => self.open_model_page(Page::ModelLimits {
+                id: id.to_owned(),
+                model: model.to_owned(),
+            }),
+            "Thinking" => self.open_model_page(Page::ModelThinking {
+                id: id.to_owned(),
+                model: model.to_owned(),
+            }),
+            "Modalities" => self.open_model_page(Page::ModelModalities {
+                id: id.to_owned(),
+                model: model.to_owned(),
+            }),
+            "Capabilities" => self.open_model_page(Page::ModelCapabilities {
+                id: id.to_owned(),
+                model: model.to_owned(),
+            }),
+            "Pricing" => self.open_model_page(Page::ModelPricing {
+                id: id.to_owned(),
+                model: model.to_owned(),
+            }),
+            "Advanced" => self.open_model_page(Page::ModelAdvanced {
+                id: id.to_owned(),
+                model: model.to_owned(),
+            }),
+            "Set as default" => {
+                let mut next = self.config.clone();
+                next.set_default_model(id, model);
+                self.commit_config(next, "Default model set");
+            }
+            "Duplicate model" => self.duplicate_model(id, model),
+            "Delete model" => {
+                self.model.confirm = Confirm::new();
+                self.open_model_page(Page::ModelDelete {
+                    id: id.to_owned(),
+                    model: model.to_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Copy the settings of `model` under the next free `-copy` id.
+    fn duplicate_model(&mut self, id: &str, model: &str) {
+        let mut next = self.config.clone();
+        let Some(models) = next
+            .providers
+            .get(id)
+            .map(|provider| provider.models.clone())
+        else {
+            return;
+        };
+        let copy_id = unique_model_id(&models, model);
+        let Some(provider) = next.providers.get_mut(id) else {
+            return;
+        };
+        provider.models.push(copy_id.clone());
+        if let Some(settings) = provider.settings.get(model).cloned() {
+            provider.settings.insert(copy_id.clone(), settings);
+        }
+        if self.commit_config(next, &format!("Duplicated as {copy_id}")) {
+            self.manage.rebuild_models(&self.config, id);
+            self.rebuild_model_pages();
+        }
+    }
+
+    fn handle_model_limits(&mut self, key: Key, id: &str, model: &str) -> bool {
+        if settings_nav(&mut self.model.limits, key, MODEL_VISIBLE) {
+            return true;
+        }
+        match key {
+            Key::Enter => {
+                let settings = self.model_settings_of(id, model);
+                let seed = match self.model.limits.selected {
+                    0 => settings.context_window,
+                    1 => settings.max_input_tokens,
+                    2 => settings.max_output_tokens,
+                    _ => settings.default_output_tokens,
+                };
+                self.start_edit(seed.map(|value| value.to_string()).unwrap_or_default());
+            }
+            Key::Click { row, .. } => {
+                let len = self.model.limits.len();
+                if let Some(index) = simple_click(3, row, len) {
+                    self.model.limits.click(index, MODEL_VISIBLE);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.set_status(None);
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_model_thinking(&mut self, key: Key, id: &str, model: &str) -> bool {
+        if settings_nav(&mut self.model.thinking, key, MODEL_VISIBLE) {
+            return true;
+        }
+        match key {
+            Key::Enter => {
+                let settings = self.model_settings_of(id, model);
+                let thinking = settings.thinking.clone().unwrap_or_default();
+                match self.model.thinking.selected {
+                    0 => {
+                        let next = cycle_tristate(thinking.support);
+                        self.edit_settings(id, model, "Thinking support saved", |settings| {
+                            settings
+                                .thinking
+                                .get_or_insert_with(Thinking::default)
+                                .support = next;
+                        });
+                    }
+                    1 => {
+                        let chosen = match thinking.default_effort {
+                            None => 0,
+                            Some(effort) => effort.ordinal() as usize + 1,
+                        };
+                        self.open_choice(Choice::DefaultEffort, chosen);
+                    }
+                    2 => self.open_model_page(Page::ModelEfforts {
+                        id: id.to_owned(),
+                        model: model.to_owned(),
+                    }),
+                    3 => self.open_model_page(Page::ModelMapping {
+                        id: id.to_owned(),
+                        model: model.to_owned(),
+                    }),
+                    4 => {
+                        let chosen = match &thinking.format {
+                            None | Some(RequestFormat::Auto) => 0,
+                            Some(RequestFormat::ReasoningEffort) => 1,
+                            Some(RequestFormat::ReasoningEffortNested) => 2,
+                            Some(RequestFormat::ThinkingBudget) => 3,
+                            Some(RequestFormat::Custom(_)) => 4,
+                        };
+                        self.open_choice(Choice::RequestFormat, chosen);
+                    }
+                    _ => {
+                        let seed = match thinking.budget {
+                            Some(Budget::Fixed(tokens)) => tokens.get().to_string(),
+                            _ => String::new(),
+                        };
+                        self.start_edit(seed);
+                    }
+                }
+            }
+            Key::Click { row, .. } => {
+                let len = self.model.thinking.len();
+                if let Some(index) = simple_click(3, row, len) {
+                    self.model.thinking.click(index, MODEL_VISIBLE);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.set_status(None);
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_model_efforts(&mut self, key: Key, id: &str, model: &str) -> bool {
+        match key {
+            Key::Up | Key::MouseWheelUp => self.model.efforts.up(),
+            Key::Down | Key::MouseWheelDown => self.model.efforts.down(),
+            Key::PageUp => self.model.efforts.page(-1, EFFORT_VISIBLE),
+            Key::PageDown => self.model.efforts.page(1, EFFORT_VISIBLE),
+            Key::Home => self.model.efforts.home(),
+            Key::End => self.model.efforts.end(),
+            Key::Space => self.model.efforts.toggle(),
+            // `Tab` toggles and advances, like a checklist.
+            // `Tab` moves to the next row and toggles it, like a checklist.
+            Key::Tab => {
+                self.model.efforts.down();
+                self.model.efforts.toggle();
+            }
+            Key::Enter => {
+                let efforts: Vec<Effort> = Effort::ALL
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| {
+                        self.model
+                            .efforts
+                            .rows
+                            .get(*index)
+                            .is_some_and(|row| row.checked)
+                    })
+                    .map(|(_, effort)| *effort)
+                    .collect();
+                self.edit_settings(id, model, "Supported efforts saved", |settings| {
+                    settings
+                        .thinking
+                        .get_or_insert_with(Thinking::default)
+                        .efforts = Some(efforts);
+                });
+                self.pop();
+                self.rebuild_model_pages();
+            }
+            Key::Click { row, .. } => {
+                let len = self.model.efforts.len();
+                if let Some(index) = simple_click(3, row, len) {
+                    self.model.efforts.click(index);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.set_status(None);
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_model_modalities(&mut self, key: Key, id: &str, model: &str) -> bool {
+        match key {
+            Key::Up | Key::MouseWheelUp => self.model.modalities.up(),
+            Key::Down | Key::MouseWheelDown => self.model.modalities.down(),
+            Key::PageUp => self.model.modalities.page(-1),
+            Key::PageDown => self.model.modalities.page(1),
+            Key::Home => self.model.modalities.selected = 0,
+            Key::End => self.model.modalities.selected = MODALITY_ROWS - 1,
+            Key::Space | Key::Tab => self.model.modalities.toggle(),
+            Key::Enter => {
+                let (input, output) = self.model.modalities.selection();
+                self.edit_settings(id, model, "Modalities saved", |settings| {
+                    settings.input_modalities = input;
+                    settings.output_modalities = output;
+                });
+                self.pop();
+                self.rebuild_model_pages();
+            }
+            Key::Esc | Key::CtrlC => {
+                self.set_status(None);
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_model_capabilities(&mut self, key: Key, id: &str, model: &str) -> bool {
+        if settings_nav(&mut self.model.capabilities, key, MODEL_VISIBLE) {
+            return true;
+        }
+        match key {
+            Key::Enter => {
+                let row = self.model.capabilities.selected;
+                let capabilities = self
+                    .model_settings_of(id, model)
+                    .capabilities
+                    .unwrap_or_default();
+                let current = match row {
+                    0 => capabilities.tool_calling,
+                    1 => capabilities.parallel_tool_calls,
+                    2 => capabilities.streaming,
+                    3 => capabilities.structured_output,
+                    4 => capabilities.system_message,
+                    _ => capabilities.prompt_caching,
+                };
+                let next = cycle_tristate(current);
+                self.edit_settings(id, model, "Capability saved", |settings| {
+                    let capabilities = settings
+                        .capabilities
+                        .get_or_insert_with(Capabilities::default);
+                    match row {
+                        0 => capabilities.tool_calling = next,
+                        1 => capabilities.parallel_tool_calls = next,
+                        2 => capabilities.streaming = next,
+                        3 => capabilities.structured_output = next,
+                        4 => capabilities.system_message = next,
+                        _ => capabilities.prompt_caching = next,
+                    }
+                });
+            }
+            Key::Click { row, .. } => {
+                let len = self.model.capabilities.len();
+                if let Some(index) = simple_click(3, row, len) {
+                    self.model.capabilities.click(index, MODEL_VISIBLE);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.set_status(None);
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_model_mapping(&mut self, key: Key, id: &str, model: &str) -> bool {
+        if settings_nav(&mut self.model.mapping, key, MODEL_VISIBLE) {
+            return true;
+        }
+        match key {
+            Key::Enter => {
+                let index = self.model.mapping.selected;
+                let thinking = self
+                    .model_settings_of(id, model)
+                    .thinking
+                    .unwrap_or_default();
+                let efforts = supported_efforts(&thinking);
+                let Some(effort) = efforts.get(index).copied() else {
+                    return true;
+                };
+                let seed = thinking
+                    .mapping
+                    .get(&effort)
+                    .map(EffortValue::label)
+                    .unwrap_or_default();
+                self.start_edit(seed);
+            }
+            Key::Click { row, .. } => {
+                let len = self.model.mapping.len();
+                if let Some(index) = simple_click(3, row, len) {
+                    self.model.mapping.click(index, MODEL_VISIBLE);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.set_status(None);
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_model_pricing(&mut self, key: Key, id: &str, model: &str) -> bool {
+        if settings_nav(&mut self.model.pricing, key, MODEL_VISIBLE) {
+            return true;
+        }
+        match key {
+            Key::Enter => {
+                let pricing = self
+                    .model_settings_of(id, model)
+                    .pricing
+                    .unwrap_or_default();
+                let seed = match self.model.pricing.selected {
+                    0 => pricing.input_per_million,
+                    1 => pricing.output_per_million,
+                    2 => pricing.cache_read_per_million,
+                    _ => pricing.cache_write_per_million,
+                };
+                self.start_edit(seed.map(|price| format!("{price}")).unwrap_or_default());
+            }
+            // The pricing page carries a title line: its body starts at row 5.
+            Key::Click { row, .. } => {
+                let len = self.model.pricing.len();
+                if let Some(index) = simple_click(5, row, len) {
+                    self.model.pricing.click(index, MODEL_VISIBLE);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.set_status(None);
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_model_advanced(&mut self, key: Key, id: &str, model: &str) -> bool {
+        if settings_nav(&mut self.model.advanced, key, MODEL_VISIBLE) {
+            return true;
+        }
+        match key {
+            Key::Enter => match self.model.advanced.selected {
+                0..=3 => {
+                    let advanced = self
+                        .model_settings_of(id, model)
+                        .advanced
+                        .unwrap_or_default();
+                    let seed = match self.model.advanced.selected {
+                        0 => advanced.temperature.map(|value| format!("{value}")),
+                        1 => advanced.top_p.map(|value| format!("{value}")),
+                        2 => advanced.max_retries.map(|value| value.to_string()),
+                        _ => advanced.request_timeout_secs.map(|value| value.to_string()),
+                    };
+                    self.start_edit(seed.unwrap_or_default());
+                }
+                4 => self.open_model_page(Page::ModelHeaders {
+                    id: id.to_owned(),
+                    model: model.to_owned(),
+                }),
+                5 => self.open_model_page(Page::ModelParams {
+                    id: id.to_owned(),
+                    model: model.to_owned(),
+                }),
+                _ => self.open_model_page(Page::ModelCompatibility {
+                    id: id.to_owned(),
+                    model: model.to_owned(),
+                }),
+            },
+            Key::Click { row, .. } => {
+                let len = self.model.advanced.len();
+                if let Some(index) = simple_click(3, row, len) {
+                    self.model.advanced.click(index, MODEL_VISIBLE);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.set_status(None);
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_model_compatibility(&mut self, key: Key, id: &str, model: &str) -> bool {
+        if settings_nav(&mut self.model.compatibility, key, MODEL_VISIBLE) {
+            return true;
+        }
+        match key {
+            Key::Enter => {
+                let row = self.model.compatibility.selected;
+                let compatibility = self
+                    .model_settings_of(id, model)
+                    .advanced
+                    .and_then(|advanced| advanced.compatibility)
+                    .unwrap_or_default();
+                let current = match row {
+                    0 => compatibility.max_tokens_field,
+                    1 => compatibility.json_mode,
+                    _ => compatibility.omit_empty_system,
+                };
+                let next = cycle_tristate(current);
+                self.edit_settings(id, model, "Compatibility saved", |settings| {
+                    let advanced = settings.advanced.get_or_insert_with(Advanced::default);
+                    let compatibility = advanced
+                        .compatibility
+                        .get_or_insert_with(Compatibility::default);
+                    match row {
+                        0 => compatibility.max_tokens_field = next,
+                        1 => compatibility.json_mode = next,
+                        _ => compatibility.omit_empty_system = next,
+                    }
+                });
+            }
+            Key::Esc | Key::CtrlC => {
+                self.set_status(None);
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Header / extra-parameter editor: `enter edit`, `del remove`, add action.
+    fn handle_model_keys(&mut self, key: Key, rows: KeyRows, id: &str, model: &str) -> bool {
+        let navigated = match rows {
+            KeyRows::Headers => select_nav(&mut self.model.headers, key, KEY_ROW_VISIBLE),
+            KeyRows::Params => select_nav(&mut self.model.params, key, KEY_ROW_VISIBLE),
+        };
+        if navigated {
+            return true;
+        }
+        let (len, selected, label, note) = match rows {
+            KeyRows::Headers => (
+                self.model.headers.len(),
+                self.model.headers.selected,
+                self.model
+                    .headers
+                    .selected_row()
+                    .map(|row| row.label.clone())
+                    .unwrap_or_default(),
+                self.model
+                    .headers
+                    .selected_row()
+                    .map(|row| row.note.clone())
+                    .unwrap_or_default(),
+            ),
+            KeyRows::Params => (
+                self.model.params.len(),
+                self.model.params.selected,
+                self.model
+                    .params
+                    .selected_row()
+                    .map(|row| row.label.clone())
+                    .unwrap_or_default(),
+                self.model
+                    .params
+                    .selected_row()
+                    .map(|row| row.note.clone())
+                    .unwrap_or_default(),
+            ),
+        };
+        let add_row = len.saturating_sub(1);
+        match key {
+            Key::Enter => {
+                if selected >= add_row {
+                    self.model.pending = None;
+                    self.start_edit(String::new());
+                } else {
+                    self.model.pending = Some(label);
+                    self.start_edit(note);
+                }
+            }
+            Key::Delete => {
+                if selected < add_row {
+                    self.remove_key(rows, &label, id, model);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.model.pending = None;
+                self.set_status(None);
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Remove one header/parameter row and persist.
+    fn remove_key(&mut self, rows: KeyRows, name: &str, id: &str, model: &str) {
+        let name = name.to_owned();
+        self.edit_settings(id, model, "Removed", move |settings| {
+            let advanced = settings.advanced.get_or_insert_with(Advanced::default);
+            match rows {
+                KeyRows::Headers => {
+                    advanced.headers.remove(&name);
+                }
+                KeyRows::Params => {
+                    advanced.extra_params.remove(&name);
+                }
+            }
+        });
+    }
+
+    fn handle_model_delete(&mut self, key: Key, id: &str, model: &str) -> bool {
+        match key {
+            Key::Up | Key::MouseWheelUp => self.model.confirm.up(),
+            Key::Down | Key::MouseWheelDown => self.model.confirm.down(),
+            Key::Enter => {
+                if self.model.confirm.is_cancel() {
+                    self.set_status(None);
+                    self.pop();
+                    return true;
+                }
+                let label = model.to_owned();
+                let mut next = self.config.clone();
+                next.remove_model(id, model);
+                if self.commit_config(next, &format!("{label} deleted")) {
+                    while self.model_key().is_some() {
+                        if !self.pop() {
+                            break;
+                        }
+                    }
+                    self.manage.rebuild_models(&self.config, id);
+                }
+            }
+            Key::Click { row, .. } => {
+                if let Some(index) = row.checked_sub(DELETE_MODEL_TOP).filter(|index| *index < 2) {
+                    self.model.confirm.selected = index;
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.set_status(None);
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Inline choice list: navigate, then commit on `Enter`.
+    fn handle_model_choice(&mut self, key: Key, choice: Choice, id: &str, model: &str) -> bool {
+        let len = choice.options().len();
+        match key {
+            Key::Up | Key::MouseWheelUp => {
+                self.model.chosen = if self.model.chosen == 0 {
+                    len - 1
+                } else {
+                    self.model.chosen - 1
+                };
+            }
+            Key::Down | Key::MouseWheelDown => {
+                self.model.chosen = if self.model.chosen + 1 >= len {
+                    0
+                } else {
+                    self.model.chosen + 1
+                };
+            }
+            Key::PageUp | Key::Home => self.model.chosen = 0,
+            Key::PageDown | Key::End => self.model.chosen = len - 1,
+            Key::Enter => self.commit_choice(choice, id, model),
+            Key::Click { row, .. } => {
+                if let Some(index) = simple_click(3, row, len) {
+                    self.model.chosen = index;
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.model.choice = None;
+                self.set_status(None);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Apply the highlighted choice, or open the path editor for `Custom`.
+    fn commit_choice(&mut self, choice: Choice, id: &str, model: &str) {
+        let chosen = self.model.chosen.min(choice.options().len() - 1);
+        match choice {
+            Choice::Protocol => {
+                self.model.choice = None;
+                let api = match chosen {
+                    0 => None,
+                    1 => Some(Api::ChatCompletions),
+                    _ => Some(Api::Responses),
+                };
+                self.edit_settings(id, model, "API protocol saved", |settings| {
+                    settings.api = api
+                });
+            }
+            Choice::DefaultEffort => {
+                self.model.choice = None;
+                let effort = match chosen {
+                    0 => None,
+                    index => Some(Effort::ALL[index - 1]),
+                };
+                self.edit_settings(id, model, "Default effort saved", |settings| {
+                    settings
+                        .thinking
+                        .get_or_insert_with(Thinking::default)
+                        .default_effort = effort;
+                });
+            }
+            Choice::RequestFormat => {
+                if chosen == 4 {
+                    // `Custom` needs a dotted path before anything is written.
+                    let current = self
+                        .model_settings_of(id, model)
+                        .thinking
+                        .and_then(|thinking| match thinking.format {
+                            Some(RequestFormat::Custom(path)) => Some(path),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    self.model.choice = None;
+                    self.start_edit(current);
+                    return;
+                }
+                self.model.choice = None;
+                let format = match chosen {
+                    0 => RequestFormat::Auto,
+                    1 => RequestFormat::ReasoningEffort,
+                    2 => RequestFormat::ReasoningEffortNested,
+                    _ => RequestFormat::ThinkingBudget,
+                };
+                self.edit_settings(id, model, "Request format saved", |settings| {
+                    settings
+                        .thinking
+                        .get_or_insert_with(Thinking::default)
+                        .format = Some(format);
+                });
+            }
+        }
+    }
+
+    /// Route one key press for the `Manage provider` pages.
     pub(crate) fn rebuild_delete(&mut self) {
         self.manage.rebuild_delete(&self.config);
     }
@@ -1998,20 +3298,13 @@ impl Wizard {
                 })
                 .unwrap_or_default();
         }
-        match next.save(&self.path) {
-            Ok(()) => {
-                self.apply_saved(next);
-                self.manage.rebuild_list(&self.config);
-                self.manage.rebuild_delete(&self.config);
-                self.set_status(Some(format!("{display} deleted")));
+        if self.commit_config(next, &format!("{display} deleted")) {
+            self.manage.rebuild_list(&self.config);
+            self.manage.rebuild_delete(&self.config);
+            self.pop();
+            // Never leave a detail page pointing at the deleted provider.
+            while matches!(self.current(), Page::Detail(current) if current == id) {
                 self.pop();
-                // Never leave a detail page pointing at the deleted provider.
-                while matches!(self.current(), Page::Detail(current) if current == id) {
-                    self.pop();
-                }
-            }
-            Err(error) => {
-                self.set_status(Some(format!("Unable to save configuration: {error}")));
             }
         }
     }
@@ -2297,6 +3590,22 @@ impl Wizard {
             Key::PageDown => self.manage.models.page(1, MODEL_VISIBLE),
             Key::Home => self.manage.models.home(),
             Key::End => self.manage.models.end(),
+            Key::Enter => {
+                let Page::Models(id) = self.current().clone() else {
+                    return true;
+                };
+                let Some(model) = self
+                    .manage
+                    .models
+                    .selected_row()
+                    .map(|row| row.label.clone())
+                else {
+                    return true;
+                };
+                self.model.confirm = Confirm::new();
+                self.push(Page::ModelDetail { id, model });
+                self.rebuild_model_pages();
+            }
             Key::Esc | Key::CtrlC => {
                 self.pop();
             }
@@ -2311,19 +3620,13 @@ impl Wizard {
     fn persist_provider(&mut self, id: &str, provider: Provider, message: &str) -> bool {
         let mut next = self.config.clone();
         next.providers.insert(id.to_owned(), provider);
-        match next.save(&self.path) {
-            Ok(()) => {
-                self.set_status(Some(message.to_owned()));
-                self.apply_saved(next);
-                self.manage.rebuild_list(&self.config);
-                self.manage.rebuild_detail(&self.config, id);
-                self.manage.rebuild_headers(&self.config, id);
-                true
-            }
-            Err(error) => {
-                self.set_status(Some(format!("Unable to save configuration: {error}")));
-                false
-            }
+        if self.commit_config(next, message) {
+            self.manage.rebuild_list(&self.config);
+            self.manage.rebuild_detail(&self.config, id);
+            self.manage.rebuild_headers(&self.config, id);
+            true
+        } else {
+            false
         }
     }
 
@@ -2856,17 +4159,861 @@ impl Wizard {
         {
             next.default_model = format!("{id}/{model}");
         }
-        match next.save(&self.path) {
-            Ok(()) => {
-                self.set_status(None);
-                self.apply_saved(next);
-                false
-            }
-            Err(error) => {
-                self.set_status(Some(format!("Unable to save configuration: {error}")));
-                true
+        !self.commit_config(next, "")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model detail pages (behaviour B2)
+// ---------------------------------------------------------------------------
+
+/// Inline choice list opened by a settings row. It replaces the page body, so the
+/// breadcrumb and hints keep exactly what the ticket maps for that page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    /// `Inherit`, `Chat Completions`, `Responses API`.
+    Protocol,
+    /// `Auto` plus the seven efforts.
+    DefaultEffort,
+    /// `Auto`, `reasoning_effort`, `reasoning.effort`, `Thinking budget`, `Custom`.
+    RequestFormat,
+}
+
+impl Choice {
+    fn options(self) -> &'static [&'static str] {
+        match self {
+            Choice::Protocol => &["Inherit", "Chat Completions", "Responses API"],
+            Choice::DefaultEffort => &[
+                "Auto", "Off", "Minimal", "Low", "Medium", "High", "XHigh", "Max",
+            ],
+            Choice::RequestFormat => &[
+                "Auto",
+                "reasoning_effort",
+                "reasoning.effort",
+                "Thinking budget",
+                "Custom",
+            ],
+        }
+    }
+}
+
+/// Two-section modality picker: `Input` offers five modalities, `Output` four.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModalityPicker {
+    /// Checked flags for the nine rows, `Input` first.
+    checked: [bool; MODALITY_ROWS],
+    /// Flat cursor over the nine rows.
+    selected: usize,
+}
+
+impl ModalityPicker {
+    fn from_modalities(input: Option<&[Modality]>, output: Option<&[Modality]>) -> Self {
+        let mut picker = Self::default();
+        if let Some(input) = input {
+            for (index, modality) in INPUT_MODALITIES.iter().enumerate() {
+                picker.checked[index] = input.contains(modality);
             }
         }
+        if let Some(output) = output {
+            for (index, modality) in OUTPUT_MODALITIES.iter().enumerate() {
+                picker.checked[MODALITY_OUTPUT + index] = output.contains(modality);
+            }
+        }
+        picker
+    }
+
+    fn up(&mut self) {
+        self.selected = if self.selected == 0 {
+            MODALITY_ROWS - 1
+        } else {
+            self.selected - 1
+        };
+    }
+
+    fn down(&mut self) {
+        self.selected = if self.selected + 1 >= MODALITY_ROWS {
+            0
+        } else {
+            self.selected + 1
+        };
+    }
+
+    fn page(&mut self, delta: isize) {
+        let target = self.selected as isize + delta * 5;
+        self.selected = target.clamp(0, MODALITY_ROWS as isize - 1) as usize;
+    }
+
+    fn toggle(&mut self) {
+        let index = self.selected.min(MODALITY_ROWS - 1);
+        self.checked[index] = !self.checked[index];
+    }
+
+    /// `(input, output)`; an entirely empty section means `None` (unspecified).
+    fn selection(&self) -> (Option<Vec<Modality>>, Option<Vec<Modality>>) {
+        let input: Vec<Modality> = INPUT_MODALITIES
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.checked[*index])
+            .map(|(_, modality)| *modality)
+            .collect();
+        let output: Vec<Modality> = OUTPUT_MODALITIES
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.checked[MODALITY_OUTPUT + *index])
+            .map(|(_, modality)| *modality)
+            .collect();
+        (
+            (!input.is_empty()).then_some(input),
+            (!output.is_empty()).then_some(output),
+        )
+    }
+}
+
+/// Retained state of the model detail family: one list per page, the inline text
+/// editor, the open choice list and the delete confirmation. Survives
+/// `push`/`pop`, which restores the parent selection after `Esc`.
+#[derive(Debug, Default)]
+pub(crate) struct ModelFlow {
+    detail: SettingsList,
+    limits: SettingsList,
+    thinking: SettingsList,
+    efforts: MultiSelect,
+    mapping: SettingsList,
+    modalities: ModalityPicker,
+    capabilities: SettingsList,
+    pricing: SettingsList,
+    advanced: SettingsList,
+    headers: Select,
+    params: Select,
+    compatibility: SettingsList,
+    confirm: Confirm,
+    /// Scratch text field of the inline editors.
+    edit: TextInput,
+    /// An inline text editor is open on the selected row.
+    editing: bool,
+    /// Header/parameter key being typed (`None` while a new key is typed) or
+    /// edited.
+    pending: Option<String>,
+    /// Open inline choice list.
+    choice: Option<Choice>,
+    /// Cursor inside the open choice list.
+    chosen: usize,
+}
+
+impl ModelFlow {
+    /// Rebuild every list from the live configuration, keeping each cursor.
+    fn rebuild(&mut self, config: &Config, id: &str, model: &str) {
+        let settings = config
+            .model_settings(id, model)
+            .cloned()
+            .unwrap_or_default();
+        let thinking = settings.thinking.clone().unwrap_or_default();
+        let advanced = settings.advanced.clone().unwrap_or_default();
+
+        let previous = self.detail.selected;
+        self.detail = SettingsList::new(vec![
+            SettingsRow::new("Display name", text_value(settings.display_name.as_deref())),
+            SettingsRow::new("Model ID", model.to_owned()),
+            SettingsRow::new(
+                "API protocol",
+                settings.api.map(protocol_value).unwrap_or("Inherit"),
+            ),
+            SettingsRow::new("Enabled", enabled_label(settings.enabled)),
+            SettingsRow::new("Description", text_value(settings.description.as_deref())),
+            SettingsRow::action("Token limits"),
+            SettingsRow::action("Thinking"),
+            SettingsRow::action("Modalities"),
+            SettingsRow::action("Capabilities"),
+            SettingsRow::action("Pricing"),
+            SettingsRow::action("Advanced"),
+            SettingsRow::action("Set as default"),
+            SettingsRow::action("Duplicate model"),
+            SettingsRow::action("Delete model"),
+        ]);
+        self.detail
+            .click(previous.min(self.detail.len() - 1), MODEL_VISIBLE);
+
+        let previous = self.limits.selected;
+        self.limits = SettingsList::new(vec![
+            SettingsRow::new(
+                "Context window",
+                tokens_label(settings.context_window, "Unset"),
+            ),
+            SettingsRow::new(
+                "Max input tokens",
+                tokens_label(settings.max_input_tokens, "Unset"),
+            ),
+            SettingsRow::new(
+                "Max output tokens",
+                tokens_label(settings.max_output_tokens, "Unset"),
+            ),
+            SettingsRow::new(
+                "Default output limit",
+                tokens_label(settings.default_output_tokens, "Auto"),
+            ),
+        ]);
+        self.limits.click(previous.min(3), MODEL_VISIBLE);
+
+        let supported = supported_efforts(&thinking);
+        let previous = self.thinking.selected;
+        self.thinking = SettingsList::new(vec![
+            SettingsRow::new("Thinking support", tristate_label(thinking.support)),
+            SettingsRow::new(
+                "Default effort",
+                thinking
+                    .default_effort
+                    .map(|effort| effort.label().to_owned())
+                    .unwrap_or_else(|| "Auto".to_owned()),
+            ),
+            SettingsRow::new("Supported efforts", supported.len().to_string()),
+            SettingsRow::action("Effort mapping"),
+            SettingsRow::new("Request format", format_label(thinking.format.as_ref())),
+            SettingsRow::new("Thinking budget", budget_label(thinking.budget)),
+        ]);
+        self.thinking
+            .click(previous.min(self.thinking.len() - 1), MODEL_VISIBLE);
+
+        // An unset `efforts` list offers all seven rows unchecked: checking a
+        // row is what makes the list explicit.
+        let checked_efforts = thinking.efforts.as_deref().unwrap_or(&[]);
+        let previous = self.efforts.selected;
+        self.efforts = MultiSelect::new(
+            Effort::ALL
+                .iter()
+                .map(|effort| {
+                    MultiRow::new(effort.label()).with_checked(checked_efforts.contains(effort))
+                })
+                .collect(),
+        );
+        self.efforts.selected = previous.min(Effort::ALL.len() - 1);
+
+        let previous = self.mapping.selected;
+        self.mapping = SettingsList::new(
+            supported
+                .iter()
+                .map(|effort| {
+                    SettingsRow::new(effort.label(), effort_value_label(&thinking, *effort))
+                })
+                .collect(),
+        );
+        if !self.mapping.is_empty() {
+            self.mapping
+                .click(previous.min(self.mapping.len() - 1), MODEL_VISIBLE);
+        }
+
+        self.modalities = ModalityPicker::from_modalities(
+            settings.input_modalities.as_deref(),
+            settings.output_modalities.as_deref(),
+        );
+
+        let capabilities = settings.capabilities.clone().unwrap_or_default();
+        let previous = self.capabilities.selected;
+        self.capabilities = SettingsList::new(vec![
+            SettingsRow::new("Tool calling", tristate_label(capabilities.tool_calling)),
+            SettingsRow::new(
+                "Parallel tool calls",
+                tristate_label(capabilities.parallel_tool_calls),
+            ),
+            SettingsRow::new("Streaming", tristate_label(capabilities.streaming)),
+            SettingsRow::new(
+                "Structured output",
+                tristate_label(capabilities.structured_output),
+            ),
+            SettingsRow::new(
+                "System message",
+                tristate_label(capabilities.system_message),
+            ),
+            SettingsRow::new(
+                "Prompt caching",
+                tristate_label(capabilities.prompt_caching),
+            ),
+        ]);
+        self.capabilities.click(previous.min(5), MODEL_VISIBLE);
+
+        let pricing = settings.pricing.clone().unwrap_or_default();
+        let previous = self.pricing.selected;
+        self.pricing = SettingsList::new(vec![
+            SettingsRow::new("Input", price_label(pricing.input_per_million)),
+            SettingsRow::new("Output", price_label(pricing.output_per_million)),
+            SettingsRow::new("Cache read", price_label(pricing.cache_read_per_million)),
+            SettingsRow::new("Cache write", price_label(pricing.cache_write_per_million)),
+        ]);
+        self.pricing.click(previous.min(3), MODEL_VISIBLE);
+
+        let previous = self.advanced.selected;
+        self.advanced = SettingsList::new(vec![
+            SettingsRow::new("Temperature", sampling_label(advanced.temperature)),
+            SettingsRow::new("Top P", sampling_label(advanced.top_p)),
+            SettingsRow::new(
+                "Max retries",
+                inherit_label(advanced.max_retries.map(|value| value.to_string())),
+            ),
+            SettingsRow::new(
+                "Request timeout",
+                inherit_label(
+                    advanced
+                        .request_timeout_secs
+                        .map(|value| format!("{value}s")),
+                ),
+            ),
+            SettingsRow::new("Custom headers", advanced.headers.len().to_string()),
+            SettingsRow::new(
+                "Extra request parameters",
+                advanced.extra_params.len().to_string(),
+            ),
+            SettingsRow::action("Compatibility"),
+        ]);
+        self.advanced
+            .click(previous.min(self.advanced.len() - 1), MODEL_VISIBLE);
+
+        let previous = self.headers.selected;
+        let mut rows: Vec<Row> = advanced
+            .headers
+            .iter()
+            .map(|(name, value)| Row::new(name.clone()).with_note(value.clone()))
+            .collect();
+        rows.push(Row::new("+ Add header"));
+        self.headers = Select::new(rows);
+        self.headers
+            .click(previous.min(self.headers.len() - 1), KEY_ROW_VISIBLE);
+
+        let previous = self.params.selected;
+        let mut rows: Vec<Row> = advanced
+            .extra_params
+            .iter()
+            .map(|(name, value)| Row::new(name.clone()).with_note(toml_scalar_label(value)))
+            .collect();
+        rows.push(Row::new("+ Add parameter"));
+        self.params = Select::new(rows);
+        self.params
+            .click(previous.min(self.params.len() - 1), KEY_ROW_VISIBLE);
+
+        let compatibility = advanced.compatibility.clone().unwrap_or_default();
+        let previous = self.compatibility.selected;
+        self.compatibility = SettingsList::new(vec![
+            SettingsRow::new(
+                "Max tokens field",
+                tristate_label(compatibility.max_tokens_field),
+            ),
+            SettingsRow::new("JSON mode", tristate_label(compatibility.json_mode)),
+            SettingsRow::new(
+                "Omit empty system message",
+                tristate_label(compatibility.omit_empty_system),
+            ),
+        ]);
+        self.compatibility.click(previous.min(2), MODEL_VISIBLE);
+    }
+}
+
+/// Value column of a free-text row; blank and unset both read `Unset`.
+fn text_value(value: Option<&str>) -> String {
+    match value.map(str::trim) {
+        Some(text) if !text.is_empty() => text.to_owned(),
+        _ => "Unset".to_owned(),
+    }
+}
+
+/// Only `Some(false)` disables a model; `None` means enabled.
+fn enabled_label(value: Option<bool>) -> &'static str {
+    if value == Some(false) {
+        "Disabled"
+    } else {
+        "Enabled"
+    }
+}
+
+/// Token counts are grouped with `,` so `1048576` reads `1,048,576`.
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(character);
+    }
+    out
+}
+
+fn tokens_label(value: Option<NonZeroU64>, fallback: &str) -> String {
+    value
+        .map(|tokens| grouped(tokens.get()))
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+fn tristate_label(value: Option<Tristate>) -> &'static str {
+    match value {
+        Some(Tristate::Enabled) => "Enabled",
+        Some(Tristate::Disabled) => "Disabled",
+        _ => "Auto",
+    }
+}
+
+fn inherit_label(value: Option<String>) -> String {
+    value.unwrap_or_else(|| "Inherit".to_owned())
+}
+
+fn sampling_label(value: Option<f32>) -> String {
+    value
+        .map(|number| format!("{number}"))
+        .unwrap_or_else(|| "Auto".to_owned())
+}
+
+fn price_label(value: Option<f64>) -> String {
+    value
+        .map(|price| format!("${price:.2}"))
+        .unwrap_or_else(|| "Unset".to_owned())
+}
+
+fn format_label(format: Option<&RequestFormat>) -> String {
+    match format {
+        None | Some(RequestFormat::Auto) => "Auto".to_owned(),
+        Some(RequestFormat::ReasoningEffort) => "reasoning_effort".to_owned(),
+        Some(RequestFormat::ReasoningEffortNested) => "reasoning.effort".to_owned(),
+        Some(RequestFormat::ThinkingBudget) => "Thinking budget".to_owned(),
+        Some(RequestFormat::Custom(path)) => format!("Custom · {path}"),
+    }
+}
+
+fn budget_label(budget: Option<Budget>) -> String {
+    match budget {
+        None | Some(Budget::Auto) => "Auto".to_owned(),
+        Some(Budget::Fixed(tokens)) => tokens.get().to_string(),
+    }
+}
+
+/// Efforts the mapping page lists: the configured set, or all seven.
+fn supported_efforts(thinking: &Thinking) -> Vec<Effort> {
+    thinking
+        .efforts
+        .clone()
+        .unwrap_or_else(|| Effort::ALL.to_vec())
+}
+
+fn effort_value_label(thinking: &Thinking, effort: Effort) -> String {
+    thinking
+        .mapping
+        .get(&effort)
+        .map(EffortValue::label)
+        .unwrap_or_else(|| "Unsupported".to_owned())
+}
+
+fn effort_value_is_unsupported(thinking: &Thinking, effort: Effort) -> bool {
+    matches!(
+        thinking.mapping.get(&effort),
+        None | Some(EffortValue::Unsupported)
+    )
+}
+
+fn modality_label(modality: Modality) -> &'static str {
+    match modality {
+        Modality::Text => "Text",
+        Modality::Image => "Image",
+        Modality::Audio => "Audio",
+        Modality::Video => "Video",
+        Modality::File => "File",
+    }
+}
+
+fn toml_scalar_label(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Which key/value editor a page is: custom headers or extra parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyRows {
+    Headers,
+    Params,
+}
+
+impl Wizard {
+    /// Route one key press of the inline text editor.
+    fn handle_model_edit(&mut self, key: Key, id: &str, model: &str) -> bool {
+        if text_edit(&mut self.model.edit, key).is_some() {
+            return true;
+        }
+        match key {
+            Key::Enter => self.commit_model_edit(id, model),
+            Key::Esc | Key::CtrlC => {
+                self.model.editing = false;
+                self.model.pending = None;
+                self.set_status(None);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Commit the open inline editor, page by page.
+    fn commit_model_edit(&mut self, id: &str, model: &str) {
+        let text = self.model.edit.value().trim().to_owned();
+        let page = self.current().clone();
+        match page {
+            Page::ModelDetail { .. } => {
+                let Some(row) = self
+                    .model
+                    .detail
+                    .selected_row()
+                    .map(|row| row.label.clone())
+                else {
+                    self.model.editing = false;
+                    return;
+                };
+                self.model.editing = false;
+                let value = (!text.is_empty()).then_some(text);
+                match row.as_str() {
+                    "Display name" => {
+                        self.edit_settings(id, model, "Display name saved", |settings| {
+                            settings.display_name = value;
+                        });
+                    }
+                    "Description" => {
+                        self.edit_settings(id, model, "Description saved", |settings| {
+                            settings.description = value;
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Page::ModelLimits { .. } => {
+                let row = self.model.limits.selected;
+                self.model.editing = false;
+                match parse_token_count(&text) {
+                    Err(error) => self.set_status(Some(error)),
+                    Ok(value) => {
+                        let message = LIMIT_MESSAGES[row.min(3)];
+                        self.edit_settings(id, model, message, |settings| match row {
+                            0 => settings.context_window = value,
+                            1 => settings.max_input_tokens = value,
+                            2 => settings.max_output_tokens = value,
+                            _ => settings.default_output_tokens = value,
+                        });
+                    }
+                }
+            }
+            Page::ModelThinking { .. } => {
+                let row = self.model.thinking.selected;
+                self.model.editing = false;
+                if row == 4 {
+                    if text.is_empty() {
+                        self.set_status(Some(
+                            "Enter a dotted path such as thinking.budget_tokens".to_owned(),
+                        ));
+                        return;
+                    }
+                    self.edit_settings(id, model, "Request format saved", |settings| {
+                        settings
+                            .thinking
+                            .get_or_insert_with(Thinking::default)
+                            .format = Some(RequestFormat::Custom(text.clone()));
+                    });
+                    return;
+                }
+                match parse_token_count(&text) {
+                    Err(error) => self.set_status(Some(error)),
+                    Ok(value) => {
+                        self.edit_settings(id, model, "Thinking budget saved", |settings| {
+                            settings
+                                .thinking
+                                .get_or_insert_with(Thinking::default)
+                                .budget = Some(match value {
+                                Some(tokens) => Budget::Fixed(tokens),
+                                None => Budget::Auto,
+                            });
+                        })
+                    }
+                }
+            }
+            Page::ModelMapping { .. } => {
+                let index = self.model.mapping.selected;
+                self.model.editing = false;
+                let thinking = self
+                    .model_settings_of(id, model)
+                    .thinking
+                    .unwrap_or_default();
+                let Some(effort) = supported_efforts(&thinking).get(index).copied() else {
+                    return;
+                };
+                match parse_effort_value(&text) {
+                    None => self.edit_settings(id, model, "Effort mapping cleared", |settings| {
+                        if let Some(thinking) = settings.thinking.as_mut() {
+                            thinking.mapping.remove(&effort);
+                        }
+                    }),
+                    Some(value) => {
+                        self.edit_settings(id, model, "Effort mapping saved", |settings| {
+                            settings
+                                .thinking
+                                .get_or_insert_with(Thinking::default)
+                                .mapping
+                                .insert(effort, value);
+                        });
+                    }
+                }
+            }
+            Page::ModelPricing { .. } => {
+                let row = self.model.pricing.selected;
+                self.model.editing = false;
+                match parse_price(&text) {
+                    Err(error) => self.set_status(Some(error)),
+                    Ok(value) => self.edit_settings(id, model, "Price saved", |settings| {
+                        let pricing = settings.pricing.get_or_insert_with(Pricing::default);
+                        match row {
+                            0 => pricing.input_per_million = value,
+                            1 => pricing.output_per_million = value,
+                            2 => pricing.cache_read_per_million = value,
+                            _ => pricing.cache_write_per_million = value,
+                        }
+                    }),
+                }
+            }
+            Page::ModelAdvanced { .. } => {
+                let row = self.model.advanced.selected;
+                self.model.editing = false;
+                match row {
+                    0 => match parse_sampling(&text, 2.0, "Temperature") {
+                        Err(error) => self.set_status(Some(error)),
+                        Ok(value) => {
+                            self.edit_settings(id, model, "Temperature saved", |settings| {
+                                settings
+                                    .advanced
+                                    .get_or_insert_with(Advanced::default)
+                                    .temperature = value;
+                            })
+                        }
+                    },
+                    1 => match parse_sampling(&text, 1.0, "Top P") {
+                        Err(error) => self.set_status(Some(error)),
+                        Ok(value) => self.edit_settings(id, model, "Top P saved", |settings| {
+                            settings
+                                .advanced
+                                .get_or_insert_with(Advanced::default)
+                                .top_p = value;
+                        }),
+                    },
+                    2 => match parse_count(&text, "Max retries") {
+                        Err(error) => self.set_status(Some(error)),
+                        Ok(value) => {
+                            self.edit_settings(id, model, "Max retries saved", |settings| {
+                                settings
+                                    .advanced
+                                    .get_or_insert_with(Advanced::default)
+                                    .max_retries =
+                                    value.and_then(|value| u32::try_from(value).ok());
+                            })
+                        }
+                    },
+                    _ => match parse_count(&text, "Request timeout") {
+                        Err(error) => self.set_status(Some(error)),
+                        Ok(value) => {
+                            self.edit_settings(id, model, "Request timeout saved", |settings| {
+                                settings
+                                    .advanced
+                                    .get_or_insert_with(Advanced::default)
+                                    .request_timeout_secs = value;
+                            })
+                        }
+                    },
+                }
+            }
+            Page::ModelHeaders { .. } | Page::ModelParams { .. } => {
+                let params = matches!(page, Page::ModelParams { .. });
+                match self.model.pending.clone() {
+                    None => {
+                        if text.is_empty() {
+                            self.model.editing = false;
+                            let message = if params {
+                                "Parameter name is required"
+                            } else {
+                                "Header name is required"
+                            };
+                            self.set_status(Some(message.to_owned()));
+                            return;
+                        }
+                        // The key is known: clear the field for the value.
+                        self.model.pending = Some(text);
+                        self.model.edit.clear();
+                        self.set_status(None);
+                    }
+                    Some(name) => {
+                        self.model.editing = false;
+                        self.model.pending = None;
+                        let message = if params {
+                            "Parameter saved"
+                        } else {
+                            "Header saved"
+                        };
+                        let params_value = parse_toml_scalar(&text);
+                        self.edit_settings(id, model, message, move |settings| {
+                            let advanced = settings.advanced.get_or_insert_with(Advanced::default);
+                            if params {
+                                advanced.extra_params.insert(name, params_value);
+                            } else {
+                                advanced.headers.insert(name, text);
+                            }
+                        });
+                    }
+                }
+            }
+            _ => {
+                self.model.editing = false;
+            }
+        }
+    }
+}
+
+/// Token count entry: `128k`, `1.5k`, `1m`, `1,048,576` or plain digits. An
+/// empty string clears the value.
+fn parse_token_count(text: &str) -> Result<Option<NonZeroU64>, String> {
+    let cleaned: String = text
+        .trim()
+        .chars()
+        .filter(|character| !character.is_whitespace() && *character != ',' && *character != '_')
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    let (digits, factor) = match cleaned.chars().last() {
+        // Binary units: `128k` is 131072 tokens and `1m` is 1048576.
+        Some('k' | 'K') => (&cleaned[..cleaned.len() - 1], 1024_f64),
+        Some('m' | 'M') => (&cleaned[..cleaned.len() - 1], 1_048_576_f64),
+        _ => (cleaned.as_str(), 1.0),
+    };
+    let invalid = || "Enter a number of tokens such as 128k or 200000".to_owned();
+    let positive = || "Tokens must be greater than zero".to_owned();
+    if digits.is_empty() || digits == "0" {
+        return Err(positive());
+    }
+    if digits.contains('.') {
+        if factor == 1.0 {
+            return Err(invalid());
+        }
+        let value: f64 = digits.parse().map_err(|_| invalid())?;
+        if !value.is_finite() || value <= 0.0 {
+            return Err(positive());
+        }
+        let scaled = (value * factor).round();
+        if scaled < 1.0 || scaled > u64::MAX as f64 {
+            return Err("That token count is too large".to_owned());
+        }
+        return NonZeroU64::new(scaled as u64)
+            .map(Some)
+            .ok_or_else(positive);
+    }
+    if !digits.chars().all(|character| character.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let value: u64 = digits.parse().map_err(|_| invalid())?;
+    let scaled = value
+        .checked_mul(factor as u64)
+        .ok_or_else(|| "That token count is too large".to_owned())?;
+    NonZeroU64::new(scaled).map(Some).ok_or_else(positive)
+}
+
+/// Price entry: `2`, `0.5`, `$2.00`. An empty string clears the value.
+fn parse_price(text: &str) -> Result<Option<f64>, String> {
+    let cleaned: String = text
+        .trim()
+        .chars()
+        .filter(|character| *character != '$' && *character != ',' && !character.is_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    match cleaned.parse::<f64>() {
+        Ok(value) if value.is_finite() && value >= 0.0 => Ok(Some(value)),
+        Ok(_) => Err("The price must be zero or more".to_owned()),
+        Err(_) => Err("Enter a price such as 2 or 0.5".to_owned()),
+    }
+}
+
+/// Sampling entry (`Temperature`, `Top P`) with an inclusive upper bound.
+fn parse_sampling(text: &str, upper: f32, label: &str) -> Result<Option<f32>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<f32>() {
+        Ok(value) if value.is_finite() && (0.0..=upper).contains(&value) => Ok(Some(value)),
+        Ok(_) => Err(format!("{label} must be between 0 and {upper}")),
+        Err(_) => Err(format!("{label} must be a number between 0 and {upper}")),
+    }
+}
+
+/// Whole-number entry (`Max retries`, `Request timeout`).
+fn parse_count(text: &str, label: &str) -> Result<Option<u64>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| format!("{label} must be a whole number"))
+}
+
+/// Value editor of the effort mapping page; `None` clears the entry.
+fn parse_effort_value(text: &str) -> Option<EffortValue> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "unsupported" => EffortValue::Unsupported,
+        "omit" => EffortValue::Omit,
+        "true" => EffortValue::Bool(true),
+        "false" => EffortValue::Bool(false),
+        _ => match trimmed.parse::<u64>() {
+            Ok(tokens) if trimmed.chars().all(|character| character.is_ascii_digit()) => {
+                EffortValue::Tokens(tokens)
+            }
+            _ => EffortValue::String(trimmed.to_owned()),
+        },
+    })
+}
+
+/// Extra-parameter value: a TOML scalar when it parses as one, else a string.
+fn parse_toml_scalar(text: &str) -> toml::Value {
+    let trimmed = text.trim();
+    let document = format!("value = {trimmed}");
+    if let Ok(table) = toml::from_str::<toml::Table>(&document)
+        && let Some(value) = table.get("value").cloned()
+        && matches!(
+            value,
+            toml::Value::Integer(_) | toml::Value::Float(_) | toml::Value::Boolean(_)
+        )
+    {
+        return value;
+    }
+    toml::Value::String(trimmed.to_owned())
+}
+
+/// `Auto -> Enabled -> Disabled -> Auto`.
+fn cycle_tristate(value: Option<Tristate>) -> Option<Tristate> {
+    match value {
+        None | Some(Tristate::Auto) => Some(Tristate::Enabled),
+        Some(Tristate::Enabled) => Some(Tristate::Disabled),
+        Some(Tristate::Disabled) => Some(Tristate::Auto),
+    }
+}
+
+/// Lowest free copy id for `model`: `-copy`, `-copy-2`, `-copy-3`, …
+fn unique_model_id(models: &[String], model: &str) -> String {
+    let base = format!("{model}-copy");
+    if !models.iter().any(|candidate| candidate == &base) {
+        return base;
+    }
+    let mut suffix = 2;
+    loop {
+        let candidate = format!("{model}-copy-{suffix}");
+        if !models.iter().any(|existing| existing == &candidate) {
+            return candidate;
+        }
+        suffix += 1;
     }
 }
 
@@ -3850,6 +5997,109 @@ mod tests {
         feed(wizard, b"\r");
     }
 
+    /// The muted value column is assembled from display widths, so no width,
+    /// note length or multi-byte content can panic or overflow the row.
+    #[test]
+    fn muted_row_notes_never_panic_and_stay_inside_the_width() {
+        for (label, note) in [
+            ("Àcme 界 ›", "Unsupported ●•"),
+            ("›", "x"),
+            ("a", "Unsupported Unsupported Unsupported"),
+            ("••••••••", "界界界界界界界界界界"),
+            ("", ""),
+            ("e\u{301}e\u{301}", "Unsupported"),
+        ] {
+            for muted in [false, true] {
+                for width in 1..=40 {
+                    let view = RowView {
+                        marker: true,
+                        checkbox: Some(true),
+                        label: label.to_owned(),
+                        note: note.to_owned(),
+                    };
+                    let line = row_line_note(&view, width, muted);
+                    let readable = plain(&line);
+                    assert!(
+                        crate::wizard::components::width_of(&readable) <= width,
+                        "{label:?}/{note:?} muted={muted} width={width} -> {readable:?}"
+                    );
+                    assert!(!readable.contains('\n'), "{readable:?}");
+                }
+            }
+        }
+    }
+
+    /// Every B2 page renders inside any terminal width without panicking, and no
+    /// rendered line exceeds the requested width (AGENTS.md resize rule).
+    #[test]
+    fn every_model_page_renders_at_any_width() {
+        // Row indices into the model detail (…, 5 Token limits … 13 Delete) and
+        // into the Thinking (2/3) and Advanced (4/5/6) pages.
+        let cases: [(&[usize], &str); 13] = [
+            (&[], "Providers / Àcme ψ / m1"),
+            (&[5], " / Token limits"),
+            (&[6], " / Thinking"),
+            (&[6, 2], " / Thinking / Efforts"),
+            (&[6, 3], " / Thinking / Mapping"),
+            (&[7], " / Modalities"),
+            (&[8], " / Capabilities"),
+            (&[9], " / Pricing"),
+            (&[10], " / Advanced"),
+            (&[10, 4], " / Advanced / Headers"),
+            (&[10, 5], " / Advanced / Parameters"),
+            (&[10, 6], " / Advanced / Compatibility"),
+            (&[13], " / Delete"),
+        ];
+        for (path, expected) in cases {
+            for width in [1usize, 5, 12, 15, 20, 40, 80] {
+                let dir = tempfile::tempdir().unwrap();
+                let config_path = config_path(&dir);
+                let config = seeded_config(
+                    &config_path,
+                    vec![("acme", seeded("Àcme ψ", &["m1", "m2"], None, 2))],
+                );
+                let mut wizard = Wizard::new(config, config_path);
+                open_detail(&mut wizard, 0);
+                enter_detail_row(&mut wizard, 5);
+                feed(&mut wizard, b"\r");
+                assert_eq!(wizard.breadcrumb(), "Providers / Àcme ψ / m1");
+                for index in path {
+                    enter_detail_row(&mut wizard, *index);
+                }
+                assert!(
+                    wizard.breadcrumb().ends_with(expected),
+                    "unexpected page {:?} (wanted suffix {expected:?})",
+                    wizard.breadcrumb()
+                );
+
+                let lines = wizard.lines(width);
+                assert!(
+                    !lines.is_empty(),
+                    "{:?} rendered nothing at width {width}",
+                    wizard.breadcrumb()
+                );
+                for line in &lines {
+                    assert!(
+                        !line.contains('\n') && !line.contains('\r'),
+                        "raw newline in {line:?}"
+                    );
+                    let readable = plain(line);
+                    assert!(
+                        crate::wizard::components::width_of(&readable) <= width,
+                        "{:?} at width {width} rendered {readable:?}",
+                        wizard.breadcrumb()
+                    );
+                }
+                // The same page must survive its own scroll windows.
+                for rows in [3usize, 6, 12, 40] {
+                    wizard.set_rows(rows);
+                    let _ = wizard.lines(width);
+                }
+                wizard.set_rows(200);
+            }
+        }
+    }
+
     #[test]
     fn manage_list_orders_by_display_name_and_aligns_model_counts() {
         let dir = tempfile::tempdir().unwrap();
@@ -4061,7 +6311,7 @@ mod tests {
     }
 
     #[test]
-    fn model_list_is_read_only_and_esc_keeps_the_detail_selection() {
+    fn model_list_opens_the_model_detail_and_esc_keeps_the_detail_selection() {
         let dir = tempfile::tempdir().unwrap();
         let path = config_path(&dir);
         let config = seeded_config(
@@ -4077,12 +6327,17 @@ mod tests {
         let text = frame(&wizard, 80);
         assert!(text.contains("model-a"), "{text:?}");
         assert!(text.contains("model-b"), "{text:?}");
-        assert!(
-            text.contains("Per-model settings are a later milestone"),
-            "{text:?}"
-        );
-        assert_eq!(wizard.hints(), "↑↓ scroll    esc back");
+        assert_eq!(wizard.hints(), "↑↓ select    enter open    esc back");
 
+        // The list is the way into the model detail pages (behaviour B2).
+        feed(&mut wizard, b"\r");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / model-a");
+        assert_eq!(wizard.hints(), "↑↓ select    enter edit    esc back");
+        assert!(frame(&wizard, 80).contains("Token limits"));
+
+        // `Esc` unwinds one level and keeps the parent selections.
+        feed(&mut wizard, b"\x1b");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / View models");
         feed(&mut wizard, b"\x1b");
         assert_eq!(wizard.breadcrumb(), "Providers / Acme");
         let detail = frame(&wizard, 80);

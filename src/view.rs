@@ -579,6 +579,9 @@ pub struct Renderer {
     footer_lines: usize,
     hidden: (usize, usize),
     effort: Option<String>,
+    /// Session label the last footer was built from. Part of the cache key: a
+    /// runtime drop to local mode (status -> `None`) must repaint `local`.
+    status: Option<String>,
 }
 
 fn composer_limit(rows: usize) -> usize {
@@ -647,10 +650,15 @@ impl Renderer {
         let line = draft.partition_point(|&start| start <= chat.cursor) - 1;
         let column = TEXT_COL + chat.draft[draft[line]..chat.cursor].width();
         let old_lines = self.footer_lines;
-        if resized || self.usage != chat.usage || self.effort != chat.effort {
+        if resized
+            || self.usage != chat.usage
+            || self.effort != chat.effort
+            || self.status != chat.status
+        {
             self.footer_lines = footer(frame, chat, cols, rows);
             self.usage = chat.usage;
             self.effort.clone_from(&chat.effort);
+            self.status.clone_from(&chat.status);
         }
         // The wizard clamps an over-tall page to a scrollable window sized from
         // the terminal height; report it before asking for the frame.
@@ -1423,6 +1431,37 @@ mod tests {
             headers: std::collections::BTreeMap::new(),
             settings: std::collections::BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn footer_repaints_local_after_a_runtime_drop_to_local_mode() {
+        // A live session names the model in the footer.
+        let mut chat = history_chat();
+        chat.status = Some("openai/gpt-4.1".to_owned());
+        let mut renderer = Renderer::default();
+        let size = (80, 24);
+        let first = renderer.render(&mut chat, size).to_owned();
+        assert!(first.contains("gpt-4.1"), "{first:?}");
+
+        // Deleting the last model/provider drops the session: `main` clears the
+        // status. The footer cache must notice and repaint `local` on the very
+        // next frame (same size, same usage, same effort).
+        chat.status = None;
+        let second = renderer.render(&mut chat, size).to_owned();
+        assert!(
+            second.contains("local"),
+            "the footer must fall back to local: {second:?}"
+        );
+        assert!(
+            !second.contains("gpt-4.1"),
+            "the stale model must be gone: {second:?}"
+        );
+
+        // A new model repaints just as eagerly.
+        chat.status = Some("acme/m2".to_owned());
+        let third = renderer.render(&mut chat, size).to_owned();
+        assert!(third.contains("acme/m2"), "{third:?}");
+        assert!(!third.contains("local"), "{third:?}");
     }
 
     fn history_chat() -> Chat {

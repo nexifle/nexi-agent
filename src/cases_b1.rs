@@ -661,7 +661,8 @@ fn b1_validate_rejects_negative_or_non_finite_pricing() {
         .expect("zero and positive prices are valid");
 }
 
-// C42 — B1.3 · default_model is either empty without providers or resolvable.
+// C42 — B1.3 · a non-empty default_model must resolve; an empty one means
+// local mode and is valid in every situation (HOST rule 3, B2).
 #[test]
 fn b1_validate_rejects_unresolvable_default_model() {
     let unresolved = config_from(
@@ -676,11 +677,19 @@ fn b1_validate_rejects_unresolvable_default_model() {
          models = [\"m1\"]\n",
     );
     rejected(&unknown_provider, &["default_model", "ghost"]);
+    // An empty `default_model` with providers present is valid: the app opens
+    // in local mode instead of failing to start.
     let empty_with_providers = config_from(
         "[providers.acme]\napi = \"chat-completions\"\n\
          base_url = \"https://api.example.com/v1\"\nmodels = [\"m1\"]\n",
     );
-    rejected(&empty_with_providers, &["default_model"]);
+    assert!(
+        empty_with_providers.default_model.is_empty(),
+        "the fixture has no default model"
+    );
+    empty_with_providers
+        .validate()
+        .expect("an empty default_model means local mode");
     let stranded = config_from("default_model = \"acme/m1\"\n");
     rejected(&stranded, &["default_model"]);
     Config::default()
