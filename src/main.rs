@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod cases_b1;
 mod chat;
 mod config;
 mod llm;

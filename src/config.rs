@@ -1,20 +1,39 @@
 use crate::llm::Api;
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{
-    collections::BTreeMap,
-    fs, io,
+    collections::{BTreeMap, BTreeSet},
+    fmt, fs, io,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub default_model: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, Provider>,
+    /// Scratch slot used by [`Config::model_settings_mut`] when the caller asks
+    /// for a provider that is not configured: the returned settings have no home
+    /// in the map, so they live here instead of panicking. Never serialized, and
+    /// ignored by equality, which only compares the real configuration.
+    ///
+    /// Crate visible only because `Config { …, ..Config::default() }` literals in
+    /// sibling modules need to see every field; it is not part of the public
+    /// configuration API and no other module writes to it.
+    #[serde(skip)]
+    pub(crate) scratch: ModelSettings,
+}
+
+/// Equality ignores the private scratch slot: it only ever holds a discarded
+/// edit and is not part of the configuration on disk.
+impl PartialEq for Config {
+    fn eq(&self, other: &Self) -> bool {
+        self.default_model == other.default_model && self.providers == other.providers
+    }
 }
 
 /// Field order matters for serialization: values (`name` … `models`) are declared
@@ -40,13 +59,578 @@ pub struct Provider {
     pub settings: BTreeMap<String, ModelSettings>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+/// Optional per-model configuration. Every field is additive: a model without a
+/// `settings` entry keeps the provider defaults.
+///
+/// Field order matters for serialization: TOML requires every plain value of a
+/// table to come before its sub-tables, so the scalars, vectors and options come
+/// first and the table-valued fields (`thinking`, `capabilities`, `pricing`,
+/// `advanced`) are last.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSettings {
+    /// Label shown in the UI. `None` (or blank) means "use the model id".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// `None` means enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Per-model protocol override. `None` inherits the provider's `api`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<Api>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<NonZeroU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<NonZeroU64>,
+    /// Output limit sent with every request. `None` means `Auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_output_tokens: Option<NonZeroU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<NonZeroU64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<std::num::NonZeroU64>,
+    pub input_modalities: Option<Vec<Modality>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_modalities: Option<Vec<Modality>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<Thinking>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<Pricing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced: Option<Advanced>,
+}
+
+/// Content kinds a model accepts or produces.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Modality {
+    Text,
+    Image,
+    Audio,
+    Video,
+    File,
+}
+
+/// Ordered reasoning effort levels, from off to maximum.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl Effort {
+    pub const ALL: [Effort; 7] = [
+        Effort::Off,
+        Effort::Minimal,
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::XHigh,
+        Effort::Max,
+    ];
+
+    /// Position in [`Effort::ALL`], starting at `0` for `Off`. The model detail
+    /// pages order their select rows with it.
+    #[allow(dead_code, reason = "used by the model detail pages")]
+    pub fn ordinal(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Minimal => 1,
+            Self::Low => 2,
+            Self::Medium => 3,
+            Self::High => 4,
+            Self::XHigh => 5,
+            Self::Max => 6,
+        }
+    }
+
+    /// Human readable label for the effort selects. The wire spelling is
+    /// [`Effort::as_str`].
+    #[allow(dead_code, reason = "used by the effort selects")]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "XHigh",
+            Self::Max => "Max",
+        }
+    }
+
+    /// Configuration spelling (`off` … `xhigh` … `max`), the inverse of the
+    /// serde representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// Case-insensitive parse of the configuration spelling.
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|effort| effort.as_str() == value)
+    }
+}
+
+/// Three-state optional switch. `Auto` leaves the decision to the provider.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tristate {
+    Auto,
+    Enabled,
+    Disabled,
+}
+
+impl Tristate {
+    /// `Auto` and `Enabled` mean "on"; only `Disabled` turns a feature off.
+    #[allow(
+        dead_code,
+        reason = "used by the capability rows and the request wiring"
+    )]
+    pub fn resolve(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
+/// One entry of a thinking effort mapping: what a provider expects for an
+/// effort, or an explicit refusal.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EffortValue {
+    String(String),
+    Tokens(u64),
+    Bool(bool),
+    /// Do not send a thinking payload for this effort.
+    Omit,
+    /// The provider does not support thinking at this effort.
+    Unsupported,
+}
+
+impl EffortValue {
+    /// Value column of the effort mapping page.
+    #[allow(dead_code, reason = "used by the effort mapping page")]
+    pub fn label(&self) -> String {
+        match self {
+            Self::String(text) => text.clone(),
+            Self::Tokens(tokens) => tokens.to_string(),
+            Self::Bool(flag) => flag.to_string(),
+            Self::Omit => "Omit".to_owned(),
+            Self::Unsupported => "Unsupported".to_owned(),
+        }
+    }
+}
+
+impl Serialize for EffortValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::String(text) => serializer.serialize_str(text),
+            Self::Tokens(tokens) => serializer.serialize_u64(*tokens),
+            Self::Bool(flag) => serializer.serialize_bool(*flag),
+            Self::Omit => serializer.serialize_str("omit"),
+            Self::Unsupported => serializer.serialize_str("unsupported"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EffortValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValueVisitor;
+
+        impl de::Visitor<'_> for ValueVisitor {
+            type Value = EffortValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string, an integer or a boolean")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(match value {
+                    "omit" => EffortValue::Omit,
+                    "unsupported" => EffortValue::Unsupported,
+                    other => EffortValue::String(other.to_owned()),
+                })
+            }
+
+            fn visit_bool<E: de::Error>(self, flag: bool) -> Result<Self::Value, E> {
+                Ok(EffortValue::Bool(flag))
+            }
+
+            fn visit_u64<E: de::Error>(self, tokens: u64) -> Result<Self::Value, E> {
+                Ok(EffortValue::Tokens(tokens))
+            }
+
+            fn visit_i64<E: de::Error>(self, tokens: i64) -> Result<Self::Value, E> {
+                u64::try_from(tokens)
+                    .map(EffortValue::Tokens)
+                    .map_err(|_| E::custom("token budget must not be negative"))
+            }
+        }
+
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+/// How a model exposes reasoning. `mapping` stays last: it is a sub-table.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Thinking {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<Tristate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<Vec<Effort>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<RequestFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mapping: BTreeMap<Effort, EffortValue>,
+}
+
+/// Wire shape of the thinking payload. `Custom` carries a dotted JSON path such
+/// as `thinking.budget_tokens`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RequestFormat {
+    Auto,
+    ReasoningEffort,
+    ReasoningEffortNested,
+    ThinkingBudget,
+    Custom(String),
+}
+
+impl RequestFormat {
+    /// Tag written to the configuration; `Custom` keeps its path behind
+    /// `custom:` so the value stays a plain TOML string.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Auto => "auto",
+            Self::ReasoningEffort => "reasoning-effort",
+            Self::ReasoningEffortNested => "reasoning-effort-nested",
+            Self::ThinkingBudget => "thinking-budget",
+            Self::Custom(path) => path,
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        Some(match value {
+            "auto" => Self::Auto,
+            "reasoning-effort" => Self::ReasoningEffort,
+            "reasoning-effort-nested" => Self::ReasoningEffortNested,
+            "thinking-budget" => Self::ThinkingBudget,
+            other => {
+                let path = other.strip_prefix("custom:")?.trim();
+                if path.is_empty() {
+                    return None;
+                }
+                Self::Custom(path.to_owned())
+            }
+        })
+    }
+}
+
+impl Serialize for RequestFormat {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Custom(path) => serializer.serialize_str(&format!("custom:{path}")),
+            other => serializer.serialize_str(other.as_str()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestFormat {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FormatVisitor;
+
+        impl<'de> de::Visitor<'de> for FormatVisitor {
+            type Value = RequestFormat;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "one of `auto`, `reasoning-effort`, `reasoning-effort-nested`, \
+                     `thinking-budget` or `custom:<dotted.path>`",
+                )
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                RequestFormat::parse(value).ok_or_else(|| {
+                    E::custom(format!(
+                        "unknown request format '{value}' (use auto, reasoning-effort, \
+                         reasoning-effort-nested, thinking-budget or custom:<dotted.path>)"
+                    ))
+                })
+            }
+
+            /// Accepts the externally tagged form `{ custom = "thinking.budget_tokens" }`
+            /// for hand written configurations.
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut path = None;
+                while let Some((key, value)) = map.next_entry::<String, String>()? {
+                    if key != "custom" {
+                        return Err(de::Error::unknown_field(&key, &["custom"]));
+                    }
+                    path = Some(value);
+                }
+                match path {
+                    Some(path) if !path.trim().is_empty() => Ok(RequestFormat::Custom(path)),
+                    _ => Err(de::Error::custom(
+                        "custom request format needs a dotted path such as thinking.budget_tokens",
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(FormatVisitor)
+    }
+}
+
+/// Thinking token budget: provider default, or a fixed number of tokens.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Budget {
+    Auto,
+    Fixed(NonZeroU64),
+}
+
+impl Budget {
+    /// Fixed token count, when one is configured.
+    pub fn tokens(self) -> Option<u64> {
+        match self {
+            Self::Auto => None,
+            Self::Fixed(tokens) => Some(tokens.get()),
+        }
+    }
+}
+
+impl Serialize for Budget {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Fixed(tokens) => serializer.serialize_u64(tokens.get()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Budget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BudgetVisitor;
+
+        impl de::Visitor<'_> for BudgetVisitor {
+            type Value = Budget;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("`auto` or a positive token count")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value == "auto" {
+                    Ok(Budget::Auto)
+                } else {
+                    Err(E::custom(format!(
+                        "unknown thinking budget '{value}' (use `auto` or a token count)"
+                    )))
+                }
+            }
+
+            fn visit_u64<E: de::Error>(self, tokens: u64) -> Result<Self::Value, E> {
+                NonZeroU64::new(tokens)
+                    .map(Budget::Fixed)
+                    .ok_or_else(|| E::custom("thinking budget must be greater than zero"))
+            }
+
+            fn visit_i64<E: de::Error>(self, tokens: i64) -> Result<Self::Value, E> {
+                u64::try_from(tokens)
+                    .ok()
+                    .and_then(NonZeroU64::new)
+                    .map(Budget::Fixed)
+                    .ok_or_else(|| E::custom("thinking budget must be greater than zero"))
+            }
+        }
+
+        deserializer.deserialize_any(BudgetVisitor)
+    }
+}
+
+/// What a model can do beyond plain text completion.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calling: Option<Tristate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<Tristate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<Tristate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<Tristate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_message: Option<Tristate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_caching: Option<Tristate>,
+}
+
+/// Published prices in USD per million tokens.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pricing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_million: Option<f64>,
+}
+
+/// Per-model request tuning. Scalars first, sub-tables last.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Advanced {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_params: BTreeMap<String, toml::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility: Option<Compatibility>,
+}
+
+/// Protocol quirks that cannot be derived from `api`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Compatibility {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens_field: Option<Tristate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_mode: Option<Tristate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omit_empty_system: Option<Tristate>,
+}
+
+/// Provider identifiers are lowercase slugs: `[a-z0-9-]+` without a leading or
+/// trailing dash.
+#[allow(dead_code, reason = "called from Config::validate and its tests")]
+fn valid_provider_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.starts_with('-')
+        && !key.ends_with('-')
+        && key.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        })
+}
+
+/// Environment variable names follow `^[A-Za-z_][A-Za-z0-9_]*$`.
+#[allow(dead_code, reason = "called from Config::validate and its tests")]
+fn valid_env_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    match characters.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+/// Cross-field rules for one model's settings. Every message starts with the
+/// provider and model it refers to so the wizard can show it unchanged.
+#[allow(dead_code, reason = "called from Config::validate and its tests")]
+fn validate_settings(provider: &str, model: &str, settings: &ModelSettings) -> Result<()> {
+    if let (Some(max_input), Some(window)) = (settings.max_input_tokens, settings.context_window) {
+        ensure!(
+            max_input <= window,
+            "provider '{provider}' model '{model}': max_input_tokens must not exceed context_window"
+        );
+    }
+    if let (Some(max_output), Some(window)) = (settings.max_output_tokens, settings.context_window)
+    {
+        ensure!(
+            max_output <= window,
+            "provider '{provider}' model '{model}': max_output_tokens must not exceed context_window"
+        );
+    }
+    if let (Some(default_output), Some(max_output)) =
+        (settings.default_output_tokens, settings.max_output_tokens)
+    {
+        ensure!(
+            default_output <= max_output,
+            "provider '{provider}' model '{model}': default_output_tokens must not exceed max_output_tokens"
+        );
+    }
+    if let Some(thinking) = &settings.thinking
+        && let Some(efforts) = &thinking.efforts
+    {
+        if let Some(default_effort) = thinking.default_effort {
+            ensure!(
+                efforts.contains(&default_effort),
+                "provider '{provider}' model '{model}': default_effort '{}' is not one of the supported efforts",
+                default_effort.as_str()
+            );
+        }
+        for effort in thinking.mapping.keys() {
+            ensure!(
+                efforts.contains(effort),
+                "provider '{provider}' model '{model}': thinking mapping for '{}' has no supported effort",
+                effort.as_str()
+            );
+        }
+    }
+    if let Some(advanced) = &settings.advanced {
+        if let Some(temperature) = advanced.temperature {
+            ensure!(
+                (0.0..=2.0).contains(&temperature),
+                "provider '{provider}' model '{model}': temperature must be between 0.0 and 2.0"
+            );
+        }
+        if let Some(top_p) = advanced.top_p {
+            ensure!(
+                (0.0..=1.0).contains(&top_p),
+                "provider '{provider}' model '{model}': top_p must be between 0.0 and 1.0"
+            );
+        }
+    }
+    if let Some(pricing) = &settings.pricing {
+        for (field, value) in [
+            ("input_per_million", pricing.input_per_million),
+            ("output_per_million", pricing.output_per_million),
+            ("cache_read_per_million", pricing.cache_read_per_million),
+            ("cache_write_per_million", pricing.cache_write_per_million),
+        ] {
+            if let Some(value) = value {
+                ensure!(
+                    value.is_finite() && value >= 0.0,
+                    "provider '{provider}' model '{model}': pricing {field} must be a finite non-negative number"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for Provider {
@@ -117,6 +701,148 @@ pub fn validate_base_url(url: &str) -> Result<()> {
 }
 
 impl Config {
+    /// Rejects configurations that must never reach the network or the disk.
+    /// The errors are short English sentences because the wizard shows them
+    /// verbatim in its status line. Nothing is written here: `save` stays the
+    /// only writer and never validates on its own.
+    #[allow(dead_code, reason = "validates a config before the wizard writes it")]
+    pub fn validate(&self) -> Result<()> {
+        for (key, provider) in &self.providers {
+            ensure!(
+                valid_provider_key(key),
+                "provider '{key}' key must be a lowercase slug: letters, digits and dashes without a leading or trailing dash"
+            );
+            // `validate_base_url` keeps its own (legacy, Indonesian) message for
+            // its other callers; the configuration validator reports English.
+            if validate_base_url(&provider.base_url).is_err() {
+                bail!(
+                    "provider '{key}' base_url '{}' must be an absolute http(s) URL without query or fragment",
+                    provider.base_url
+                );
+            }
+            ensure!(
+                !(provider.api_key.is_some() && provider.api_key_env.is_some()),
+                "provider '{key}' must set either api_key or api_key_env, not both"
+            );
+            if let Some(name) = provider.api_key_env.as_deref() {
+                ensure!(
+                    valid_env_name(name),
+                    "provider '{key}' api_key_env '{name}' is not a valid environment variable name"
+                );
+            }
+            let mut ids: BTreeSet<&str> = BTreeSet::new();
+            for model in &provider.models {
+                ensure!(
+                    !model.trim().is_empty(),
+                    "provider '{key}' has an empty model id"
+                );
+                ensure!(
+                    !model.chars().any(char::is_whitespace),
+                    "provider '{key}' model id '{model}' must not contain whitespace"
+                );
+                ensure!(
+                    ids.insert(model.as_str()),
+                    "provider '{key}' lists model '{model}' more than once"
+                );
+            }
+            for model in provider.settings.keys() {
+                ensure!(
+                    ids.contains(model.as_str()),
+                    "provider '{key}' has settings for the unregistered model '{model}'"
+                );
+            }
+            for (model, settings) in &provider.settings {
+                validate_settings(key, model, settings)?;
+            }
+        }
+        if self.providers.is_empty() {
+            ensure!(
+                self.default_model.is_empty(),
+                "default_model must be empty when no provider is configured"
+            );
+        } else if self.select(None).is_err() {
+            bail!(
+                "default_model '{}' must name a registered provider and model",
+                self.default_model
+            );
+        }
+        Ok(())
+    }
+
+    /// Settings recorded for `model`, when the user configured any.
+    #[allow(dead_code, reason = "reads the model detail rows")]
+    pub fn model_settings(&self, provider: &str, model: &str) -> Option<&ModelSettings> {
+        self.providers.get(provider)?.settings.get(model)
+    }
+
+    /// Settings recorded for `model`, inserting an empty entry when there is
+    /// none. An unknown provider has no slot to insert into, so the returned
+    /// settings live in the module private scratch slot and are not stored:
+    /// callers can edit them without the risk of a panic, and the write is
+    /// dropped on the floor.
+    #[allow(dead_code, reason = "edits the model detail rows")]
+    pub fn model_settings_mut(&mut self, provider: &str, model: &str) -> &mut ModelSettings {
+        if !self.providers.contains_key(provider) {
+            return &mut self.scratch;
+        }
+        self.providers
+            .get_mut(provider)
+            .expect("presence checked above")
+            .settings
+            .entry(model.to_owned())
+            .or_default()
+    }
+
+    /// Label to show for a model: the display name when it carries one,
+    /// otherwise the id itself.
+    #[allow(dead_code, reason = "labels the model lists")]
+    pub fn model_label(&self, provider: &str, model: &str) -> String {
+        match self.model_settings(provider, model) {
+            Some(settings) => match settings.display_name.as_deref() {
+                Some(name) if !name.trim().is_empty() => name.to_owned(),
+                _ => model.to_owned(),
+            },
+            None => model.to_owned(),
+        }
+    }
+
+    /// Points `default_model` at `provider/model`.
+    #[allow(dead_code, reason = "backs the `Set as default` action")]
+    pub fn set_default_model(&mut self, provider: &str, model: &str) {
+        self.default_model = format!("{provider}/{model}");
+    }
+
+    /// Removes a model id and its settings entry, then repairs `default_model`
+    /// with the same rule the wizard uses after deleting a provider.
+    #[allow(dead_code, reason = "backs the `Delete model` action")]
+    pub fn remove_model(&mut self, provider: &str, model: &str) {
+        if let Some(entry) = self.providers.get_mut(provider) {
+            entry.models.retain(|id| id != model);
+            entry.settings.remove(model);
+        }
+        self.repair_default_model();
+    }
+
+    /// Keeps `default_model` when it still resolves, otherwise moves it to the
+    /// first remaining model and clears it when nothing valid is left. Shared
+    /// rule: the wizard's provider-delete path applies exactly this order.
+    #[allow(dead_code, reason = "shared rule behind the delete paths")]
+    pub fn repair_default_model(&mut self) {
+        if self.select(None).is_ok() {
+            return;
+        }
+        self.default_model = self
+            .providers
+            .iter()
+            .find_map(|(provider, entry)| {
+                entry
+                    .models
+                    .first()
+                    .map(|model| format!("{provider}/{model}"))
+            })
+            .unwrap_or_default();
+    }
+
     pub fn load(path: &Path) -> Result<Option<Self>> {
         let contents = match fs::read_to_string(path) {
             Ok(text) => text,
@@ -249,6 +975,7 @@ mod tests {
                 ModelSettings {
                     reasoning_effort: Some("medium".into()),
                     context_window: NonZeroU64::new(200_000),
+                    ..ModelSettings::default()
                 },
             )]),
         }
@@ -258,6 +985,7 @@ mod tests {
         Config {
             default_model: "openrouter/openai/gpt-4.1".into(),
             providers: BTreeMap::from([("openrouter".to_string(), full_provider())]),
+            ..Config::default()
         }
     }
 
@@ -404,6 +1132,7 @@ mod tests {
         let config = Config {
             default_model: "p/test".into(),
             providers: BTreeMap::from([("p".to_string(), provider)]),
+            ..Config::default()
         };
         let text = toml_text(&config);
         assert!(!text.contains("api_key ="), "{text}");
@@ -487,6 +1216,7 @@ mod tests {
         let config = Config {
             default_model: "a/x".into(),
             providers: BTreeMap::from([("a".to_string(), first)]),
+            ..Config::default()
         };
         config.save(&path).unwrap();
         let entries = fs::read_dir(dir.path()).unwrap().count();
@@ -506,6 +1236,7 @@ mod tests {
         let config = Config {
             default_model: "b/y".into(),
             providers: BTreeMap::from([("b".to_string(), second)]),
+            ..Config::default()
         };
         config.save(&path).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -695,5 +1426,686 @@ mod tests {
                 "{rejected}: {error}"
             );
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // B1 — model configuration schema
+    // -------------------------------------------------------------------------
+
+    /// Settings that use every new field: scalars, enums, vectors and all four
+    /// sub-tables. A round trip through TOML proves the whole schema.
+    fn full_settings() -> ModelSettings {
+        ModelSettings {
+            display_name: Some("GPT-4.1 mini".into()),
+            description: Some("Small, fast and cheap".into()),
+            enabled: Some(false),
+            api: Some(Api::ChatCompletions),
+            max_input_tokens: NonZeroU64::new(900_000),
+            max_output_tokens: NonZeroU64::new(32_000),
+            default_output_tokens: NonZeroU64::new(4_096),
+            context_window: NonZeroU64::new(1_000_000),
+            reasoning_effort: Some("medium".into()),
+            input_modalities: Some(vec![Modality::Text, Modality::Image, Modality::File]),
+            output_modalities: Some(vec![Modality::Text]),
+            thinking: Some(Thinking {
+                support: Some(Tristate::Enabled),
+                default_effort: Some(Effort::High),
+                efforts: Some(vec![
+                    Effort::Low,
+                    Effort::Medium,
+                    Effort::High,
+                    Effort::XHigh,
+                    Effort::Max,
+                ]),
+                format: Some(RequestFormat::Custom("thinking.budget_tokens".into())),
+                budget: Some(Budget::Fixed(NonZeroU64::new(8_192).unwrap())),
+                mapping: BTreeMap::from([
+                    (Effort::Low, EffortValue::String("low".into())),
+                    (Effort::Medium, EffortValue::Tokens(4_096)),
+                    (Effort::High, EffortValue::Unsupported),
+                    (Effort::XHigh, EffortValue::Omit),
+                    (Effort::Max, EffortValue::Bool(true)),
+                ]),
+            }),
+            capabilities: Some(Capabilities {
+                tool_calling: Some(Tristate::Enabled),
+                parallel_tool_calls: Some(Tristate::Auto),
+                streaming: Some(Tristate::Disabled),
+                structured_output: Some(Tristate::Enabled),
+                system_message: Some(Tristate::Auto),
+                prompt_caching: Some(Tristate::Enabled),
+            }),
+            pricing: Some(Pricing {
+                input_per_million: Some(0.4),
+                output_per_million: Some(1.6),
+                cache_read_per_million: Some(0.1),
+                cache_write_per_million: None,
+            }),
+            advanced: Some(Advanced {
+                temperature: Some(0.3),
+                top_p: Some(0.95),
+                max_retries: Some(2),
+                request_timeout_secs: Some(300),
+                headers: BTreeMap::from([
+                    ("X-Tier".into(), "pro".into()),
+                    ("X-Thinking".into(), "on".into()),
+                ]),
+                extra_params: BTreeMap::from([
+                    ("verbosity".into(), toml::Value::String("low".into())),
+                    ("seed".into(), toml::Value::Integer(7)),
+                ]),
+                compatibility: Some(Compatibility {
+                    max_tokens_field: Some(Tristate::Enabled),
+                    json_mode: Some(Tristate::Auto),
+                    omit_empty_system: Some(Tristate::Disabled),
+                }),
+            }),
+        }
+    }
+
+    fn settings_config() -> Config {
+        let mut provider = bare_provider();
+        provider.models = vec!["test".into()];
+        provider.settings = BTreeMap::from([("test".to_owned(), full_settings())]);
+        Config {
+            default_model: "p/test".to_owned(),
+            providers: BTreeMap::from([("p".to_owned(), provider)]),
+            ..Config::default()
+        }
+    }
+
+    fn valid_config() -> Config {
+        let config = Config {
+            default_model: "p/test".to_owned(),
+            providers: BTreeMap::from([("p".to_owned(), bare_provider())]),
+            ..Config::default()
+        };
+        config.validate().expect("fixture must validate");
+        config
+    }
+
+    fn validation_error(config: &Config) -> String {
+        config
+            .validate()
+            .expect_err("validation must reject this configuration")
+            .to_string()
+    }
+
+    fn settings_config_with(settings: ModelSettings) -> Config {
+        let mut provider = bare_provider();
+        provider.settings = BTreeMap::from([("test".to_owned(), settings)]);
+        Config {
+            default_model: "p/test".to_owned(),
+            providers: BTreeMap::from([("p".to_owned(), provider)]),
+            ..Config::default()
+        }
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wrapped<T> {
+        value: T,
+    }
+
+    fn toml_round_trip<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(
+        value: T,
+    ) -> String {
+        let text = toml::to_string(&Wrapped { value }).unwrap();
+        let parsed: Wrapped<T> = toml::from_str(&text).unwrap();
+        assert_eq!(
+            parsed.value,
+            toml::from_str::<Wrapped<T>>(&text).unwrap().value
+        );
+        text
+    }
+
+    // B1-01
+    #[test]
+    fn model_settings_with_every_new_field_round_trips_through_toml() {
+        let config = settings_config();
+        let text = toml_text(&config);
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), Some(config.clone()));
+
+        for fragment in [
+            "display_name = \"GPT-4.1 mini\"",
+            "description = \"Small, fast and cheap\"",
+            "enabled = false",
+            "api = \"chat-completions\"",
+            "max_input_tokens = 900000",
+            "max_output_tokens = 32000",
+            "default_output_tokens = 4096",
+            "context_window = 1000000",
+            "reasoning_effort = \"medium\"",
+            "input_modalities = [\"text\", \"image\", \"file\"]",
+            "output_modalities = [\"text\"]",
+            "[providers.p.settings.test.thinking]",
+            "support = \"enabled\"",
+            "default_effort = \"high\"",
+            "efforts = [\"low\", \"medium\", \"high\", \"xhigh\", \"max\"]",
+            "format = \"custom:thinking.budget_tokens\"",
+            "budget = 8192",
+            "[providers.p.settings.test.thinking.mapping]",
+            "low = \"low\"",
+            "medium = 4096",
+            "high = \"unsupported\"",
+            "xhigh = \"omit\"",
+            "max = true",
+            "[providers.p.settings.test.capabilities]",
+            "tool_calling = \"enabled\"",
+            "parallel_tool_calls = \"auto\"",
+            "streaming = \"disabled\"",
+            "structured_output = \"enabled\"",
+            "system_message = \"auto\"",
+            "prompt_caching = \"enabled\"",
+            "[providers.p.settings.test.pricing]",
+            "input_per_million = 0.4",
+            "output_per_million = 1.6",
+            "cache_read_per_million = 0.1",
+            "[providers.p.settings.test.advanced]",
+            "temperature = 0.3",
+            "top_p = 0.95",
+            "max_retries = 2",
+            "request_timeout_secs = 300",
+            "[providers.p.settings.test.advanced.headers]",
+            "X-Tier = \"pro\"",
+            "X-Thinking = \"on\"",
+            "[providers.p.settings.test.advanced.extra_params]",
+            "verbosity = \"low\"",
+            "seed = 7",
+            "[providers.p.settings.test.advanced.compatibility]",
+            "max_tokens_field = \"enabled\"",
+            "json_mode = \"auto\"",
+            "omit_empty_system = \"disabled\"",
+        ] {
+            assert!(text.contains(fragment), "missing {fragment:?} in\n{text}");
+        }
+        // A model without any of the new fields serializes exactly as before,
+        // which is what keeps old files byte stable.
+        let legacy = settings_config_with(ModelSettings {
+            context_window: NonZeroU64::new(1_000),
+            reasoning_effort: Some("low".into()),
+            ..ModelSettings::default()
+        });
+        let legacy_text = toml_text(&legacy);
+        let table = legacy_text
+            .split("[providers.p.settings.test]")
+            .nth(1)
+            .expect("settings table");
+        assert_eq!(
+            table.trim(),
+            "context_window = 1000\nreasoning_effort = \"low\"",
+            "{legacy_text}"
+        );
+    }
+
+    // B1-02
+    #[test]
+    fn effort_and_tristate_use_the_documented_spellings() {
+        for (effort, spelling) in [
+            (Effort::Off, "off"),
+            (Effort::Minimal, "minimal"),
+            (Effort::Low, "low"),
+            (Effort::Medium, "medium"),
+            (Effort::High, "high"),
+            (Effort::XHigh, "xhigh"),
+            (Effort::Max, "max"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&effort).unwrap(),
+                format!("\"{spelling}\"")
+            );
+            assert_eq!(Effort::parse(spelling), Some(effort));
+            assert_eq!(effort.as_str(), spelling);
+            toml_round_trip(effort);
+        }
+        assert!(Effort::parse("XXHIGH").is_none());
+        assert_eq!(Effort::Off.ordinal(), 0);
+        assert_eq!(Effort::Max.ordinal(), 6);
+        for (index, effort) in Effort::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(effort.ordinal()), index);
+        }
+        let labels: BTreeSet<&str> = Effort::ALL.iter().map(|e| e.label()).collect();
+        assert_eq!(labels.len(), Effort::ALL.len());
+
+        for (state, spelling, resolved) in [
+            (Tristate::Auto, "auto", true),
+            (Tristate::Enabled, "enabled", true),
+            (Tristate::Disabled, "disabled", false),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&state).unwrap(),
+                format!("\"{spelling}\"")
+            );
+            assert!(toml_round_trip(state).contains(spelling));
+            assert_eq!(state.resolve(), resolved);
+        }
+        for (modality, spelling) in [
+            (Modality::Text, "text"),
+            (Modality::Image, "image"),
+            (Modality::Audio, "audio"),
+            (Modality::Video, "video"),
+            (Modality::File, "file"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&modality).unwrap(),
+                format!("\"{spelling}\"")
+            );
+            assert!(toml_round_trip(modality).contains(spelling));
+        }
+    }
+
+    // B1-03
+    #[test]
+    fn effort_value_serializes_omit_unsupported_tokens_and_booleans() {
+        for (value, fragment, label) in [
+            (
+                EffortValue::String("high".into()),
+                "value = \"high\"",
+                "high",
+            ),
+            (EffortValue::Tokens(4096), "value = 4096", "4096"),
+            (EffortValue::Bool(true), "value = true", "true"),
+            (EffortValue::Bool(false), "value = false", "false"),
+            (EffortValue::Omit, "value = \"omit\"", "Omit"),
+            (
+                EffortValue::Unsupported,
+                "value = \"unsupported\"",
+                "Unsupported",
+            ),
+        ] {
+            let text = toml_round_trip(value.clone());
+            assert!(text.contains(fragment), "{value:?}: {text}");
+            assert_eq!(value.label(), label);
+        }
+        // Strings that collide with the two sentinels cannot be expressed: the
+        // TOML spelling always deserializes to `Omit` / `Unsupported`.
+        let parsed: Wrapped<EffortValue> = toml::from_str("value = \"omit\"").unwrap();
+        assert_eq!(parsed.value, EffortValue::Omit);
+        let parsed: Wrapped<EffortValue> = toml::from_str("value = \"unsupported\"").unwrap();
+        assert_eq!(parsed.value, EffortValue::Unsupported);
+        assert!(toml::from_str::<Wrapped<EffortValue>>("value = -1").is_err());
+        assert!(toml::from_str::<Wrapped<EffortValue>>("value = 1.5").is_err());
+    }
+
+    // B1-04
+    #[test]
+    fn budget_and_request_format_use_the_documented_spellings() {
+        assert!(toml_round_trip(Budget::Auto).contains("value = \"auto\""));
+        let fixed = Budget::Fixed(NonZeroU64::new(8_192).unwrap());
+        assert!(toml_round_trip(fixed).contains("value = 8192"));
+        let parsed: Wrapped<Budget> = toml::from_str("value = \"auto\"").unwrap();
+        assert_eq!(parsed.value, Budget::Auto);
+        let parsed: Wrapped<Budget> = toml::from_str("value = 512").unwrap();
+        assert_eq!(parsed.value, Budget::Fixed(NonZeroU64::new(512).unwrap()));
+        assert!(toml::from_str::<Wrapped<Budget>>("value = 0").is_err());
+        assert!(toml::from_str::<Wrapped<Budget>>("value = -4").is_err());
+        assert!(toml::from_str::<Wrapped<Budget>>("value = \"lots\"").is_err());
+
+        for (format, spelling) in [
+            (RequestFormat::Auto, "value = \"auto\""),
+            (
+                RequestFormat::ReasoningEffort,
+                "value = \"reasoning-effort\"",
+            ),
+            (
+                RequestFormat::ReasoningEffortNested,
+                "value = \"reasoning-effort-nested\"",
+            ),
+            (RequestFormat::ThinkingBudget, "value = \"thinking-budget\""),
+            (
+                RequestFormat::Custom("thinking.budget_tokens".into()),
+                "value = \"custom:thinking.budget_tokens\"",
+            ),
+        ] {
+            let text = toml_round_trip(format.clone());
+            assert!(text.contains(spelling), "{format:?}: {text}");
+        }
+        let parsed: Wrapped<RequestFormat> = toml::from_str("value = \"thinking-budget\"").unwrap();
+        assert_eq!(parsed.value, RequestFormat::ThinkingBudget);
+        let parsed: Wrapped<RequestFormat> =
+            toml::from_str("value = \"custom:reasoning.effort\"").unwrap();
+        assert_eq!(
+            parsed.value,
+            RequestFormat::Custom("reasoning.effort".into())
+        );
+        // The externally tagged form is accepted for hand written files.
+        let parsed: Wrapped<RequestFormat> =
+            toml::from_str("value = { custom = \"thinking.budget_tokens\" }").unwrap();
+        assert_eq!(
+            parsed.value,
+            RequestFormat::Custom("thinking.budget_tokens".into())
+        );
+        assert!(toml::from_str::<Wrapped<RequestFormat>>("value = \"custom:\"").is_err());
+        assert!(toml::from_str::<Wrapped<RequestFormat>>("value = \"bogus\"").is_err());
+        assert!(toml::from_str::<Wrapped<RequestFormat>>("value = { other = \"x\" }").is_err());
+    }
+
+    // B1-05
+    #[test]
+    fn example_config_still_parses_and_validates() {
+        let config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        config.validate().expect("the example must validate");
+        assert_eq!(config.default_model, "openai/gpt-4.1-mini");
+        let (provider, model) = config.select(None).unwrap();
+        assert!(matches!(provider.api, Api::Responses));
+        assert_eq!(model, "gpt-4.1-mini");
+        assert!(config.select(Some("openai-chat/gpt-4.1")).is_ok());
+        assert_eq!(config.model_label("openai", "gpt-4.1-mini"), "GPT-4.1 mini");
+        assert_eq!(
+            config
+                .model_settings("openai", "gpt-4.1-mini")
+                .unwrap()
+                .context_window,
+            NonZeroU64::new(1_047_576)
+        );
+        // Saving the loaded example must produce a valid file again: no plain
+        // value may end up after a sub-table.
+        let text = toml_text(&config);
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    // B1-06
+    #[test]
+    fn validate_rejects_bad_provider_keys_and_credentials() {
+        let mut config = valid_config();
+        config.providers.insert("-dash".into(), bare_provider());
+        assert!(validation_error(&config).contains("lowercase slug"));
+
+        let mut config = valid_config();
+        config.providers.insert("Upper".into(), bare_provider());
+        assert!(validation_error(&config).contains("lowercase slug"));
+
+        let mut config = valid_config();
+        config
+            .providers
+            .insert("with_space".into(), bare_provider());
+        assert!(validation_error(&config).contains("lowercase slug"));
+
+        let mut config = valid_config();
+        let provider = config.providers.get_mut("p").unwrap();
+        provider.api_key = Some("sk-inline".into());
+        provider.api_key_env = Some("OPENAI_API_KEY".into());
+        assert!(validation_error(&config).contains("not both"));
+        assert!(!validation_error(&config).contains("sk-inline"));
+
+        for name in ["1BAD", "HAS-SPACE", "", "semi;colon"] {
+            let mut config = valid_config();
+            config.providers.get_mut("p").unwrap().api_key_env = Some(name.into());
+            let error = validation_error(&config);
+            assert!(error.contains("environment variable name"), "{error}");
+        }
+
+        // The shared `validate_base_url` message stays as it is for its other
+        // callers; `Config::validate` reports an English sentence naming the
+        // provider.
+        let mut config = valid_config();
+        config.providers.get_mut("p").unwrap().base_url = "ftp://example.com".into();
+        let error = validation_error(&config);
+        assert!(
+            error.contains(
+                "provider 'p' base_url 'ftp://example.com' must be an absolute http(s) URL"
+            ),
+            "{error}"
+        );
+        assert!(!error.contains("tidak valid"), "{error}");
+    }
+
+    // B1-07
+    #[test]
+    fn validate_rejects_bad_model_lists() {
+        for models in [
+            vec!["".to_string()],
+            vec!["  ".to_string()],
+            vec!["a b".to_string()],
+            vec!["dup".to_string(), "dup".to_string()],
+        ] {
+            let mut config = valid_config();
+            config.providers.get_mut("p").unwrap().models = models.clone();
+            assert!(
+                !validation_error(&config).is_empty(),
+                "models must be rejected: {models:?}"
+            );
+        }
+
+        let mut config = valid_config();
+        config
+            .providers
+            .get_mut("p")
+            .unwrap()
+            .settings
+            .insert("ghost".into(), ModelSettings::default());
+        assert!(validation_error(&config).contains("unregistered model 'ghost'"));
+    }
+
+    // B1-08
+    #[test]
+    fn validate_rejects_inconsistent_token_limits() {
+        let ok = settings_config_with(ModelSettings {
+            context_window: NonZeroU64::new(1_000),
+            max_input_tokens: NonZeroU64::new(1_000),
+            max_output_tokens: NonZeroU64::new(500),
+            default_output_tokens: NonZeroU64::new(500),
+            ..ModelSettings::default()
+        });
+        ok.validate().expect("equal limits are allowed");
+
+        for settings in [
+            ModelSettings {
+                context_window: NonZeroU64::new(1_000),
+                max_input_tokens: NonZeroU64::new(1_001),
+                ..ModelSettings::default()
+            },
+            ModelSettings {
+                context_window: NonZeroU64::new(1_000),
+                max_output_tokens: NonZeroU64::new(1_001),
+                ..ModelSettings::default()
+            },
+            ModelSettings {
+                max_output_tokens: NonZeroU64::new(100),
+                default_output_tokens: NonZeroU64::new(101),
+                ..ModelSettings::default()
+            },
+        ] {
+            let error = validation_error(&settings_config_with(settings));
+            assert!(error.contains("must not exceed"), "{error}");
+        }
+    }
+
+    // B1-09
+    #[test]
+    fn validate_rejects_thinking_and_sampling_values() {
+        let mapped = |efforts: Option<Vec<Effort>>, default_effort, mapping| {
+            settings_config_with(ModelSettings {
+                thinking: Some(Thinking {
+                    efforts,
+                    default_effort,
+                    mapping,
+                    ..Thinking::default()
+                }),
+                ..ModelSettings::default()
+            })
+        };
+        let efforts = Some(vec![Effort::Low, Effort::High]);
+
+        mapped(efforts.clone(), Some(Effort::High), BTreeMap::new())
+            .validate()
+            .expect("membership holds");
+        assert!(
+            validation_error(&mapped(efforts.clone(), Some(Effort::Max), BTreeMap::new()))
+                .contains("default_effort 'max'")
+        );
+        assert!(
+            validation_error(&mapped(
+                efforts,
+                None,
+                BTreeMap::from([(Effort::Max, EffortValue::Tokens(1))])
+            ))
+            .contains("mapping for 'max'")
+        );
+        // Without an `efforts` list every effort key is allowed.
+        mapped(
+            None,
+            Some(Effort::Max),
+            BTreeMap::from([(Effort::Max, EffortValue::Omit)]),
+        )
+        .validate()
+        .expect("no effort list means no membership rule");
+
+        for advanced in [
+            Advanced {
+                temperature: Some(2.5),
+                ..Advanced::default()
+            },
+            Advanced {
+                temperature: Some(-0.1),
+                ..Advanced::default()
+            },
+            Advanced {
+                temperature: Some(f32::NAN),
+                ..Advanced::default()
+            },
+            Advanced {
+                top_p: Some(1.5),
+                ..Advanced::default()
+            },
+        ] {
+            let error = validation_error(&settings_config_with(ModelSettings {
+                advanced: Some(advanced),
+                ..ModelSettings::default()
+            }));
+            assert!(error.contains("must be between"), "{error}");
+        }
+
+        for pricing in [
+            Pricing {
+                input_per_million: Some(-0.1),
+                ..Pricing::default()
+            },
+            Pricing {
+                output_per_million: Some(f64::INFINITY),
+                ..Pricing::default()
+            },
+            Pricing {
+                cache_write_per_million: Some(f64::NAN),
+                ..Pricing::default()
+            },
+        ] {
+            let error = validation_error(&settings_config_with(ModelSettings {
+                pricing: Some(pricing),
+                ..ModelSettings::default()
+            }));
+            assert!(error.contains("finite non-negative"), "{error}");
+        }
+    }
+
+    // B1-10
+    #[test]
+    fn validate_requires_a_resolvable_default_model() {
+        Config::default().validate().expect("empty config is valid");
+
+        let mut config = valid_config();
+        config.default_model = String::new();
+        assert!(validation_error(&config).contains("default_model ''"));
+
+        let mut config = valid_config();
+        config.default_model = "p/ghost".into();
+        assert!(validation_error(&config).contains("default_model 'p/ghost'"));
+
+        let config = Config {
+            default_model: "p/test".into(),
+            ..Config::default()
+        };
+        assert!(validation_error(&config).contains("must be empty"));
+    }
+
+    // B1-11
+    #[test]
+    fn model_settings_helpers_insert_read_and_label() {
+        let mut config = settings_config();
+        assert_eq!(config.model_label("p", "test"), "GPT-4.1 mini");
+        assert_eq!(
+            config
+                .model_settings("p", "test")
+                .unwrap()
+                .default_output_tokens,
+            NonZeroU64::new(4_096)
+        );
+        assert!(config.model_settings("nope", "test").is_none());
+        assert!(config.model_settings("p", "nope").is_none());
+        assert_eq!(config.model_label("p", "nope"), "nope");
+
+        config.model_settings_mut("p", "nope").description = Some("fresh".into());
+        assert_eq!(
+            config
+                .model_settings("p", "nope")
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("fresh")
+        );
+        // An unknown provider has no slot: the edit is discarded, not stored and
+        // never a panic.
+        let before = config.clone();
+        config.model_settings_mut("nope", "test").display_name = Some("gone".into());
+        assert_eq!(config, before);
+        assert!(!config.providers.contains_key("nope"));
+        assert!(config.model_settings("nope", "test").is_none());
+
+        config.model_settings_mut("p", "test").display_name = None;
+        assert_eq!(config.model_label("p", "test"), "test");
+        config.model_settings_mut("p", "test").display_name = Some("   ".into());
+        assert_eq!(config.model_label("p", "test"), "test");
+    }
+
+    // B1-12
+    #[test]
+    fn set_default_model_and_remove_model_repair_the_selection() {
+        let mut config = valid_config();
+        config.set_default_model("p", "test");
+        assert_eq!(config.default_model, "p/test");
+
+        let mut provider = bare_provider();
+        provider.models = vec!["a".into(), "b".into()];
+        provider.settings = BTreeMap::from([(
+            "b".into(),
+            ModelSettings {
+                display_name: Some("B".into()),
+                ..ModelSettings::default()
+            },
+        )]);
+        let mut config = Config {
+            default_model: "p/b".into(),
+            providers: BTreeMap::from([("p".to_owned(), provider)]),
+            ..Config::default()
+        };
+
+        // Removing a model that is not the default keeps the default.
+        let mut other = config.clone();
+        other.remove_model("p", "a");
+        assert_eq!(other.default_model, "p/b");
+        assert!(other.model_settings("p", "a").is_none());
+        assert_eq!(other.providers["p"].models, vec!["b".to_owned()]);
+
+        // Removing the default moves it to the first remaining model.
+        config.remove_model("p", "b");
+        assert_eq!(config.default_model, "p/a");
+        assert_eq!(config.providers["p"].models, vec!["a".to_owned()]);
+        assert!(config.providers["p"].settings.is_empty());
+
+        // Removing the last model of the last provider clears the default.
+        config.remove_model("p", "a");
+        assert!(config.default_model.is_empty());
+
+        // An unknown provider or model is a no-op that never panics.
+        let mut config = settings_config();
+        config.remove_model("ghost", "test");
+        config.remove_model("p", "ghost");
+        assert_eq!(config.default_model, "p/test");
+        assert_eq!(config.providers["p"].models, vec!["test".to_owned()]);
     }
 }

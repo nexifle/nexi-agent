@@ -12,12 +12,83 @@ base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 models = ["gpt-4.1-mini", "gpt-4.1"]
 
-# Pengaturan opsional per model. Sesuaikan kapasitas dengan endpoint Anda.
+# Optional per model settings. Match the capacities of your endpoint.
+# Every key below is optional; a model without a settings table simply inherits
+# the provider defaults.
 [providers.openai.settings."gpt-4.1-mini"]
+# Label shown by the UI. Defaults to the model id.
+display_name = "GPT-4.1 mini"
+description = "Small and fast"
+# false hides the model from the picker. Omitted means enabled.
+enabled = true
+# Protocol override: "responses" or "chat-completions". Omitted inherits `api`.
+api = "responses"
+# Total context, then the per-request input and output ceilings.
 context_window = 1047576
+max_input_tokens = 1047576
+max_output_tokens = 32768
+# Output limit sent with every request. Omitted means `auto` (provider default).
+default_output_tokens = 4096
+# "text", "image", "audio", "video" and "file". Omitted means unspecified.
+input_modalities = ["text", "image"]
+output_modalities = ["text"]
+
+# Model features: "auto" (provider decides), "enabled" or "disabled".
+[providers.openai.settings."gpt-4.1-mini".capabilities]
+tool_calling = "enabled"
+parallel_tool_calls = "auto"
+streaming = "disabled"
+structured_output = "enabled"
+system_message = "enabled"
+prompt_caching = "auto"
+
+# Published prices in USD per million tokens.
+[providers.openai.settings."gpt-4.1-mini".pricing]
+input_per_million = 0.4
+output_per_million = 1.6
+# cache_read_per_million = 0.1
+# cache_write_per_million = 0.4
+
+# Per model request tuning. Every key is optional; omitted keys keep the
+# dated default (120 s timeout, no extra parameters, no extra headers).
+[providers.openai.settings."gpt-4.1-mini".advanced]
+temperature = 0.7
+top_p = 1.0
+max_retries = 2
+request_timeout_secs = 120
+
+[providers.openai.settings."gpt-4.1-mini".advanced.headers]
+X-Title = "Nexi Agent"
+
+# [providers.openai.settings."gpt-4.1-mini".advanced.extra_params]
+# verbosity = "low"
+# seed = 7
+
+# [providers.openai.settings."gpt-4.1-mini".advanced.compatibility]
+# max_tokens_field = "enabled"
+# json_mode = "auto"
+# omit_empty_system = "disabled"
 
 [providers.openai-chat.settings."gpt-4.1-mini"]
+display_name = "GPT-4.1 mini"
 context_window = 1047576
+
+# Reasoning models: describe how thinking is exposed by the provider.
+# [providers.openai.settings."ID-MODEL".thinking]
+# support = "enabled"
+# default_effort = "medium"                      # off … max
+# efforts = ["minimal", "low", "medium", "high"] # efforts the model accepts
+# format = "thinking-budget"                     # auto, reasoning-effort,
+#                                                # reasoning-effort-nested,
+#                                                # thinking-budget or
+#                                                # custom:thinking.budget_tokens
+# budget = 4096                                  # "auto" or a token count
+#
+# [providers.openai.settings."ID-MODEL".thinking.mapping]
+# low = "low"            # a provider specific string
+# medium = 4096          # a token count
+# high = "omit"          # send no thinking payload for this effort
+# xhigh = "unsupported"  # the provider has no equivalent
 
 # Untuk model reasoning yang juga terdaftar di models:
 # [providers.openai.settings."ID-MODEL"]

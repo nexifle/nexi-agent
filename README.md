@@ -144,6 +144,49 @@ context_window = 128000
 reasoning_effort = "medium"
 ```
 
+## Pengaturan model
+
+Setiap model bisa membawa metadata dan pengaturan permintaan sendiri di tabel `providers.<provider>.settings."<id model>"`. Semua kunci opsional; model tanpa tabel settings memakai pengaturan provider. Nexi hanya menulis pengaturan yang Anda isi, jadi TOML lama tetap terbaca dan tetap ditulis dengan bentuk yang sama. Salinan lengkap ada di [contoh konfigurasi](config.example.toml).
+
+| Kunci | Arti |
+| --- | --- |
+| `display_name` | Label di daftar model. Tanpa nilai, ID model yang dipakai. |
+| `description` | Catatan pendek tentang model. Tidak dikirim ke API. |
+| `enabled` | `false` menyembunyikan model. Tanpa nilai berarti aktif. |
+| `api` | `responses` atau `chat-completions` untuk model ini saja. Tanpa nilai mengikuti provider. |
+| `context_window` | Total kapasitas konteks. Dipakai footer `ctx`. |
+| `max_input_tokens`, `max_output_tokens` | Batas masukan dan keluaran. Tidak boleh melebihi `context_window`. |
+| `default_output_tokens` | Batas keluaran yang dikirim setiap permintaan. Tanpa nilai berarti `auto`. Tidak boleh melebihi `max_output_tokens`. |
+| `reasoning_effort` | Nilai effort lama, misalnya `medium`. Tetap didukung. |
+| `input_modalities`, `output_modalities` | `text`, `image`, `audio`, `video`, `file`. Tanpa nilai berarti tidak ditentukan. |
+| `thinking` | Cara model menerima pengaturan reasoning. Lihat di bawah. |
+| `capabilities` | `tool_calling`, `parallel_tool_calls`, `streaming`, `structured_output`, `system_message`, `prompt_caching`. Masing-masing `auto`, `enabled`, atau `disabled`. |
+| `pricing` | `input_per_million`, `output_per_million`, `cache_read_per_million`, `cache_write_per_million` dalam USD per satu juta token. Harus bilangan terbatas dan tidak negatif. |
+| `advanced` | `temperature` (0.0–2.0), `top_p` (0.0–1.0), `max_retries`, `request_timeout_secs` (bawaan 120 detik), `headers`, `extra_params`, dan `compatibility`. |
+
+`advanced.headers` digabungkan di atas header provider, dan nilai dari sisi model menang. `advanced.extra_params` digabungkan ke badan permintaan JSON dan menimpa nilai bawaan Nexi, kecuali `messages`, `model`, dan `stream` yang tidak pernah bisa ditimpa. Batas keluaran dikirim sebagai `max_tokens` pada Chat Completions dan `max_output_tokens` pada Responses. `compatibility.max_tokens_field = "enabled"` meminta `max_tokens`; Chat Completions memang sudah memakainya, sedangkan Responses tidak punya kolom itu sehingga tetap memakai `max_output_tokens`.
+
+Model reasoning bisa menjelaskan bentuk payload yang diterima provider:
+
+```toml
+[providers.openai.settings."ID-MODEL".thinking]
+support = "enabled"
+default_effort = "medium"
+efforts = ["minimal", "low", "medium", "high"]
+format = "thinking-budget"
+budget = 4096
+
+[providers.openai.settings."ID-MODEL".thinking.mapping]
+low = "low"
+medium = 4096
+high = "omit"
+xhigh = "unsupported"
+```
+
+`format` berisi `auto` (bentuk bawaan tiap protokol), `reasoning-effort` (kolom `reasoning_effort` di akar badan), `reasoning-effort-nested` (`reasoning.effort`), `thinking-budget` (`thinking.budget_tokens`), atau `custom:jalur.bertitik` untuk kolom lain. `budget` berisi `auto` atau jumlah token. Nilai `mapping` boleh berupa teks apa pun, bilangan bulat, `true`/`false`, `omit` (tidak ada payload thinking untuk effort itu), atau `unsupported`. Tanpa blok `thinking`, perilakunya sama seperti sebelumnya: `reasoning.effort` untuk Responses dan `reasoning_effort` di akar untuk Chat Completions.
+
+Sebelum konfigurasi dipakai, Nexi memeriksa kunci provider (slug huruf kecil), `base_url`, pasangan `api_key`/`api_key_env`, nama variabel lingkungan, ID model yang kosong atau ganda, kunci `settings` yang tidak terdaftar di `models`, batas token yang saling bertentangan, effort yang tidak ada di `efforts`, rentang `temperature`/`top_p`, nilai `pricing`, dan `default_model` yang harus menunjuk provider/model yang terdaftar. Konfigurasi yang gagal pemeriksaan tidak pernah ditulis ke disk.
+
 ## Mengukur renderer
 
 Jalankan benchmark di mode release. Setiap skenario menggunakan 10.000 pesan sintetis pada terminal 120 × 40. Waktu mencakup pemrosesan input dan pembuatan ANSI di memori. Benchmark tidak menulis frame ke terminal dan tidak menghubungi LLM.

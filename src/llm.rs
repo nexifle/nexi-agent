@@ -1,4 +1,5 @@
-use crate::config::{Provider, validate_base_url};
+use crate::config::validate_base_url;
+use crate::config::{Budget, Effort, EffortValue, ModelSettings, Provider, RequestFormat};
 use crate::usage::{Reply, Usage};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -117,6 +118,128 @@ impl Api {
         }
     }
 
+    /// Applies the per-model thinking configuration to a request body.
+    ///
+    /// Without a `thinking` block this is exactly the legacy behaviour and the
+    /// emitted body is byte-identical (no key is touched when
+    /// `reasoning_effort` is unset). With a block the effort is resolved
+    /// (`default_effort`, else `reasoning_effort`), mapped through
+    /// `thinking.mapping` — `Omit`/`Unsupported` send nothing — and shaped by
+    /// `thinking.format`:
+    ///
+    /// - `Auto` (or unset) keeps the protocol default: `reasoning.effort` for
+    ///   Responses, root `reasoning_effort` for Chat Completions.
+    /// - `ReasoningEffort` always writes root `reasoning_effort`.
+    /// - `ReasoningEffortNested` always writes `reasoning.effort`.
+    /// - `ThinkingBudget` writes `thinking.budget_tokens`.
+    /// - `Custom(path)` writes the dotted path, creating objects as needed.
+    fn thinking(self, body: &mut Value, settings: &ModelSettings) {
+        let Some(thinking) = settings.thinking.as_ref() else {
+            if let Some(effort) = &settings.reasoning_effort {
+                match self {
+                    Self::Responses => body["reasoning"] = json!({"effort":effort}),
+                    Self::ChatCompletions => body["reasoning_effort"] = json!(effort),
+                }
+            }
+            return;
+        };
+        // Resolve the effort: the configured default wins, then the legacy
+        // `reasoning_effort` string. A `reasoning_effort` that is not one of the
+        // seven efforts is still sent verbatim, because providers accept values
+        // such as `none`.
+        let effort_value = match thinking.default_effort {
+            Some(effort) => Some(
+                thinking
+                    .mapping
+                    .get(&effort)
+                    .cloned()
+                    // No mapping entry: send the documented spelling (`off` … `max`).
+                    .unwrap_or_else(|| EffortValue::String(effort.as_str().to_owned())),
+            ),
+            None => settings
+                .reasoning_effort
+                .as_ref()
+                .map(|raw| match Effort::parse(raw) {
+                    Some(effort) => thinking
+                        .mapping
+                        .get(&effort)
+                        .cloned()
+                        .unwrap_or_else(|| EffortValue::String(raw.clone())),
+                    None => EffortValue::String(raw.clone()),
+                }),
+        };
+        // `Omit` and `Unsupported` deliberately produce no payload at all, and
+        // they suppress a fixed `budget` too: an effort the provider explicitly
+        // cannot express must send nothing rather than a different payload.
+        let suppressed = matches!(
+            &effort_value,
+            Some(EffortValue::Omit | EffortValue::Unsupported)
+        );
+        let payload = effort_value.as_ref().and_then(effort_json);
+        // A thinking budget comes from the mapped token count, or from a fixed
+        // `budget` when the mapping carries something else. A fixed budget is only
+        // the fallback for requests without a resolved effort; it never rescues an
+        // effort that the mapping marked as omitted or unsupported.
+        let budget_tokens = match &effort_value {
+            Some(EffortValue::Tokens(tokens)) => Some(*tokens),
+            _ if suppressed => None,
+            _ => thinking.budget.and_then(Budget::tokens),
+        };
+        match thinking.format.as_ref() {
+            Some(RequestFormat::ReasoningEffort) => {
+                if let Some(value) = payload {
+                    body["reasoning_effort"] = value;
+                }
+            }
+            Some(RequestFormat::ReasoningEffortNested) => {
+                if let Some(value) = payload {
+                    body["reasoning"] = json!({"effort":value});
+                }
+            }
+            Some(RequestFormat::ThinkingBudget) => {
+                if let Some(tokens) = budget_tokens {
+                    body["thinking"] = json!({"budget_tokens":tokens});
+                }
+            }
+            Some(RequestFormat::Custom(path)) => {
+                let value = payload.or_else(|| budget_tokens.map(|tokens| json!(tokens)));
+                if let Some(value) = value {
+                    set_path(body, path, value);
+                }
+            }
+            // `Auto` and an unset format keep the protocol default.
+            Some(RequestFormat::Auto) | None => {
+                if let Some(value) = payload {
+                    match self {
+                        Self::Responses => body["reasoning"] = json!({"effort":value}),
+                        Self::ChatCompletions => body["reasoning_effort"] = value,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes the output token limit when the model configures one:
+    /// `default_output_tokens` wins over `max_output_tokens`.
+    ///
+    /// Chat Completions always uses `max_tokens`, which is also what
+    /// `compatibility.max_tokens_field = enabled` asks for, so the flag changes
+    /// nothing there. The Responses API has no `max_tokens` field at all, so the
+    /// flag is ignored for it and the protocol field `max_output_tokens` is used.
+    fn output_limit(self, body: &mut Value, settings: &ModelSettings) {
+        let Some(limit) = settings
+            .default_output_tokens
+            .or(settings.max_output_tokens)
+        else {
+            return;
+        };
+        let field = match self {
+            Self::ChatCompletions => "max_tokens",
+            Self::Responses => "max_output_tokens",
+        };
+        body[field] = json!(limit.get());
+    }
+
     fn reply(self, body: &Value) -> Result<String> {
         if let Some(error) = body["error"]["message"].as_str() {
             bail!("{error}");
@@ -168,6 +291,53 @@ impl Api {
     }
 }
 
+/// JSON value a mapped effort sends, or `None` when the mapping says the
+/// provider must not receive a thinking payload for that effort.
+fn effort_json(value: &EffortValue) -> Option<Value> {
+    match value {
+        EffortValue::String(text) => Some(json!(text)),
+        EffortValue::Tokens(tokens) => Some(json!(tokens)),
+        EffortValue::Bool(flag) => Some(json!(flag)),
+        EffortValue::Omit | EffortValue::Unsupported => None,
+    }
+}
+
+/// JSON number for an `f32` setting: the shortest decimal form that round-trips
+/// as `f32`, so `0.2` stays `0.2` instead of becoming `0.20000000298023224`.
+fn narrow(value: f32) -> Value {
+    value
+        .to_string()
+        .parse::<f64>()
+        .ok()
+        .and_then(serde_json::Number::from_f64)
+        .map_or_else(|| json!(value), Value::Number)
+}
+
+/// Writes `value` at a dotted JSON path such as `thinking.budget_tokens`,
+/// creating intermediate objects. An empty path is a no-op.
+fn set_path(body: &mut Value, path: &str, value: Value) {
+    let mut segments = path.split('.').filter(|segment| !segment.is_empty());
+    let Some(first) = segments.next() else {
+        return;
+    };
+    let rest: Vec<&str> = segments.collect();
+    if rest.is_empty() {
+        body[first] = value;
+        return;
+    }
+    let mut cursor = &mut body[first];
+    for (index, segment) in rest.iter().enumerate() {
+        if !cursor.is_object() {
+            *cursor = json!({});
+        }
+        if index + 1 == rest.len() {
+            cursor[*segment] = value;
+            return;
+        }
+        cursor = &mut cursor[*segment];
+    }
+}
+
 pub struct Llm {
     http: Client,
     endpoint: Url,
@@ -175,6 +345,7 @@ pub struct Llm {
     headers: HeaderMap,
     api: Api,
     model: String,
+    settings: ModelSettings,
     pub effort: Option<String>,
 }
 
@@ -191,29 +362,45 @@ impl Llm {
             ),
             None => provider.api_key.clone().filter(|s| !s.trim().is_empty()),
         };
+        let settings = provider.settings.get(model).cloned().unwrap_or_default();
+        // A per-model `api` overrides the provider protocol for both the
+        // endpoint and the body shape.
+        let api = settings.api.unwrap_or(provider.api);
         validate_base_url(&provider.base_url)?;
         let base = Url::parse(&provider.base_url)?;
         let endpoint = Url::parse(&format!(
             "{}/{}",
             base.as_str().trim_end_matches('/'),
-            provider.api.path()
+            api.path()
         ))?;
-        let headers = custom_headers(provider, key.is_some())?;
-        let http = Client::builder()
-            .timeout(Duration::from_secs(120))
-            .redirect(Policy::none())
-            .build()?;
+        let headers = custom_headers(provider, &settings, key.is_some())?;
+        let advanced = settings.advanced.as_ref();
+        let timeout = advanced
+            .and_then(|advanced| advanced.request_timeout_secs)
+            .unwrap_or(120);
+        let mut builder = Client::builder()
+            .timeout(Duration::from_secs(timeout))
+            .redirect(Policy::none());
+        if let Some(retries) = advanced.and_then(|advanced| advanced.max_retries) {
+            // `max_retries` drives reqwest's retry budget for this host; without
+            // it the client keeps reqwest's default policy.
+            let host = base.host_str().unwrap_or_default().to_owned();
+            builder =
+                builder.retry(reqwest::retry::for_host(host).max_retries_per_request(retries));
+        }
+        let http = builder.build()?;
         Ok(Self {
             http,
             endpoint,
             key,
             headers,
-            api: provider.api,
+            api,
             model: model.to_owned(),
-            effort: provider
-                .settings
-                .get(model)
-                .and_then(|s| s.reasoning_effort.clone()),
+            effort: match settings.thinking.as_ref().and_then(|t| t.default_effort) {
+                Some(effort) => Some(effort.as_str().to_owned()),
+                None => settings.reasoning_effort.clone(),
+            },
+            settings,
         })
     }
 
@@ -226,12 +413,9 @@ impl Llm {
             request = request.bearer_auth(key);
         }
         let mut body = self.api.request(&self.model, history);
-        if let Some(effort) = &self.effort {
-            match self.api {
-                Api::Responses => body["reasoning"] = json!({"effort":effort}),
-                Api::ChatCompletions => body["reasoning_effort"] = json!(effort),
-            }
-        }
+        self.api.thinking(&mut body, &self.settings);
+        self.api.output_limit(&mut body, &self.settings);
+        apply_advanced(&mut body, &self.settings);
         let response = request.json(&body).send()?;
         let status = response.status();
         if !status.is_success() {
@@ -253,13 +437,57 @@ impl Llm {
     }
 }
 
-/// Headers configured on the provider, ready to be put on the wire.
+/// Applies `advanced.temperature`, `advanced.top_p` and `advanced.extra_params`.
+/// Extra parameters are merged last so a model file can override the defaults it
+/// does not like; `messages`, `model` and `stream` belong to the protocol layer
+/// and are never overridden.
+fn apply_advanced(body: &mut Value, settings: &ModelSettings) {
+    let Some(advanced) = settings.advanced.as_ref() else {
+        return;
+    };
+    if let Some(temperature) = advanced.temperature {
+        body["temperature"] = narrow(temperature);
+    }
+    if let Some(top_p) = advanced.top_p {
+        body["top_p"] = narrow(top_p);
+    }
+    for (key, value) in &advanced.extra_params {
+        if matches!(key.as_str(), "messages" | "model" | "stream") {
+            continue;
+        }
+        if let Ok(value) = serde_json::to_value(value) {
+            body[key.as_str()] = value;
+        }
+    }
+}
+
+/// Headers configured on the provider, ready to be put on the wire. Per-model
+/// `advanced.headers` are merged on top, so the model side wins.
 ///
 /// A resolved API key is authoritative: a configured `Authorization` header is
 /// dropped (case-insensitively) so exactly one header reaches the server.
-fn custom_headers(provider: &Provider, key_resolved: bool) -> Result<HeaderMap> {
+fn custom_headers(
+    provider: &Provider,
+    settings: &ModelSettings,
+    key_resolved: bool,
+) -> Result<HeaderMap> {
+    let mut merged = provider.headers.clone();
+    if let Some(advanced) = settings.advanced.as_ref() {
+        for (name, value) in &advanced.headers {
+            // Model-side headers replace a provider header with the same name
+            // regardless of casing, so the winner is deterministic.
+            if let Some(existing) = merged
+                .keys()
+                .find(|existing| existing.eq_ignore_ascii_case(name))
+                .cloned()
+            {
+                merged.remove(&existing);
+            }
+            merged.insert(name.clone(), value.clone());
+        }
+    }
     let mut headers = HeaderMap::new();
-    for (name, value) in &provider.headers {
+    for (name, value) in &merged {
         if key_resolved && name.eq_ignore_ascii_case("authorization") {
             continue;
         }
@@ -275,6 +503,7 @@ fn custom_headers(provider: &Provider, key_resolved: bool) -> Result<HeaderMap> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Advanced, Thinking, Tristate};
     use tiny_http::{Response, Server};
 
     fn exchange(api: &str, path: &str, reply: Value) -> Value {
@@ -620,5 +849,473 @@ mod tests {
                 .reply(&json!({"error":{"message":"failure"}}))
                 .is_err()
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // B1 — request wiring for the model configuration schema
+    // -------------------------------------------------------------------------
+
+    fn tokens(value: u64) -> std::num::NonZeroU64 {
+        std::num::NonZeroU64::new(value).unwrap()
+    }
+
+    /// Runs one real `complete()` against a loopback server and returns the JSON
+    /// body that arrived. The canned reply satisfies both protocols.
+    fn body_with(settings: ModelSettings, api: Api, path: &str) -> Value {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = bare_provider();
+        provider.api = api;
+        provider.base_url = format!("http://{}/v1/", server.server_addr());
+        provider.settings = std::collections::BTreeMap::from([("test".to_owned(), settings)]);
+        let worker = std::thread::spawn(move || {
+            Llm::new(&provider, "test")
+                .unwrap()
+                .complete(&[Message::User {
+                    text: "hi".into(),
+                    images: vec![],
+                }])
+        });
+        let mut req = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.url(), path);
+        let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+        req.respond(Response::from_string(
+            json!({
+                "choices":[{"message":{"content":"ok"}}],
+                "status":"completed",
+                "output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(worker.join().unwrap().unwrap().text, "ok");
+        body
+    }
+
+    fn thinking_with(
+        default_effort: Option<Effort>,
+        format: Option<RequestFormat>,
+        budget: Option<Budget>,
+        mapping: &[(Effort, EffortValue)],
+    ) -> ModelSettings {
+        ModelSettings {
+            thinking: Some(Thinking {
+                support: Some(Tristate::Enabled),
+                default_effort,
+                format,
+                budget,
+                mapping: mapping
+                    .iter()
+                    .cloned()
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+                ..Thinking::default()
+            }),
+            ..ModelSettings::default()
+        }
+    }
+
+    // B1-L01
+    #[test]
+    fn legacy_reasoning_effort_keeps_the_exact_previous_body() {
+        let plain = body_with(
+            ModelSettings::default(),
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert_eq!(
+            plain,
+            json!({"model":"test","messages":[{"role":"user","content":"hi"}]})
+        );
+
+        let chat = body_with(
+            ModelSettings {
+                reasoning_effort: Some("medium".into()),
+                ..ModelSettings::default()
+            },
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert_eq!(
+            chat,
+            json!({
+                "model":"test",
+                "messages":[{"role":"user","content":"hi"}],
+                "reasoning_effort":"medium"
+            })
+        );
+
+        let responses = body_with(
+            ModelSettings {
+                reasoning_effort: Some("medium".into()),
+                ..ModelSettings::default()
+            },
+            Api::Responses,
+            "/v1/responses",
+        );
+        assert_eq!(
+            responses,
+            json!({
+                "model":"test",
+                "input":[{"role":"user","content":"hi"}],
+                "store":false,
+                "reasoning":{"effort":"medium"}
+            })
+        );
+    }
+
+    // B1-L02
+    #[test]
+    fn thinking_budget_sends_the_mapped_token_count() {
+        let mapped = body_with(
+            thinking_with(
+                Some(Effort::Medium),
+                Some(RequestFormat::ThinkingBudget),
+                Some(Budget::Fixed(tokens(8_192))),
+                &[(Effort::Medium, EffortValue::Tokens(4_096))],
+            ),
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert_eq!(mapped["thinking"], json!({"budget_tokens":4096}));
+        assert!(mapped.get("reasoning_effort").is_none(), "{mapped}");
+
+        // Without a token mapping the fixed budget is used.
+        let fixed = body_with(
+            thinking_with(
+                None,
+                Some(RequestFormat::ThinkingBudget),
+                Some(Budget::Fixed(tokens(8_192))),
+                &[],
+            ),
+            Api::Responses,
+            "/v1/responses",
+        );
+        assert_eq!(fixed["thinking"], json!({"budget_tokens":8192}));
+
+        // `auto` and no mapping: nothing is sent at all.
+        let silent = body_with(
+            thinking_with(None, Some(RequestFormat::ThinkingBudget), None, &[]),
+            Api::Responses,
+            "/v1/responses",
+        );
+        assert!(silent.get("thinking").is_none(), "{silent}");
+        assert!(silent.get("reasoning").is_none(), "{silent}");
+    }
+
+    // B1-L03
+    #[test]
+    fn custom_format_sets_the_dotted_path() {
+        let budget = body_with(
+            thinking_with(
+                Some(Effort::High),
+                Some(RequestFormat::Custom("thinking.budget_tokens".into())),
+                None,
+                &[(Effort::High, EffortValue::Tokens(2_048))],
+            ),
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert_eq!(budget["thinking"], json!({"budget_tokens":2048}));
+
+        let effort = body_with(
+            thinking_with(
+                Some(Effort::Low),
+                Some(RequestFormat::Custom("reasoning.effort".into())),
+                None,
+                &[(Effort::Low, EffortValue::String("low".into()))],
+            ),
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert_eq!(effort["reasoning"], json!({"effort":"low"}));
+        assert!(effort.get("reasoning_effort").is_none(), "{effort}");
+    }
+
+    // B1-L04
+    #[test]
+    fn thinking_formats_and_omit_sentinels() {
+        let root = body_with(
+            thinking_with(
+                Some(Effort::High),
+                Some(RequestFormat::ReasoningEffort),
+                None,
+                &[(Effort::High, EffortValue::String("high".into()))],
+            ),
+            Api::Responses,
+            "/v1/responses",
+        );
+        assert_eq!(root["reasoning_effort"], json!("high"));
+        assert!(root.get("reasoning").is_none(), "{root}");
+
+        let nested = body_with(
+            thinking_with(
+                Some(Effort::Medium),
+                Some(RequestFormat::ReasoningEffortNested),
+                None,
+                &[(Effort::Medium, EffortValue::String("medium".into()))],
+            ),
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert_eq!(nested["reasoning"], json!({"effort":"medium"}));
+        assert!(nested.get("reasoning_effort").is_none(), "{nested}");
+
+        // `Auto` follows the protocol default and falls back to the effort name
+        // when the mapping has no entry.
+        for (api, path) in [
+            (Api::Responses, "/v1/responses"),
+            (Api::ChatCompletions, "/v1/chat/completions"),
+        ] {
+            let auto = body_with(
+                thinking_with(Some(Effort::Max), Some(RequestFormat::Auto), None, &[]),
+                api,
+                path,
+            );
+            if matches!(api, Api::Responses) {
+                assert_eq!(auto["reasoning"], json!({"effort":"max"}));
+            } else {
+                assert_eq!(auto["reasoning_effort"], json!("max"));
+            }
+        }
+
+        for sentinel in [EffortValue::Omit, EffortValue::Unsupported] {
+            let silent = body_with(
+                thinking_with(
+                    Some(Effort::High),
+                    Some(RequestFormat::ReasoningEffort),
+                    Some(Budget::Fixed(tokens(1_024))),
+                    &[(Effort::High, sentinel.clone())],
+                ),
+                Api::ChatCompletions,
+                "/v1/chat/completions",
+            );
+            assert!(
+                silent.get("reasoning_effort").is_none(),
+                "{sentinel:?}: {silent}"
+            );
+            assert!(silent.get("thinking").is_none(), "{silent}");
+        }
+    }
+
+    // B1-L05
+    #[test]
+    fn output_limit_uses_the_protocol_field() {
+        let chat = body_with(
+            ModelSettings {
+                max_output_tokens: Some(tokens(32_000)),
+                ..ModelSettings::default()
+            },
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert_eq!(chat["max_tokens"], json!(32_000));
+
+        let chat_default = body_with(
+            ModelSettings {
+                max_output_tokens: Some(tokens(32_000)),
+                default_output_tokens: Some(tokens(4_096)),
+                ..ModelSettings::default()
+            },
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert_eq!(chat_default["max_tokens"], json!(4_096));
+
+        let responses = body_with(
+            ModelSettings {
+                max_output_tokens: Some(tokens(32_000)),
+                default_output_tokens: Some(tokens(4_096)),
+                ..ModelSettings::default()
+            },
+            Api::Responses,
+            "/v1/responses",
+        );
+        assert_eq!(responses["max_output_tokens"], json!(4_096));
+        assert!(responses.get("max_tokens").is_none(), "{responses}");
+
+        let unlimited = body_with(
+            ModelSettings::default(),
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert!(unlimited.get("max_tokens").is_none(), "{unlimited}");
+    }
+
+    // B1-L06
+    #[test]
+    fn extra_params_merge_never_overrides_the_protocol_keys() {
+        let body = body_with(
+            ModelSettings {
+                advanced: Some(Advanced {
+                    temperature: Some(0.2),
+                    top_p: Some(0.95),
+                    extra_params: std::collections::BTreeMap::from([
+                        ("model".to_string(), toml::Value::String("evil".into())),
+                        (
+                            "messages".to_string(),
+                            toml::Value::String("overwritten".into()),
+                        ),
+                        ("stream".to_string(), toml::Value::Boolean(true)),
+                        ("temperature".to_string(), toml::Value::Float(0.5)),
+                        ("seed".to_string(), toml::Value::Integer(7)),
+                    ]),
+                    ..Advanced::default()
+                }),
+                ..ModelSettings::default()
+            },
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert_eq!(body["model"], json!("test"));
+        assert_eq!(body["messages"], json!([{"role":"user","content":"hi"}]));
+        assert!(body.get("stream").is_none(), "{body}");
+        // A later extra param wins over the first-class advanced value.
+        assert_eq!(body["temperature"], json!(0.5));
+        assert_eq!(body["top_p"], json!(0.95));
+        assert_eq!(body["seed"], json!(7));
+    }
+
+    // B1-L07
+    #[test]
+    fn per_model_api_override_changes_endpoint_and_body_shape() {
+        let body = body_with(
+            ModelSettings {
+                api: Some(Api::ChatCompletions),
+                ..ModelSettings::default()
+            },
+            Api::Responses,
+            "/v1/chat/completions",
+        );
+        assert_eq!(
+            body,
+            json!({"model":"test","messages":[{"role":"user","content":"hi"}]})
+        );
+        assert!(body.get("store").is_none(), "{body}");
+    }
+
+    // B1-L08
+    #[test]
+    fn advanced_headers_win_over_provider_headers() {
+        let mut provider = bare_provider();
+        provider.api_key = Some("sk-test-123".into());
+        provider.headers = std::collections::BTreeMap::from([
+            ("X-Title".to_string(), "Provider".to_string()),
+            (
+                "HTTP-Referer".to_string(),
+                "https://provider.example".to_string(),
+            ),
+        ]);
+        provider.settings = std::collections::BTreeMap::from([(
+            "test".to_string(),
+            ModelSettings {
+                advanced: Some(Advanced {
+                    headers: std::collections::BTreeMap::from([
+                        ("x-title".to_string(), "Model".to_string()),
+                        ("X-Model".to_string(), "1".to_string()),
+                    ]),
+                    ..Advanced::default()
+                }),
+                ..ModelSettings::default()
+            },
+        )]);
+        let headers = captured_headers(&provider);
+        assert_eq!(header_value(&headers, "x-title"), Some("Model"));
+        assert_eq!(count_of(&headers, "x-title"), 1);
+        assert_eq!(
+            header_value(&headers, "http-referer"),
+            Some("https://provider.example")
+        );
+        assert_eq!(header_value(&headers, "x-model"), Some("1"));
+        assert_eq!(
+            header_value(&headers, "authorization"),
+            Some("Bearer sk-test-123")
+        );
+    }
+
+    // B1-L09
+    #[test]
+    fn thinking_request_tuning_stays_optional() {
+        // temperature, top_p and an explicit timeout do not change the body when
+        // they are absent, and a retry budget is accepted without altering it.
+        let body = body_with(
+            ModelSettings {
+                advanced: Some(Advanced {
+                    max_retries: Some(0),
+                    request_timeout_secs: Some(5),
+                    ..Advanced::default()
+                }),
+                ..ModelSettings::default()
+            },
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert_eq!(
+            body,
+            json!({"model":"test","messages":[{"role":"user","content":"hi"}]})
+        );
+
+        let tuned = body_with(
+            ModelSettings {
+                advanced: Some(Advanced {
+                    temperature: Some(1.0),
+                    top_p: Some(0.5),
+                    ..Advanced::default()
+                }),
+                ..ModelSettings::default()
+            },
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert_eq!(tuned["temperature"], json!(1.0));
+        assert_eq!(tuned["top_p"], json!(0.5));
+    }
+
+    // B1-L10
+    #[test]
+    fn unsupported_effort_suppresses_the_fixed_thinking_budget() {
+        // Ticket B1.5: an effort explicitly mapped to `Omit`/`Unsupported` sends
+        // nothing at all, even when `thinking.budget` is `Fixed`.
+        for sentinel in [EffortValue::Unsupported, EffortValue::Omit] {
+            let body = body_with(
+                thinking_with(
+                    Some(Effort::High),
+                    Some(RequestFormat::ThinkingBudget),
+                    Some(Budget::Fixed(tokens(4_096))),
+                    &[(Effort::High, sentinel.clone())],
+                ),
+                Api::ChatCompletions,
+                "/v1/chat/completions",
+            );
+            assert!(
+                body.get("thinking").is_none(),
+                "{sentinel:?} must not send a budget: {body}"
+            );
+            assert!(
+                body.get("reasoning_effort").is_none(),
+                "{sentinel:?}: {body}"
+            );
+        }
+    }
+
+    // B1-L11
+    #[test]
+    fn fixed_thinking_budget_is_sent_when_no_effort_is_resolved() {
+        // "or `budget` when `Fixed`" covers the request-wide budget: no
+        // `default_effort` and no `reasoning_effort` means nothing else can
+        // suppress it.
+        let body = body_with(
+            thinking_with(
+                None,
+                Some(RequestFormat::ThinkingBudget),
+                Some(Budget::Fixed(tokens(4_096))),
+                &[],
+            ),
+            Api::ChatCompletions,
+            "/v1/chat/completions",
+        );
+        assert_eq!(body["thinking"], json!({"budget_tokens":4096}));
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
     }
 }
