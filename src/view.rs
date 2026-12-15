@@ -1,4 +1,4 @@
-use crate::chat::{Chat, Scroll, clean};
+use crate::chat::{Chat, Scroll, clean, draft_rows, wrap};
 use std::fmt::Write;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -106,26 +106,6 @@ fn compact(text: &str, limit: usize) -> String {
     format!("…{}", &text[start..])
 }
 
-// Report byte offsets so wrapped lines can borrow the original message.
-fn wrap(text: &str, width: usize, mut start: impl FnMut(usize)) {
-    start(0);
-    if text.is_ascii() {
-        for i in (width..text.len()).step_by(width) {
-            start(i);
-        }
-        return;
-    }
-    let mut used = 0;
-    for (i, cluster) in text.grapheme_indices(true) {
-        let cells = cluster.width();
-        if used > 0 && used + cells > width {
-            start(i);
-            used = 0;
-        }
-        used += cells;
-    }
-}
-
 #[derive(Default)]
 struct History {
     width: usize,
@@ -137,7 +117,7 @@ struct History {
     extra: Vec<(usize, usize)>,
     // None follows the live end. Otherwise keep the first visible line pinned.
     top: Option<usize>,
-    grab: Option<usize>,
+    grab: Option<(bool, usize)>,
 }
 
 impl History {
@@ -189,61 +169,99 @@ impl History {
                 self.max_width = self.max_width.max(text.len());
                 continue;
             }
-            let mut offset = 0;
-            for paragraph in text.split('\n') {
-                self.max_width = self.max_width.max(paragraph.len());
-                wrap(paragraph, width, |start| {
-                    if offset + start > 0 {
-                        self.extra.push((id, offset + start));
-                    }
-                });
-                offset += paragraph.len() + 1;
-            }
+            self.max_width = self.max_width.max(text.len());
+            wrap(text, width, |start| {
+                if start > 0 {
+                    self.extra.push((id, start));
+                }
+            });
         }
         self.indexed = chat.messages.len();
         if let Some(anchor) = anchor {
             self.top = Some(anchor.0 + self.extra.partition_point(|&line| line <= anchor));
         }
     }
-
-    fn position(&mut self, chat: &mut Chat, height: usize) -> (usize, usize) {
+    fn position(
+        &mut self,
+        chat: &mut Chat,
+        height: usize,
+        draft_area: std::ops::Range<usize>,
+    ) -> (usize, usize) {
         let total = self.indexed + self.extra.len() + usize::from(chat.waiting);
         let max = total.saturating_sub(height);
         let mut top = self.top.unwrap_or(max).min(max);
+        let composer = &mut chat.composer;
         for action in chat.scroll.drain(..) {
-            top = match action {
-                Scroll::Lines(n) => top.saturating_add_signed(n),
-                Scroll::Page(n) => top.saturating_add_signed(n * (height - 1).max(1) as isize),
-                Scroll::Top => 0,
-                Scroll::Bottom => max,
-                Scroll::Release => {
-                    self.grab = None;
-                    top
+            match action {
+                Scroll::Wheel { row, delta } if draft_area.contains(&row) => {
+                    composer.top = composer
+                        .top
+                        .saturating_add_signed(delta)
+                        .min(composer.max_top);
+                    composer.manual = true;
+                    continue;
                 }
                 Scroll::Press { col, row } => {
                     self.grab = None;
-                    if col != self.width + 4 || row >= height || max == 0 {
+                    if col != self.width + 4 {
                         continue;
                     }
-                    let bar = thumb(top, total, height);
-                    if bar.contains(&row) {
-                        self.grab = Some(row - bar.start);
-                        top
+                    let in_draft = draft_area.contains(&row);
+                    let (pos, len, limit, y) = if in_draft {
+                        (
+                            composer.top,
+                            draft_area.len(),
+                            composer.max_top,
+                            row - draft_area.start,
+                        )
+                    } else if row < height {
+                        (top, height, max, row)
                     } else {
-                        let offset = bar.len() / 2;
-                        self.grab = Some(offset);
-                        scroll_target(row, offset, height, bar.len(), max)
-                    }
-                }
-                Scroll::Drag(row) => {
-                    let Some(offset) = self.grab else {
                         continue;
                     };
+                    if limit == 0 {
+                        continue;
+                    }
+                    let bar = thumb(pos, len + limit, len);
+                    let inside = bar.contains(&y);
+                    let offset = if inside { y - bar.start } else { bar.len() / 2 };
+                    self.grab = Some((in_draft, offset));
+                    if inside {
+                        continue;
+                    }
+                }
+                Scroll::Release => self.grab = None,
+                _ => {}
+            }
+            top = match action {
+                Scroll::Lines(n) | Scroll::Wheel { delta: n, .. } => top.saturating_add_signed(n),
+                Scroll::Page(n) => top.saturating_add_signed(n * (height - 1).max(1) as isize),
+                Scroll::Top => 0,
+                Scroll::Bottom => max,
+                Scroll::Release => continue,
+                Scroll::Press { row, .. } | Scroll::Drag(row) => {
+                    let Some((in_draft, offset)) = self.grab else {
+                        continue;
+                    };
+                    if in_draft {
+                        let len = draft_area.len();
+                        let size = thumb(0, composer.max_top + len, len).len();
+                        composer.top = scroll_target(
+                            row.saturating_sub(draft_area.start),
+                            offset,
+                            len,
+                            size,
+                            composer.max_top,
+                        );
+                        composer.manual = true;
+                        continue;
+                    }
                     scroll_target(row, offset, height, thumb(top, total, height).len(), max)
                 }
             }
             .min(max);
         }
+
         self.top = (top < max).then_some(top);
         (top, total)
     }
@@ -262,7 +280,10 @@ impl History {
                 return (' ', "");
             }
             let end = (end - 1).min(text.len());
-            return (if start == 1 { *mark } else { ' ' }, &text[start - 1..end]);
+            return (
+                if start == 1 { *mark } else { ' ' },
+                text[start - 1..end].trim_end_matches('\n'),
+            );
         }
         (
             if start == 0 { *mark } else { ' ' },
@@ -370,7 +391,20 @@ pub struct Renderer {
     viewport: Viewport,
     usage: crate::usage::Usage,
     footer_lines: usize,
+    hidden: (usize, usize),
     effort: Option<String>,
+}
+
+fn composer_limit(rows: usize) -> usize {
+    match rows {
+        0..=5 => 1,
+        6..=11 => 2,
+        12..=19 => 3,
+        20..=29 => 5,
+        30..=44 => 8,
+        45..=59 => 12,
+        _ => 16,
+    }
 }
 
 impl Renderer {
@@ -391,15 +425,11 @@ impl Renderer {
         }
         let width = cols - 4;
         let draft = &mut self.draft;
-        draft.clear();
-        wrap(&chat.draft, width, |i| draft.push(i));
-        if chat.draft[*draft.last().unwrap()..].width() == width {
-            draft.push(chat.draft.len());
-        }
+        chat.composer.width = width;
+        draft_rows(&chat.draft, width, draft);
         let line = draft.partition_point(|&start| start <= chat.cursor) - 1;
         let column = 4 + chat.draft[draft[line]..chat.cursor].width();
-        let height = draft.len().min(rows / 3);
-        let first = (line + 1).saturating_sub(height);
+        let height = draft.len().min(composer_limit(rows));
         let old_lines = self.footer_lines;
         if resized || self.usage != chat.usage || self.effort != chat.effort {
             self.footer_lines = footer(frame, chat, cols, rows);
@@ -408,11 +438,26 @@ impl Renderer {
         }
         let pad = usize::from(rows >= 12);
         let divider = rows - self.footer_lines - height - pad;
+        let composer = &mut chat.composer;
+        composer.area = divider..divider + height;
+        composer.padding = pad;
+        composer.max_top = draft.len() - height;
+        composer.top = composer.top.min(composer.max_top);
+        if resized {
+            composer.manual = false;
+        }
+        if !composer.manual {
+            composer.top = composer.top.clamp((line + 1).saturating_sub(height), line);
+        }
         let visible = divider - 1 - pad;
         let layout_changed =
             resized || old_lines != self.footer_lines || self.viewport.height != visible;
         self.history.update(chat, width, rows >= 8 && cols >= 10);
-        let (top, total) = self.history.position(chat, visible);
+        let (top, total) = self
+            .history
+            .position(chat, visible, divider..divider + height);
+        let first = chat.composer.top;
+        let bar = thumb(first, draft.len(), height);
         let viewport = Viewport {
             top,
             total,
@@ -428,12 +473,38 @@ impl Renderer {
             viewport.draw(previous, cols, &self.history, chat, frame);
             self.viewport = viewport;
         }
-        if layout_changed {
+        if layout_changed && pad > 0 {
             write!(frame, "\x1b[{};1H{BASE}\x1b[K{RESET}", visible + 1).unwrap();
+        }
+        let hidden = (first, chat.composer.max_top - first);
+        if layout_changed || self.hidden != hidden {
+            self.hidden = hidden;
             if pad > 0 {
-                for row in [divider, divider + height + 1] {
-                    write!(frame, "\x1b[{row};1H{COMPOSER}\x1b[K{RESET}").unwrap();
+                for (row, arrow, count) in [
+                    (divider, '↑', hidden.0),
+                    (divider + height + 1, '↓', hidden.1),
+                ] {
+                    write!(frame, "\x1b[{row};1H{COMPOSER}\x1b[K").unwrap();
+                    if count > 0 {
+                        let label = if cols >= 20 {
+                            format!("{arrow} {count} baris")
+                        } else {
+                            format!("{arrow}{count}")
+                        };
+                        let col = cols.saturating_sub(label.width() + 1).max(1);
+                        write!(frame, "\x1b[{col}G{MUTED}{label}").unwrap();
+                    }
+                    frame.push_str(RESET);
                 }
+            } else {
+                write!(frame, "\x1b[{};1H{BASE}\x1b[K", visible + 1).unwrap();
+                if hidden != (0, 0) {
+                    let label = format!("↑{} ↓{}", hidden.0, hidden.1);
+                    if label.width() < cols {
+                        write!(frame, "{MUTED} {label}").unwrap();
+                    }
+                }
+                frame.push_str(RESET);
             }
         }
         for i in first..first + height {
@@ -447,9 +518,20 @@ impl Renderer {
             if chat.draft.is_empty() && width >= 15 {
                 frame.push_str("\x1b[38;2;171;151;133mTulis pesan…");
             } else {
-                frame.push_str(&chat.draft[draft[i]..end]);
+                frame.push_str(chat.draft[draft[i]..end].trim_end_matches('\n'));
+            }
+            if !bar.is_empty() {
+                let glyph = if bar.contains(&(i - first)) {
+                    "┃"
+                } else {
+                    "│"
+                };
+                write!(frame, "\x1b[{cols}G{MUTED}{glyph}").unwrap();
             }
             frame.push_str(RESET);
+        }
+        if !(first..first + height).contains(&line) {
+            return frame;
         }
         write!(
             frame,
@@ -464,6 +546,122 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn composer_hidden_counts_and_click_after_scrolling() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.input(b"one\ntwo\nthree\nfour\nfive\nsix\nseven\neight");
+        let size = (60, 16);
+        assert!(r.render(&mut chat, size).contains("↑ 5 baris"));
+        chat.input(b"\x1b[<64;5;13M");
+        let frame = r.render(&mut chat, size);
+        assert!(frame.contains("↑ 2 baris") && frame.contains("↓ 3 baris"));
+        chat.input(b"\x1b[<0;5;13M\x1b[<0;5;13mX");
+        assert!(chat.draft.contains("fXour"));
+        assert!(r.render(&mut chat, size).ends_with("\x1b[13;6H\x1b[?25h"));
+        chat.input(b"\x1b[1;129A\x1b[1;129C\x1b[1;129B\x1b[1;129D");
+        assert_eq!(chat.cursor, "one\ntwo\nthree\nfX".len());
+        chat.input(b"\r");
+        let frame = r.render(&mut chat, size);
+        assert!(!frame.contains("baris"));
+        assert_eq!(r.hidden, (0, 0));
+    }
+    #[test]
+    fn composer_arrow_variants() {
+        for left in [
+            "\x1b[D",
+            "\x1bOD",
+            "\x1b[1;129D",
+            "\x1b[1;129:2D",
+            "\x1b[57350;129u",
+        ] {
+            let mut chat = Chat::default();
+            chat.input(b"abcd");
+            chat.input(left.as_bytes());
+            assert_eq!(chat.cursor, 3, "{left:?}");
+        }
+    }
+
+    #[test]
+    fn composer_click_scrolled_text_and_type() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.input("a\nb\nc\nd\ne\n界ab".as_bytes());
+        r.render(&mut chat, (80, 24));
+        chat.input(b"\x1b[<0;6;22M\x1b[<0;6;22mX");
+        r.render(&mut chat, (80, 24));
+        assert!(chat.draft.ends_with("界Xab"), "{}", chat.draft);
+    }
+    #[test]
+    fn multiline_input_and_submission_preserve_indentation() {
+        for key in [
+            "\n",
+            "\x1b[13;2u",
+            "\x1b[27;2;13~",
+            "\x1b[106;5u",
+            "\x1b[27;5;106~",
+        ] {
+            let mut chat = Chat::default();
+            chat.status = Some("test".into());
+            let mut r = Renderer::default();
+            for byte in format!("  hello{key}{key}  世界").bytes() {
+                assert!(chat.input(&[byte]));
+            }
+            assert!(chat.messages.is_empty());
+            let frame = r.render(&mut chat, (50, 24));
+            assert!(!frame.contains('\n'));
+            chat.input(b"\r");
+            assert_eq!(chat.submission.as_deref(), Some("  hello\n\n  世界"));
+            assert_eq!(chat.messages.len(), 1);
+            let frame = r.render(&mut chat, (50, 24));
+            assert!(!frame.contains('\n'));
+            assert_eq!(r.history.line(&chat, 2).1, "");
+            assert_eq!(r.history.line(&chat, 3).1, "  世界");
+            assert!(chat.draft.is_empty());
+        }
+    }
+
+    #[test]
+    fn composer_scroll_follows_edits_and_resize() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.input(b"1\n2\n3\n4\n5\n6\n7\n8");
+        let size = (80, 24);
+        r.render(&mut chat, size);
+        assert_eq!(chat.composer.top, 3);
+        chat.input(b"\x1b[<64;3;20M");
+        assert!(!r.render(&mut chat, size).contains("\x1b[?25h"));
+        assert_eq!(chat.composer.top, 0);
+        assert_eq!(r.viewport.top, 0);
+        chat.input(b"x");
+        r.render(&mut chat, size);
+        assert_eq!(chat.composer.top, 3);
+        chat.input(b"\x1b[<0;80;22M\x1b[<32;78;18M\x1b[<0;78;18m");
+        r.render(&mut chat, size);
+        assert_eq!(chat.composer.top, 0);
+        r.render(&mut chat, (80, 40));
+        assert_eq!(chat.composer.max_top, 0);
+        r.render(&mut chat, (80, 12));
+        assert_eq!(chat.composer.top, 5);
+        chat.input(b"\x1b[A\x1b[A\x1b[A");
+        r.render(&mut chat, (80, 12));
+        assert_eq!(chat.composer.top, 4);
+    }
+
+    #[test]
+    fn moves_by_display_columns_and_handles_soft_wraps() {
+        let mut r = Renderer::default();
+        let mut chat = Chat::default();
+        r.render(&mut chat, (10, 14));
+        chat.input("界z\n\nabc\x1b[A\x1b[A".as_bytes());
+        assert_eq!(chat.cursor, "界z".len());
+        chat.input(b"\x1b[B\x1b[B");
+        assert_eq!(chat.cursor, chat.draft.len());
+        chat.input(b"\rabcdefgh\x1b[A");
+        assert_eq!(chat.cursor, 2);
+        chat.input(b"\x1b[B");
+        assert_eq!(chat.cursor, 8);
+    }
     #[test]
     fn bubble_padding_wraps_once_and_leaves_original_message_intact() {
         let mut chat = Chat::default();

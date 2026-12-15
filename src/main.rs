@@ -24,7 +24,8 @@ impl Terminal {
         raw.special_codes[SpecialCodeIndex::VTIME] = 2;
         termios::tcsetattr(stdin(), OptionalActions::Now, &raw)?;
         let terminal = Self(original);
-        stdout().write_all(b"\x1b[?1049h\x1b[?1006h\x1b[?1002h")?;
+        // Request distinct modified Enter keys via xterm modifyOtherKeys and Kitty.
+        stdout().write_all(b"\x1b[?1049h\x1b[>4;1m\x1b[>1u\x1b[?1006h\x1b[?1002h")?;
         stdout().flush()?;
         Ok(terminal)
     }
@@ -33,7 +34,8 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = termios::tcsetattr(stdin(), OptionalActions::Now, &self.0);
-        let _ = stdout().write_all(b"\x1b[0m\x1b[?1002l\x1b[?1006l\x1b[?25h\x1b[?1049l");
+        let _ =
+            stdout().write_all(b"\x1b[0m\x1b[?1002l\x1b[?1006l\x1b[?25h\x1b[<u\x1b[>4m\x1b[?1049l");
         let _ = stdout().flush();
     }
 }

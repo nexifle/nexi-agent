@@ -51,13 +51,31 @@ Gunakan `--model local/model-a` atau ubah `default_model` di bagian atas TOML. N
 
 Jalankan `cargo test` untuk menguji TUI, konfigurasi, dan kedua protokol dengan server HTTP lokal tanpa API key.
 
+## Composer
+
+Tekan **Enter** untuk mengirim seluruh draft. Gunakan **Shift+Enter** atau **Ctrl+J** untuk membuat baris baru. Jika terminal mengirim kode yang sama untuk Shift+Enter dan Enter, gunakan Ctrl+J. Nexi mengenali protokol keyboard Kitty dan xterm modifyOtherKeys.
+
+Saat draft lebih dari satu baris, ↑ dan ↓ memindahkan kursor antarbaris, termasuk baris yang terbungkus otomatis. Gulir dengan roda mouse di atas teks composer atau seret scrollbar di sisi kanannya untuk melihat bagian lain tanpa memindahkan kursor. Saat Anda mengetik lagi, composer kembali menampilkan kursor.
+
+Klik teks untuk memindahkan kursor. Indikator `↑ 2 baris` dan `↓ 3 baris` menunjukkan jumlah baris yang tersembunyi di atas dan di bawah composer, termasuk baris yang terbungkus otomatis.
+
+| Tinggi terminal | Maksimum baris teks composer |
+| --- | --- |
+| 3–5 | 1 |
+| 6–11 | 2 |
+| 12–19 | 3 |
+| 20–29 | 5 |
+| 30–44 | 8 |
+| 45–59 | 12 |
+| 60 ke atas | 16 |
+
 ## Navigasi chat
 
 Scrollbar muncul di sisi kanan saat riwayat melebihi ruang chat. Composer tetap di bawah. Saat Anda membaca pesan lama, jawaban baru tidak menggeser posisi baca. Kirim pesan atau kembali ke bawah untuk mengikuti pesan terbaru.
 
 | Kontrol | Fungsi |
 | --- | --- |
-| ↑ / ↓ | Gulir satu baris |
+| ↑ / ↓ | Gulir satu baris chat saat draft kosong atau satu baris |
 | Roda mouse | Gulir tiga baris pada terminal dengan dukungan mouse SGR |
 | Klik atau seret scrollbar | Lompat ke posisi yang dipilih atau geser dengan tombol kiri mouse |
 | Page Up / Page Down | Gulir satu halaman dengan satu baris yang tetap terlihat |
