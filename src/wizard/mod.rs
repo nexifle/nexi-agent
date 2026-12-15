@@ -74,7 +74,7 @@ pub enum Page {
     DetailHeaderName { id: String, index: Option<usize> },
     /// Header value entry; `name` is the (already persisted) header name.
     DetailHeaderValue { id: String, name: String },
-    /// Root `Hapus provider`: the provider selection list.
+    /// Root `Delete provider`: the provider selection list.
     DeletePick,
     /// Delete confirmation, defaulting to `Cancel`; payload is the map key.
     DeleteConfirm { id: String },
@@ -115,9 +115,9 @@ enum Action {
 impl Action {
     fn label(self, providers: usize) -> Row {
         match self {
-            Action::Add => Row::new("Tambah provider"),
-            Action::Manage => Row::new("Kelola provider").with_note(providers.to_string()),
-            Action::Delete => Row::new("Hapus provider"),
+            Action::Add => Row::new("Add provider"),
+            Action::Manage => Row::new("Manage provider").with_note(providers.to_string()),
+            Action::Delete => Row::new("Delete provider"),
         }
     }
 }
@@ -279,7 +279,7 @@ impl Wizard {
             return frame.hints.to_owned();
         }
         match self.current() {
-            Page::Root => "↑↓ pilih    enter lanjut    esc tutup".to_owned(),
+            Page::Root => "↑↓ select    enter continue    esc close".to_owned(),
             _ => "esc back".to_owned(),
         }
     }

@@ -91,7 +91,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Header rows visible on the `Headers` sub-page (headers + add action).
 const HEADER_VISIBLE: usize = 9;
 
-/// First action row of the `Hapus provider` selection list: title + blank.
+/// First action row of the `Delete provider` selection list: title + blank.
 const DELETE_TOP: usize = 3;
 
 /// Rows of the delete confirmation that carry a selectable action.
@@ -829,7 +829,7 @@ pub(crate) struct ManageFlow {
     headers: Select,
     /// Two-action delete confirmation (index 0 is `Cancel`).
     confirm: Confirm,
-    /// `Hapus provider` selection list; parallel to `delete_ids`.
+    /// `Delete provider` selection list; parallel to `delete_ids`.
     delete_list: Select,
     /// Provider map keys matching `delete_list.rows`.
     delete_ids: Vec<String>,
@@ -961,7 +961,7 @@ impl ManageFlow {
             .unwrap_or_default()
     }
 
-    /// Rebuild the `Hapus provider` list: same display ordering as `Manage`.
+    /// Rebuild the `Delete provider` list: same display ordering as `Manage`.
     fn rebuild_delete(&mut self, config: &Config) {
         let mut entries: Vec<(&str, &str)> = config
             .providers
@@ -1619,12 +1619,12 @@ impl Wizard {
         }
     }
 
-    /// Rebuild the `Hapus provider` selection list from the current config.
+    /// Rebuild the `Delete provider` selection list from the current config.
     pub(crate) fn rebuild_delete(&mut self) {
         self.manage.rebuild_delete(&self.config);
     }
 
-    /// Route one key press for the delete pages (root `Hapus provider`).
+    /// Route one key press for the delete pages (root `Delete provider`).
     pub(crate) fn handle_delete(&mut self, key: Key) -> bool {
         let page = self.current().clone();
         match page {
@@ -4474,7 +4474,7 @@ mod tests {
             ],
         );
         let mut wizard = Wizard::new(config, path);
-        feed(&mut wizard, b"\x1b[B\x1b[B"); // Hapus provider
+        feed(&mut wizard, b"\x1b[B\x1b[B"); // Delete provider
         feed(&mut wizard, b"\r");
         assert_eq!(wizard.breadcrumb(), "Providers / Delete");
         assert_eq!(wizard.hints(), "↑↓ select    enter continue    esc back");

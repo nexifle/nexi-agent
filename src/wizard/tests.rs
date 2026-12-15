@@ -122,10 +122,10 @@ fn root_render_shows_sample_strings_and_one_marker() {
 
     for needle in [
         "Providers",
-        "Tambah provider",
-        "Kelola provider",
-        "Hapus provider",
-        "↑↓ pilih    enter lanjut    esc tutup",
+        "Add provider",
+        "Manage provider",
+        "Delete provider",
+        "↑↓ select    enter continue    esc close",
     ] {
         assert!(
             text.contains(needle),
@@ -142,7 +142,7 @@ fn root_render_shows_sample_strings_and_one_marker() {
     let lines = wizard.lines(80);
     let manage = lines
         .iter()
-        .find(|line| plain(line).contains("Kelola provider"))
+        .find(|line| plain(line).contains("Manage provider"))
         .expect("manage row is rendered");
     let manage = plain(manage);
     assert!(
@@ -155,7 +155,7 @@ fn root_render_shows_sample_strings_and_one_marker() {
         "the count is right-aligned across the full width"
     );
     assert_eq!(wizard.breadcrumb(), "Providers");
-    assert_eq!(wizard.hints(), "↑↓ pilih    enter lanjut    esc tutup");
+    assert_eq!(wizard.hints(), "↑↓ select    enter continue    esc close");
 }
 
 // ---------------------------------------------------------------------------
@@ -165,10 +165,10 @@ fn root_render_shows_sample_strings_and_one_marker() {
 #[test]
 fn empty_provider_set_only_offers_add_and_still_navigates() {
     let mut wizard = wizard(0);
-    assert_eq!(rows_at(&wizard, 80), vec!["  › Tambah provider".to_owned()]);
+    assert_eq!(rows_at(&wizard, 80), vec!["  › Add provider".to_owned()]);
     let text = frame(&wizard, 80);
-    assert!(!text.contains("Kelola provider"));
-    assert!(!text.contains("Hapus provider"));
+    assert!(!text.contains("Manage provider"));
+    assert!(!text.contains("Delete provider"));
 
     // Up/Down wrap onto the single item and never move the marker.
     feed(&mut wizard, b"\x1b[B");
@@ -539,7 +539,7 @@ fn many_providers_at_narrow_width_stay_stable() {
     let text = plain(&lines.concat());
 
     assert_eq!(text.matches('›').count(), 1, "one marker at width 30");
-    assert!(text.contains("Tambah provider"));
+    assert!(text.contains("Add provider"));
     assert!(
         text.contains("25"),
         "the provider count is still shown: {text:?}"
@@ -608,10 +608,10 @@ fn root_without_providers_only_offers_add() {
     let wizard = wizard(0);
     assert_eq!(
         labels(&wizard),
-        vec!["  › Tambah provider".to_owned()],
+        vec!["  › Add provider".to_owned()],
         "root menu with no providers"
     );
-    assert_eq!(wizard.hints(), "↑↓ pilih    enter lanjut    esc tutup");
+    assert_eq!(wizard.hints(), "↑↓ select    enter continue    esc close");
     assert_eq!(wizard.breadcrumb(), "Providers");
     assert_eq!(wizard.status(), None);
     assert_eq!(wizard.desired_height(), 5);
@@ -622,10 +622,10 @@ fn root_with_providers_shows_count_right_aligned() {
     let wizard = wizard(3);
     let labels = labels(&wizard);
     assert_eq!(labels.len(), 3);
-    assert!(labels[0].ends_with("Tambah provider"));
+    assert!(labels[0].ends_with("Add provider"));
     let manage = &labels[1];
     assert!(
-        manage.starts_with("    Kelola provider") && manage.ends_with(" 3"),
+        manage.starts_with("    Manage provider") && manage.ends_with(" 3"),
         "unexpected manage row: {manage:?}"
     );
     assert_eq!(
@@ -633,7 +633,7 @@ fn root_with_providers_shows_count_right_aligned() {
         80,
         "count is right-aligned on the content width"
     );
-    assert!(labels[2].ends_with("Hapus provider"));
+    assert!(labels[2].ends_with("Delete provider"));
 }
 
 #[test]

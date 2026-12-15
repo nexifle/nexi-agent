@@ -1442,8 +1442,8 @@ mod tests {
             !frame.contains("\x1b[?25h"),
             "the caret stays hidden while the wizard is open"
         );
-        assert!(frame.contains("Tambah provider"), "root menu label");
-        assert!(frame.contains("↑↓ pilih"), "root hints");
+        assert!(frame.contains("Add provider"), "root menu label");
+        assert!(frame.contains("↑↓ select"), "root hints");
         assert!(!frame.contains("baris"), "no hidden-line draft markers");
         assert_eq!(area.len(), 5, "root menu height follows the content");
 
@@ -1492,10 +1492,7 @@ mod tests {
             );
             assert!(chat.composer.top <= chat.composer.max_top);
             assert!(!frame.contains("\x1b[?25h"), "rows {rows}: caret hidden");
-            assert!(
-                frame.contains("Tambah provider"),
-                "rows {rows}: root visible"
-            );
+            assert!(frame.contains("Add provider"), "rows {rows}: root visible");
         }
         // A tall menu is clamped at 60% of a short terminal.
         let mut chat = history_chat();
