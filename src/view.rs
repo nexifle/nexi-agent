@@ -26,8 +26,22 @@ fn prompt(frame: &mut String, base: &str) {
     write!(frame, " {ACCENT}›{base} ").unwrap();
 }
 
+/// One-line hint shown while no model is configured (local mode).
+pub(crate) const LOCAL_NOTE: &str = "No model configured — run /provider to add one";
+
+/// Composer placeholder. A configuration that resolves to no model explains the
+/// one thing the user has to do; the hint lives only here, so it is never
+/// repeated into the history and disappears once a model is configured.
+pub(crate) fn placeholder(chat: &Chat) -> &'static str {
+    if chat.status.is_none() && !chat.config.providers.is_empty() {
+        LOCAL_NOTE
+    } else {
+        "Tulis pesan…"
+    }
+}
+
 // Build the footer only when the session data or terminal dimensions change.
-fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) -> usize {
+pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) -> usize {
     if rows < 8 || cols < 28 {
         return 0;
     }
@@ -785,8 +799,13 @@ impl Renderer {
             } else {
                 frame.push_str("   ");
             }
-            if chat.draft.is_empty() && width >= 15 {
-                frame.push_str("\x1b[38;2;171;151;133mTulis pesan…");
+            if chat.draft.is_empty() {
+                // Local mode (a configuration exists but resolves to no model)
+                // shows a one-line hint instead of the plain placeholder.
+                let placeholder = placeholder(chat);
+                if width >= placeholder.width() + 2 {
+                    write!(frame, "\x1b[38;2;171;151;133m{placeholder}").unwrap();
+                }
             } else {
                 let text = chat.draft[draft[i]..end].trim_end_matches('\n');
                 linked_text(

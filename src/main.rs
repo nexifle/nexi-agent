@@ -128,7 +128,12 @@ fn open_image(path: &std::path::Path) -> io::Result<()> {
 
 fn main() -> anyhow::Result<()> {
     let directory = storage::SessionDir::open()?;
-    let session = session::Session::load()?;
+    let start = session::Session::load()?;
+    // `--model` pins the session: a wizard save never switches it to local mode.
+    let pinned = start.pinned.is_some();
+    let mut session = start.session;
+    let loaded_config = start.config;
+    let loaded_path = start.path;
     let terminal = Terminal::enter()?;
     let mut chat = Chat::default();
     chat.directory = Some(directory);
@@ -136,12 +141,16 @@ fn main() -> anyhow::Result<()> {
     chat.status = session.as_ref().map(|s| s.status.clone());
     chat.workdir = std::env::current_dir()?.display().to_string();
     // First run (no config yet): the wizard still knows where to save.
-    chat.config_path = config::Config::path().unwrap_or_default();
+    chat.config_path = loaded_path
+        .clone()
+        .unwrap_or_else(|| config::Config::path().unwrap_or_default());
     if let Some(session) = &session {
         chat.config = session.config.clone();
         chat.config_path = session.path.clone();
         chat.effort = session.effort.clone();
         chat.context_window = session.context_window;
+    } else if let Some(config) = loaded_config {
+        chat.config = config;
     }
     let mut renderer = view::Renderer::default();
     // X11 owns clipboard data only while the handle stays alive.
@@ -153,6 +162,16 @@ fn main() -> anyhow::Result<()> {
         // Async wizard work (model fetch, connection test, a save) must
         // repaint without waiting for the next keystroke.
         if chat.tick() {
+            previous_size = None;
+        }
+        // A wizard save can delete the provider/model the session points at.
+        // Drop the client and continue in local mode instead of keeping a
+        // session that can no longer build a request.
+        if session.is_some() && !pinned && chat.config.select(None).is_err() {
+            session = None;
+            chat.status = None;
+            chat.effort = None;
+            chat.context_window = None;
             previous_size = None;
         }
         if let Some(session) = &session

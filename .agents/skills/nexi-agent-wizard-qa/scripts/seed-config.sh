@@ -3,7 +3,7 @@
 #
 # usage: seed-config.sh CONFIG_PATH BASE_URL [PROVIDER] [MODEL]
 #
-#   CONFIG_PATH  where to write, e.g. "$NEXI_QA_HOME/.local/nexi-agent/config.toml"
+#   CONFIG_PATH  where to write, e.g. "$NEXI_QA_HOME/.config/nexi-agent/config.toml"
 #   BASE_URL     provider base URL, e.g. http://127.0.0.1:PORT/v1
 #   PROVIDER     provider key (default qa-mock)
 #   MODEL        model id with the full settings table (default mock-model-2)

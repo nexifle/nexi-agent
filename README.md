@@ -29,10 +29,14 @@ Setiap kali CLI dijalankan, termasuk dalam mode lokal, Nexi membuat folder baru 
 Salin [contoh konfigurasi](config.example.toml) dan isi variabel lingkungan `OPENAI_API_KEY` di shell sebelum menjalankan Nexi.
 
 ```sh
-mkdir -p ~/.local/nexi-agent
-cp -n config.example.toml ~/.local/nexi-agent/config.toml
+mkdir -p ~/.config/nexi-agent
+cp -n config.example.toml ~/.config/nexi-agent/config.toml
 cargo run
 ```
+
+Konfigurasi dibaca dari `$XDG_CONFIG_HOME/nexi-agent/config.toml`, dan dari `~/.config/nexi-agent/config.toml` bila variabel itu tidak diset atau tidak absolut. Berkas lama di `~/.local/nexi-agent/config.toml` dipindahkan otomatis satu kali ke lokasi baru; bila pemindahan tidak memungkinkan (direktori hanya-baca atau beda filesystem), Nexi tetap membaca berkas lama di tempatnya tanpa mengubah isinya.
+
+Folder sesi dan gambar tidak ikut berpindah: keduanya tetap di `~/.nexi-agent/sessions/`.
 
 Contoh memakai Responses API secara default. Untuk memilih Chat Completions atau model lain saat memulai sesi, gunakan nama provider dan ID model yang terdaftar.
 

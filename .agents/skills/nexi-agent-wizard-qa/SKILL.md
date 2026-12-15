@@ -43,7 +43,8 @@ From a neutral shell, set the anchor first:
 `export REPO_ROOT=/path/to/nexi-agent`.
 
 `HOME` moves every path the app touches: the config
-(`$HOME/.local/nexi-agent/config.toml`), the session/image folder
+(`$XDG_CONFIG_HOME/nexi-agent/config.toml`, default
+`$HOME/.config/nexi-agent/config.toml`), the session/image folder
 (`$HOME/.nexi-agent/sessions/…`). The `XDG_*` variables are set by
 `run-app.sh` so nothing leaks into the real user profile either.
 
@@ -143,7 +144,7 @@ and nothing is submitted. `submit` sends `C-m` as its own keystroke.
 ## Step 3: assert the file the wizard wrote
 
 ```sh
-CONFIG="$NEXI_QA_HOME/.local/nexi-agent/config.toml"
+CONFIG="$NEXI_QA_HOME/.config/nexi-agent/config.toml"
 "$SKILL_DIR/scripts/check-config.sh" "$CONFIG" \
   'default_model = "qa-mock-provider/mock-model-1"'
 cat "$CONFIG"

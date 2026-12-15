@@ -755,12 +755,11 @@ impl Config {
                 validate_settings(key, model, settings)?;
             }
         }
-        if self.providers.is_empty() {
-            ensure!(
-                self.default_model.is_empty(),
-                "default_model must be empty when no provider is configured"
-            );
-        } else if self.select(None).is_err() {
+        // An empty `default_model` is valid in every situation: the app then
+        // opens in local mode and the user can configure a model through the
+        // wizard at any time. A non-empty value must resolve, so a typo never
+        // silently degrades the session to local mode.
+        if !self.default_model.trim().is_empty() && self.select(None).is_err() {
             bail!(
                 "default_model '{}' must name a registered provider and model",
                 self.default_model
@@ -878,10 +877,38 @@ impl Config {
         Ok(())
     }
 
+    /// Path of the configuration file:
+    /// `$XDG_CONFIG_HOME/nexi-agent/config.toml`, defaulting to
+    /// `~/.config/nexi-agent/config.toml`.
+    ///
+    /// A legacy `~/.local/nexi-agent/config.toml` is migrated once; when the
+    /// migration is impossible the legacy file is read in place. This is the
+    /// only startup step that may touch the file system next to the config, and
+    /// it never changes its content.
     pub fn path() -> Result<PathBuf> {
-        Ok(std::env::home_dir()
-            .context("HOME tidak ditemukan")?
-            .join(".local/nexi-agent/config.toml"))
+        Self::load_default().map(|(_, path)| path)
+    }
+
+    /// Startup entry point: [`Config::load_at`] with the process environment.
+    pub fn load_default() -> Result<(Option<Self>, PathBuf)> {
+        let home = std::env::home_dir().context("HOME tidak ditemukan")?;
+        let xdg = std::env::var_os("XDG_CONFIG_HOME");
+        Self::load_at(xdg.as_deref(), &home)
+    }
+
+    /// Load the configuration and report the path it resolved to.
+    ///
+    /// `xdg_config_home` and `home` are injected so the resolution — including
+    /// the one-time legacy migration — is testable without touching the process
+    /// environment or the real home directory. Loading never creates anything.
+    pub fn load_at(
+        xdg_config_home: Option<&std::ffi::OsStr>,
+        home: &Path,
+    ) -> Result<(Option<Self>, PathBuf)> {
+        let preferred = resolve_config_path(xdg_config_home, home);
+        let path = adopt_config(preferred, legacy_config_path(home));
+        let loaded = Self::load(&path).with_context(|| path.display().to_string())?;
+        Ok((loaded, path))
     }
 
     pub fn select<'a>(&'a self, name: Option<&'a str>) -> Result<(&'a Provider, &'a str)> {
@@ -916,6 +943,93 @@ impl Config {
             suffix += 1;
         }
     }
+}
+
+/// Directory of the configuration inside the XDG config base.
+const CONFIG_DIR: &str = "nexi-agent";
+
+/// File name of the configuration inside [`CONFIG_DIR`].
+const CONFIG_FILE: &str = "config.toml";
+
+/// Pure resolution of the configuration path:
+/// `<base>/nexi-agent/config.toml`.
+///
+/// `xdg_config_home` is honoured only when it is non-empty and absolute — the
+/// XDG specification requires a relative value to be ignored — otherwise the
+/// base is `home/.config`. Trailing slashes and empty components are handled by
+/// [`PathBuf::join`].
+pub fn resolve_config_path(xdg_config_home: Option<&std::ffi::OsStr>, home: &Path) -> PathBuf {
+    let base = match xdg_config_home {
+        Some(value) if !value.is_empty() && Path::new(value).is_absolute() => PathBuf::from(value),
+        _ => home.join(".config"),
+    };
+    base.join(CONFIG_DIR).join(CONFIG_FILE)
+}
+
+/// Pre-XDG location of the file, read (and migrated once) for back-compat.
+fn legacy_config_path(home: &Path) -> PathBuf {
+    home.join(".local").join(CONFIG_DIR).join(CONFIG_FILE)
+}
+
+/// Choose the file to read and migrate a legacy one exactly once.
+///
+/// - the XDG file exists: it wins and the legacy file is left untouched;
+/// - only the legacy file exists: move it, falling back to reading it in place
+///   when the move fails (read-only directory, permissions, cross-device);
+/// - neither exists: the XDG path, created on the first save.
+pub(crate) fn adopt_config(preferred: PathBuf, legacy: PathBuf) -> PathBuf {
+    if preferred.exists() || !legacy.exists() {
+        return preferred;
+    }
+    match migrate_config(&legacy, &preferred) {
+        Ok(()) => preferred,
+        Err(_) => legacy,
+    }
+}
+
+/// Move `legacy` to `preferred` without ever losing it.
+///
+/// The caller guarantees `preferred` does not exist, so nothing is overwritten.
+/// A same-filesystem rename is atomic; otherwise a private copy is published
+/// atomically, flushed to disk and only then is the source removed.
+fn migrate_config(legacy: &Path, preferred: &Path) -> io::Result<()> {
+    let Some(parent) = preferred.parent() else {
+        return Err(io::Error::other("configuration path has no directory"));
+    };
+    fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A directory the owner made read-only is respected even when the
+        // process happens to run as root, where `rename` would silently succeed.
+        let mode = fs::metadata(parent)?.permissions().mode();
+        if mode & 0o200 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not writable", parent.display()),
+            ));
+        }
+        // The directory holds credentials; keep it private.
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    if fs::rename(legacy, preferred).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A hand-written legacy file may be group readable; pin 0600.
+            let _ = fs::set_permissions(preferred, fs::Permissions::from_mode(0o600));
+        }
+        return Ok(());
+    }
+    // Different filesystem: publish a private copy atomically, flush it, then
+    // drop the source so a crash can never leave the only copy half written.
+    let text = fs::read_to_string(legacy)?;
+    let temporary = parent.join(format!(".{CONFIG_FILE}.{}.migrate.tmp", std::process::id()));
+    write_atomic(&temporary, preferred, &text)?;
+    if let Ok(file) = fs::File::open(preferred) {
+        let _ = file.sync_all();
+    }
+    fs::remove_file(legacy)
 }
 
 fn create_private(temp: &Path) -> io::Result<fs::File> {
@@ -2008,9 +2122,22 @@ mod tests {
     fn validate_requires_a_resolvable_default_model() {
         Config::default().validate().expect("empty config is valid");
 
+        // An empty `default_model` is valid even when providers are configured:
+        // the app opens in local mode instead of refusing to start.
         let mut config = valid_config();
         config.default_model = String::new();
-        assert!(validation_error(&config).contains("default_model ''"));
+        config
+            .validate()
+            .expect("an empty default_model means local mode");
+
+        // A provider that registers no model yet is valid as well.
+        let mut config = valid_config();
+        config.providers.get_mut("p").unwrap().models.clear();
+        config.providers.get_mut("p").unwrap().settings.clear();
+        config.default_model = String::new();
+        config
+            .validate()
+            .expect("a provider without models is valid");
 
         let mut config = valid_config();
         config.default_model = "p/ghost".into();
@@ -2020,7 +2147,7 @@ mod tests {
             default_model: "p/test".into(),
             ..Config::default()
         };
-        assert!(validation_error(&config).contains("must be empty"));
+        assert!(validation_error(&config).contains("default_model 'p/test'"));
     }
 
     // B1-11
@@ -2107,5 +2234,161 @@ mod tests {
         config.remove_model("p", "ghost");
         assert_eq!(config.default_model, "p/test");
         assert_eq!(config.providers["p"].models, vec!["test".to_owned()]);
+    }
+
+    // XDG-01
+    #[test]
+    fn resolve_config_path_follows_the_xdg_spec() {
+        let home = Path::new("/home/user");
+        let suffix = [CONFIG_DIR, CONFIG_FILE];
+
+        // An absolute XDG base wins.
+        let mut expected = PathBuf::from("/xdg/config");
+        expected.extend(suffix);
+        assert_eq!(
+            resolve_config_path(Some(std::ffi::OsStr::new("/xdg/config")), home),
+            expected
+        );
+
+        // A trailing slash is normalised away by `join`.
+        assert_eq!(
+            resolve_config_path(Some(std::ffi::OsStr::new("/xdg/config/")), home),
+            expected
+        );
+
+        // A relative base is ignored per the specification.
+        for relative in ["config", "./config", "../config"] {
+            let mut fallback = home.join(".config");
+            fallback.extend(suffix);
+            assert_eq!(
+                resolve_config_path(Some(std::ffi::OsStr::new(relative)), home),
+                fallback,
+                "{relative:?} must be ignored"
+            );
+        }
+
+        // Empty and unset fall back to `~/.config`.
+        let mut fallback = home.join(".config");
+        fallback.extend(suffix);
+        assert_eq!(
+            resolve_config_path(Some(std::ffi::OsStr::new("")), home),
+            fallback
+        );
+        assert_eq!(resolve_config_path(None, home), fallback);
+
+        // The file always lives under the `nexi-agent` directory.
+        let path = resolve_config_path(None, home);
+        assert!(path.ends_with("nexi-agent/config.toml"), "{path:?}");
+        assert!(!path.to_string_lossy().contains(".local"));
+    }
+
+    fn write_private(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = create_private(path).expect("file is created");
+        use io::Write;
+        file.write_all(SAMPLE_TOML.as_bytes()).unwrap();
+        drop(file);
+    }
+
+    /// A tiny but valid configuration, used by the migration tests.
+    const SAMPLE_TOML: &str = "default_model = \"acme/m1\"\n\n[providers.acme]\n\
+        api = \"chat-completions\"\nbase_url = \"https://example.com/v1\"\n\
+        models = [\"m1\"]\n";
+
+    fn mode_of(path: &Path) -> u32 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            0o600
+        }
+    }
+
+    // XDG-02
+    #[test]
+    fn a_legacy_config_is_migrated_once_and_keeps_its_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let legacy = legacy_config_path(home);
+        write_private(&legacy);
+        let preferred = resolve_config_path(None, home);
+        assert!(!preferred.exists());
+
+        let chosen = adopt_config(preferred.clone(), legacy.clone());
+        assert_eq!(chosen, preferred, "the XDG path is used after the move");
+        assert!(!legacy.exists(), "the legacy file is gone");
+        assert_eq!(fs::read_to_string(&preferred).unwrap(), SAMPLE_TOML);
+        assert_eq!(mode_of(&preferred), 0o600, "the file stays private");
+        assert_eq!(mode_of(preferred.parent().unwrap()), 0o700);
+
+        // A second run is a no-op: the file already lives at the XDG path.
+        assert_eq!(adopt_config(preferred.clone(), legacy), preferred);
+        assert_eq!(fs::read_to_string(&preferred).unwrap(), SAMPLE_TOML);
+    }
+
+    // XDG-03
+    #[test]
+    fn an_existing_xdg_config_wins_and_the_legacy_file_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let legacy = legacy_config_path(home);
+        write_private(&legacy);
+        let preferred = resolve_config_path(None, home);
+        write_private(&preferred);
+
+        assert_eq!(adopt_config(preferred.clone(), legacy.clone()), preferred);
+        assert!(legacy.exists(), "the legacy file is never removed");
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), SAMPLE_TOML);
+        assert_eq!(fs::read_to_string(&preferred).unwrap(), SAMPLE_TOML);
+    }
+
+    // XDG-04
+    #[test]
+    fn a_blocked_migration_reads_the_legacy_file_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let legacy = legacy_config_path(home);
+        write_private(&legacy);
+        // `~/.config` is a regular file, so the XDG directory cannot be created
+        // — the same failure path as a read-only directory or a permission
+        // error, and it holds for root too.
+        let base = home.join(".config");
+        fs::write(&base, b"not a directory").unwrap();
+        let preferred = resolve_config_path(None, home);
+
+        let chosen = adopt_config(preferred.clone(), legacy.clone());
+        assert_eq!(
+            chosen, legacy,
+            "the legacy path is read in place when the move fails"
+        );
+        assert!(!preferred.exists());
+        assert_eq!(
+            Config::load(&chosen)
+                .unwrap()
+                .expect("configuration")
+                .default_model,
+            "acme/m1"
+        );
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), SAMPLE_TOML);
+    }
+
+    // XDG-05
+    #[test]
+    fn neither_file_present_resolves_to_the_xdg_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let preferred = resolve_config_path(None, home);
+        assert_eq!(
+            adopt_config(preferred.clone(), legacy_config_path(home)),
+            preferred
+        );
+        assert!(
+            !preferred.exists(),
+            "nothing is created before the first save"
+        );
     }
 }
