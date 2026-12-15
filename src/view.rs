@@ -40,32 +40,45 @@ pub fn render(chat: &Chat, (cols, rows): (usize, usize)) -> String {
     let height = draft.len().min(rows / 3);
     let first = (line + 1).saturating_sub(height);
     let divider = rows - height;
-
     let mut history = Vec::new();
-    for message in chat.messages.iter().rev() {
-        let lines = wrap(message, width);
-        for (index, text) in lines.iter().enumerate().rev() {
-            history.push((index == 0, *text));
-            if history.len() == divider - 1 {
-                break;
+    if chat.waiting {
+        history.push(('…', ""));
+    }
+    'messages: for (mark, message) in chat.messages.iter().rev() {
+        for (row, paragraph) in message
+            .split('\n')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .enumerate()
+            .rev()
+        {
+            for (index, text) in wrap(paragraph, width).into_iter().enumerate().rev() {
+                if history.len() >= divider - 1 {
+                    break 'messages;
+                }
+                history.push((if row == 0 && index == 0 { *mark } else { ' ' }, text));
             }
         }
-        if history.len() == divider - 1 {
-            break;
-        }
     }
-    if history.len() < divider - 1 && cols >= 32 {
+    let status = crate::chat::clean(chat.status.as_deref().unwrap_or("LLM belum terhubung."));
+    if history.len() < divider - 1 && cols >= 10 {
+        let label = wrap(status.lines().next().unwrap_or_default(), cols - 8)[0];
         write!(
             frame,
-            "\x1b[{};2H\x1b[1;36mnexi\x1b[0m  LLM belum terhubung.",
+            "\x1b[{};2H\x1b[1;36mnexi\x1b[0m  {label}",
             divider - history.len() - 1
         )
         .unwrap();
     }
-    for (i, (start, text)) in history.iter().enumerate() {
-        let prefix = if *start { "\x1b[2m›\x1b[0m " } else { "  " };
-        write!(frame, "\x1b[{};2H{prefix}{text}", divider - i - 1).unwrap();
+    for (i, (mark, text)) in history.iter().enumerate() {
+        write!(
+            frame,
+            "\x1b[{};2H\x1b[36m{mark}\x1b[0m {text}",
+            divider - i - 1
+        )
+        .unwrap();
     }
+
     write!(
         frame,
         "\x1b[{divider};2H\x1b[2m{}\x1b[0m",

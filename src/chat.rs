@@ -1,14 +1,32 @@
 use unicode_segmentation::UnicodeSegmentation;
 
+pub fn clean(text: &str) -> String {
+    text.replace('\t', "    ")
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
+}
+
 #[derive(Default)]
 pub struct Chat {
-    pub messages: Vec<String>,
+    pub messages: Vec<(char, String)>,
+    pub status: Option<String>,
+    pub waiting: bool,
+    pub submission: Option<String>,
     pub draft: String,
     pub cursor: usize,
     pending: Vec<u8>,
 }
 
 impl Chat {
+    pub fn finish(&mut self, result: anyhow::Result<String>) {
+        self.waiting = false;
+        let (mark, text) = match result {
+            Ok(text) => ('●', text),
+            Err(error) => ('!', error.to_string()),
+        };
+        self.messages.push((mark, clean(&text)));
+    }
     fn left(&self) -> usize {
         self.draft[..self.cursor]
             .grapheme_indices(true)
@@ -25,9 +43,16 @@ impl Chat {
     }
 
     fn submit(&mut self) {
+        if self.waiting {
+            return;
+        }
         let message = self.draft.trim();
         if !message.is_empty() {
-            self.messages.push(message.to_owned());
+            self.messages.push(('›', message.to_owned()));
+            if self.status.is_some() {
+                self.submission = Some(message.to_owned());
+                self.waiting = true;
+            }
         }
         self.draft.clear();
         self.cursor = 0;
@@ -106,7 +131,7 @@ mod tests {
         for byte in "a界c\x1b[D\x7fb\r  \r".bytes() {
             assert!(chat.input(&[byte]));
         }
-        assert_eq!(chat.messages, ["abc"]);
+        assert_eq!(chat.messages[0].1, "abc");
         assert!(chat.draft.is_empty());
         assert!(!chat.input(&[3]));
     }

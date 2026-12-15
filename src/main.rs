@@ -1,4 +1,7 @@
 mod chat;
+mod config;
+mod llm;
+mod session;
 mod view;
 
 use chat::Chat;
@@ -34,12 +37,21 @@ impl Drop for Terminal {
     }
 }
 
-fn main() -> io::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let session = session::Session::load()?;
     let _terminal = Terminal::enter()?;
     let mut chat = Chat::default();
+    chat.status = session.as_ref().map(|s| s.status.clone());
     let mut previous_size = None;
     let mut buffer = [0u8; 4096];
     loop {
+        if let Some(session) = &session
+            && chat.waiting
+            && let Some(reply) = session.poll()?
+        {
+            chat.finish(reply);
+            previous_size = None;
+        }
         let size = termios::tcgetwinsize(stdout())?;
         let dimensions = (size.ws_col as usize, size.ws_row as usize);
         if previous_size != Some(dimensions) {
@@ -54,6 +66,9 @@ fn main() -> io::Result<()> {
         } else {
             if !chat.input(&buffer[..count]) {
                 return Ok(());
+            }
+            if let (Some(session), Some(prompt)) = (&session, chat.submission.take()) {
+                session.send(prompt)?;
             }
             previous_size = None;
         }

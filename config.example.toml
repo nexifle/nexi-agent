@@ -1,0 +1,13 @@
+default_model = "openai/gpt-4.1-mini"
+
+[providers.openai]
+api = "responses"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+models = ["gpt-4.1-mini", "gpt-4.1"]
+
+[providers.openai-chat]
+api = "chat-completions"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+models = ["gpt-4.1-mini", "gpt-4.1"]
