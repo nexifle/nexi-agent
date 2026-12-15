@@ -632,24 +632,46 @@ impl Renderer {
         draft_rows(&chat.draft, width, draft);
         let line = draft.partition_point(|&start| start <= chat.cursor) - 1;
         let column = TEXT_COL + chat.draft[draft[line]..chat.cursor].width();
-        let height = draft.len().min(composer_limit(rows));
         let old_lines = self.footer_lines;
         if resized || self.usage != chat.usage || self.effort != chat.effort {
             self.footer_lines = footer(frame, chat, cols, rows);
             self.usage = chat.usage;
             self.effort.clone_from(&chat.effort);
         }
+        // The wizard clamps an over-tall page to a scrollable window sized from
+        // the terminal height; report it before asking for the frame.
+        let wizard = chat.wizard.as_mut().map(|w| {
+            w.set_rows(rows);
+            w.desired_height()
+        });
         let pad = usize::from(rows >= 12);
+        let height = match wizard {
+            Some(desired) => {
+                // At most 60% of the terminal, and always leave the divider,
+                // the pad row and one history row above the footer.
+                let cap = (rows * 6 / 10).max(1);
+                let available = rows.saturating_sub(self.footer_lines + 2 * pad + 1);
+                desired.min(cap).min(available).max(1)
+            }
+            None => draft.len().min(composer_limit(rows)),
+        };
         let divider = rows - self.footer_lines - height - pad;
         let composer = &mut chat.composer;
         composer.area = divider..divider + height;
         composer.padding = pad;
-        composer.max_top = draft.len() - height;
+        composer.max_top = match wizard {
+            Some(desired) => desired.saturating_sub(height),
+            None => draft.len() - height,
+        };
         composer.top = composer.top.min(composer.max_top);
         if resized {
             composer.manual = false;
         }
-        if !composer.manual {
+        if wizard.is_some() {
+            // The wizard owns its own scroll offset; never follow the caret.
+            composer.manual = false;
+            composer.top = 0;
+        } else if !composer.manual {
             composer.top = composer.top.clamp((line + 1).saturating_sub(height), line);
         }
         let visible = divider - 1 - pad;
@@ -688,7 +710,12 @@ impl Renderer {
         if layout_changed && pad > 0 {
             write!(frame, "\x1b[{};1H{BASE}\x1b[K{RESET}", visible + 1).unwrap();
         }
-        let hidden = (first, chat.composer.max_top - first);
+        let hidden = if wizard.is_some() {
+            // The wizard renders its own headers and hints: no draft markers.
+            (0, 0)
+        } else {
+            (first, chat.composer.max_top - first)
+        };
         if layout_changed || self.hidden != hidden {
             self.hidden = hidden;
             if pad > 0 {
@@ -718,6 +745,37 @@ impl Renderer {
                 }
                 frame.push_str(RESET);
             }
+        }
+        if wizard.is_some() {
+            // The wizard replaces the whole composer block: background and
+            // erase-to-eol per row, no prompt gutter, no placeholder, no
+            // caret. Its own lines already carry breadcrumb/hints/status.
+            let lines = chat
+                .wizard
+                .as_ref()
+                .map(|w| w.lines(width))
+                .unwrap_or_default();
+            // A page clamped to the window still has hidden lines: keep the
+            // scrollbar thumb so the overflow stays visible.
+            let total = chat
+                .wizard
+                .as_ref()
+                .map(|w| w.content_height())
+                .unwrap_or(lines.len())
+                .max(lines.len());
+            let bar = thumb(0, total, height);
+            for row in 0..height {
+                write!(frame, "\x1b[{};1H{COMPOSER}\x1b[K", divider + 1 + row).unwrap();
+                if let Some(text) = lines.get(row) {
+                    frame.push_str(text);
+                }
+                if !bar.is_empty() {
+                    let glyph = if bar.contains(&row) { "┃" } else { "│" };
+                    write!(frame, "\x1b[{cols}G{MUTED}{glyph}").unwrap();
+                }
+                frame.push_str(RESET);
+            }
+            return frame;
         }
         for i in first..first + height {
             let end = draft.get(i + 1).copied().unwrap_or(chat.draft.len());
@@ -1333,5 +1391,165 @@ mod tests {
         assert_eq!(thumb(0, 8, 4), 0..2);
         assert_eq!(thumb(4, 8, 4), 2..4);
         assert_eq!(thumb(999, 1000, 1), 0..1);
+    }
+
+    fn provider(name: &str) -> crate::config::Provider {
+        crate::config::Provider {
+            name: Some(name.to_owned()),
+            api: crate::llm::Api::ChatCompletions,
+            base_url: "https://example.com/v1".to_owned(),
+            api_key: None,
+            api_key_env: None,
+            models: vec![],
+            headers: std::collections::BTreeMap::new(),
+            settings: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn history_chat() -> Chat {
+        let mut chat = Chat::default();
+        chat.messages.push(('›', "why is the sky blue?".into()));
+        chat.messages
+            .push(('●', "Rayleigh scattering explains it. ".repeat(6)));
+        chat.messages.push(('›', "and at sunset?".into()));
+        chat.messages
+            .push(('●', "Longer optical paths scatter blue away. ".repeat(6)));
+        chat
+    }
+
+    fn open_wizard(chat: &mut Chat) {
+        chat.input(b"/provider\r");
+        assert!(chat.wizard.is_some());
+    }
+
+    /// Byte prefix of `frame` before the composer's first row write.
+    fn above_composer(frame: &str, divider: usize) -> &str {
+        let marker = format!("\x1b[{};1H", divider + 1);
+        let cut = frame.find(&marker).unwrap_or(frame.len());
+        &frame[..cut]
+    }
+
+    #[test]
+    fn wizard_replaces_only_the_composer_region() {
+        let mut chat = history_chat();
+        open_wizard(&mut chat);
+        let mut r = Renderer::default();
+        let size = (48, 40);
+        let frame = r.render(&mut chat, size).to_owned();
+        let area = chat.composer.area.clone();
+        assert!(!frame.contains("Tulis pesan…"), "no composer placeholder");
+        assert!(
+            !frame.contains("\x1b[?25h"),
+            "the caret stays hidden while the wizard is open"
+        );
+        assert!(frame.contains("Tambah provider"), "root menu label");
+        assert!(frame.contains("↑↓ pilih"), "root hints");
+        assert!(!frame.contains("baris"), "no hidden-line draft markers");
+        assert_eq!(area.len(), 5, "root menu height follows the content");
+
+        // Same history rendered without the wizard: everything above the
+        // composer must be byte identical.
+        let mut control = history_chat();
+        // Five draft rows keep the composer at the wizard's height.
+        control.input(b"1\n2\n3\n4\n5");
+        let mut cr = Renderer::default();
+        let cframe = cr.render(&mut control, size).to_owned();
+        assert_eq!(control.composer.area, area, "same composer region");
+        assert_eq!(
+            above_composer(&frame, area.start),
+            above_composer(&cframe, area.start),
+            "chat history above the composer is untouched"
+        );
+    }
+
+    #[test]
+    fn wizard_height_is_capped_and_keeps_the_footer_consistent() {
+        for rows in [9usize, 17, 40] {
+            let mut chat = history_chat();
+            for (index, name) in ["OpenAI", "OpenRouter", "Local"].iter().enumerate() {
+                chat.config
+                    .providers
+                    .insert(format!("provider-{index}"), provider(name));
+            }
+            open_wizard(&mut chat);
+            let mut r = Renderer::default();
+            let frame = r.render(&mut chat, (60, rows)).to_owned();
+            let area = chat.composer.area.clone();
+            let cap = (rows * 6 / 10).max(1);
+            assert!(!area.is_empty(), "rows {rows}: composer is never empty");
+            assert!(
+                area.len() <= cap,
+                "rows {rows}: 60% cap, {} > {cap}",
+                area.len()
+            );
+            assert!(
+                area.end <= rows - r.footer_lines,
+                "rows {rows}: composer stays above the footer"
+            );
+            assert!(
+                area.start > 1 + chat.composer.padding,
+                "rows {rows}: history keeps a row above the divider"
+            );
+            assert!(chat.composer.top <= chat.composer.max_top);
+            assert!(!frame.contains("\x1b[?25h"), "rows {rows}: caret hidden");
+            assert!(
+                frame.contains("Tambah provider"),
+                "rows {rows}: root visible"
+            );
+        }
+        // A tall menu is clamped at 60% of a short terminal.
+        let mut chat = history_chat();
+        for (index, name) in ["A", "B", "C"].iter().enumerate() {
+            chat.config
+                .providers
+                .insert(format!("p{index}"), provider(name));
+        }
+        open_wizard(&mut chat);
+        let mut r = Renderer::default();
+        let frame = r.render(&mut chat, (40, 10)).to_owned();
+        assert_eq!(chat.composer.area.len(), 6, "clamped to 6/10 of 10 rows");
+        assert!(
+            frame.contains("\x1b[40G\x1b[38;2;169;148;131m┃"),
+            "overflowing wizard content still draws the composer scrollbar"
+        );
+    }
+
+    #[test]
+    fn wizard_scrolls_tall_pages_on_short_terminals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = history_chat();
+        chat.config_path = dir.path().join("config.toml");
+        chat.input(b"/provider\r");
+        // Add flow to the review page with one manually added model.
+        for bytes in [
+            &b"\r"[..],
+            b"\r",
+            b"OpenRouter\r",
+            b"https://openrouter.ai/api/v1\r",
+            b"\r",
+            b"sk-test-123\r",
+            b"\x1b[B",
+            b"\r",
+            b"gpt-4.1\r",
+            b"\r",
+        ] {
+            chat.input(bytes);
+        }
+        let mut r = Renderer::default();
+        let frame = r.render(&mut chat, (60, 10)).to_owned();
+        assert_eq!(chat.composer.area.len(), 6, "clamped to rows*3/5");
+        assert!(frame.contains("› Save provider"), "selected row visible");
+        chat.input(b"\x1b[B\x1b[B");
+        let frame = r.render(&mut chat, (60, 10)).to_owned();
+        assert!(
+            frame.contains("› Discard"),
+            "scrolling follows the selection: {frame:?}"
+        );
+
+        // On a tall terminal the whole review page is rendered again.
+        let frame = r.render(&mut chat, (60, 24)).to_owned();
+        for needle in ["Save provider", "Edit configuration", "Discard"] {
+            assert!(frame.contains(needle), "missing {needle}: {frame:?}");
+        }
     }
 }

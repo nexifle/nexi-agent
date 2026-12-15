@@ -58,6 +58,10 @@ models = ["model-a", "model-b"]
 
 Gunakan `--model local/model-a` atau ubah `default_model` di bagian atas TOML. Nilai `api` menentukan endpoint yang ditambahkan ke `base_url`, yaitu `chat-completions` untuk `/chat/completions` atau `responses` untuk `/responses`. Bila perlu autentikasi Bearer, isi `api_key_env` dengan nama variabel lingkungan yang menyimpan kunci. Gunakan HTTPS untuk server jarak jauh.
 
+## Wizard `/provider`
+
+Ketik `/provider` di composer untuk membuka wizard. Pilih `Tambah provider` untuk mengisi protokol, nama, base URL, lalu autentikasi dan model. Pilih `Kelola provider` untuk membuka daftar provider, mengubah pengaturan, menguji koneksi, menduplikasi, atau menghapusnya; `Hapus provider` membuka konfirmasi dengan pilihan awal `Cancel`. Konfigurasi baru ditulis ke TOML hanya saat Anda memilih `Save provider`, dan langsung berlaku tanpa memulai ulang CLI. Pengaturan detail per model belum tersedia pada milestone ini.
+
 ## Pengembangan
 
 - `src/main.rs`, `chat.rs`, dan `view.rs` mengatur terminal, composer, serta tampilan chat.

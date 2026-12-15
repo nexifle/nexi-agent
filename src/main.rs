@@ -6,6 +6,7 @@ mod session;
 mod storage;
 mod usage;
 mod view;
+mod wizard;
 
 use chat::Chat;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -53,6 +54,11 @@ fn plain_text(bytes: &[u8]) -> bool {
 // Older terminals can send an unmarked paste over multiple reads. Only
 // coalesce plain-text bursts, never wait on ordinary single key presses.
 fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> io::Result<bool> {
+    // While the wizard owns the composer every byte is a key press: never
+    // coalesce a burst into a composer paste.
+    if chat.wizard.is_some() {
+        return Ok(chat.input(bytes));
+    }
     if bytes.len() < 2 || !chat.idle_input() || !plain_text(bytes) {
         return Ok(chat.input(bytes));
     }
@@ -84,6 +90,21 @@ fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> 
     Ok(true)
 }
 
+// While the wizard has background work in flight the loop must not block on
+// stdin: wait briefly, then return to the top so `chat.tick()` can drain the
+// async reply and repaint. `None` means "nothing readable yet".
+fn wait_input(input: &impl std::os::fd::AsFd, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 50_000_000,
+    };
+    let mut fds = [PollFd::new(input, PollFlags::IN)];
+    if poll(&mut fds, Some(&timeout))? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(rustix::io::read(input, buffer)?))
+}
+
 fn open_image(path: &std::path::Path) -> io::Result<()> {
     use std::process::{Command, Stdio};
     let opener = if cfg!(target_os = "macos") {
@@ -112,7 +133,11 @@ fn main() -> anyhow::Result<()> {
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
     chat.status = session.as_ref().map(|s| s.status.clone());
     chat.workdir = std::env::current_dir()?.display().to_string();
+    // First run (no config yet): the wizard still knows where to save.
+    chat.config_path = config::Config::path().unwrap_or_default();
     if let Some(session) = &session {
+        chat.config = session.config.clone();
+        chat.config_path = session.path.clone();
         chat.effort = session.effort.clone();
         chat.context_window = session.context_window;
     }
@@ -123,6 +148,11 @@ fn main() -> anyhow::Result<()> {
     let mut previous_size = None;
     let mut buffer = [0u8; 4096];
     loop {
+        // Async wizard work (model fetch, connection test, a save) must
+        // repaint without waiting for the next keystroke.
+        if chat.tick() {
+            previous_size = None;
+        }
         if let Some(session) = &session
             && chat.waiting
             && let Some(reply) = session.poll()?
@@ -143,7 +173,16 @@ fn main() -> anyhow::Result<()> {
             stdout().flush()?;
             previous_size = Some(dimensions);
         }
-        let count = rustix::io::read(stdin(), &mut buffer[..])?;
+        let count = if chat.wizard.as_ref().is_some_and(|wizard| wizard.busy()) {
+            match wait_input(&stdin(), &mut buffer[..])? {
+                Some(count) => count,
+                // Nothing to read yet: loop so `chat.tick()` repaints the
+                // async result without waiting for the next keystroke.
+                None => continue,
+            }
+        } else {
+            rustix::io::read(stdin(), &mut buffer[..])?
+        };
         if count == 0 {
             chat.expire_escape();
         } else {

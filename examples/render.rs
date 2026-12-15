@@ -2,6 +2,10 @@
 #![allow(dead_code)]
 #[path = "../src/chat.rs"]
 mod chat;
+#[path = "../src/config.rs"]
+mod config;
+#[path = "../src/llm.rs"]
+mod llm;
 #[path = "../src/markdown.rs"]
 mod markdown;
 #[path = "../src/storage.rs"]
@@ -10,6 +14,8 @@ mod storage;
 mod usage;
 #[path = "../src/view.rs"]
 mod view;
+#[path = "../src/wizard/mod.rs"]
+mod wizard;
 
 use std::{hint::black_box, time::Instant};
 

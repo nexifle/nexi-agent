@@ -1,5 +1,7 @@
+use crate::config::Config;
 use crate::storage::{Paste, SessionDir};
 use crate::usage::{Reply, Usage};
+use crate::wizard::Wizard;
 use std::path::{Path, PathBuf};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -282,6 +284,14 @@ pub struct Chat {
     pub draft: String,
     pub cursor: usize,
     pub composer: Composer,
+    /// Live configuration; replaced when the wizard saves a new one.
+    pub config: Config,
+    /// Where `config` is loaded from and saved to.
+    pub config_path: PathBuf,
+    /// The `/provider` wizard while it owns the composer.
+    pub wizard: Option<Wizard>,
+    /// Draft line that opened the wizard, restored when it closes.
+    pub stash: Option<String>,
     pub backspace_is_bs: bool,
     pending: Vec<u8>,
     paste: Option<Vec<u8>>,
@@ -622,8 +632,34 @@ impl Chat {
         }
     }
 
+    /// Composer line that starts with `/` never reaches the chat history.
+    fn slash(&mut self) {
+        let command = self.draft.split_whitespace().next().unwrap_or_default();
+        if command == "/provider" {
+            self.wizard = Some(Wizard::new(self.config.clone(), self.config_path.clone()));
+            // The typed line (and any attachments still bound to the draft
+            // bytes) is restored verbatim when the wizard closes.
+            self.stash = Some(std::mem::take(&mut self.draft));
+            self.cursor = 0;
+        } else {
+            self.messages
+                .push(('!', format!("Unknown command: {command}")));
+            self.scroll.push(Scroll::Bottom);
+            self.draft.clear();
+            self.cursor = 0;
+            self.attachments.clear();
+        }
+        self.undo = History::default();
+        self.redo = History::default();
+        self.typing = false;
+    }
+
     fn submit(&mut self) {
         if self.waiting {
+            return;
+        }
+        if self.draft.trim_start().starts_with('/') {
+            self.slash();
             return;
         }
         let message = self.draft.as_str();
@@ -649,6 +685,19 @@ impl Chat {
         self.cursor = 0;
     }
 
+    /// Poll the wizard. Returns `true` when the frame must be redrawn.
+    pub fn tick(&mut self) -> bool {
+        let Some(wizard) = &mut self.wizard else {
+            return false;
+        };
+        let mut redraw = wizard.poll();
+        if let Some(config) = wizard.take_saved() {
+            self.config = config;
+            redraw = true;
+        }
+        redraw
+    }
+
     pub fn expire_escape(&mut self) {
         if self.pending.first() == Some(&27) {
             self.pending.clear();
@@ -657,6 +706,22 @@ impl Chat {
 
     // Reads can split both UTF-8 characters and terminal escape sequences.
     pub fn input(&mut self, bytes: &[u8]) -> bool {
+        if let Some(mut wizard) = self.wizard.take() {
+            if wizard.input(bytes) {
+                self.wizard = Some(wizard);
+                return true;
+            }
+            // `Save provider` closes the wizard while it writes the config, so
+            // drain the saved config here: `tick` runs before the read and
+            // would never see it, and the new config must apply immediately.
+            if let Some(config) = wizard.take_saved() {
+                self.config = config;
+            }
+            self.draft = self.stash.take().unwrap_or_default();
+            self.cursor = self.draft.len();
+            self.composer.manual = false;
+            return true;
+        }
         for mut byte in bytes.iter().copied() {
             if let Some(data) = &mut self.paste {
                 data.push(byte);
@@ -1193,5 +1258,182 @@ mod tests {
         let mut chat = Chat::default();
         chat.input("a👩‍💻\x7f".as_bytes());
         assert_eq!(chat.draft, "a");
+    }
+
+    fn wizard_chat() -> Chat {
+        let mut chat = Chat {
+            status: Some("test".into()),
+            config_path: PathBuf::from("/tmp/nexi-config.toml"),
+            ..Chat::default()
+        };
+        chat.messages.push(('●', "existing history".into()));
+        chat
+    }
+
+    #[test]
+    fn provider_command_opens_wizard_and_esc_restores_the_draft() {
+        let mut chat = wizard_chat();
+        chat.input(b"/provider");
+        assert_eq!(chat.cursor, "/provider".len());
+        assert!(chat.input(b"\r"), "opening the wizard never quits");
+        assert!(chat.wizard.is_some(), "enter on /provider opens the wizard");
+        assert!(chat.messages.len() == 1, "no message is pushed");
+        assert_eq!(chat.messages[0].1, "existing history");
+        assert!(chat.draft.is_empty(), "the composer is cleared while open");
+        assert_eq!(chat.stash.as_deref(), Some("/provider"));
+        assert!(chat.submission.is_none(), "nothing is sent to the model");
+        assert!(chat.input(b"\x1b"), "esc is handled by the wizard");
+        assert!(chat.wizard.is_none());
+        assert_eq!(chat.draft, "/provider", "draft restored verbatim");
+        assert_eq!(chat.cursor, chat.draft.len(), "cursor at the end");
+        assert_eq!(chat.messages.len(), 1, "history stayed untouched");
+        assert!(chat.stash.is_none());
+    }
+
+    #[test]
+    fn unknown_slash_command_pushes_exactly_one_system_line() {
+        let mut chat = wizard_chat();
+        chat.input(b"/foo bar");
+        assert!(chat.input(b"\r"));
+        assert!(
+            chat.wizard.is_none(),
+            "unknown commands never open the wizard"
+        );
+        assert_eq!(chat.messages.len(), 2);
+        assert_eq!(chat.messages[1], ('!', "Unknown command: /foo".to_owned()));
+        assert!(chat.draft.is_empty());
+        assert!(chat.submission.is_none());
+    }
+
+    #[test]
+    fn wizard_swallows_enter_and_text_and_never_quits() {
+        let mut chat = wizard_chat();
+        chat.input(b"/provider\r");
+        assert!(chat.wizard.is_some());
+        let history = chat.messages.clone();
+        assert!(chat.input(b"\r"), "enter inside the wizard never quits");
+        assert_eq!(chat.messages, history, "enter never appends a message");
+        assert!(chat.input(b"typed text"));
+        assert!(
+            chat.draft.is_empty(),
+            "printable text never lands in the draft"
+        );
+        assert!(chat.input(&[4]), "ctrl+d inside the wizard never quits");
+        assert!(
+            chat.wizard.is_some(),
+            "ctrl+d only clears a wizard selection"
+        );
+        assert!(chat.input(&[3]), "ctrl+c on empty wizard input closes it");
+        assert!(chat.wizard.is_none());
+        assert_eq!(chat.draft, "/provider", "the stashed draft comes back");
+        assert_eq!(chat.messages, history);
+    }
+
+    #[test]
+    fn tick_polls_only_while_the_wizard_is_open() {
+        let mut chat = wizard_chat();
+        assert!(!chat.tick(), "nothing to poll without a wizard");
+        chat.input(b"/provider\r");
+        let config = chat.config.clone();
+        assert!(!chat.tick(), "the root menu has no asynchronous work");
+        assert!(chat.wizard.is_some(), "tick never closes the wizard");
+        assert_eq!(chat.config, config, "config is only replaced by a save");
+        // `take_saved` is only reachable through the provider flow's save step
+        // (B4); `Wizard` exposes no way to fake a saved config from here.
+    }
+
+    #[test]
+    fn saving_through_the_wizard_applies_the_config_without_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut chat = Chat {
+            status: Some("test".into()),
+            config_path: path.clone(),
+            ..Chat::default()
+        };
+        chat.input(b"/provider");
+        assert!(chat.input(b"\r"), "opening the wizard never quits");
+        assert!(chat.wizard.is_some());
+
+        // Add flow: protocol -> name -> URL -> API key -> add manually -> review.
+        for bytes in [
+            &b"\r"[..],                        // Add provider
+            b"\r",                             // OpenAI Chat Completions
+            b"OpenRouter\r",                   // name
+            b"https://openrouter.ai/api/v1\r", // base URL
+            b"\r",                             // API key
+            b"sk-test-123\r",                  // secret entry
+            b"\x1b[B",                         // Add manually
+            b"\r",                             // open the id input
+            b"gpt-4.1\r",                      // add the ids
+            b"\r",                             // continue to review
+        ] {
+            assert!(chat.input(bytes), "wizard stays open for {bytes:?}");
+            assert!(chat.wizard.is_some());
+        }
+
+        // `main` polls before each read, so the save and the close arrive in
+        // the same call; the saved config must be applied right there.
+        assert!(!chat.tick(), "nothing is saved before the review page");
+        assert!(chat.input(b"\r"), "Save provider never quits the app");
+        assert!(chat.wizard.is_none(), "saving closes the wizard");
+        assert_eq!(chat.draft, "/provider", "the stashed draft comes back");
+
+        assert!(
+            chat.config.providers.contains_key("openrouter"),
+            "live config: {:?}",
+            chat.config.providers.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(chat.config.default_model, "openrouter/gpt-4.1");
+        assert_eq!(
+            chat.config.providers["openrouter"].models,
+            ["gpt-4.1".to_owned()]
+        );
+        let disk = Config::load(&path)
+            .unwrap()
+            .expect("config written on save");
+        assert_eq!(disk, chat.config, "on-disk TOML matches the live config");
+    }
+
+    #[test]
+    fn a_manage_edit_that_does_not_close_the_wizard_is_applied_by_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = Config::default();
+        config.providers.insert(
+            "acme".to_owned(),
+            crate::config::Provider {
+                name: Some("Acme".to_owned()),
+                api: crate::llm::Api::ChatCompletions,
+                base_url: "https://example.com/v1".to_owned(),
+                api_key: Some("sk-test-123".to_owned()),
+                api_key_env: None,
+                models: vec!["m1".to_owned()],
+                headers: BTreeMap::new(),
+                settings: BTreeMap::new(),
+            },
+        );
+        config.save(&path).unwrap();
+        let mut chat = Chat {
+            status: Some("test".into()),
+            config_path: path.clone(),
+            config: config.clone(),
+            ..Chat::default()
+        };
+        chat.input(b"/provider\r");
+        // Manage -> the only provider -> Name.
+        chat.input(b"\x1b[B\r"); // Manage
+        assert!(chat.wizard.is_some());
+        chat.input(b"\r"); // open the provider detail
+        chat.input(b"\r"); // open the Name editor
+        chat.input(b"\x03"); // clear the field
+        chat.input(b"Renamed\r"); // commit; the wizard stays open
+        assert!(chat.wizard.is_some(), "a manage edit keeps the wizard open");
+        assert!(chat.tick(), "the pending save is drained by tick");
+        assert_eq!(
+            chat.config.providers["acme"].name.as_deref(),
+            Some("Renamed")
+        );
+        assert!(chat.wizard.is_some());
     }
 }

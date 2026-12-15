@@ -7,6 +7,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env, fs,
+    path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
 };
@@ -17,6 +18,10 @@ pub struct Session {
     pub status: String,
     pub effort: Option<String>,
     pub context_window: Option<u64>,
+    /// Configuration the session was created from (live-replaced on save).
+    pub config: Config,
+    /// Path the configuration was loaded from.
+    pub path: PathBuf,
 }
 
 impl Session {
@@ -39,9 +44,7 @@ impl Session {
                 _ => bail!("Argumen tidak dikenal: {arg}"),
             }
         }
-        let path = env::home_dir()
-            .context("HOME tidak ditemukan")?
-            .join(".local/nexi-agent/config.toml");
+        let path = Config::path()?;
         let Some(config) = Config::load(&path).with_context(|| path.display().to_string())? else {
             ensure!(
                 model.is_none() && paths.is_empty(),
@@ -63,7 +66,7 @@ impl Session {
             let bytes = fs::read(&path).with_context(|| path.clone())?;
             images.push(Image::from_bytes(&bytes).context(path)?);
         }
-        let mut status = model.unwrap_or(config.default_model);
+        let mut status = model.unwrap_or_else(|| config.default_model.clone());
         if !images.is_empty() {
             status.push_str(&format!(" · {} gambar", images.len()));
         }
@@ -118,6 +121,8 @@ impl Session {
             status,
             effort,
             context_window,
+            config,
+            path,
         }))
     }
 
