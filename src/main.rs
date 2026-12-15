@@ -6,6 +6,7 @@ mod usage;
 mod view;
 
 use chat::Chat;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 use std::io::{self, IsTerminal, Write, stdin, stdout};
 
@@ -25,7 +26,7 @@ impl Terminal {
         termios::tcsetattr(stdin(), OptionalActions::Now, &raw)?;
         let terminal = Self(original);
         // Request distinct modified Enter keys via xterm modifyOtherKeys and Kitty.
-        stdout().write_all(b"\x1b[?1049h\x1b[>4;1m\x1b[>1u\x1b[?1006h\x1b[?1002h")?;
+        stdout().write_all(b"\x1b[?1049h\x1b[?2004h\x1b[>4;1m\x1b[>1u\x1b[?1006h\x1b[?1002h")?;
         stdout().flush()?;
         Ok(terminal)
     }
@@ -34,10 +35,51 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = termios::tcsetattr(stdin(), OptionalActions::Now, &self.0);
-        let _ =
-            stdout().write_all(b"\x1b[0m\x1b[?1002l\x1b[?1006l\x1b[?25h\x1b[<u\x1b[>4m\x1b[?1049l");
+        let _ = stdout().write_all(
+            b"\x1b[0m\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[<u\x1b[>4m\x1b[?1049l",
+        );
         let _ = stdout().flush();
     }
+}
+
+fn plain_text(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|b| matches!(b, b'\t' | b'\r' | b'\n' | 32..=126 | 128..))
+}
+
+// Older terminals can send an unmarked paste over multiple reads. Only
+// coalesce plain-text bursts, never wait on ordinary single key presses.
+fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> io::Result<bool> {
+    if bytes.len() < 2 || !chat.idle_input() || !plain_text(bytes) {
+        return Ok(chat.input(bytes));
+    }
+    let mut burst = bytes.to_vec();
+    let mut buffer = [0; 4096];
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 8_000_000,
+    };
+    let mut fds = [PollFd::new(input, PollFlags::IN)];
+    while poll(&mut fds, Some(&timeout))? != 0 {
+        let count = rustix::io::read(input, &mut buffer[..])?;
+        let next = &buffer[..count];
+        if count == 0 || !plain_text(next) {
+            chat.insert_paste(burst);
+            return Ok(chat.input(next));
+        }
+        burst.extend_from_slice(next);
+    }
+    // A slow source can split a UTF-8 character across bursts.
+    if let Err(err) = std::str::from_utf8(&burst)
+        && err.error_len().is_none()
+    {
+        let partial = burst.split_off(err.valid_up_to());
+        chat.insert_paste(burst);
+        return Ok(chat.input(&partial));
+    }
+    chat.insert_paste(burst);
+    Ok(true)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -73,7 +115,7 @@ fn main() -> anyhow::Result<()> {
         if count == 0 {
             chat.expire_escape();
         } else {
-            if !chat.input(&buffer[..count]) {
+            if !read_input(&stdin(), &mut chat, &buffer[..count])? {
                 return Ok(());
             }
             if let (Some(session), Some(prompt)) = (&session, chat.submission.take()) {
@@ -81,5 +123,46 @@ fn main() -> anyhow::Result<()> {
             }
             previous_size = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn unmarked_paste_across_reads_and_separate_enter() {
+        let (input, mut writer) = UnixStream::pair().unwrap();
+        let mut chat = Chat::default();
+        writer.write_all(b"\nbeta\rgamma\r").unwrap();
+        assert!(read_input(&input, &mut chat, b"alpha\r").unwrap());
+        assert_eq!(chat.draft, "alpha\nbeta\ngamma\n");
+        assert!(chat.messages.is_empty());
+        assert!(read_input(&input, &mut chat, b"\r").unwrap());
+        assert_eq!(chat.messages.len(), 1);
+        writer.write_all(&b"more\r".repeat(2000)).unwrap();
+        assert!(read_input(&input, &mut chat, b"first\r").unwrap());
+        assert_eq!(chat.draft, "[#2001 lines]");
+        assert!(read_input(&input, &mut chat, b"\x7f").unwrap());
+        assert!(chat.draft.is_empty());
+    }
+
+    #[test]
+    fn fragmented_unicode_and_bracketed_input() {
+        let (input, _writer) = UnixStream::pair().unwrap();
+        let mut chat = Chat::default();
+        for bytes in [
+            b"X\xe7\x95".as_slice(),
+            b"\x8c",
+            b"\x1b[20",
+            b"0~a\rb",
+            b"c\rd",
+            b"\x1b[201~",
+        ] {
+            assert!(read_input(&input, &mut chat, bytes).unwrap());
+        }
+        assert_eq!(chat.draft, "X界a\nbc\nd");
+        assert!(chat.messages.is_empty());
     }
 }

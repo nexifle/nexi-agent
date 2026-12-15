@@ -1,4 +1,5 @@
 use crate::usage::{Reply, Usage};
+use std::{collections::VecDeque, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 // Report byte offsets so wrapped lines can borrow the original message.
@@ -47,7 +48,21 @@ pub enum Scroll {
     Drag(usize),
     Release,
 }
-fn arrow(sequence: &[u8]) -> Option<u8> {
+
+enum Movement {
+    Vertical(isize),
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+}
+
+fn movement(sequence: &[u8]) -> Option<Movement> {
+    match sequence {
+        b"\x1bb" => return Some(Movement::WordLeft),
+        b"\x1bf" => return Some(Movement::WordRight),
+        _ => {}
+    }
     let data = sequence
         .strip_prefix(b"\x1b[")
         .or_else(|| sequence.strip_prefix(b"\x1bO"))?;
@@ -59,15 +74,26 @@ fn arrow(sequence: &[u8]) -> Option<u8> {
     let key = fields.next()?.split(':').next()?;
     let mut flags = fields.next().unwrap_or("1").split(':');
     let modifiers = flags.next()?.parse::<u16>().ok()?.checked_sub(1)? & !(64 | 128);
-    if modifiers != 0 || flags.next() == Some("3") {
+    if flags.next() == Some("3") {
         return None;
     }
-    match (end, key) {
-        (b'u', "57350") => Some(b'D'),
-        (b'u', "57351") => Some(b'C'),
-        (b'u', "57352") => Some(b'A'),
-        (b'u', "57353") => Some(b'B'),
-        (b'A'..=b'D', "" | "1") => Some(end),
+    let direction = match (end, key) {
+        (b'u', "57350") => b'D',
+        (b'u', "57351") => b'C',
+        (b'u', "57352") => b'A',
+        (b'u', "57353") => b'B',
+        (b'u', "98") if modifiers == 2 => b'D',
+        (b'u', "102") if modifiers == 2 => b'C',
+        (b'A'..=b'D', "" | "1") => end,
+        _ => return None,
+    };
+    match (direction, modifiers) {
+        (b'A', 0) => Some(Movement::Vertical(-1)),
+        (b'B', 0) => Some(Movement::Vertical(1)),
+        (b'C', 0) => Some(Movement::Right),
+        (b'D', 0) => Some(Movement::Left),
+        (b'C', 2 | 4) => Some(Movement::WordRight),
+        (b'D', 2 | 4) => Some(Movement::WordLeft),
         _ => None,
     }
 }
@@ -100,7 +126,8 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
         (13, 1) | (10, 0) => Some(b'\n'),
         (8 | 127, 0) => Some(127),
         (b'a'..=b'z' | b'A'..=b'Z', 4) => Some(key & 0x1f),
-        (3 | 4 | 10, 4) => Some(key),
+        (b'z' | b'Z' | 26, 5) => Some(25), // Ctrl+Shift+Z maps to Ctrl+Y
+        (3 | 4 | 10 | 11 | 25 | 26, 4) => Some(key),
         _ => None,
     }
 }
@@ -138,6 +165,52 @@ pub struct Composer {
     preferred_column: Option<usize>,
 }
 
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+// Only these ranges represent attachments. Typed text that looks like a
+// label stays literal, even when several attachments have identical labels.
+struct Attachment {
+    range: Range<usize>,
+    text: String,
+}
+
+// A reversible replacement owns only the removed text and attachments.
+struct Edit {
+    range: Range<usize>,
+    text: String,
+    attachments: Vec<Attachment>,
+    cursor: usize,
+}
+
+impl Edit {
+    fn bytes(&self) -> usize {
+        self.text.len() + self.attachments.iter().map(|a| a.text.len()).sum::<usize>()
+    }
+}
+
+#[derive(Default)]
+struct History {
+    edits: VecDeque<Edit>,
+    bytes: usize,
+}
+
+impl History {
+    fn push(&mut self, edit: Edit) {
+        self.bytes += edit.bytes();
+        self.edits.push_back(edit);
+        // Always allow the latest operation to be reversed, even for a huge paste.
+        while self.edits.len() > 128 || (self.bytes > 16 * 1024 * 1024 && self.edits.len() > 1) {
+            self.bytes -= self.edits.pop_front().unwrap().bytes();
+        }
+    }
+
+    fn pop(&mut self) -> Option<Edit> {
+        let edit = self.edits.pop_back()?;
+        self.bytes -= edit.bytes();
+        Some(edit)
+    }
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub messages: Vec<(char, String)>,
@@ -153,12 +226,135 @@ pub struct Chat {
     pub cursor: usize,
     pub composer: Composer,
     pending: Vec<u8>,
+    paste: Option<Vec<u8>>,
+    attachments: Vec<Attachment>,
+    undo: History,
+    redo: History,
+    typing: bool,
 }
 
 impl Chat {
-    fn newline(&mut self) {
-        self.draft.insert(self.cursor, '\n');
-        self.cursor += 1;
+    fn replace(&mut self, range: Range<usize>, text: &str, restored: Vec<Attachment>) -> Edit {
+        let end = range.start + text.len();
+        let first = self
+            .attachments
+            .partition_point(|a| a.range.end <= range.start);
+        let last = self
+            .attachments
+            .partition_point(|a| a.range.start < range.end);
+        for a in &mut self.attachments[last..] {
+            a.range.start = a.range.start - range.len() + text.len();
+            a.range.end = a.range.end - range.len() + text.len();
+        }
+        let removed = self.attachments.splice(first..last, restored).collect();
+        let inverse = Edit {
+            range: range.start..end,
+            text: self.draft[range.clone()].to_owned(),
+            attachments: removed,
+            cursor: self.cursor,
+        };
+        self.draft.replace_range(range, text);
+        self.cursor = end;
+        inverse
+    }
+
+    fn edit(&mut self, range: Range<usize>, text: &str) {
+        self.typing = false;
+        if range.is_empty() && text.is_empty() {
+            return;
+        }
+        let inverse = self.replace(range, text, Vec::new());
+        self.undo.push(inverse);
+        self.redo = History::default();
+    }
+
+    fn type_char(&mut self, ch: char) {
+        let mut buf = [0; 4];
+        let text = ch.encode_utf8(&mut buf);
+        if self.typing
+            && let Some(previous) = self.undo.edits.back_mut()
+            && previous.range.end == self.cursor
+            && (ch.is_whitespace() || !self.draft[..self.cursor].ends_with(char::is_whitespace))
+        {
+            previous.range.end += text.len();
+            self.replace(self.cursor..self.cursor, text, Vec::new());
+        } else {
+            self.edit(self.cursor..self.cursor, text);
+        }
+        self.typing = true;
+    }
+
+    fn restore(&mut self, undoing: bool) {
+        self.typing = false;
+        let entry = if undoing {
+            self.undo.pop()
+        } else {
+            self.redo.pop()
+        };
+        if let Some(edit) = entry {
+            let mut inverse = self.replace(edit.range, &edit.text, edit.attachments);
+            // Preserve the pre-edit cursor across repeated undo/redo cycles.
+            inverse.cursor = edit.cursor;
+            if undoing {
+                self.cursor = edit.cursor;
+                self.redo.push(inverse);
+            } else {
+                self.undo.push(inverse);
+            }
+        }
+    }
+
+    pub fn idle_input(&self) -> bool {
+        self.paste.is_none() && self.pending.is_empty()
+    }
+
+    pub fn insert_paste(&mut self, bytes: Vec<u8>) {
+        self.composer.manual = false;
+        self.composer.preferred_column = None;
+        let mut text = String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        if text.contains('\r') {
+            text = text.replace("\r\n", "\n").replace('\r', "\n");
+        }
+        text.retain(|c| matches!(c, '\n' | '\t') || !c.is_control());
+        let lines = text.lines().count();
+        let start = self.cursor;
+        if lines > 30 || text.chars().count() > 4000 {
+            let unit = if lines == 1 { "line" } else { "lines" };
+            self.edit(start..start, &format!("[#{lines} {unit}]"));
+            let index = self.attachments.partition_point(|a| a.range.start < start);
+            self.attachments.insert(
+                index,
+                Attachment {
+                    range: start..self.cursor,
+                    text,
+                },
+            );
+        } else {
+            self.edit(start..start, &text.replace('\t', "    "));
+        }
+    }
+
+    fn prompt(&self) -> String {
+        let mut prompt = String::new();
+        let mut offset = 0;
+        for a in &self.attachments {
+            prompt.push_str(&self.draft[offset..a.range.start]);
+            prompt.push_str(&a.text);
+            offset = a.range.end;
+        }
+        prompt.push_str(&self.draft[offset..]);
+        prompt
+    }
+
+    // Mouse and vertical navigation can land in the middle of a label.
+    fn snap(&self, pos: usize, right: bool) -> usize {
+        for a in &self.attachments {
+            if a.range.start < pos && pos < a.range.end {
+                return if right { a.range.end } else { a.range.start };
+            }
+        }
+        pos
     }
 
     fn vertical(&mut self, step: isize) {
@@ -200,6 +396,7 @@ impl Chat {
             used += g.width();
             self.cursor += g.len();
         }
+        self.cursor = self.snap(self.cursor, false);
     }
 
     fn click(&mut self, col: usize, row: usize) {
@@ -225,18 +422,58 @@ impl Chat {
         self.messages.push((mark, clean(&text)));
     }
     fn left(&self) -> usize {
-        self.draft[..self.cursor]
+        let pos = self.draft[..self.cursor]
             .grapheme_indices(true)
             .next_back()
-            .map_or(0, |(i, _)| i)
+            .map_or(0, |(i, _)| i);
+        self.snap(pos, false)
     }
 
     fn right(&self) -> usize {
-        self.cursor
+        let pos = self.cursor
             + self.draft[self.cursor..]
                 .graphemes(true)
                 .next()
-                .map_or(0, str::len)
+                .map_or(0, str::len);
+        self.snap(pos, true)
+    }
+
+    fn move_cursor(&mut self, movement: Movement) {
+        self.composer.manual = false;
+        if !matches!(movement, Movement::Vertical(_)) {
+            self.composer.preferred_column = None;
+        }
+        self.cursor = match movement {
+            Movement::Left => self.left(),
+            Movement::Right => self.right(),
+            Movement::WordLeft => {
+                let pos = self.draft[..self.cursor]
+                    .unicode_word_indices()
+                    .next_back()
+                    .map_or(0, |(start, _)| start);
+                self.snap(pos, false)
+            }
+            Movement::WordRight => {
+                let pos = self.draft[self.cursor..]
+                    .unicode_word_indices()
+                    .next()
+                    .map_or(self.draft.len(), |(start, word)| {
+                        self.cursor + start + word.len()
+                    });
+                self.snap(pos, true)
+            }
+            Movement::Vertical(step) => return self.vertical(step),
+        };
+    }
+
+    fn delete_line(&mut self) {
+        let start = self.draft[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+        if let Some(offset) = self.draft[self.cursor..].find('\n') {
+            self.edit(start..self.cursor + offset + 1, "");
+        } else {
+            // The last line owns the separator before it.
+            self.edit(start.saturating_sub(1)..self.draft.len(), "");
+        }
     }
 
     fn submit(&mut self) {
@@ -248,10 +485,14 @@ impl Chat {
             self.messages.push(('›', message.to_owned()));
             self.scroll.push(Scroll::Bottom);
             if self.status.is_some() {
-                self.submission = Some(message.to_owned());
+                self.submission = Some(self.prompt());
                 self.waiting = true;
             }
         }
+        self.undo = History::default();
+        self.redo = History::default();
+        self.typing = false;
+        self.attachments.clear();
         self.draft.clear();
         self.cursor = 0;
     }
@@ -265,6 +506,15 @@ impl Chat {
     // Reads can split both UTF-8 characters and terminal escape sequences.
     pub fn input(&mut self, bytes: &[u8]) -> bool {
         for mut byte in bytes.iter().copied() {
+            if let Some(data) = &mut self.paste {
+                data.push(byte);
+                if data.ends_with(PASTE_END) {
+                    let mut data = self.paste.take().unwrap();
+                    data.truncate(data.len() - PASTE_END.len());
+                    self.insert_paste(data);
+                }
+                continue;
+            }
             if byte >= 0x20 && self.pending.first() == Some(&27) {
                 self.pending.push(byte);
                 if matches!(byte, b'u' | b'~')
@@ -274,17 +524,8 @@ impl Chat {
                     byte = control;
                 } else {
                     let seq = self.pending.as_slice();
-                    if let Some(direction) = arrow(seq) {
-                        self.composer.manual = false;
-                        if matches!(direction, b'C' | b'D') {
-                            self.composer.preferred_column = None;
-                        }
-                        match direction {
-                            b'A' => self.vertical(-1),
-                            b'B' => self.vertical(1),
-                            b'C' => self.cursor = self.right(),
-                            _ => self.cursor = self.left(),
-                        }
+                    if let Some(action) = movement(seq) {
+                        self.move_cursor(action);
                         self.pending.clear();
                         continue;
                     }
@@ -295,6 +536,7 @@ impl Chat {
                     }
                     match self.pending.as_slice() {
                         b"\x1b[" | b"\x1bO" => continue,
+                        b"\x1b[200~" => self.paste = Some(Vec::new()),
                         b"\x1b[5~" => self.scroll.push(Scroll::Page(-1)),
                         b"\x1b[6~" => self.scroll.push(Scroll::Page(1)),
                         b"\x1b[1;5H" => self.scroll.push(Scroll::Top),
@@ -315,7 +557,7 @@ impl Chat {
                         b"\x1b[H" | b"\x1bOH" => self.cursor = 0,
                         b"\x1b[F" | b"\x1bOF" => self.cursor = self.draft.len(),
                         b"\x1b[3~" => {
-                            self.draft.drain(self.cursor..self.right());
+                            self.edit(self.cursor..self.right(), "");
                         }
                         _ if self.pending.len() < 32 && (0x20..=0x3f).contains(&byte) => continue,
                         _ => {}
@@ -324,7 +566,7 @@ impl Chat {
                     continue;
                 }
             }
-            if matches!(byte, 3 | 4) {
+            if byte == 4 || (byte == 3 && self.draft.is_empty()) {
                 return false;
             }
             if !matches!(byte, 0x80..=0xbf) {
@@ -335,24 +577,31 @@ impl Chat {
                 self.composer.preferred_column = None;
             }
             match byte {
-                27 => self.pending.push(byte),
+                27 => {
+                    self.typing = false;
+                    self.pending.push(byte);
+                }
+                3 => self.edit(0..self.draft.len(), ""),
+                26 => self.restore(true),
+                25 => self.restore(false),
                 13 => self.submit(),
-                10 => self.newline(),
+                10 => self.edit(self.cursor..self.cursor, "\n"),
+                11 => self.delete_line(),
                 8 | 127 => {
                     let start = self.left();
-                    self.draft.drain(start..self.cursor);
-                    self.cursor = start;
+                    self.edit(start..self.cursor, "");
                 }
-                1 => self.cursor = 0,
-                5 => self.cursor = self.draft.len(),
+                1 | 5 => {
+                    self.typing = false;
+                    self.cursor = if byte == 1 { 0 } else { self.draft.len() };
+                }
                 0..=31 => {}
                 _ => {
                     self.pending.push(byte);
                     match std::str::from_utf8(&self.pending) {
                         Ok(s) => {
                             if !s.contains(char::is_control) {
-                                self.draft.insert_str(self.cursor, s);
-                                self.cursor += s.len();
+                                self.type_char(s.chars().next().unwrap());
                             }
                         }
                         Err(e) if e.error_len().is_none() => continue,
@@ -369,6 +618,240 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn undo_cursor_is_stable_across_navigation_and_redo() {
+        let mut chat = Chat::default();
+        chat.input(b"abc\nxyz\x1b[D\x0b\x1a");
+        assert_eq!(chat.cursor, 6);
+        chat.input(b"\x01\x19");
+        assert_eq!(chat.cursor, 3);
+        chat.input(b"\x1a");
+        assert_eq!(chat.cursor, 6);
+        assert_eq!(chat.draft, "abc\nxyz");
+    }
+
+    #[test]
+    fn clear_undo_redo_preserves_cursor_and_attachments() {
+        let mut chat = Chat::default();
+        let data = "code\n".repeat(50);
+        chat.input(format!("start\n\x1b[200~{data}\x1b[201~end\x1b[D").as_bytes());
+        let pos = chat.cursor;
+        assert!(chat.input(b"\x03"));
+        assert!(chat.draft.is_empty());
+        assert_eq!(chat.cursor, 0);
+        chat.input(b"\x1a");
+        assert_eq!(chat.prompt(), format!("start\n{data}end"));
+        assert_eq!(chat.cursor, pos);
+        chat.input(b"\x19");
+        assert!(chat.draft.is_empty());
+        assert!(!chat.input(b"\x03"));
+    }
+
+    #[test]
+    fn history_groups_typing_and_resets_on_submit_or_new_edits() {
+        let mut chat = Chat::default();
+        chat.input("hello dunia\x1a".as_bytes());
+        assert_eq!(chat.draft, "hello ");
+        chat.input(b"\x19\n\x1b[200~a\rb\x1b[201~\x1a");
+        assert_eq!(chat.draft, "hello dunia\n");
+        chat.input(b"\x1a");
+        assert_eq!(chat.draft, "hello dunia");
+        chat.input(b"!\x19");
+        assert_eq!(chat.draft, "hello dunia!");
+        chat.input(b"\r\x1a\x19");
+        assert!(chat.draft.is_empty());
+        assert_eq!(chat.messages.len(), 1);
+    }
+
+    #[test]
+    fn history_shortcuts_from_extended_terminals() {
+        for (clear, undo, redo) in [
+            ("\x1b[99;133u", "\x1b[122;133u", "\x1b[122;134u"),
+            ("\x1b[99;5u", "\x1b[122;5u", "\x1b[121;5u"),
+            ("\x1b[27;5;99~", "\x1b[27;5;122~", "\x1b[27;6;90~"),
+        ] {
+            let mut chat = Chat::default();
+            chat.input("界".as_bytes());
+            for (seq, expected) in [(clear, ""), (undo, "界"), (redo, "")] {
+                for b in seq.bytes() {
+                    assert!(chat.input(&[b]));
+                }
+                assert_eq!(chat.draft, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn undo_redo_line_and_attachment_deletion() {
+        let mut chat = Chat::default();
+        let a = "first\n".repeat(31);
+        let b = "second\n".repeat(31);
+        chat.input(format!("\x1b[200~{a}\x1b[201~\n\x1b[200~{b}\x1b[201~").as_bytes());
+        chat.input(b"\x1b[H\x0b\x1a");
+        assert_eq!(chat.prompt(), format!("{a}\n{b}"));
+        chat.input(b"\x19");
+        assert_eq!(chat.prompt(), b);
+        chat.input(b"\x1b[3~\x1a\x1a");
+        assert_eq!(chat.prompt(), format!("{a}\n{b}"));
+        chat.input(b"\x19\x19");
+        assert!(chat.draft.is_empty());
+    }
+    #[test]
+    fn ctrl_k_deletes_whole_logical_lines() {
+        for key in ["\x0b", "\x1b[107;5u", "\x1b[107;197u", "\x1b[27;5;107~"] {
+            let mut chat = Chat::default();
+            chat.composer.width = 4;
+            chat.input("one\n界long line\n\nlast\x1b[H\x1b[B\x1b[C".as_bytes());
+            for byte in key.bytes() {
+                assert!(chat.input(&[byte]));
+            }
+            assert_eq!(chat.draft, "one\n\nlast");
+            assert_eq!(chat.cursor, 4);
+            chat.input(key.as_bytes());
+            assert_eq!(chat.draft, "one\nlast");
+            chat.input(key.as_bytes());
+            assert_eq!(chat.draft, "one");
+            assert_eq!(chat.cursor, 3);
+            chat.input(key.as_bytes());
+            chat.input(key.as_bytes());
+            assert!(chat.draft.is_empty());
+            assert!(chat.messages.is_empty());
+        }
+    }
+
+    #[test]
+    fn ctrl_k_removes_only_attachments_on_deleted_line() {
+        let mut chat = Chat::default();
+        let data = "x\n".repeat(31);
+        chat.input(
+            format!("old\x1b[200~{data}\x1b[201~\nkeep\x1b[200~{data}\x1b[201~\x1b[H\x0b")
+                .as_bytes(),
+        );
+        assert_eq!(chat.cursor, 0);
+        assert_eq!(chat.prompt(), format!("keep{data}"));
+        assert_eq!(chat.attachments.len(), 1);
+    }
+
+    #[test]
+    fn word_shortcuts_in_split_terminal_input() {
+        for (left, right) in [
+            ("\x1b[1;5D", "\x1b[1;5C"),
+            ("\x1b[1;3D", "\x1b[1;3C"),
+            ("\x1b[1;197:2D", "\x1b[1;197:2C"),
+            ("\x1b[57350;5u", "\x1b[57351;5u"),
+            ("\x1bb", "\x1bf"),
+            ("\x1b[98;3u", "\x1b[102;3u"),
+        ] {
+            let mut chat = Chat::default();
+            chat.input("cafe\u{301}  \nnaïve".as_bytes());
+            for (key, pos) in [
+                (left, 9),
+                (left, 0),
+                (left, 0),
+                (right, 6),
+                (right, 15),
+                (right, 15),
+            ] {
+                for b in key.bytes() {
+                    assert!(chat.input(&[b]));
+                }
+                assert_eq!(chat.cursor, pos, "{key:?}");
+            }
+            chat.input(b"\x1b[1;5:3D\x1b[57350;5:3u");
+            assert_eq!(chat.cursor, chat.draft.len());
+        }
+    }
+
+    #[test]
+    fn word_motion_keeps_paste_atomic() {
+        let mut chat = Chat::default();
+        chat.input(format!("foo_bar\x1b[200~{}\x1b[201~baz", "a\n".repeat(31)).as_bytes());
+        chat.input(b"\x1b[1;5D\x1b[1;5D");
+        assert_eq!(chat.cursor, 7);
+        chat.input(b"\x1b[1;5D");
+        assert_eq!(chat.cursor, 0);
+        chat.input(b"\x1b[1;5C\x1b[1;5C!");
+        assert_eq!(chat.draft, "foo_bar[#31 lines]!baz");
+    }
+
+    #[test]
+    fn paste_at_inline_limits_remains_editable() {
+        for text in ["a\n".repeat(30), "界".repeat(4000)] {
+            let mut chat = Chat::default();
+            chat.input(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+            assert_eq!(chat.draft, text);
+            assert!(chat.attachments.is_empty());
+        }
+    }
+
+    #[test]
+    fn paste_does_not_submit() {
+        for data in ["a\rb\rc", "a\rb", "a\r\nb\n", "界\r🦀"] {
+            let input = format!("\x1b[200~{data}\x1b[201~");
+            for size in 1..=input.len() {
+                let mut chat = Chat::default();
+                for bytes in input.as_bytes().chunks(size) {
+                    assert!(chat.input(bytes));
+                }
+                assert!(chat.messages.is_empty(), "{:?}", chat.messages);
+                assert_eq!(chat.draft, data.replace("\r\n", "\n").replace('\r', "\n"));
+                chat.input(b"\r");
+                assert_eq!(chat.messages.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn paste_click_and_vertical_navigation_keep_label_intact() {
+        let mut chat = Chat::default();
+        chat.composer.width = 40;
+        chat.composer.area = 1..3;
+        chat.input(format!("\x1b[200~{}\x1b[201~\nabc\x1b[AX", "a\n".repeat(31)).as_bytes());
+        assert_eq!(chat.draft, "X[#31 lines]\nabc");
+        chat.input(b"\x1b[<0;8;2MY\x1b[C!");
+        assert_eq!(chat.draft, "XY[#31 lines]!\nabc");
+        assert_eq!(chat.prompt(), format!("XY{}!\nabc", "a\n".repeat(31)));
+    }
+
+    #[test]
+    fn paste_control_bytes_are_inert() {
+        let mut chat = Chat::default();
+        assert!(chat.input(b"\x1b[200~a\x03\x04\x1b[D\x7f\rb\x1b[201~!"));
+        assert_eq!(chat.draft, "a[D\nb!");
+        assert!(chat.messages.is_empty());
+    }
+
+    #[test]
+    fn paste_attachments_follow_edits_and_expand_only_on_send() {
+        let mut chat = Chat {
+            status: Some("test".into()),
+            ..Default::default()
+        };
+        let a = "\talpha\n".repeat(255);
+        let b = "beta\n".repeat(255);
+        chat.input(format!("X\x1b[200~{a}\x1b[201~\n\x1b[200~{b}\x1b[201~").as_bytes());
+        assert_eq!(chat.draft, "X[#255 lines]\n[#255 lines]");
+        chat.input(b"\x1b[D\x7f\x1b[D!\x1b[C\n");
+        assert_eq!(chat.draft, "X![#255 lines]\n[#255 lines]");
+        chat.input(b"\x1b[H[#255 lines]\r");
+        assert_eq!(chat.submission.unwrap(), format!("[#255 lines]X!{a}\n{b}"));
+        assert_eq!(
+            chat.messages[0].1,
+            "[#255 lines]X![#255 lines]\n[#255 lines]"
+        );
+    }
+
+    #[test]
+    fn paste_delete_and_backspace_remove_whole_attachments() {
+        let mut chat = Chat::default();
+        let data = format!("\x1b[200~{}\x1b[201~", "x".repeat(4001));
+        chat.input(data.repeat(2).as_bytes());
+        assert_eq!(chat.draft, "[#1 line][#1 line]");
+        chat.input(b"\x7f");
+        assert_eq!(chat.draft, "[#1 line]");
+        chat.input(b"\x1b[H\x1b[3~");
+        assert!(chat.draft.is_empty());
+    }
     #[test]
     fn extended_exit_keys() {
         for seq in [

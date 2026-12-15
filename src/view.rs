@@ -400,10 +400,7 @@ fn composer_limit(rows: usize) -> usize {
         0..=5 => 1,
         6..=11 => 2,
         12..=19 => 3,
-        20..=29 => 5,
-        30..=44 => 8,
-        45..=59 => 12,
-        _ => 16,
+        _ => rows * 2 / 5,
     }
 }
 
@@ -547,6 +544,18 @@ impl Renderer {
 mod tests {
     use super::*;
     #[test]
+    fn composer_grows_with_terminal_height_before_scrolling() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.input(format!("\x1b[200~{}last\x1b[201~", "line\n".repeat(19)).as_bytes());
+        for (rows, height) in [(43, 17), (60, 20), (24, 9)] {
+            r.render(&mut chat, (191, rows));
+            assert_eq!(chat.composer.area.len(), height);
+            assert_eq!(r.hidden, (20 - height, 0));
+        }
+    }
+
+    #[test]
     fn composer_hidden_counts_and_click_after_scrolling() {
         let mut chat = Chat::default();
         let mut r = Renderer::default();
@@ -625,7 +634,7 @@ mod tests {
     fn composer_scroll_follows_edits_and_resize() {
         let mut chat = Chat::default();
         let mut r = Renderer::default();
-        chat.input(b"1\n2\n3\n4\n5\n6\n7\n8");
+        chat.input(b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12");
         let size = (80, 24);
         r.render(&mut chat, size);
         assert_eq!(chat.composer.top, 3);
@@ -642,10 +651,10 @@ mod tests {
         r.render(&mut chat, (80, 40));
         assert_eq!(chat.composer.max_top, 0);
         r.render(&mut chat, (80, 12));
-        assert_eq!(chat.composer.top, 5);
+        assert_eq!(chat.composer.top, 9);
         chat.input(b"\x1b[A\x1b[A\x1b[A");
         r.render(&mut chat, (80, 12));
-        assert_eq!(chat.composer.top, 4);
+        assert_eq!(chat.composer.top, 8);
     }
 
     #[test]

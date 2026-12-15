@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rustix = { version = "1", features = ["termios"] }
+rustix = { version = "1", features = ["termios", "event"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 anyhow = "1"

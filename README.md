@@ -6,7 +6,7 @@ CLI coding berbasis Rust untuk terminal Unix yang mendukung ANSI. TUI digambar l
 cargo run
 ```
 
-Tanpa konfigurasi, chat berjalan lokal dan pesan hanya tampil selama sesi. Enter mengirim pesan. Ctrl+C atau Ctrl+D keluar.
+Tanpa konfigurasi, chat berjalan lokal dan pesan hanya tampil selama sesi. Enter mengirim pesan. Ctrl+D keluar. Ctrl+C mengosongkan draft atau keluar jika draft sudah kosong.
 
 ## Konfigurasi LLM
 
@@ -55,6 +55,16 @@ Jalankan `cargo test` untuk menguji TUI, konfigurasi, dan kedua protokol dengan 
 
 Tekan **Enter** untuk mengirim seluruh draft. Gunakan **Shift+Enter** atau **Ctrl+J** untuk membuat baris baru. Jika terminal mengirim kode yang sama untuk Shift+Enter dan Enter, gunakan Ctrl+J. Nexi mengenali protokol keyboard Kitty dan xterm modifyOtherKeys.
 
+Paste beberapa baris sekaligus untuk memasukkannya ke composer. Tekan **Enter** setelah selesai mengedit untuk mengirim. Nexi memakai *bracketed paste*. Pada terminal tanpa dukungan ini, Nexi mengenali teks yang masuk beruntun. Jika terminal mengirim pemisah baris secara terpisah dengan jeda panjang, pemisah itu bisa terbaca sebagai Enter.
+
+Paste lebih dari 30 baris atau 4.000 karakter tampil sebagai satu lampiran teks, misalnya `[#255 lines]`. Gunakan ← dan → untuk melewatinya, **Backspace** dari kanan atau **Delete** dari kiri untuk menghapusnya sekaligus. Anda bisa menyisipkan teks dan baris baru di kedua sisinya. Riwayat chat menampilkan label ringkas. Model menerima isi lampiran di posisi label saat pesan dikirim.
+
+Gunakan **Ctrl+←** untuk menuju awal kata dan **Ctrl+→** untuk menuju akhir kata. Navigasi ini bisa melewati pergantian baris dan memperlakukan setiap lampiran sebagai satu kata. Jika terminal menangkap pintasan tersebut, coba **Alt+← / →** atau **Alt+B / Alt+F**.
+
+Gunakan **Ctrl+Z** untuk membatalkan perubahan dan **Ctrl+Y** untuk mengulanginya. **Ctrl+Shift+Z** juga bisa digunakan untuk redo jika terminal membedakannya dari Ctrl+Z. Ketikan berurutan dikelompokkan per kata. Paste dan penghapusan seluruh draft dengan **Ctrl+C** masing-masing bisa dibatalkan dalam satu langkah, termasuk lampiran dan posisi kursor. Riwayat undo dihapus saat draft dikirim.
+
+Tekan **Ctrl+K** untuk menghapus seluruh baris tempat kursor berada, termasuk lampiran di baris itu. Teks yang terbungkus otomatis tetap dianggap satu baris sampai ada pemisah baris.
+
 Saat draft lebih dari satu baris, ↑ dan ↓ memindahkan kursor antarbaris, termasuk baris yang terbungkus otomatis. Gulir dengan roda mouse di atas teks composer atau seret scrollbar di sisi kanannya untuk melihat bagian lain tanpa memindahkan kursor. Saat Anda mengetik lagi, composer kembali menampilkan kursor.
 
 Klik teks untuk memindahkan kursor. Indikator `↑ 2 baris` dan `↓ 3 baris` menunjukkan jumlah baris yang tersembunyi di atas dan di bawah composer, termasuk baris yang terbungkus otomatis.
@@ -64,10 +74,9 @@ Klik teks untuk memindahkan kursor. Indikator `↑ 2 baris` dan `↓ 3 baris` me
 | 3–5 | 1 |
 | 6–11 | 2 |
 | 12–19 | 3 |
-| 20–29 | 5 |
-| 30–44 | 8 |
-| 45–59 | 12 |
-| 60 ke atas | 16 |
+| 20 ke atas | 40% dari tinggi terminal, dibulatkan ke bawah |
+
+Composer tumbuh mengikuti isi draft. Pada terminal setinggi 24, 43, dan 60 baris, batasnya masing-masing 9, 17, dan 24 baris teks.
 
 ## Navigasi chat
 
