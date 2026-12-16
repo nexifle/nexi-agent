@@ -3,6 +3,13 @@ use crate::storage::{Summary, atomic_write};
 use anyhow::{Context, Result, ensure};
 use std::io::{BufRead, BufReader, Write};
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SavedUsage {
+    Current(Usage, Estimate, SessionUsage),
+    Legacy(Usage, Estimate),
+}
+
 // Prefer the first request over greetings, Markdown decoration and pasted data.
 // Keep identifiers, file names and the language of the original prompt intact.
 fn topic(text: &str) -> Option<String> {
@@ -113,7 +120,7 @@ impl Chat {
         atomic_write(&dir.writable_path()?.join("chat.jsonl"), |out| {
             serde_json::to_writer(&mut *out, &summary)?;
             writeln!(out)?;
-            serde_json::to_writer(&mut *out, &(self.usage, self.estimate))?;
+            serde_json::to_writer(&mut *out, &(self.usage, self.estimate, self.totals))?;
             writeln!(out)?;
             for (i, message) in self.messages.iter().enumerate() {
                 serde_json::to_writer(
@@ -155,7 +162,13 @@ impl Chat {
                 summary.cwd == std::env::current_dir()?,
                 "Session belongs to another working directory"
             );
-            let (usage, estimate) = serde_json::from_str(&lines.next().context("Missing usage")??)?;
+            let (usage, estimate, totals) =
+                match serde_json::from_str(&lines.next().context("Missing usage")??)? {
+                    SavedUsage::Current(usage, estimate, totals) => (usage, estimate, totals),
+                    SavedUsage::Legacy(usage, estimate) => {
+                        (usage, estimate, SessionUsage::from_request(usage, estimate))
+                    }
+                };
             let mut messages = Vec::new();
             let mut attachments = BTreeMap::new();
             let mut activities = BTreeMap::new();
@@ -211,6 +224,9 @@ impl Chat {
             self.message_attachments = attachments;
             self.usage = usage;
             self.estimate = estimate;
+            self.totals = totals;
+            self.in_flight = SessionUsage::default();
+            self.pending_compacted = false;
             self.scroll = vec![Scroll::Bottom];
             self.retry = None;
             self.streaming = None;
@@ -361,16 +377,39 @@ mod tests {
         chat.workdir = "workspace".into();
         chat.backspace_is_bs = true;
         chat.input(b"old prompt\r");
-        chat.usage.total = Some(120);
+        chat.commit_usage(
+            Usage {
+                input: Some(100),
+                output: Some(20),
+                total: Some(120),
+                cached: None,
+            },
+            Default::default(),
+        );
         chat.save_chat().unwrap();
         chat.waiting = true;
         chat.append_delta("partial");
+        chat.update_usage(
+            Usage {
+                input: Some(500),
+                output: Some(50),
+                total: Some(550),
+                cached: None,
+            },
+            Default::default(),
+        );
         chat.input(b"/clear\r");
         chat.save_chat().unwrap();
         let next = SessionDir::pending(root.path(), chrono::Local::now().date_naive());
         chat.switch_chat(next).unwrap();
         assert!(chat.messages.is_empty() && chat.draft.is_empty());
-        assert!(!chat.waiting && chat.streaming.is_none() && chat.usage.total.is_none());
+        assert!(
+            !chat.waiting
+                && chat.streaming.is_none()
+                && chat.usage.total.is_none()
+                && chat.totals == SessionUsage::default()
+                && chat.displayed_totals() == SessionUsage::default()
+        );
         assert!(chat.backspace_is_bs);
         assert_eq!(chat.workdir, "workspace");
         chat.input(b"\x1a");
@@ -381,6 +420,17 @@ mod tests {
             chat.messages,
             [('›', "old prompt".into()), ('●', "partial".into())]
         );
+        // Transient in-flight usage from the interrupted turn is not persisted into totals.
+        assert_eq!(
+            chat.totals,
+            SessionUsage {
+                input: Some(100),
+                output: Some(20),
+                input_estimated: false,
+                output_estimated: false,
+            }
+        );
+        assert_eq!(chat.displayed_totals(), chat.totals);
     }
 
     #[test]
@@ -451,5 +501,110 @@ mod tests {
         chat.input(b"\x03\x1b");
         assert!(chat.expire_escape());
         assert!(chat.picker.is_none());
+    }
+
+    #[test]
+    fn resume_handles_current_and_legacy_usage_records() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Current 3-tuple format preserves totals and estimation flags across resume.
+        let mut chat = new_chat(root.path());
+        chat.input(b"hello\r");
+        chat.commit_usage(
+            Usage {
+                input: Some(500),
+                output: Some(100),
+                total: Some(600),
+                cached: Some(50),
+            },
+            Default::default(),
+        );
+        chat.commit_usage(
+            Usage {
+                input: Some(700),
+                output: None,
+                total: None,
+                cached: None,
+            },
+            Estimate {
+                input: None,
+                output: Some(40),
+                elapsed: std::time::Duration::from_secs(1),
+            },
+        );
+        chat.save_chat().unwrap();
+        let dir_path = chat.directory.as_ref().unwrap().path().to_owned();
+        drop(chat);
+
+        let mut loaded = Chat::default();
+        loaded
+            .restore_chat(SessionDir::resume(dir_path.clone()).unwrap())
+            .unwrap();
+        assert_eq!(
+            loaded.totals,
+            SessionUsage {
+                input: Some(1_200),
+                output: Some(140),
+                input_estimated: false,
+                output_estimated: true,
+            }
+        );
+        assert_eq!(loaded.usage.input, Some(700));
+        assert_eq!(loaded.displayed_totals(), loaded.totals);
+        drop(loaded);
+
+        // Rewrite line 2 as a legacy 2-tuple with recorded usage -> seeded from (usage, estimate).
+        let file = dir_path.join("chat.jsonl");
+        let lines: Vec<String> = std::fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let legacy_usage = serde_json::to_string(&(
+            Usage {
+                input: Some(180_992),
+                output: Some(1_406),
+                total: Some(182_398),
+                cached: Some(3_828),
+            },
+            Estimate::default(),
+        ))
+        .unwrap();
+        std::fs::write(
+            &file,
+            format!("{}\n{legacy_usage}\n{}\n", lines[0], lines[2]),
+        )
+        .unwrap();
+        let mut legacy = Chat::default();
+        legacy
+            .restore_chat(SessionDir::resume(dir_path.clone()).unwrap())
+            .unwrap();
+        assert_eq!(
+            legacy.totals,
+            SessionUsage {
+                input: Some(180_992),
+                output: Some(1_406),
+                input_estimated: false,
+                output_estimated: false,
+            }
+        );
+        drop(legacy);
+
+        // Empty legacy 2-tuple stays empty (no spurious 0 or ~0).
+        let empty_legacy = serde_json::to_string(&(Usage::default(), Estimate::default())).unwrap();
+        std::fs::write(
+            &file,
+            format!("{}\n{empty_legacy}\n{}\n", lines[0], lines[2]),
+        )
+        .unwrap();
+        let mut empty = Chat::default();
+        empty
+            .restore_chat(SessionDir::resume(dir_path).unwrap())
+            .unwrap();
+        assert_eq!(empty.totals, SessionUsage::default());
+        assert!(!empty.totals.input_estimated && !empty.totals.output_estimated);
+        let mut frame = String::new();
+        crate::view::footer(&mut frame, &empty, 120, 24);
+        assert!(!frame.contains("↑ ") && !frame.contains("↓ ") && !frame.contains("token"));
     }
 }

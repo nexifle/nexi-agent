@@ -137,9 +137,9 @@ model_post_turn_compact_threshold_percent = 80
 
 - `model_auto_compact_token_limit` sets a positive token target for automatic compaction. The model's capacity still takes precedence. Required context can exceed the target up to the hard model limit.
 - `model_auto_compact_token_limit_scope` defaults to `"total"`. This counts input plus output and reserves the requested output allowance before inference. Use `"input"` to apply the target to input only. Both modes respect the model's output reservation.
-- `model_post_turn_compact_threshold_percent` accepts integers from 1 through 100. The example compacts after a completed turn at 128,000 tokens if the model supports the full 160,000-token target. With no explicit token target, the percentage uses the available model capacity for the selected scope.
+- `model_post_turn_compact_threshold_percent` accepts integers from 0 through 100. With `model_auto_compact_token_limit` also set, `0` disables only the lower post-turn percentage threshold while the explicit token limit still applies both post-turn and mid-turn; with no token limit set, `0` disables automatic threshold compaction altogether (both post-turn and mid-turn). The example compacts after a completed turn at 128,000 tokens if the model supports the full 160,000-token target. With no explicit token target, the percentage uses the available model capacity for the selected scope; when both `model_auto_compact_token_limit` and `model_post_turn_compact_threshold_percent` are omitted, it defaults to `80`.
 
-Nexi checks usage from the last provider request in the turn, falling back to local estimates. At the threshold it drops earlier optional events from the recent context, retaining the latest answer for continuity. Required events and archived evidence remain available. Tool follow-ups use the full token target. Without these settings, Nexi keeps history that fits the model’s input budget. Crossing a checkpoint does not trigger compaction.
+Nexi checks usage from the last provider request in the turn, falling back to local estimates. At the threshold it drops earlier optional events from the recent context, retaining the latest answer for continuity, and posts a `Context auto-compacted. Chat history preserved.` notice in the main chat (subagents compact silently). Required events and archived evidence remain available. Tool follow-ups use the full token target, including when only a post-turn percentage is configured. When auto-compaction is disabled with `0` and no token limit is set, Nexi keeps history that fits the model’s input budget. Crossing a checkpoint does not trigger compaction.
 
 Event IDs start at `event:1` within each agent. An idle agent keeps its archive. Resuming a session rebuilds the recall index from the saved journal with the same event IDs. Archive size grows with the conversation. Failed turns are excluded from future projections and recall. Completed commands and edits still take effect. Switching endpoints or models preserves user prompts and final replies. Tool rounds, team updates and their indexes stay scoped to their original endpoint and model.
 
@@ -292,19 +292,19 @@ Hold Shift to select text with the mouse if your terminal supports it.
 
 ## Session status
 
-The footer shows `(Provider) Model`, thinking effort, and request statistics on the left. The last statistics stay visible until the next request provides new data. Nexi uses configured display names when available. Otherwise it shows the provider key and the final segment of the model ID. The working directory stays on the right, with `~` for the home directory. `local` means there is no LLM connection. `default` means the provider controls the effort and has not reported its value.
+The footer shows `(Provider) Model`, thinking effort, and session and request statistics on the left. Per-request statistics (`ctx`, `tok/s`, `cache`) remain on the latest *delivered* request snapshot until the next request provides new data; if a stream retries or fails mid-stream after emitting a delta, those fields show that delivered snapshot while in-flight counts are discarded from cumulative `↑`, `↓`, and `tokens`. Nexi uses configured display names when available. Otherwise it shows the provider key and the final segment of the model ID. The working directory stays on the right, with `~` for the home directory. `local` means there is no LLM connection. `default` means the provider controls the effort and has not reported its value.
 
 | Indicator | Meaning |
 | --- | --- |
 | `ctx` | Latest request’s total tokens as a percentage of configured model capacity, capped at 100% |
-| `↑` / `↓` | Input and output tokens |
-| `tokens` | Total tokens for one request, including resubmitted history |
-| `tok/s` | Average output tokens per second from the first to the latest text chunk. Hidden for streams shorter than 50 ms. |
-| `cache` | Percentage of input tokens served from the provider cache |
+| `↑` / `↓` | Cumulative input and output tokens across all main-agent requests in the session (including resubmitted history and the active in-flight request) |
+| `tokens` | Cumulative `↑ + ↓` tokens for the session |
+| `tok/s` | Latest request’s average output tokens per second from the first to the latest text chunk. Hidden for streams shorter than 50 ms. |
+| `cache` | Percentage of the latest request’s input tokens served from the provider cache |
 
-Each tool follow-up starts a new request. The footer uses the latest provider usage report, so repeated history is counted once.
+Each tool follow-up, steer, or mail-superseded round starts a new request. `ctx`, `tok/s`, and `cache` reflect only the latest request so repeated history is not double-counted against the context window. `↑`, `↓`, and `tokens` accumulate across turns and compactions, persist across `/resume`, and reset on `/new` or `/clear`.
 
-A `~` marks estimates based on roughly four UTF-8 bytes per token. Input estimates use the projected request including protocol overhead and reserve 1,024 tokens per image. Provider counts replace estimates as they arrive. Estimates remain marked if the provider omits usage.
+A `~` marks estimates based on roughly four UTF-8 bytes per token. Input estimates use the projected request including protocol overhead and reserve 1,024 tokens per image. Provider counts replace estimates as they arrive; if any committed request omits usage for a field, that field’s cumulative total stays marked with `~` for the rest of the session.
 
 Nexi abbreviates large counts (for example, `125.4K` for 125,400 tokens) and hides the cache rate when it is zero. Statistics appear next to the model and thinking effort and wrap when space runs out. The footer hides below 28 columns or 8 rows.
 

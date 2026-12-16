@@ -36,6 +36,7 @@ struct Live {
 pub enum Event {
     Progress(crate::llm::Progress),
     Delta(String, Usage, Estimate),
+    RequestUsage(Usage, Estimate),
     Finished(Result<Reply>),
 }
 
@@ -404,7 +405,7 @@ impl Session {
                 let first = std::cell::Cell::new(None);
                 let bytes = std::cell::Cell::new(0u64);
                 let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
-                let mut result = client.turn(
+                let mut result = client.turn_with_usage(
                     std::slice::from_ref(&message),
                     &tools,
                     |delta, usage| {
@@ -437,6 +438,19 @@ impl Session {
                             elapsed.set(std::time::Duration::ZERO);
                         }
                         publish(Event::Progress(progress))
+                            .map_err(|_| anyhow::anyhow!("Session closed"))
+                    },
+                    |usage, text_bytes| {
+                        let estimate = Estimate::fallback(
+                            usage,
+                            context.borrow().estimate,
+                            text_bytes,
+                            elapsed.get(),
+                        );
+                        first.set(None);
+                        bytes.set(0);
+                        elapsed.set(std::time::Duration::ZERO);
+                        publish(Event::RequestUsage(usage, estimate))
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
                 );
@@ -609,11 +623,15 @@ impl Session {
         loop {
             match self.replies.try_recv() {
                 Ok((id, event)) if id == generation => return Ok(Some(event)),
-                // Forward steers already ingested right before Esc so the
-                // transcript stays aligned with the saved context journal.
-                Ok((id, event @ Event::Progress(crate::llm::Progress::Steered { .. })))
-                    if self.stopping.get() && id + 1 == generation =>
-                {
+                // Forward completed intermediate usage, steers, and compaction notices
+                // already recorded right before Esc so totals and transcript stay aligned.
+                Ok((
+                    id,
+                    event @ (Event::RequestUsage(_, _)
+                    | Event::Progress(
+                        crate::llm::Progress::Steered { .. } | crate::llm::Progress::Compacted,
+                    )),
+                )) if self.stopping.get() && id + 1 == generation => {
                     return Ok(Some(event));
                 }
                 Ok((id, Event::Finished(_))) if self.stopping.get() && id + 1 == generation => {
@@ -686,11 +704,79 @@ mod tests {
         for bad in [
             "model_auto_compact_token_limit = 0",
             "model_auto_compact_token_limit_scope = 'unknown'",
-            "model_post_turn_compact_threshold_percent = 0",
+            "model_post_turn_compact_threshold_percent = -1",
             "model_post_turn_compact_threshold_percent = 101",
         ] {
             assert!(toml::from_str::<Config>(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn compaction_defaults_disable_and_explicit_limit() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Omitted keys stay None on disk and default to 80% post-turn compaction.
+        let unset = config("acme/m1", &["m1"]);
+        assert!(unset.model_auto_compact_token_limit.is_none());
+        assert!(unset.model_post_turn_compact_threshold_percent.is_none());
+        let unset_path = dir.path().join("unset.toml");
+        unset.save(&unset_path).unwrap();
+        let raw = fs::read_to_string(&unset_path).unwrap();
+        assert!(!raw.contains("model_post_turn_compact_threshold_percent"));
+        assert!(!raw.contains("model_auto_compact_token_limit"));
+        let policy = build_client(&unset, None).unwrap().compaction;
+        assert_eq!(policy.limit, None);
+        assert_eq!(policy.scope, crate::config::CompactScope::Total);
+        assert_eq!(policy.post_turn_percent, Some(80));
+
+        // 0 explicitly disables post-turn compaction without falling back to 80.
+        let mut disabled: Config = toml::from_str(
+            r#"
+            default_model = "acme/m1"
+            model_post_turn_compact_threshold_percent = 0
+        "#,
+        )
+        .unwrap();
+        disabled.providers.insert("acme".into(), provider(&["m1"]));
+        let disabled_path = dir.path().join("disabled.toml");
+        disabled.save(&disabled_path).unwrap();
+        assert!(
+            fs::read_to_string(&disabled_path)
+                .unwrap()
+                .contains("model_post_turn_compact_threshold_percent = 0")
+        );
+        let loaded = Config::load(&disabled_path).unwrap().unwrap();
+        assert_eq!(loaded, disabled);
+        let policy = build_client(&loaded, None).unwrap().compaction;
+        assert_eq!(policy.limit, None);
+        assert_eq!(policy.post_turn_percent, None);
+
+        // Explicit token limit without percent preserves None (does not inject 80%).
+        let mut limit_only: Config = toml::from_str(
+            r#"
+            default_model = "acme/m1"
+            model_auto_compact_token_limit = 160000
+        "#,
+        )
+        .unwrap();
+        limit_only
+            .providers
+            .insert("acme".into(), provider(&["m1"]));
+        let policy = build_client(&limit_only, None).unwrap().compaction;
+        assert_eq!(policy.limit, Some(160_000));
+        assert_eq!(policy.post_turn_percent, None);
+
+        // Explicit token limit paired with 0 also maps post_turn_percent to None.
+        let limit_disabled: Config = toml::from_str(
+            r#"
+            model_auto_compact_token_limit = 160000
+            model_post_turn_compact_threshold_percent = 0
+        "#,
+        )
+        .unwrap();
+        let policy = limit_disabled.compaction();
+        assert_eq!(policy.limit, Some(160_000));
+        assert_eq!(policy.post_turn_percent, None);
     }
 
     #[test]
@@ -1221,7 +1307,90 @@ mod tests {
     }
 
     #[test]
-    fn footer_uses_only_the_current_request_after_a_tool_call() {
+    fn auto_compaction_forwards_notice_and_survives_stop() {
+        use crate::llm::Progress;
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut config = http_config(&format!("http://{}/v1", server.server_addr()));
+        let settings = config.model_settings_mut("acme", "m1");
+        settings.context_window = NonZeroU64::new(200_000);
+        settings.max_output_tokens = NonZeroU64::new(128_000);
+        let session = Session::from_parts(config, None).unwrap();
+        let prompt = |text: &str| Prompt {
+            text: text.into(),
+            ..Default::default()
+        };
+        let receive = || {
+            server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap()
+        };
+
+        // Turn 1: final reply at 91.2% triggers default 80% post-turn auto-compaction.
+        session.send(prompt("first")).unwrap();
+        receive()
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "choices":[{"message":{"content":"done"}}],
+                    "usage":{"prompt_tokens":180992,"completion_tokens":1406,"total_tokens":182398}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let start = Instant::now();
+        let mut saw_compacted = false;
+        loop {
+            if let Some(event) = session.poll().unwrap() {
+                match event {
+                    Event::Progress(Progress::Compacted) => saw_compacted = true,
+                    Event::Finished(Ok(reply)) if reply.text == "done" => break,
+                    _ => {}
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_compacted);
+
+        // Turn 2: tool round hits 100% mid-turn; stopping before polling keeps Compacted visible.
+        session.send(prompt("second")).unwrap();
+        receive()
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "choices":[{"message":{"tool_calls":[{
+                        "id":"c1","type":"function",
+                        "function":{"name":"exec","arguments":r#"{"command":"true"}"#}
+                    }]}}],
+                    "usage":{"prompt_tokens":199000,"completion_tokens":1000,"total_tokens":200000}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        // Wait for the follow-up request so the tool round and Compacted event are already queued.
+        let followup = receive();
+        session.stop();
+        let start = Instant::now();
+        let mut saw_compacted = false;
+        loop {
+            if let Some(event) = session.poll().unwrap() {
+                match event {
+                    Event::Progress(Progress::Compacted) => saw_compacted = true,
+                    Event::Finished(Err(err)) if err.to_string() == "Stopped by user" => break,
+                    _ => {}
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_compacted);
+        drop(followup);
+    }
+
+    #[test]
+    fn footer_accumulates_totals_while_keeping_context_per_request() {
         use std::time::Duration;
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let mut config = http_config(&format!("http://{}/v1", server.server_addr()));
@@ -1253,6 +1422,7 @@ data: [DONE]
         );
         let mut chat = crate::chat::Chat::default();
         chat.context_window = session.context_window();
+        let mut saw_request_usage = 0usize;
         loop {
             match session
                 .replies
@@ -1264,13 +1434,24 @@ data: [DONE]
                     chat.finish(Ok(result.unwrap()));
                     break;
                 }
+                Event::RequestUsage(usage, estimate) => {
+                    saw_request_usage += 1;
+                    chat.commit_usage(usage, estimate);
+                    // Committed totals reflect request 1 once with no in-flight double-count.
+                    assert_eq!(chat.totals.input, Some(5980));
+                    assert_eq!(chat.totals.output, Some(20));
+                    assert_eq!(chat.displayed_totals(), chat.totals);
+                }
                 Event::Delta(text, usage, estimate) => {
                     if text == "done" {
                         assert_eq!(usage, Usage::default());
                         assert_eq!(estimate.output, Some(1));
                     }
-                    chat.usage = usage;
-                    chat.estimate = estimate;
+                    chat.update_usage(usage, estimate);
+                    if text == "done" {
+                        assert_eq!(chat.displayed_totals().output, Some(21));
+                        assert!(chat.displayed_totals().output_estimated);
+                    }
                     if !text.is_empty() {
                         chat.append_delta(&text);
                     }
@@ -1278,18 +1459,207 @@ data: [DONE]
                 Event::Progress(event) => chat.progress(event),
             }
         }
+        assert_eq!(saw_request_usage, 1);
         let mut frame = String::new();
         crate::view::footer(&mut frame, &chat, 160, 24);
-        assert!(
-            frame
-                .replace("\x1b[0m", "")
-                .replace(crate::view::MUTED, "")
-                .contains("ctx 65%"),
-            "{frame}"
-        );
+        let plain = frame.replace("\x1b[0m", "").replace(crate::view::MUTED, "");
+        assert!(plain.contains("ctx 65%"), "{plain}");
+        assert!(plain.contains("↑ 12.4K  ↓ 120 · 12.5K tokens"), "{plain}");
         assert_eq!(chat.usage.total, Some(6500));
         assert_eq!(chat.usage.input, Some(6400));
         assert_eq!(chat.usage.output, Some(100));
+        assert_eq!(chat.totals.input, Some(12380));
+        assert_eq!(chat.totals.output, Some(120));
+        assert!(!chat.totals.total_estimated());
+        assert_eq!(chat.displayed_totals(), chat.totals);
+    }
+
+    #[test]
+    fn intermediate_usage_captures_non_streaming_and_responses_and_survives_stop() {
+        use crate::usage::SessionUsage;
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        let drain = |session: &Session, chat: &mut crate::chat::Chat| {
+            let start = Instant::now();
+            loop {
+                if let Some(event) = session.poll().unwrap() {
+                    match event {
+                        Event::Progress(progress) => chat.progress(progress),
+                        Event::Delta(text, usage, estimate) => {
+                            chat.update_usage(usage, estimate);
+                            if !text.is_empty() {
+                                chat.append_delta(&text);
+                            }
+                        }
+                        Event::RequestUsage(usage, estimate) => chat.commit_usage(usage, estimate),
+                        Event::Finished(result) => {
+                            let ok = result.is_ok();
+                            chat.finish(result);
+                            return ok;
+                        }
+                    }
+                }
+                assert!(start.elapsed() < Duration::from_secs(3));
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. Api::Responses streaming `response.completed` on a tool round emits no Delta usage,
+        //    yet must be accumulated via RequestUsage; non-streaming JSON follows the same path.
+        for api in [Api::Responses, Api::ChatCompletions] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let mut config = http_config(&format!("http://{}/v1", server.server_addr()));
+            config.providers.get_mut("acme").unwrap().api = api;
+            config.model_settings_mut("acme", "m1").context_window = NonZeroU64::new(100_000);
+            let session = Session::from_parts(config, None).unwrap();
+            session
+                .send(Prompt {
+                    text: "check".into(),
+                    images: vec![],
+                })
+                .unwrap();
+            let req1 = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let body1 = match api {
+                Api::Responses => format!(
+                    "event: response.completed\ndata: {}\n\n",
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "output": [{
+                                "type": "function_call",
+                                "call_id": "c1",
+                                "name": "list_agents",
+                                "arguments": "{}"
+                            }],
+                            "usage": {"input_tokens": 1000, "output_tokens": 50, "total_tokens": 1050}
+                        }
+                    })
+                ),
+                Api::ChatCompletions => json!({
+                    "choices": [{"message": {"tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "list_agents", "arguments": "{}"}
+                    }]}}],
+                    "usage": {"prompt_tokens": 1000, "completion_tokens": 50, "total_tokens": 1050}
+                })
+                .to_string(),
+            };
+            req1.respond(tiny_http::Response::from_string(body1))
+                .unwrap();
+
+            let req2 = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let body2 = match api {
+                Api::Responses => format!(
+                    "event: response.completed\ndata: {}\n\n",
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+                            "usage": {"input_tokens": 1200, "output_tokens": 30, "total_tokens": 1230}
+                        }
+                    })
+                ),
+                Api::ChatCompletions => json!({
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 1200, "completion_tokens": 30, "total_tokens": 1230}
+                })
+                .to_string(),
+            };
+            req2.respond(tiny_http::Response::from_string(body2))
+                .unwrap();
+
+            let mut chat = crate::chat::Chat::default();
+            assert!(drain(&session, &mut chat), "{api:?}");
+            assert_eq!(
+                chat.totals,
+                SessionUsage {
+                    input: Some(2200),
+                    output: Some(80),
+                    input_estimated: false,
+                    output_estimated: false,
+                },
+                "{api:?}"
+            );
+            assert_eq!(chat.usage.total, Some(1230), "{api:?}");
+        }
+
+        // 2. Esc/stop before polling preserves completed intermediate RequestUsage without
+        //    committing the aborted follow-up request.
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut config = http_config(&format!("http://{}/v1", server.server_addr()));
+        config.model_settings_mut("acme", "m1").context_window = NonZeroU64::new(200_000);
+        let session = Session::from_parts(config, None).unwrap();
+        let mut chat = crate::chat::Chat::default();
+        chat.context_window = session.context_window();
+        session
+            .send(Prompt {
+                text: "run".into(),
+                images: vec![],
+            })
+            .unwrap();
+        server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap()
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "choices": [{"message": {"tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "list_agents", "arguments": "{}"}
+                    }]}}],
+                    "usage": {"prompt_tokens": 180_000, "completion_tokens": 1_000, "total_tokens": 181_000}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let followup = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        session.stop();
+        assert!(!drain(&session, &mut chat));
+        drop(followup);
+        assert_eq!(chat.totals.input, Some(180_000));
+        assert_eq!(chat.totals.output, Some(1_000));
+        assert_eq!(chat.displayed_totals(), chat.totals);
+
+        // 3. Compaction preserves cumulative totals while ctx % drops on the next request.
+        let _ = session.compact().unwrap();
+        assert_eq!(chat.totals.input, Some(180_000));
+        assert_eq!(chat.totals.output, Some(1_000));
+        session
+            .send(Prompt {
+                text: "after compact".into(),
+                images: vec![],
+            })
+            .unwrap();
+        server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap()
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "choices": [{"message": {"content": "short"}}],
+                    "usage": {"prompt_tokens": 19_500, "completion_tokens": 500, "total_tokens": 20_000}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        assert!(drain(&session, &mut chat));
+        let mut frame = String::new();
+        crate::view::footer(&mut frame, &chat, 180, 24);
+        let plain = frame.replace("\x1b[0m", "").replace(crate::view::MUTED, "");
+        assert!(plain.contains("ctx 10%"), "{plain}");
+        assert!(plain.contains("↑ 199.5K  ↓ 1.5K · 201K tokens"), "{plain}");
     }
 
     #[test]

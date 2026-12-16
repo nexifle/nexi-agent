@@ -448,7 +448,7 @@ impl Member {
                 |progress| {
                     self.log(match progress {
                         Progress::Superseded => String::new(),
-                        Progress::Steered { .. } => return self.check(),
+                        Progress::Steered { .. } | Progress::Compacted => return self.check(),
                         Progress::Commentary(t) | Progress::Retrying(t) => t,
                         Progress::Started { name, target } => format!("Tool · {name} {target}"),
                         Progress::Finished { error: Some(e) } => format!("Error · {e}"),
@@ -793,6 +793,15 @@ mod tests {
             ))
             .unwrap();
         assert!(f.wait().contains("Read complete"));
+        for view in f.team.snapshot(1) {
+            assert!(
+                view.log
+                    .iter()
+                    .all(|line| !line.to_ascii_lowercase().contains("compact")),
+                "subagent compaction must stay silent: {:?}",
+                view.log
+            );
+        }
         f.team.send(Some(0), 1, "Continue").unwrap();
         let (req, body) = f.capture("Continue");
         let messages = body["messages"].to_string();

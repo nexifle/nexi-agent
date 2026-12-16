@@ -323,11 +323,13 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     session::Event::Delta(text, usage, estimate) => {
-                        chat.usage = usage;
-                        chat.estimate = estimate;
+                        chat.update_usage(usage, estimate);
                         if !text.is_empty() {
                             chat.append_delta(&text);
                         }
+                    }
+                    session::Event::RequestUsage(usage, estimate) => {
+                        chat.commit_usage(usage, estimate);
                     }
                     session::Event::Finished(reply) => {
                         chat.finish(reply);

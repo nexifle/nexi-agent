@@ -1037,13 +1037,20 @@ impl Engine {
         body: &Value,
         usage: Usage,
         final_text: Option<&str>,
-    ) {
+    ) -> bool {
         let policy = client.compaction;
         let percent = match (final_text, policy.post_turn_percent, policy.limit) {
             (Some(_), Some(percent), _) => percent,
-            (_, _, Some(_)) => 100,
-            _ => return,
+            (_, Some(_), _) | (_, _, Some(_)) => 100,
+            _ => return false,
         };
+        let Some(&id) = self.recent.back() else {
+            return false;
+        };
+        let first = self.entries[id - 1].batch.map_or(id, |batch| batch.first);
+        if self.recent.len() < 2 || self.recent.front() == Some(&first) {
+            return false;
+        }
         let input = usage.input.unwrap_or(self.estimate.unwrap_or_default());
         let tokens = match policy.scope {
             CompactScope::Input => input,
@@ -1057,7 +1064,9 @@ impl Engine {
         let threshold = budget(client, body).threshold;
         if u128::from(tokens) * 100 >= u128::from(threshold) * u128::from(percent) {
             self.compact_recent();
+            return true;
         }
+        false
     }
 
     pub(super) fn project(&mut self, client: &Llm, tools: &Tools, body: &mut Value) -> Result<()> {
@@ -2478,5 +2487,200 @@ mod tests {
         assert_eq!(engine.pending, Some(id));
         engine.ingest(&user("new turn"), &[]).unwrap();
         assert_eq!(engine.pending, None);
+    }
+
+    #[test]
+    fn default_compaction_policy_and_percent_only_mid_turn_thresholds() {
+        let make_client = || {
+            let (mut client, tools, dir) = fixture();
+            client.settings.context_window = NonZeroU64::new(200_000);
+            client.settings.max_output_tokens = NonZeroU64::new(128_000);
+            client.compaction = crate::config::Config::default().compaction();
+            let mut body = client.request(&tools).unwrap();
+            client.api.output_limit(&mut body, &client.settings);
+            (client, tools, dir, body)
+        };
+
+        // Default 80% on 200K window / 128K max_output_tokens (threshold = 200K, trigger = 160K).
+        let (client, tools, _dir, body) = make_client();
+        let mut engine = tools.context.borrow_mut();
+        engine.ingest(&user("task"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("reply".into()), &[])
+            .unwrap();
+        assert!(!engine.after_response(
+            &client,
+            &body,
+            Usage {
+                total: Some(159_999),
+                ..Default::default()
+            },
+            Some("reply"),
+        ));
+        assert_eq!(engine.recent.len(), 2);
+        // Reproduces the reported 91.2% usage (182,398 / 200,000).
+        assert!(engine.after_response(
+            &client,
+            &body,
+            Usage {
+                input: Some(180_992),
+                output: Some(1_406),
+                total: Some(182_398),
+                cached: Some(3_828),
+            },
+            Some("reply"),
+        ));
+        assert_eq!(engine.recent.len(), 1);
+        // Single-entry recent is a no-op.
+        assert!(!engine.after_response(
+            &client,
+            &body,
+            Usage {
+                total: Some(200_000),
+                ..Default::default()
+            },
+            Some("reply"),
+        ));
+
+        // Exact 80% boundary (160,000) triggers post-turn.
+        engine.ingest(&user("next"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("ok".into()), &[])
+            .unwrap();
+        assert!(engine.after_response(
+            &client,
+            &body,
+            Usage {
+                total: Some(160_000),
+                ..Default::default()
+            },
+            Some("ok"),
+        ));
+        assert_eq!(engine.recent.len(), 1);
+        drop(engine);
+
+        // Percent = 0 disables both post-turn and mid-turn auto-compaction.
+        let (mut client, tools, _dir, body) = make_client();
+        let disabled: crate::config::Config =
+            toml::from_str("model_post_turn_compact_threshold_percent = 0").unwrap();
+        client.compaction = disabled.compaction();
+        let mut engine = tools.context.borrow_mut();
+        engine.ingest(&user("task"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("reply".into()), &[])
+            .unwrap();
+        let full = Usage {
+            input: Some(199_000),
+            output: Some(1_000),
+            total: Some(200_000),
+            cached: None,
+        };
+        assert!(!engine.after_response(&client, &body, full, Some("reply")));
+        assert!(!engine.after_response(&client, &body, full, None));
+        assert_eq!(engine.recent.len(), 2);
+        drop(engine);
+
+        // Explicit limit without percent triggers at 100% of limit, not 80%.
+        let (mut client, tools, _dir, body) = make_client();
+        let limit_only: crate::config::Config =
+            toml::from_str("model_auto_compact_token_limit = 160000").unwrap();
+        client.compaction = limit_only.compaction();
+        let mut engine = tools.context.borrow_mut();
+        engine.ingest(&user("task"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("reply".into()), &[])
+            .unwrap();
+        assert!(!engine.after_response(
+            &client,
+            &body,
+            Usage {
+                total: Some(128_000),
+                ..Default::default()
+            },
+            Some("reply"),
+        ));
+        assert!(engine.after_response(
+            &client,
+            &body,
+            Usage {
+                total: Some(160_000),
+                ..Default::default()
+            },
+            Some("reply"),
+        ));
+        drop(engine);
+
+        // Percent-only mid-turn (final_text = None) uses 100% of budget.threshold for Total & Input.
+        let (client, tools, _dir, body) = make_client();
+        let mut engine = tools.context.borrow_mut();
+        engine.ingest(&user("task"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("reply".into()), &[])
+            .unwrap();
+        assert!(!engine.after_response(
+            &client,
+            &body,
+            Usage {
+                total: Some(199_999),
+                ..Default::default()
+            },
+            None,
+        ));
+        assert!(engine.after_response(
+            &client,
+            &body,
+            Usage {
+                total: Some(200_000),
+                ..Default::default()
+            },
+            None,
+        ));
+        drop(engine);
+
+        let (mut client, tools, _dir, body) = make_client();
+        client.compaction.scope = CompactScope::Input;
+        assert_eq!(budget(&client, &body).threshold, 195_904);
+        let mut engine = tools.context.borrow_mut();
+        engine.ingest(&user("task"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("reply".into()), &[])
+            .unwrap();
+        assert!(!engine.after_response(
+            &client,
+            &body,
+            Usage {
+                input: Some(195_903),
+                output: Some(10_000),
+                total: Some(205_903),
+                cached: None,
+            },
+            None,
+        ));
+        assert!(engine.after_response(
+            &client,
+            &body,
+            Usage {
+                input: Some(195_904),
+                output: Some(0),
+                total: Some(195_904),
+                cached: None,
+            },
+            None,
+        ));
+        drop(engine);
+
+        // Empty engine, single entry, and single multi-call batch are all no-ops.
+        let (client, tools, _dir, body) = make_client();
+        assert!(
+            !tools
+                .context
+                .borrow_mut()
+                .after_response(&client, &body, full, Some("reply"))
+        );
+        tool_pair(&client, &tools, "first");
+        let mut engine = tools.context.borrow_mut();
+        assert_eq!(engine.recent.len(), 2);
+        assert!(!engine.after_response(&client, &body, full, None));
+        assert!(!engine.entries[0].compact_before);
     }
 }

@@ -13,6 +13,7 @@ pub enum Progress {
         reply: Option<String>,
         ids: Vec<u64>,
     },
+    Compacted,
     Superseded,
     Retrying(String),
     Started {
@@ -616,5 +617,112 @@ mod tests {
                 assert_eq!(reply.usage.total, Some(4));
             }
         }
+    }
+
+    #[test]
+    fn turn_emits_compacted_progress_for_tool_steer_and_final_sites() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note"), "hello").unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api":"chat-completions","base_url":format!("http://{}/v1", server.server_addr()),
+            "models":["test"],
+            "settings":{"test":{"context_window":200000,"max_output_tokens":128000}}
+        }))
+        .unwrap();
+        let mut client = Llm::new(&provider, "test").unwrap();
+        client.compaction = crate::config::Config::default().compaction();
+        let steers = tools.steers.clone();
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let incoming = [crate::llm::Message::User {
+                text: "start".into(),
+                images: vec![],
+            }];
+            let reply = client
+                .turn(
+                    &incoming,
+                    &tools,
+                    |_, _| Ok(()),
+                    |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            (reply, events)
+        });
+        let receive = || {
+            server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap()
+        };
+
+        // Round 1: tool call at 100% triggers mid-turn Progress::Compacted.
+        receive()
+            .respond(Response::from_string(
+                json!({
+                    "choices":[{"message":{"tool_calls":[{
+                        "id":"c1","type":"function",
+                        "function":{"name":"read","arguments":r#"{"path":"note"}"#}
+                    }]}}],
+                    "usage":{"prompt_tokens":199000,"completion_tokens":1000,"total_tokens":200000}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        // Round 2: non-tool reply at 85% while a steer is queued emits Steered then Compacted.
+        let req2 = receive();
+        steers
+            .lock()
+            .unwrap()
+            .pending
+            .push(super::super::tools::Steer {
+                id: 7,
+                prompt: crate::chat::Prompt {
+                    text: "follow up".into(),
+                    ..Default::default()
+                },
+            });
+        req2.respond(Response::from_string(
+            json!({
+                "choices":[{"message":{"content":"intermediate"}}],
+                "usage":{"prompt_tokens":169000,"completion_tokens":1000,"total_tokens":170000}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+        // Round 3: final reply at 85% triggers final Progress::Compacted.
+        receive()
+            .respond(Response::from_string(
+                json!({
+                    "choices":[{"message":{"content":"final"}}],
+                    "usage":{"prompt_tokens":169000,"completion_tokens":1000,"total_tokens":170000}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let (reply, events) = worker.join().unwrap();
+        assert_eq!(reply.text, "final");
+        let compacted: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| (*e == Progress::Compacted).then_some(i))
+            .collect();
+        assert_eq!(compacted.len(), 3, "{events:?}");
+        assert!(matches!(
+            events[compacted[0] - 1],
+            Progress::Finished { error: None }
+        ));
+        assert!(matches!(
+            events[compacted[1] - 1],
+            Progress::Steered { ref ids, .. } if ids == &[7]
+        ));
+        assert_eq!(compacted[2], events.len() - 1);
     }
 }

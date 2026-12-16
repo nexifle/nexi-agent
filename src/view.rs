@@ -67,11 +67,12 @@ pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) 
     }
     let width = cols - 4;
     let usage = chat.estimate.counts(chat.usage);
-    let marked = |value: String, actual: Option<u64>| {
-        if actual.is_some() {
-            value
-        } else {
+    let totals = chat.displayed_totals();
+    let marked = |value: String, estimated: bool| {
+        if estimated {
             format!("~{value}")
+        } else {
+            value
         }
     };
     let model = compact(chat.status.as_deref().unwrap_or("local"), width);
@@ -123,31 +124,36 @@ pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) 
         // A local estimate or outdated model setting can exceed the configured capacity.
         let percent = marked(
             decimal(100.0 * n.min(window) as f64 / window as f64),
-            chat.usage.total,
+            chat.usage.total.is_none(),
         );
         field(sep, "ctx ", &compact(&percent, width - 5), "%");
     }
-    if let Some(n) = usage.input {
-        field(sep, "↑ ", &marked(tokens(n), chat.usage.input), "");
+    if let Some(n) = totals.input {
+        field(sep, "↑ ", &marked(tokens(n), totals.input_estimated), "");
     }
-    if let Some(n) = usage.output {
+    if let Some(n) = totals.output {
         field(
-            if usage.input.is_some() { "  " } else { sep },
+            if totals.input.is_some() { "  " } else { sep },
             "↓ ",
-            &marked(tokens(n), chat.usage.output),
+            &marked(tokens(n), totals.output_estimated),
             "",
         );
     }
-    if let Some(n) = usage.total {
+    if let Some(n) = totals.total() {
         field(
             sep,
             "",
-            &marked(tokens(n), chat.usage.total),
+            &marked(tokens(n), totals.total_estimated()),
             if n == 1 { " token" } else { " tokens" },
         );
     }
     if let Some(rate) = usage.output.and_then(|n| chat.estimate.rate(n)) {
-        field(sep, "", &marked(decimal(rate), chat.usage.output), " tok/s");
+        field(
+            sep,
+            "",
+            &marked(decimal(rate), chat.usage.output.is_none()),
+            " tok/s",
+        );
     }
     if let Some(rate) = chat.usage.cache_rate().filter(|rate| *rate > 0.0) {
         let percent = if rate < 0.05 {
@@ -957,6 +963,7 @@ pub struct Renderer {
     pub feedback: Option<(usize, bool)>,
     usage: crate::usage::Usage,
     estimate: crate::usage::Estimate,
+    totals: crate::usage::SessionUsage,
     footer_lines: usize,
     choices_open: bool,
     running_agents: usize,
@@ -1238,6 +1245,7 @@ impl Renderer {
         let line = draft.partition_point(|&start| start <= chat.cursor) - 1;
         let column = TEXT_COL + chat.draft[draft[line]..chat.cursor].width();
         let old_lines = self.footer_lines;
+        let totals = chat.displayed_totals();
         if let Some(picker) = &mut chat.picker {
             self.footer_lines = choices::draw(frame, picker, cols, rows);
         } else if resized
@@ -1246,6 +1254,7 @@ impl Renderer {
             || self.running_agents != chat.running_agents
             || self.usage != chat.usage
             || self.estimate != chat.estimate
+            || self.totals != totals
             || self.effort != chat.effort
             || self.status != chat.status
             || self.context_window != chat.context_window
@@ -1255,6 +1264,7 @@ impl Renderer {
             self.footer_lines = footer(frame, chat, cols, rows);
             self.usage = chat.usage;
             self.estimate = chat.estimate;
+            self.totals = totals;
             self.effort.clone_from(&chat.effort);
             self.status.clone_from(&chat.status);
             self.context_window = chat.context_window;
@@ -2086,12 +2096,15 @@ mod tests {
         assert_eq!(tokens(999999), "1M");
         let mut chat = Chat::default();
         chat.status = Some("(Riksa) flash".into());
-        chat.usage = crate::usage::Usage {
-            input: Some(31),
-            output: Some(32),
-            total: Some(63),
-            cached: Some(0),
-        };
+        chat.commit_usage(
+            crate::usage::Usage {
+                input: Some(31),
+                output: Some(32),
+                total: Some(63),
+                cached: Some(0),
+            },
+            Default::default(),
+        );
         chat.workdir = "~/project".into();
         let mut frame = String::new();
         assert_eq!(footer(&mut frame, &chat, 180, 20), 1);
@@ -2104,16 +2117,36 @@ mod tests {
     fn context_percentage_saturates_without_altering_token_counts() {
         let mut chat = Chat::default();
         chat.context_window = Some(100);
-        chat.estimate.input = Some(110);
-        chat.estimate.output = Some(2);
-        for (actual, marker) in [(None, "~"), (Some(123), "")] {
-            chat.usage.total = actual;
-            let mut frame = String::new();
-            footer(&mut frame, &chat, 160, 24);
-            let plain = frame.replace(BASE, "").replace(MUTED, "");
-            assert!(plain.contains(&format!("ctx {marker}100%")));
-            assert!(plain.contains(&format!("{marker}{} tokens", actual.unwrap_or(112))));
-        }
+        chat.update_usage(
+            Default::default(),
+            crate::usage::Estimate {
+                input: Some(110),
+                output: Some(2),
+                elapsed: Default::default(),
+            },
+        );
+        let mut frame = String::new();
+        footer(&mut frame, &chat, 160, 24);
+        let plain = frame.replace(BASE, "").replace(MUTED, "");
+        assert!(plain.contains("ctx ~100%"), "{plain}");
+        assert!(plain.contains("~112 tokens"), "{plain}");
+
+        let mut chat = Chat::default();
+        chat.context_window = Some(100);
+        chat.commit_usage(
+            crate::usage::Usage {
+                input: Some(120),
+                output: Some(3),
+                total: Some(123),
+                cached: None,
+            },
+            Default::default(),
+        );
+        frame.clear();
+        footer(&mut frame, &chat, 160, 24);
+        let plain = frame.replace(BASE, "").replace(MUTED, "");
+        assert!(plain.contains("ctx 100%"), "{plain}");
+        assert!(plain.contains("123 tokens"), "{plain}");
     }
 
     #[test]
@@ -2123,11 +2156,12 @@ mod tests {
         chat.context_window = Some(1000);
         chat.input(b"hi\r");
         chat.append_delta("Hi!");
-        chat.estimate = crate::usage::Estimate {
+        let estimate = crate::usage::Estimate {
             input: Some(2),
             output: Some(5),
             elapsed: std::time::Duration::from_millis(500),
         };
+        chat.update_usage(Default::default(), estimate);
 
         let render = |chat: &mut Chat| {
             Renderer::default()
@@ -2136,10 +2170,16 @@ mod tests {
                 .replace(MUTED, "")
         };
         assert!(render(&mut chat).contains("ctx ~0.7% · ↑ ~2  ↓ ~5 · ~7 tokens · ~10 tok/s"));
-        chat.usage.input = Some(31);
+        chat.update_usage(
+            crate::usage::Usage {
+                input: Some(31),
+                ..Default::default()
+            },
+            estimate,
+        );
         assert!(render(&mut chat).contains("↑ 31  ↓ ~5 · ~36 tokens · ~10 tok/s"));
         chat.finish(Ok(crate::usage::Reply {
-            estimate: chat.estimate,
+            estimate,
             text: "Hi!".into(),
             usage: crate::usage::Usage {
                 input: Some(31),
@@ -2162,8 +2202,27 @@ mod tests {
             effort: None,
         }));
         let fresh = render(&mut chat);
-        assert!(fresh.contains("↑ 42"));
-        assert!(!fresh.contains("tokens") && !fresh.contains("tok/s"));
+        assert!(fresh.contains("↑ 73  ↓ 4 · 77 tokens"), "{fresh}");
+        assert!(
+            !fresh.contains("ctx ") && !fresh.contains("tok/s"),
+            "{fresh}"
+        );
+
+        // A first turn reporting only input hides output, total tokens, and tok/s.
+        let mut first_only = Chat::default();
+        first_only.status = Some("model".into());
+        first_only.finish(Ok(crate::usage::Reply {
+            estimate: Default::default(),
+            text: "Done".into(),
+            usage: crate::usage::Usage {
+                input: Some(42),
+                ..Default::default()
+            },
+            effort: None,
+        }));
+        let only = render(&mut first_only);
+        assert!(only.contains("↑ 42"), "{only}");
+        assert!(!only.contains("↓ ") && !only.contains("tokens") && !only.contains("tok/s"));
     }
 
     #[test]
@@ -2173,10 +2232,22 @@ mod tests {
         chat.workdir = "~/project".into();
         let mut frame = String::new();
         assert_eq!(footer(&mut frame, &chat, 80, 24), 1);
-        assert!(!frame.contains("ctx ") && !frame.contains("cache ") && !frame.contains("total "));
-        chat.usage.input = Some(100);
-        chat.usage.output = Some(0);
-        chat.usage.cached = Some(0);
+        assert!(
+            !frame.contains("ctx ")
+                && !frame.contains("cache ")
+                && !frame.contains("↑ ")
+                && !frame.contains("↓ ")
+                && !frame.contains("token")
+        );
+        chat.commit_usage(
+            crate::usage::Usage {
+                input: Some(100),
+                output: Some(0),
+                total: None,
+                cached: Some(0),
+            },
+            Default::default(),
+        );
         frame.clear();
         assert_eq!(footer(&mut frame, &chat, 100, 24), 1);
         assert!(frame.contains(&format!("↑ {BASE}100{MUTED}  ↓ {BASE}0{MUTED}")));
@@ -2247,6 +2318,100 @@ mod tests {
             assert!(frame.contains(part), "{part}");
         }
         assert!(!frame.contains("\x1b[2J"));
+    }
+
+    #[test]
+    fn footer_accumulates_multi_turn_totals_and_keeps_per_request_metrics() {
+        let mut chat = Chat::default();
+        chat.status = Some("(Riksa) model".into());
+        chat.context_window = Some(200_000);
+        chat.finish(Ok(crate::usage::Reply {
+            estimate: crate::usage::Estimate {
+                input: None,
+                output: None,
+                elapsed: std::time::Duration::from_secs(2),
+            },
+            text: "one".into(),
+            usage: crate::usage::Usage {
+                input: Some(52_000),
+                output: Some(1_000),
+                total: Some(53_000),
+                cached: Some(26_000),
+            },
+            effort: None,
+        }));
+        chat.finish(Ok(crate::usage::Reply {
+            estimate: crate::usage::Estimate {
+                input: None,
+                output: None,
+                elapsed: std::time::Duration::from_secs(2),
+            },
+            text: "two".into(),
+            usage: crate::usage::Usage {
+                input: Some(52_000),
+                output: Some(1_400),
+                total: Some(53_400),
+                cached: Some(5_200),
+            },
+            effort: None,
+        }));
+        let mut frame = String::new();
+        footer(&mut frame, &chat, 180, 24);
+        let plain = frame.replace(BASE, "").replace(MUTED, "");
+        assert!(
+            plain.contains("ctx 26.7% · ↑ 104K  ↓ 2.4K · 106.4K tokens · 700 tok/s · cache 10%"),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn footer_marks_only_estimated_cumulative_fields_and_repaints_on_totals_change() {
+        let mut chat = Chat::default();
+        chat.status = Some("(Riksa) model".into());
+        chat.context_window = Some(100_000);
+        let same_usage = crate::usage::Usage {
+            input: Some(1_000),
+            output: Some(200),
+            total: Some(1_200),
+            cached: None,
+        };
+        let mut renderer = Renderer::default();
+        chat.commit_usage(same_usage, Default::default());
+        let first = renderer
+            .render(&mut chat, (160, 24))
+            .replace(BASE, "")
+            .replace(MUTED, "");
+        assert!(first.contains("↑ 1K  ↓ 200 · 1.2K tokens"), "{first}");
+
+        // Identical per-request usage on the next request must still repaint the footer.
+        chat.commit_usage(same_usage, Default::default());
+        let second = renderer
+            .render(&mut chat, (160, 24))
+            .replace(BASE, "")
+            .replace(MUTED, "");
+        assert!(second.contains("↑ 2K  ↓ 400 · 2.4K tokens"), "{second}");
+
+        // Missing provider output marks ↓ and tokens with ~ while leaving ↑ exact.
+        chat.finish(Ok(crate::usage::Reply {
+            estimate: crate::usage::Estimate {
+                input: None,
+                output: Some(100),
+                elapsed: std::time::Duration::from_secs(1),
+            },
+            text: "est".into(),
+            usage: crate::usage::Usage {
+                input: Some(500),
+                output: None,
+                total: None,
+                cached: None,
+            },
+            effort: None,
+        }));
+        let third = renderer
+            .render(&mut chat, (160, 24))
+            .replace(BASE, "")
+            .replace(MUTED, "");
+        assert!(third.contains("↑ 2.5K  ↓ ~500 · ~3K tokens"), "{third}");
     }
     #[test]
     fn sparse_offsets_across_messages() {

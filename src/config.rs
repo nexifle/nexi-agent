@@ -59,6 +59,8 @@ pub enum CompactScope {
     Input,
 }
 
+const DEFAULT_POST_TURN_COMPACT_PERCENT: u8 = 80;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "u8")]
 pub struct CompactPercent(u8);
@@ -68,8 +70,8 @@ impl TryFrom<u8> for CompactPercent {
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
-            1..=100 => Ok(Self(value)),
-            _ => Err("model_post_turn_compact_threshold_percent must be between 1 and 100"),
+            0..=100 => Ok(Self(value)),
+            _ => Err("model_post_turn_compact_threshold_percent must be between 0 and 100"),
         }
     }
 }
@@ -150,14 +152,19 @@ impl Config {
     }
 
     pub(crate) fn compaction(&self) -> Compaction {
+        let limit = self.model_auto_compact_token_limit.map(NonZeroU64::get);
+        let post_turn_percent = match self.model_post_turn_compact_threshold_percent {
+            Some(CompactPercent(0)) => None,
+            Some(CompactPercent(percent)) => Some(percent),
+            None if limit.is_none() => Some(DEFAULT_POST_TURN_COMPACT_PERCENT),
+            None => None,
+        };
         Compaction {
-            limit: self.model_auto_compact_token_limit.map(NonZeroU64::get),
+            limit,
             scope: self
                 .model_auto_compact_token_limit_scope
                 .unwrap_or_default(),
-            post_turn_percent: self
-                .model_post_turn_compact_threshold_percent
-                .map(|percent| percent.0),
+            post_turn_percent,
         }
     }
 }
