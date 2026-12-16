@@ -315,7 +315,13 @@ fn main() -> anyhow::Result<()> {
             for _ in 0..512 {
                 let Some(event) = session.poll()? else { break };
                 match event {
-                    session::Event::Progress(progress) => chat.progress(progress),
+                    session::Event::Progress(progress) => {
+                        let before = chat.messages.len();
+                        chat.progress(progress);
+                        if chat.messages.len() != before {
+                            chat.save_chat()?;
+                        }
+                    }
                     session::Event::Delta(text, usage, estimate) => {
                         chat.usage = usage;
                         chat.estimate = estimate;
@@ -325,6 +331,9 @@ fn main() -> anyhow::Result<()> {
                     }
                     session::Event::Finished(reply) => {
                         chat.finish(reply);
+                        if let Some(prompt) = chat.submission.take() {
+                            session.send(prompt)?;
+                        }
                         chat.save_chat()?;
                     }
                 }
@@ -474,10 +483,38 @@ fn main() -> anyhow::Result<()> {
                     .push(('!', format!("Failed to open image ({error})")));
                 chat.scroll.push(chat::Scroll::Bottom);
             }
-            if let (Some(session), Some(prompt)) = (&session, chat.submission.take()) {
-                session.send(prompt)?;
+            if let Some(session) = &session {
+                while chat.cancel_steer_requested > 0 {
+                    chat.cancel_steer_requested -= 1;
+                    let Some(id) = chat.last_dispatched_steer_id() else {
+                        chat.cancel_steer_requested = 0;
+                        break;
+                    };
+                    if session.cancel_steer(id) {
+                        chat.restore_steer(id);
+                    } else {
+                        // The worker drains pending steers atomically, so none remain to cancel.
+                        chat.cancel_steer_requested = 0;
+                        break;
+                    }
+                }
+                if let Some(prompt) = chat.submission.take() {
+                    session.send(prompt)?;
+                }
+                if !chat.stop_requested {
+                    for (id, prompt) in chat.pending_steer_dispatches() {
+                        if session.steer(id, prompt) {
+                            chat.mark_steer_dispatched(id);
+                        }
+                    }
+                }
             }
             previous_size = None;
+        }
+        if std::mem::take(&mut chat.stop_requested)
+            && let Some(session) = &session
+        {
+            session.stop();
         }
     }
 }

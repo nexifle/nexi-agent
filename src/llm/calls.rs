@@ -9,10 +9,19 @@ use std::collections::{BTreeMap, HashSet};
 #[derive(Debug, PartialEq)]
 pub enum Progress {
     Commentary(String),
+    Steered {
+        reply: Option<String>,
+        ids: Vec<u64>,
+    },
     Superseded,
     Retrying(String),
-    Started { name: String, target: String },
-    Finished { error: Option<&'static str> },
+    Started {
+        name: String,
+        target: String,
+    },
+    Finished {
+        error: Option<&'static str>,
+    },
 }
 
 #[derive(Default)]
@@ -105,7 +114,7 @@ impl Calls {
         text: &str,
         parallel: bool,
         mut notify: impl FnMut(Progress) -> Result<()>,
-    ) -> Result<Vec<context::Observation>> {
+    ) -> Result<(Vec<context::Observation>, Vec<super::tools::Steer>)> {
         let calls: Vec<Call> = match api {
             Api::ChatCompletions => self.chat.into_values().collect(),
             Api::Responses => self
@@ -164,11 +173,45 @@ impl Calls {
         }
         let mut images = Vec::new();
         let mut observations = Vec::new();
+        let mut steered = Vec::new();
         let mut prepared = Vec::new().into_iter();
         let mut batch_revision = 0;
         for (index, call) in calls.iter().enumerate() {
             if let Some(member) = &tools.member {
                 member.check()?;
+            }
+            // Complete the wire batch without executing unstarted calls after
+            // cancellation or once the user has submitted a steering message.
+            let skip = if tools.cancelled() {
+                Some(("interrupted", "Not executed: interrupted by user", true))
+            } else {
+                if steered.is_empty() {
+                    steered = tools.take_steers();
+                }
+                (!steered.is_empty()).then_some((
+                    "skipped",
+                    "Not executed: skipped due to user steering message",
+                    false,
+                ))
+            };
+            if let Some((kind, message, failed)) = skip {
+                messages.push(match api {
+                    Api::ChatCompletions => {
+                        json!({"role":"tool","tool_call_id":call.id,"content":message})
+                    }
+                    Api::Responses => {
+                        json!({"type":"function_call_output","call_id":call.id,"output":message})
+                    }
+                });
+                observations.push(context::Observation::capture(
+                    tools,
+                    kind,
+                    &Value::Null,
+                    failed,
+                    None,
+                    tools.revision().load(std::sync::atomic::Ordering::SeqCst),
+                ));
+                continue;
             }
             let field = match call.name.as_str() {
                 "exec" => "command",
@@ -254,7 +297,7 @@ impl Calls {
         if !images.is_empty() {
             messages.push(json!({"role":"user","content":images}))
         }
-        Ok(observations)
+        Ok((observations, steered))
     }
 }
 
@@ -382,7 +425,7 @@ mod tests {
             }
             let mut body = json!({"input":[]});
             let mut events = Vec::new();
-            calls
+            let (_, steered) = calls
                 .run(Api::Responses, &tools, &mut body, "", parallel, |event| {
                     events.push(event);
                     // Change the file between reporting the first and second calls.
@@ -392,6 +435,7 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+            assert!(steered.is_empty());
             assert_eq!(events.len(), 10);
             for i in 0..5 {
                 assert!(matches!(events[2 * i], Progress::Started { .. }));
@@ -423,7 +467,7 @@ mod tests {
         }
         let mut body = json!({"input":[]});
         let mut errors = Vec::new();
-        let observations = calls
+        let (observations, steered) = calls
             .run(Api::Responses, &tools, &mut body, "", true, |event| {
                 if let Progress::Finished { error } = event {
                     errors.push(error);
@@ -431,6 +475,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        assert!(steered.is_empty());
         assert_eq!(
             errors,
             [Some("Not found"), Some("Not found"), None, None, None]

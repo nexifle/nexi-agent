@@ -33,6 +33,10 @@ struct Agent {
     log: Vec<String>,
     inbox: Vec<String>,
     draft: String,
+    #[serde(skip)]
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    #[serde(skip)]
+    steers: Arc<std::sync::Mutex<crate::llm::tools::SteerQueue>>,
 }
 
 impl Agent {
@@ -44,6 +48,8 @@ impl Agent {
             log: vec![],
             inbox: vec![],
             draft: String::new(),
+            cancel: Default::default(),
+            steers: Default::default(),
         }
     }
     fn receive(&mut self, line: String) {
@@ -150,6 +156,7 @@ impl Team {
             }
             let mut tools = Tools::new(&self.0.root)?;
             restore(id, &mut tools)?;
+            s.agents[id].cancel = tools.cancel.clone();
             let member = Member {
                 team: self.clone(),
                 id,
@@ -183,8 +190,23 @@ impl Team {
     pub fn configure(&self, client: Llm) {
         self.0.state.lock().unwrap().client = client;
     }
+    pub fn bind_root(&self, tools: &Tools) {
+        let mut state = self.0.state.lock().unwrap();
+        state.agents[0].cancel = tools.cancel.clone();
+        state.agents[0].steers = tools.steers.clone();
+    }
+    pub fn wake(&self) {
+        let _guard = self.0.state.lock().unwrap();
+        self.0.changed.notify_all();
+    }
     pub fn close(&self) {
-        self.0.state.lock().unwrap().closed = true;
+        let mut state = self.0.state.lock().unwrap();
+        state.closed = true;
+        for agent in &state.agents {
+            agent
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         self.0.changed.notify_all();
     }
     pub fn running_count_if_changed(&self) -> Option<usize> {
@@ -256,6 +278,7 @@ impl Team {
                 .attach(&dir.writable_path()?.join(format!("context-{id}.jsonl")))?;
         }
         let mut agent = Agent::new(name, Some(parent));
+        agent.cancel = tools.cancel.clone();
         agent.receive(format!("Task · {task}"));
         s.agents.push(agent);
         let member = Member {
@@ -307,6 +330,9 @@ impl Team {
             return;
         }
         let a = &mut s.agents[id];
+        if status == Status::Stopped {
+            a.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         a.draft.clear();
         a.log.push(line.clone());
         a.status = if status == Status::Idle && !a.inbox.is_empty() {
@@ -422,6 +448,7 @@ impl Member {
                 |progress| {
                     self.log(match progress {
                         Progress::Superseded => String::new(),
+                        Progress::Steered { .. } => return self.check(),
                         Progress::Commentary(t) | Progress::Retrying(t) => t,
                         Progress::Started { name, target } => format!("Tool · {name} {target}"),
                         Progress::Finished { error: Some(e) } => format!("Error · {e}"),
@@ -433,15 +460,26 @@ impl Member {
                 .finish(self.id, Status::Idle, format!("Result · {}", reply.text));
         }
     }
+    pub fn has_active_children(&self) -> bool {
+        let s = self.team.0.state.lock().unwrap();
+        s.agents.iter().any(|a| {
+            a.parent == Some(self.id) && matches!(a.status, Status::Running | Status::Waiting)
+        })
+    }
     // Only wait down the invocation tree, so peers cannot deadlock one another.
-    pub fn mail(&self, wait: bool) -> Result<Option<String>> {
+    pub fn mail(&self, wait: bool, stop_on_steer: bool) -> Result<Option<String>> {
         let shared = &self.team.0;
         let mut s = shared.state.lock().unwrap();
         loop {
             let me = &s.agents[self.id];
             ensure!(!s.closed && me.status != Status::Stopped, "Agent stopped");
+            if me.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                s.agents[self.id].status = Status::Running;
+                anyhow::bail!("Stopped by user");
+            }
             if !wait
                 || !me.inbox.is_empty()
+                || (stop_on_steer && !me.steers.lock().unwrap().pending.is_empty())
                 || !s.agents.iter().any(|a| {
                     a.parent == Some(self.id)
                         && matches!(a.status, Status::Running | Status::Waiting)
@@ -486,7 +524,7 @@ impl Member {
                 Ok(Value::Array(agents).to_string())
             }
             "wait_agent" => Ok(self
-                .mail(true)?
+                .mail(true, false)?
                 .unwrap_or_else(|| "No active children or pending messages".into())),
             _ => anyhow::bail!("Unknown tool"),
         }

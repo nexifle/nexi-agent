@@ -97,6 +97,18 @@ pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) 
         used += cells;
     };
     let sep = " · ";
+    if chat.waiting {
+        field(
+            sep,
+            if chat.steers.is_empty() {
+                "Enter steer · Esc stop"
+            } else {
+                "Enter steer · Alt+↑ cancel · Esc stop"
+            },
+            "",
+            "",
+        );
+    }
     if chat.running_agents > 0 {
         field(sep, "Ctrl+T agents ", &chat.running_agents.to_string(), "");
     }
@@ -824,6 +836,8 @@ pub struct Renderer {
     footer_lines: usize,
     choices_open: bool,
     running_agents: usize,
+    pending_steers: usize,
+    steer_height: usize,
     menu_height: usize,
     hidden: (usize, usize),
     effort: Option<String>,
@@ -833,6 +847,76 @@ pub struct Renderer {
     /// Context window the last footer was built from. A live reconfigure can
     /// change only this, and the `ctx %` item must not stay stale.
     context_window: Option<u64>,
+}
+
+fn draw_steers(frame: &mut String, chat: &Chat, top: usize, height: usize, cols: usize) {
+    let count = chat.steers.len();
+    let header = usize::from(height >= 2);
+    let items = height - header;
+    if header > 0 {
+        let label = if count == 1 {
+            if cols >= 34 {
+                " ─ Pending steer · Alt+↑ cancel "
+            } else if cols >= 20 {
+                " ─ Pending steer "
+            } else if cols >= 12 {
+                " ─ Steer "
+            } else {
+                " "
+            }
+            .to_owned()
+        } else if cols >= 54 {
+            format!(" ─ {count} pending steers (sent together) · Alt+↑ cancel ")
+        } else if cols >= 38 {
+            format!(" ─ {count} pending steers · Alt+↑ cancel ")
+        } else if cols >= 22 {
+            format!(" ─ {count} pending steers ")
+        } else if cols >= 14 {
+            format!(" ─ Steer ({count}) ")
+        } else {
+            " ".to_owned()
+        };
+        let label = crate::wizard::fit(&label, cols.saturating_sub(1));
+        write!(frame, "\x1b[{top};1H{BASE}\x1b[K{MUTED}{label}").unwrap();
+        let fill = cols.saturating_sub(label.width() + 1);
+        frame.extend(std::iter::repeat_n('─', fill));
+        frame.push_str(RESET);
+    }
+    let text_width = cols - TEXT_COL;
+    let overflow = count > items && items > 1;
+    let shown = items - usize::from(overflow);
+    let skip = count - shown;
+    let mut row = top + header;
+    if overflow {
+        let note = format!("+{skip} earlier (all sent together)");
+        let note = if note.width() <= text_width {
+            note
+        } else {
+            format!("+{skip} earlier")
+        };
+        write!(
+            frame,
+            "\x1b[{row};1H{BASE}\x1b[K   {MUTED}{}{RESET}",
+            crate::wizard::fit(&note, text_width)
+        )
+        .unwrap();
+        row += 1;
+    }
+    for steer in &chat.steers[skip..] {
+        let single = clean(&steer.draft).replace('\n', " ↵ ");
+        let body = if count > 1 && items == 1 {
+            format!("+{skip} {}", single.trim())
+        } else {
+            single.trim().to_owned()
+        };
+        let line = crate::wizard::fit(&body, text_width);
+        write!(
+            frame,
+            "\x1b[{row};1H{BASE}\x1b[K {ACCENT}↳{BASE} {MUTED}{line}{RESET}"
+        )
+        .unwrap();
+        row += 1;
+    }
 }
 
 fn draw_suggestions(
@@ -1033,6 +1117,8 @@ impl Renderer {
         if let Some(picker) = &mut chat.picker {
             self.footer_lines = choices::draw(frame, picker, cols, rows);
         } else if resized
+            || self.viewport.waiting != chat.waiting
+            || self.pending_steers != chat.steers.len()
             || self.running_agents != chat.running_agents
             || self.usage != chat.usage
             || self.estimate != chat.estimate
@@ -1040,6 +1126,7 @@ impl Renderer {
             || self.status != chat.status
             || self.context_window != chat.context_window
         {
+            self.pending_steers = chat.steers.len();
             self.running_agents = chat.running_agents;
             self.footer_lines = footer(frame, chat, cols, rows);
             self.usage = chat.usage;
@@ -1092,12 +1179,26 @@ impl Renderer {
         } else {
             (count.min(6) + 5).min(available)
         };
-        let visible = available - menu_height.saturating_sub(1);
+        let steer_height = if wizard.is_none() && menu_height == 0 && !chat.steers.is_empty() {
+            let budget = available.saturating_sub(1);
+            if budget == 0 {
+                0
+            } else if budget == 1 {
+                1
+            } else {
+                (1 + chat.steers.len().min(4)).min(budget)
+            }
+        } else {
+            0
+        };
+        let visible = available - menu_height.saturating_sub(1) - steer_height;
         let layout_changed = resized
             || old_lines != self.footer_lines
             || self.viewport.height != visible
-            || self.menu_height != menu_height;
+            || self.menu_height != menu_height
+            || self.steer_height != steer_height;
         self.menu_height = menu_height;
+        self.steer_height = steer_height;
         let chat_width = if copy_column(cols).is_some() {
             width - COPY_GUTTER
         } else {
@@ -1139,8 +1240,9 @@ impl Renderer {
             self.viewport = viewport;
         }
         let surface = self.history.surface.as_deref().unwrap_or(BASE);
+        let sep_row = visible + steer_height + 1;
         if layout_changed && pad > 0 {
-            write!(frame, "\x1b[{};1H{BASE}\x1b[K{RESET}", visible + 1).unwrap();
+            write!(frame, "\x1b[{sep_row};1H{BASE}\x1b[K{RESET}").unwrap();
         }
         let hidden = if wizard.is_some() {
             // The wizard renders its own headers and hints: no draft markers.
@@ -1171,7 +1273,7 @@ impl Renderer {
                     frame.push_str(RESET);
                 }
             } else {
-                write!(frame, "\x1b[{};1H{BASE}\x1b[K", visible + 1).unwrap();
+                write!(frame, "\x1b[{sep_row};1H{BASE}\x1b[K").unwrap();
                 if hidden != (0, 0) {
                     let label = format!("↑{} ↓{}", hidden.0, hidden.1);
                     if label.width() < cols {
@@ -1180,6 +1282,9 @@ impl Renderer {
                 }
                 frame.push_str(RESET);
             }
+        }
+        if steer_height > 0 {
+            draw_steers(frame, chat, visible + 1, steer_height, cols);
         }
         if menu_height > 0 {
             draw_suggestions(frame, chat, visible + 1, menu_height, cols, count);
@@ -2211,6 +2316,63 @@ mod tests {
     }
 
     #[test]
+    fn waiting_hints_follow_turn_state_even_without_usage_updates() {
+        let mut chat = Chat::default();
+        chat.status = Some("test".into());
+        let mut renderer = Renderer::default();
+        let size = (70, 20);
+        assert!(!renderer.render(&mut chat, size).contains("Esc stop"));
+        chat.input(b"hello\r");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("Enter steer · Esc stop"));
+        assert!(!frame.contains("Alt+↑ cancel"));
+
+        chat.input(b"first steer\r");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("Pending steer"));
+        assert!(frame.contains("Alt+↑ cancel"));
+        assert!(frame.contains("first steer"));
+
+        chat.input(b"second\nline\r");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("2 pending steers (sent together)"));
+        assert!(frame.contains("second ↵ line"));
+
+        chat.input(b"\x1b[1;3A");
+        assert_eq!(chat.draft, "second\nline");
+        chat.input(b"\x03\x1b[1;3A\x03");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("Enter steer · Esc stop"));
+        assert!(!frame.contains("Alt+↑ cancel"));
+
+        chat.finish(Err(anyhow::anyhow!("Stopped")));
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("thinking default") && !frame.contains("Esc stop"));
+    }
+
+    #[test]
+    fn pending_steer_strip_handles_overflow_unicode_menus_and_small_terminals() {
+        let mut chat = Chat::default();
+        chat.status = Some("test".into());
+        chat.input(b"hello\r");
+        for i in 1..=6 {
+            chat.input(format!("steer {i} 界\r").as_bytes());
+        }
+        let mut renderer = Renderer::default();
+        let frame = renderer.render(&mut chat, (80, 20));
+        assert!(frame.contains("6 pending steers"));
+        assert!(frame.contains("+3 earlier"));
+        assert!(frame.contains("steer 6 界"));
+
+        for size in [(8, 3), (12, 5), (20, 6), (40, 12), (80, 20)] {
+            let _ = renderer.render(&mut chat, size);
+        }
+        chat.input(b"/");
+        let frame = renderer.render(&mut chat, (80, 20));
+        assert!(frame.contains("Commands"));
+    }
+
+    #[test]
     fn streaming_updates_one_message_through_wrap_resize_and_final_markdown() {
         let mut chat = Chat::default();
         chat.status = Some("test".into());
@@ -2219,7 +2381,7 @@ mod tests {
         renderer.render(&mut chat, (60, 20));
         chat.append_delta("**Hel");
         assert!(renderer.render(&mut chat, (60, 20)).contains("Hel"));
-        chat.input(b"next\r");
+        chat.input(b"next");
         assert_eq!(chat.draft, "next");
         chat.append_delta("lo** 🌎");
         let frame = renderer.render(&mut chat, (60, 20));

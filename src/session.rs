@@ -17,7 +17,7 @@ use std::{
 /// One message to the worker thread.
 enum Command {
     Compact(Sender<Result<bool>>),
-    Prompt(Prompt),
+    Prompt(u64, Prompt),
     /// Replace only the client, preserving history, tools and pending images.
     Client(Box<Llm>),
 }
@@ -41,6 +41,7 @@ pub enum Event {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.stop();
         self.team.close();
     }
 }
@@ -48,7 +49,11 @@ impl Drop for Session {
 pub struct Session {
     pub team: crate::team::Team,
     commands: Sender<Command>,
-    replies: Receiver<Event>,
+    replies: Receiver<(u64, Event)>,
+    generation: std::sync::Arc<std::sync::Mutex<u64>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    steers: std::sync::Arc<std::sync::Mutex<crate::llm::tools::SteerQueue>>,
+    stopping: std::cell::Cell<bool>,
     /// Interior mutability keeps [`Session::reconfigure`] a `&self` method, so
     /// the host can reconfigure while it holds the session.
     live: RefCell<Live>,
@@ -335,13 +340,18 @@ impl Session {
         // Keep network I/O and the full multimodal history off the UI thread.
         let mut tools = tools;
 
+        team.bind_root(&tools);
         tools.member = Some(team.root());
         let workers = team.clone();
+        let cancel = tools.cancel.clone();
+        let steers = tools.steers.clone();
+        let generation = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let current = generation.clone();
         thread::spawn(move || {
             let mut images = images;
             let mut client = client;
             for command in requests {
-                let prompt = match command {
+                let (id, prompt) = match command {
                     Command::Compact(reply) => {
                         let _ = reply.send(tools.context.get_mut().compact());
                         continue;
@@ -351,8 +361,19 @@ impl Session {
                         workers.configure(client.clone());
                         continue;
                     }
-                    Command::Prompt(prompt) => prompt,
+                    Command::Prompt(id, prompt) => (id, prompt),
                 };
+                // Reset only for the newest submission, never over an Esc or a
+                // newer steer. Superseded prompts still enter the journal.
+                {
+                    let active = current.lock().unwrap();
+                    if *active == id {
+                        tools
+                            .cancel
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let publish = |event| responses.send((id, event)).map_err(|_| ());
                 let pasted = prompt
                     .images
                     .iter()
@@ -364,7 +385,8 @@ impl Session {
                 let pasted = match pasted {
                     Ok(pasted) => pasted,
                     Err(error) => {
-                        if responses.send(Event::Finished(Err(error))).is_err() {
+                        tools.end_turn(id);
+                        if publish(Event::Finished(Err(error))).is_err() {
                             break;
                         }
                         continue;
@@ -399,14 +421,14 @@ impl Session {
                             bytes.get(),
                             elapsed.get(),
                         );
-                        responses
-                            .send(Event::Delta(delta.to_owned(), usage, estimate))
+                        publish(Event::Delta(delta.to_owned(), usage, estimate))
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
                     |progress| {
                         if matches!(
                             progress,
                             crate::llm::Progress::Superseded
+                                | crate::llm::Progress::Steered { .. }
                                 | crate::llm::Progress::Retrying(_)
                                 | crate::llm::Progress::Started { .. }
                         ) {
@@ -414,8 +436,7 @@ impl Session {
                             bytes.set(0);
                             elapsed.set(std::time::Duration::ZERO);
                         }
-                        responses
-                            .send(Event::Progress(progress))
+                        publish(Event::Progress(progress))
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
                 );
@@ -429,12 +450,14 @@ impl Session {
                     );
                 }
                 if result.is_err()
+                    && !tools.cancelled()
                     && let Message::User { images: retry, .. } = message
                 {
                     images = retry;
                     images.truncate(initial);
                 }
-                if responses.send(Event::Finished(result)).is_err() {
+                tools.end_turn(id);
+                if publish(Event::Finished(result)).is_err() {
                     break;
                 }
             }
@@ -443,6 +466,10 @@ impl Session {
             team,
             commands,
             replies,
+            generation,
+            cancel,
+            steers,
+            stopping: Default::default(),
             live: RefCell::new(live),
             path,
             pinned,
@@ -514,16 +541,90 @@ impl Session {
     }
 
     pub fn send(&self, prompt: Prompt) -> Result<()> {
+        let mut generation = self.generation.lock().unwrap();
+        *generation += 1;
+        let id = *generation;
+        self.stopping.set(false);
+        {
+            let mut steers = self.steers.lock().unwrap();
+            steers.pending.clear();
+            steers.busy = true;
+            steers.turn = id;
+        }
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(generation);
+        self.team.wake();
         self.commands
-            .send(Command::Prompt(prompt))
+            .send(Command::Prompt(id, prompt))
             .context("Lost connection to the LLM")
     }
 
+    /// Enqueue a non-interrupting steering message for the active turn.
+    /// Returns `false` if the turn is already finishing or stopping.
+    pub fn steer(&self, id: u64, prompt: Prompt) -> bool {
+        if self.stopping.get() {
+            return false;
+        }
+        let generation = self.generation.lock().unwrap();
+        let mut steers = self.steers.lock().unwrap();
+        if !steers.busy || steers.turn != *generation {
+            return false;
+        }
+        steers.pending.push(crate::llm::tools::Steer { id, prompt });
+        drop(steers);
+        drop(generation);
+        self.team.wake();
+        true
+    }
+
+    /// Withdraw a pending steering message if the worker has not drained it yet.
+    pub fn cancel_steer(&self, id: u64) -> bool {
+        let mut steers = self.steers.lock().unwrap();
+        let Some(pos) = steers.pending.iter().position(|steer| steer.id == id) else {
+            return false;
+        };
+        steers.pending.remove(pos);
+        true
+    }
+
+    pub fn stop(&self) {
+        let mut generation = self.generation.lock().unwrap();
+        if !self.stopping.replace(true) {
+            *generation += 1;
+        }
+        {
+            let mut steers = self.steers.lock().unwrap();
+            steers.pending.clear();
+            steers.busy = false;
+        }
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(generation);
+        self.team.wake();
+    }
+
     pub fn poll(&self) -> Result<Option<Event>> {
-        match self.replies.try_recv() {
-            Ok(reply) => Ok(Some(reply)),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => bail!("Lost connection to the LLM"),
+        let generation = *self.generation.lock().unwrap();
+        loop {
+            match self.replies.try_recv() {
+                Ok((id, event)) if id == generation => return Ok(Some(event)),
+                // Forward steers already ingested right before Esc so the
+                // transcript stays aligned with the saved context journal.
+                Ok((id, event @ Event::Progress(crate::llm::Progress::Steered { .. })))
+                    if self.stopping.get() && id + 1 == generation =>
+                {
+                    return Ok(Some(event));
+                }
+                Ok((id, Event::Finished(_))) if self.stopping.get() && id + 1 == generation => {
+                    return Ok(Some(Event::Finished(Err(anyhow::anyhow!(
+                        "Stopped by user"
+                    )))));
+                }
+                Ok(_) => continue,
+                Err(TryRecvError::Empty) => return Ok(None),
+                Err(TryRecvError::Disconnected) => bail!("Lost connection to the LLM"),
+            }
         }
     }
 }
@@ -700,6 +801,426 @@ mod tests {
     }
 
     #[test]
+    fn steer_waits_for_tool_batches_consecutive_messages_and_skips_unstarted_tail() {
+        use crate::llm::Progress;
+        use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
+        for api in [Api::ChatCompletions, Api::Responses] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let mut config = http_config(&format!("http://{}/v1", server.server_addr()));
+            config.providers.get_mut("acme").unwrap().api = api;
+            let session = Session::from_parts(config, None).unwrap();
+            let prompt = |text: &str| Prompt {
+                text: text.into(),
+                ..Default::default()
+            };
+            let receive = || {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                (req, body)
+            };
+            let until = |check: &dyn Fn(&Event) -> bool| {
+                let start = Instant::now();
+                loop {
+                    if let Some(event) = session.poll().unwrap()
+                        && check(&event)
+                    {
+                        break event;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(5));
+                }
+            };
+
+            session.send(prompt("initial task")).unwrap();
+            let (req1, _) = receive();
+            let first_cmd = "sleep 0.2 && printf done-first";
+            let second_cmd = "printf should-not-run";
+            let response1 = match api {
+                Api::ChatCompletions => json!({
+                    "choices": [{"message": {"tool_calls": [
+                        {"type":"function","id":"c1","function":{"name":"exec","arguments":json!({"command":first_cmd}).to_string()}},
+                        {"type":"function","id":"c2","function":{"name":"exec","arguments":json!({"command":second_cmd}).to_string()}}
+                    ]}}]
+                }),
+                Api::Responses => json!({
+                    "output": [
+                        {"type":"function_call","call_id":"c1","name":"exec","arguments":json!({"command":first_cmd}).to_string()},
+                        {"type":"function_call","call_id":"c2","name":"exec","arguments":json!({"command":second_cmd}).to_string()}
+                    ]
+                }),
+            };
+            req1.respond(tiny_http::Response::from_string(response1.to_string()))
+                .unwrap();
+
+            until(
+                &|event| matches!(event, Event::Progress(Progress::Started { name, .. }) if name == "exec"),
+            );
+            assert!(session.steer(1, prompt("first steer")));
+            assert!(session.steer(2, prompt("second steer")));
+            assert!(session.steer(3, prompt("cancel me")));
+            assert!(session.cancel_steer(3));
+            assert!(!session.cancel_steer(3));
+
+            until(&|event| matches!(event, Event::Progress(Progress::Finished { error: None })));
+            let steered =
+                until(&|event| matches!(event, Event::Progress(Progress::Steered { .. })));
+            assert!(matches!(
+                steered,
+                Event::Progress(Progress::Steered { reply: None, ref ids }) if ids == &[1, 2]
+            ));
+            assert!(!session.cancel_steer(1));
+
+            let (req2, body2) = receive();
+            let key = if api == Api::ChatCompletions {
+                "messages"
+            } else {
+                "input"
+            };
+            let items = body2[key].as_array().unwrap();
+            let id_key = if api == Api::ChatCompletions {
+                "tool_call_id"
+            } else {
+                "call_id"
+            };
+            let out_key = if api == Api::ChatCompletions {
+                "content"
+            } else {
+                "output"
+            };
+            let first_out = items
+                .iter()
+                .find(|m| m[id_key] == "c1" && m.get(out_key).is_some())
+                .unwrap()
+                .get(out_key)
+                .unwrap()
+                .as_str()
+                .unwrap();
+            assert!(first_out.contains("done-first"), "{first_out:?}");
+            let second_out = items
+                .iter()
+                .find(|m| m[id_key] == "c2" && m.get(out_key).is_some())
+                .unwrap()
+                .get(out_key)
+                .unwrap()
+                .as_str()
+                .unwrap();
+            assert_eq!(
+                second_out,
+                "Not executed: skipped due to user steering message"
+            );
+            assert_eq!(items.last().unwrap()["role"], "user");
+            assert_eq!(
+                items.last().unwrap()["content"],
+                "first steer\n\nsecond steer"
+            );
+            assert!(!body2.to_string().contains("cancel me"));
+
+            let response2 = match api {
+                Api::ChatCompletions => json!({"choices":[{"message":{"content":"all updated"}}]}),
+                Api::Responses => {
+                    json!({"output":[{"type":"message","content":[{"type":"output_text","text":"all updated"}]}]})
+                }
+            };
+            req2.respond(tiny_http::Response::from_string(response2.to_string()))
+                .unwrap();
+            until(
+                &|event| matches!(event, Event::Finished(Ok(reply)) if reply.text == "all updated"),
+            );
+            assert!(!session.steer(4, prompt("too late")));
+        }
+    }
+
+    #[test]
+    fn steer_does_not_interrupt_in_flight_request_and_supports_images_and_cancel() {
+        use crate::llm::Progress;
+        use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let config = http_config(&format!("http://{}/v1", server.server_addr()));
+        let session = Session::from_parts(config, None).unwrap();
+        let prompt = |text: &str| Prompt {
+            text: text.into(),
+            ..Default::default()
+        };
+        let receive = || {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            (req, body)
+        };
+        let until = |check: &dyn Fn(&Event) -> bool| {
+            let start = Instant::now();
+            loop {
+                if let Some(event) = session.poll().unwrap()
+                    && check(&event)
+                {
+                    break event;
+                }
+                assert!(start.elapsed() < Duration::from_secs(3));
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. In-flight final text reply completes untouched; batched steers follow it.
+        session.send(prompt("question")).unwrap();
+        let (req1, _) = receive();
+        assert!(session.steer(1, prompt("follow up 1")));
+        assert!(session.steer(2, prompt("follow up 2")));
+        assert!(
+            server
+                .recv_timeout(Duration::from_millis(120))
+                .unwrap()
+                .is_none()
+        );
+        req1.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"initial answer"}}]}"#,
+        ))
+        .unwrap();
+        let event = until(&|event| matches!(event, Event::Progress(Progress::Steered { .. })));
+        assert!(matches!(
+            event,
+            Event::Progress(Progress::Steered { reply: Some(ref text), ref ids })
+                if text == "initial answer" && ids == &[1, 2]
+        ));
+        let (req2, body2) = receive();
+        let messages = body2["messages"].as_array().unwrap();
+        assert_eq!(messages[messages.len() - 2]["role"], "assistant");
+        assert_eq!(messages[messages.len() - 2]["content"], "initial answer");
+        assert_eq!(messages[messages.len() - 1]["role"], "user");
+        assert_eq!(
+            messages[messages.len() - 1]["content"],
+            "follow up 1\n\nfollow up 2"
+        );
+
+        // 2. Cancelling before response finishes prevents sending a steer.
+        assert!(session.steer(3, prompt("never mind")));
+        assert!(session.cancel_steer(3));
+        req2.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"final answer"}}]}"#,
+        ))
+        .unwrap();
+        until(&|event| matches!(event, Event::Finished(Ok(reply)) if reply.text == "final answer"));
+        assert!(
+            server
+                .recv_timeout(Duration::from_millis(80))
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Steer arriving before a tool call starts skips that unstarted call and merges images.
+        let dir = tempfile::tempdir().unwrap();
+        let img1 = dir.path().join("a.png");
+        let img2 = dir.path().join("b.png");
+        fs::write(&img1, b"\x89PNG\r\n\x1a\nA").unwrap();
+        fs::write(&img2, b"\x89PNG\r\n\x1a\nB").unwrap();
+        session.send(prompt("build")).unwrap();
+        let (req3, _) = receive();
+        assert!(session.steer(
+            4,
+            Prompt {
+                text: String::new(),
+                images: vec![img1],
+            }
+        ));
+        assert!(session.steer(
+            5,
+            Prompt {
+                text: "use release".into(),
+                images: vec![img2],
+            }
+        ));
+        req3.respond(tiny_http::Response::from_string(
+            json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":"c1","function":{"name":"exec","arguments":r#"{"command":"printf nope"}"#}}]}}]}).to_string(),
+        ))
+        .unwrap();
+        let (req4, body4) = receive();
+        let messages = body4["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.iter().find(|m| m["tool_call_id"] == "c1").unwrap()["content"],
+            "Not executed: skipped due to user steering message"
+        );
+        let parts = messages.last().unwrap()["content"].as_array().unwrap();
+        assert_eq!(parts[0]["text"], "use release");
+        assert_eq!(parts.len(), 3);
+        req4.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"built"}}]}"#,
+        ))
+        .unwrap();
+        until(&|event| matches!(event, Event::Finished(Ok(reply)) if reply.text == "built"));
+    }
+
+    #[test]
+    fn stop_cancels_exec_batch_tail_and_drops_undelivered_steers() {
+        use crate::llm::Progress;
+        use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let config = http_config(&format!("http://{}/v1", server.server_addr()));
+        let session = Session::from_parts(config, None).unwrap();
+        let send = |text: &str| {
+            session
+                .send(Prompt {
+                    text: text.into(),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let receive = || {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            (req, body)
+        };
+        let until = |check: &dyn Fn(&Event) -> bool| {
+            let start = Instant::now();
+            loop {
+                if let Some(event) = session.poll().unwrap()
+                    && check(&event)
+                {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(3));
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        send("initial task");
+        let (_stalled, first) = receive();
+        send("changed direction");
+        let (req, next) = receive();
+        let messages = next["messages"].as_array().unwrap();
+        assert!(messages.starts_with(first["messages"].as_array().unwrap()));
+        assert_eq!(messages.last().unwrap()["content"], "changed direction");
+        let calls = ["sleep 15", "echo unexpected"].map(|command| json!({
+            "type":"function", "id":command, "function":{"name":"exec","arguments":json!({"command":command}).to_string()}
+        }));
+        req.respond(tiny_http::Response::from_string(
+            json!({"choices":[{"message":{"tool_calls":calls}}]}).to_string(),
+        ))
+        .unwrap();
+        until(&|event| matches!(event, Event::Progress(Progress::Started { .. })));
+        assert!(session.steer(
+            1,
+            Prompt {
+                text: "undelivered steer".into(),
+                ..Default::default()
+            }
+        ));
+        session.stop();
+        session.stop();
+        assert!(!session.steer(
+            2,
+            Prompt {
+                text: "while stopping".into(),
+                ..Default::default()
+            }
+        ));
+        until(
+            &|event| matches!(event, Event::Finished(Err(e)) if e.to_string() == "Stopped by user"),
+        );
+        send("continue");
+        let (req, next) = receive();
+        let messages = next["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["content"], "continue");
+        assert!(!next.to_string().contains("undelivered steer"));
+        assert!(
+            messages
+                .iter()
+                .any(|m| m["tool_call_id"] == "echo unexpected"
+                    && m["content"] == "Not executed: interrupted by user")
+        );
+        req.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"done"}}]}"#,
+        ))
+        .unwrap();
+        until(&|event| matches!(event, Event::Finished(Ok(reply)) if reply.text == "done"));
+    }
+
+    #[test]
+    fn steer_wakes_root_waiting_for_running_subagent_and_forwards_steered_on_stop() {
+        use crate::llm::Progress;
+        use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let config = http_config(&format!("http://{}/v1", server.server_addr()));
+        let session = Session::from_parts(config, None).unwrap();
+        let prompt = |text: &str| Prompt {
+            text: text.into(),
+            ..Default::default()
+        };
+        let receive = || {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            (req, body)
+        };
+        session.send(prompt("delegate")).unwrap();
+        let (req1, _) = receive();
+        req1.respond(tiny_http::Response::from_string(
+            json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":"s1","function":{"name":"spawn_agent","arguments":r#"{"name":"worker","task":"slow task"}"#}}]}}]}).to_string(),
+        ))
+        .unwrap();
+        let (a, body_a) = receive();
+        let (b, _body_b) = receive();
+        let (parent_req, child_req) = if body_a.to_string().contains("slow task")
+            && body_a["messages"][1]["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("agent #1"))
+        {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        parent_req
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"waiting on worker"}}]}"#,
+            ))
+            .unwrap();
+        thread::sleep(Duration::from_millis(80));
+        // Parent is blocked waiting for the child to finish, so it has not finished yet.
+        while let Some(event) = session.poll().unwrap() {
+            assert!(!matches!(event, Event::Finished(_)));
+        }
+        assert!(session.steer(1, prompt("summarize now")));
+        let (steered_req, steered_body) = receive();
+        assert_eq!(
+            steered_body["messages"].as_array().unwrap().last().unwrap()["content"],
+            "summarize now"
+        );
+        // Stop right before polling so we also verify Progress::Steered stays visible before Finished(Err).
+        session.stop();
+        let start = Instant::now();
+        let mut saw_steered = false;
+        loop {
+            if let Some(event) = session.poll().unwrap() {
+                match event {
+                    Event::Progress(Progress::Steered { ids, .. }) if ids == [1] => {
+                        saw_steered = true;
+                    }
+                    Event::Finished(Err(err)) if err.to_string() == "Stopped by user" => break,
+                    _ => {}
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_steered);
+        drop(steered_req);
+        let _ = child_req.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"child done"}}]}"#,
+        ));
+    }
+
+    #[test]
     fn footer_uses_only_the_current_request_after_a_tool_call() {
         use std::time::Duration;
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -737,6 +1258,7 @@ data: [DONE]
                 .replies
                 .recv_timeout(Duration::from_secs(3))
                 .unwrap()
+                .1
             {
                 Event::Finished(result) => {
                     chat.finish(Ok(result.unwrap()));

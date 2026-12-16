@@ -122,12 +122,16 @@ enum Command {
     DraftEnd,
     Page(isize),
     HistoryPage(isize),
+    RecallSteer,
 }
 
 fn command(sequence: &[u8]) -> Option<Command> {
     match sequence {
         b"\x1bb" => return Some(Command::WordLeft),
         b"\x1bf" => return Some(Command::WordRight),
+        b"\x1b\x1b[A" | b"\x1b\x1bOA" | b"\x1bO3A" | b"\x1bO5A" => {
+            return Some(Command::RecallSteer);
+        }
         _ => {}
     }
     let data = sequence
@@ -170,6 +174,7 @@ fn command(sequence: &[u8]) -> Option<Command> {
         (b'6', 4) => Some(Command::HistoryPage(1)),
         (b'3', 0) => Some(Command::Delete),
         (b'3', 2 | 4) => Some(Command::DeleteWord),
+        (b'A', 2 | 4) => Some(Command::RecallSteer),
         (b'A', 0) => Some(Command::Vertical(-1)),
         (b'B', 0) => Some(Command::Vertical(1)),
         (b'C', 0) => Some(Command::Right),
@@ -212,7 +217,7 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
         (8 | 127, 2 | 4) => Some(23), // Ctrl+W
         (b'a'..=b'z' | b'A'..=b'Z', 4) => Some(key & 0x1f),
         (b'z' | b'Z' | 26, 5) => Some(25), // Ctrl+Shift+Z maps to Ctrl+Y
-        (3 | 4 | 7 | 10 | 11 | 20 | 22 | 23 | 25 | 26, 4) => Some(key),
+        (3 | 4 | 7 | 10 | 11 | 16 | 20 | 22 | 23 | 25 | 26, 4) => Some(key),
         _ => None,
     }
 }
@@ -270,10 +275,49 @@ enum Body {
     Image(PathBuf),
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Prompt {
     pub text: String,
     pub images: Vec<PathBuf>,
+}
+
+impl Prompt {
+    pub fn combine(prompts: impl IntoIterator<Item = Self>) -> Self {
+        let mut combined = Self::default();
+        for prompt in prompts {
+            if !prompt.text.is_empty() {
+                if !combined.text.is_empty() {
+                    combined.text.push_str("\n\n");
+                }
+                combined.text.push_str(&prompt.text);
+            }
+            combined.images.extend(prompt.images);
+        }
+        combined
+    }
+}
+
+/// A steering message waiting for the next tool or response boundary.
+pub struct PendingSteer {
+    pub id: u64,
+    pub draft: String,
+    attachments: Vec<Attachment>,
+    dispatched: bool,
+}
+
+fn build_prompt(draft: &str, attachments: &[Attachment]) -> Prompt {
+    let mut prompt = Prompt::default();
+    let mut offset = 0;
+    for attachment in attachments {
+        prompt.text.push_str(&draft[offset..attachment.range.start]);
+        match &attachment.body {
+            Body::Text(text) => prompt.text.push_str(text),
+            Body::Image(path) => prompt.images.push(path.clone()),
+        }
+        offset = attachment.range.end;
+    }
+    prompt.text.push_str(&draft[offset..]);
+    prompt
 }
 
 // A reversible replacement owns only the removed text and attachments.
@@ -394,6 +438,11 @@ pub struct Chat {
     pub usage: Usage,
     pub estimate: crate::usage::Estimate,
     pub waiting: bool,
+    pub stop_requested: bool,
+    stopping: bool,
+    pub steers: Vec<PendingSteer>,
+    next_steer_id: u64,
+    pub cancel_steer_requested: usize,
     pub retry: Option<String>,
     pub retry_epoch: usize,
     pub streaming: Option<usize>,
@@ -593,18 +642,7 @@ impl Chat {
     }
 
     fn prompt(&self) -> Prompt {
-        let mut prompt = Prompt::default();
-        let mut offset = 0;
-        for a in &self.attachments {
-            prompt.text.push_str(&self.draft[offset..a.range.start]);
-            match &a.body {
-                Body::Text(text) => prompt.text.push_str(text),
-                Body::Image(path) => prompt.images.push(path.clone()),
-            }
-            offset = a.range.end;
-        }
-        prompt.text.push_str(&self.draft[offset..]);
-        prompt
+        build_prompt(&self.draft, &self.attachments)
     }
 
     // Mouse and vertical navigation can land in the middle of a label.
@@ -679,17 +717,18 @@ impl Chat {
         use crate::llm::Progress;
         self.retry = None;
         match event {
-            Progress::Superseded => {
-                if let Some(id) = self.streaming.take() {
-                    self.messages.remove(id);
-                }
-            }
-            Progress::Retrying(message) => {
-                if let Some(id) = self.streaming.take() {
-                    self.messages.remove(id);
+            Progress::Superseded | Progress::Retrying(_) => {
+                // Only the live tail can be discarded: attachments and activities
+                // refer to earlier messages by index.
+                if let Some(id) = self.streaming.take()
+                    && id + 1 == self.messages.len()
+                {
+                    self.messages.pop();
                 }
                 self.retry_epoch += 1;
-                self.retry = Some(clean(&message).replace('\n', " "));
+                if let Progress::Retrying(message) = event {
+                    self.retry = Some(clean(&message).replace('\n', " "));
+                }
             }
             Progress::Commentary(text) => {
                 // The completed round is authoritative even for buffered responses.
@@ -698,6 +737,29 @@ impl Chat {
                     self.messages[id].1 = text;
                 } else {
                     self.messages.push(('●', text));
+                }
+            }
+            Progress::Steered { reply, ids } => {
+                if let Some(text) = reply {
+                    let text = clean(&text);
+                    if let Some(id) = self.streaming.take() {
+                        self.messages[id].1 = text;
+                    } else {
+                        self.messages.push(('●', text));
+                    }
+                } else {
+                    self.streaming = None;
+                }
+                for id in ids {
+                    let Some(pos) = self.steers.iter().position(|steer| steer.id == id) else {
+                        continue;
+                    };
+                    let steer = self.steers.remove(pos);
+                    self.messages.push(('›', steer.draft));
+                    if !steer.attachments.is_empty() {
+                        self.message_attachments
+                            .insert(self.messages.len() - 1, steer.attachments);
+                    }
                 }
             }
             Progress::Started { name, target } => {
@@ -717,17 +779,17 @@ impl Chat {
                     state: ActionState::Running,
                 });
             }
-            Progress::Finished { error } => {
-                if let Some(group) = self
-                    .activities
-                    .get_mut(&self.messages.len().saturating_sub(1))
-                    && let Some(action) = group.actions.last_mut()
-                {
-                    action.state =
-                        error.map_or(ActionState::Succeeded, |e| ActionState::Failed(e.into()));
-                    group.failures += usize::from(error.is_some());
-                }
-            }
+            Progress::Finished { error } => self.finish_action(error),
+        }
+    }
+
+    fn finish_action(&mut self, error: Option<&str>) {
+        if let Some(group) = self.activities.values_mut().next_back()
+            && let Some(action) = group.actions.last_mut()
+            && action.state == ActionState::Running
+        {
+            action.state = error.map_or(ActionState::Succeeded, |e| ActionState::Failed(e.into()));
+            group.failures += usize::from(error.is_some());
         }
     }
 
@@ -740,11 +802,19 @@ impl Chat {
         self.messages[id].1.push_str(&clean(text));
     }
 
+    fn detach_turn(&mut self) -> Option<usize> {
+        // Cancellation can skip a tool's Finished event.
+        self.finish_action(Some("Interrupted"));
+        self.retry = None;
+        self.streaming.take()
+    }
+
     pub fn finish(&mut self, result: anyhow::Result<Reply>) {
         self.waiting = false;
-        self.retry = None;
-        let partial = self.streaming.take();
-        let (mark, text) = match result {
+        self.stopping = false;
+        self.cancel_steer_requested = 0;
+        let partial = self.detach_turn();
+        match result {
             Ok(reply) => {
                 self.estimate = reply.estimate;
                 self.usage = reply.usage;
@@ -754,13 +824,33 @@ impl Chat {
                     .or(reply.effort);
                 if let Some(id) = partial {
                     self.messages[id].1 = clean(&reply.text);
-                    return;
+                } else {
+                    self.messages.push(('●', clean(&reply.text)));
                 }
-                ('●', reply.text)
+                if !self.steers.is_empty() && self.status.is_some() {
+                    let pending = std::mem::take(&mut self.steers);
+                    let mut prompts = Vec::with_capacity(pending.len());
+                    for steer in pending {
+                        prompts.push(build_prompt(&steer.draft, &steer.attachments));
+                        self.messages.push(('›', steer.draft));
+                        if !steer.attachments.is_empty() {
+                            self.message_attachments
+                                .insert(self.messages.len() - 1, steer.attachments);
+                        }
+                    }
+                    self.scroll.push(Scroll::Bottom);
+                    self.submission = Some(Prompt::combine(prompts));
+                    self.waiting = true;
+                }
             }
-            Err(error) => ('!', error.to_string()),
-        };
-        self.messages.push((mark, clean(&text)));
+            Err(error) => {
+                self.messages.push(('!', clean(&error.to_string())));
+                // Return any undelivered steering messages to the composer in order.
+                while let Some(steer) = self.steers.pop() {
+                    self.prepend_steer(steer);
+                }
+            }
+        }
     }
     fn left(&self) -> usize {
         let pos = self.draft[..self.cursor]
@@ -809,6 +899,10 @@ impl Chat {
 
     fn run_command(&mut self, command: Command) {
         match command {
+            Command::RecallSteer => {
+                self.recall_steer();
+                return;
+            }
             Command::HistoryPage(step) => return self.scroll.push(Scroll::Page(step)),
             Command::Page(step) if self.composer.max_top == 0 => {
                 return self.scroll.push(Scroll::Page(step));
@@ -846,19 +940,99 @@ impl Chat {
             self.edit(start.saturating_sub(1)..self.draft.len(), "");
         }
     }
+    fn prepend_steer(&mut self, steer: PendingSteer) {
+        self.typing = false;
+        self.composer.manual = false;
+        self.composer.preferred_column = None;
+        let mut text = steer.draft;
+        if !self.draft.is_empty() {
+            text.push_str("\n\n");
+        }
+        let inverse = self.replace(0..0, &text, steer.attachments);
+        self.undo.push(inverse);
+        self.redo = History::default();
+        self.cursor = self.draft.len();
+    }
+
+    /// Withdraw the latest pending steering message back into the composer.
+    /// Steers already handed to the worker are flagged so the host only pops
+    /// them after confirming the worker has not drained them yet.
+    pub fn recall_steer(&mut self) -> bool {
+        if let Some(steer) = self.steers.pop_if(|steer| !steer.dispatched) {
+            self.prepend_steer(steer);
+            return true;
+        }
+        if self.steers.iter().any(|steer| steer.dispatched) {
+            self.cancel_steer_requested += 1;
+            return true;
+        }
+        false
+    }
+
+    pub fn last_dispatched_steer_id(&self) -> Option<u64> {
+        self.steers
+            .iter()
+            .rev()
+            .find(|steer| steer.dispatched)
+            .map(|steer| steer.id)
+    }
+
+    pub fn restore_steer(&mut self, id: u64) -> bool {
+        let Some(pos) = self.steers.iter().position(|steer| steer.id == id) else {
+            return false;
+        };
+        let steer = self.steers.remove(pos);
+        self.prepend_steer(steer);
+        true
+    }
+
+    pub fn pending_steer_dispatches(&self) -> Vec<(u64, Prompt)> {
+        self.steers
+            .iter()
+            .filter(|steer| !steer.dispatched)
+            .map(|steer| (steer.id, build_prompt(&steer.draft, &steer.attachments)))
+            .collect()
+    }
+
+    pub fn mark_steer_dispatched(&mut self, id: u64) {
+        if let Some(steer) = self.steers.iter_mut().find(|steer| steer.id == id) {
+            steer.dispatched = true;
+        }
+    }
 
     fn submit(&mut self) {
+        if self.draft.trim_start().starts_with('/') {
+            if self.waiting {
+                let command = self
+                    .suggestions()
+                    .nth(self.selected_suggestion())
+                    .map_or(self.draft.trim(), |(name, _)| name);
+                if !matches!(command, "/agents" | "/exit" | "/new" | "/clear") {
+                    return;
+                }
+            }
+            self.slash();
+            return;
+        }
         if self.waiting {
-            let command = self
-                .suggestions()
-                .nth(self.selected_suggestion())
-                .map_or(self.draft.trim(), |(name, _)| name);
-            if !matches!(command, "/agents" | "/exit" | "/new" | "/clear") {
+            if self.stopping {
                 return;
             }
-        }
-        if self.draft.trim_start().starts_with('/') {
-            self.slash();
+            if !self.draft.trim().is_empty() && self.status.is_some() {
+                self.next_steer_id += 1;
+                self.steers.push(PendingSteer {
+                    id: self.next_steer_id,
+                    draft: std::mem::take(&mut self.draft),
+                    attachments: std::mem::take(&mut self.attachments),
+                    dispatched: false,
+                });
+            }
+            self.undo = History::default();
+            self.redo = History::default();
+            self.typing = false;
+            self.attachments.clear();
+            self.draft.clear();
+            self.cursor = 0;
             return;
         }
         let message = self.draft.as_str();
@@ -906,28 +1080,32 @@ impl Chat {
     }
 
     pub fn picker_escape_pending(&self) -> bool {
-        self.picker.is_some() && self.pending == [27]
+        self.picker.is_some() && matches!(self.pending.as_slice(), [27] | [27, 27])
+    }
+
+    fn escape(&mut self) -> bool {
+        if self.picker.take().is_some() {
+            return true;
+        }
+        if self.panel.is_some() {
+            self.panel_escape();
+        } else if self.suggestions().next().is_some() {
+            self.menu.dismissed = true;
+        } else if self.waiting {
+            self.stop_requested = true;
+            self.stopping = true;
+        } else {
+            return false;
+        }
+        true
     }
 
     pub fn expire_escape(&mut self) -> bool {
-        if self.pending == [27] && self.picker.take().is_some() {
-            self.pending.clear();
-            return true;
-        }
-        if self.pending == [27] && self.panel.is_some() {
-            self.pending.clear();
-            self.panel_escape();
-            return true;
-        }
-        if self.pending == [27] && self.suggestions().next().is_some() {
-            self.pending.clear();
-            self.menu.dismissed = true;
-            return true;
-        }
+        let standalone = matches!(self.pending.as_slice(), [27] | [27, 27]);
         if self.pending.first() == Some(&27) {
             self.pending.clear();
         }
-        false
+        standalone && self.escape()
     }
 
     // Reads can split both UTF-8 characters and terminal escape sequences.
@@ -995,6 +1173,11 @@ impl Chat {
             } else if byte == 8 && !self.backspace_is_bs {
                 byte = 23;
             }
+            // Some terminals send ESC-prefixed arrows for Alt+Up (ESC ESC [ A).
+            if byte == 27 && self.pending == [27] {
+                self.pending.push(27);
+                continue;
+            }
             if byte >= 0x20 && self.pending.first() == Some(&27) {
                 self.pending.push(byte);
                 if matches!(byte, b'u' | b'~')
@@ -1002,9 +1185,7 @@ impl Chat {
                 {
                     self.pending.clear();
                     if control == 27 {
-                        self.picker = None;
-                        self.panel_escape();
-                        self.menu.dismissed = true;
+                        self.escape();
                         continue;
                     }
                     byte = control;
@@ -1028,7 +1209,7 @@ impl Chat {
                         self.composer.preferred_column = None;
                     }
                     match self.pending.as_slice() {
-                        b"\x1b[" | b"\x1bO" => continue,
+                        b"\x1b[" | b"\x1bO" | b"\x1b\x1b[" | b"\x1b\x1bO" => continue,
                         b"\x1b[200~" => self.paste = Some(Vec::new()),
                         seq if seq.starts_with(b"\x1b[<") && matches!(byte, b'M' | b'm') => {
                             if let Some(p) = &mut self.picker {
@@ -1111,6 +1292,9 @@ impl Chat {
                 }
                 10 => self.edit(self.cursor..self.cursor, "\n"),
                 11 => self.delete_line(),
+                16 => {
+                    self.recall_steer();
+                }
                 22 => self.paste_clipboard(),
                 23 => self.edit(self.word_left()..self.cursor, ""),
                 8 | 127 => {
@@ -1144,6 +1328,278 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn steering_keeps_stream_and_running_tools_until_delivery() {
+        use crate::llm::Progress;
+        for enter in ["\r", "\x1b[13u", "\x1b[27;1;13~"] {
+            let mut chat = Chat {
+                status: Some("test".into()),
+                ..Default::default()
+            };
+            chat.input(b"first\r");
+            chat.submission.take();
+            chat.append_delta("partial");
+            chat.input(b"\r");
+            assert_eq!(chat.streaming, Some(1));
+            assert!(chat.steers.is_empty());
+
+            chat.input(b"change\x1b[13;2ucourse");
+            chat.attach("[#image 1]", Body::Image("image.png".into()));
+            for byte in enter.bytes() {
+                chat.input(&[byte]);
+            }
+            assert!(chat.submission.is_none());
+            assert!(chat.waiting && chat.draft.is_empty() && !chat.stop_requested);
+            assert_eq!(chat.streaming, Some(1));
+            assert_eq!(chat.messages.len(), 2);
+            assert_eq!(chat.steers.len(), 1);
+            let dispatches = chat.pending_steer_dispatches();
+            assert_eq!(dispatches.len(), 1);
+            assert_eq!(dispatches[0].1.text, "change\ncourse");
+            assert_eq!(dispatches[0].1.images.len(), 1);
+            chat.mark_steer_dispatched(dispatches[0].0);
+
+            // Second consecutive steer while still waiting stays pending beside the first.
+            chat.input(b"second\r");
+            assert_eq!(chat.steers.len(), 2);
+            let next = chat.pending_steer_dispatches();
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].1.text, "second");
+            chat.mark_steer_dispatched(next[0].0);
+
+            chat.progress(Progress::Steered {
+                reply: Some("completed".into()),
+                ids: vec![dispatches[0].0, next[0].0],
+            });
+            assert!(chat.steers.is_empty());
+            assert!(chat.streaming.is_none());
+            assert_eq!(chat.messages[1], ('●', "completed".into()));
+            assert_eq!(chat.messages[2].0, '›');
+            assert!(chat.message_attachments.contains_key(&2));
+            assert_eq!(chat.messages[3], ('›', "second".into()));
+        }
+    }
+
+    #[test]
+    fn recall_steer_supports_cross_terminal_shortcuts_and_preserves_order_and_attachments() {
+        for seq in [
+            "\x1b[1;3A",
+            "\x1b[1;3:1A",
+            "\x1b[1;67A",
+            "\x1b[1;131A",
+            "\x1bO1;3A",
+            "\x1bO3A",
+            "\x1b[57352;3u",
+            "\x1b\x1b[A",
+            "\x1b\x1bOA",
+            "\x1b[1;5A",
+            "\x1bO1;5A",
+            "\x1bO5A",
+            "\x1b[57352;5u",
+            "\x10",
+            "\x1b[112;5u",
+            "\x1b[27;5;112~",
+        ] {
+            let mut chat = Chat {
+                status: Some("test".into()),
+                waiting: true,
+                ..Default::default()
+            };
+            chat.input(b"first ");
+            chat.attach("[#image 1]", Body::Image("one.png".into()));
+            chat.input(b"\rsecond\r");
+            assert_eq!(chat.steers.len(), 2);
+
+            // Key releases never withdraw a pending steer.
+            chat.input(b"\x1b[1;3:3A\x1b[57352;3:3u");
+            assert_eq!(chat.steers.len(), 2);
+
+            for byte in seq.bytes() {
+                chat.input(&[byte]);
+            }
+            assert!(!chat.expire_escape(), "{seq:?}");
+            assert!(!chat.stop_requested && chat.waiting, "{seq:?}");
+            assert_eq!(chat.steers.len(), 1, "{seq:?}");
+            assert_eq!(chat.draft, "second", "{seq:?}");
+
+            // Recalling the earlier steer prepends it and keeps image attachments aligned.
+            chat.input(seq.as_bytes());
+            assert!(chat.steers.is_empty(), "{seq:?}");
+            assert_eq!(chat.draft, "first [#image 1]\n\nsecond", "{seq:?}");
+            let images: Vec<_> = chat.images(None).collect();
+            assert_eq!(images.len(), 1);
+            assert_eq!(&chat.draft[images[0].0.clone()], "[#image 1]");
+            assert_eq!(images[0].1, Path::new("one.png"));
+        }
+    }
+
+    #[test]
+    fn dispatched_steer_recall_waits_for_host_confirmation_and_ignores_overlays() {
+        let mut chat = Chat {
+            status: Some("test".into()),
+            waiting: true,
+            ..Default::default()
+        };
+        chat.input(b"one\rtwo\r");
+        let ids: Vec<u64> = chat
+            .pending_steer_dispatches()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        chat.mark_steer_dispatched(ids[0]);
+        chat.mark_steer_dispatched(ids[1]);
+
+        // Open overlays absorb Alt+Up without recalling steers.
+        chat.input(b"\x14\x1b[1;3A");
+        assert_eq!(chat.cancel_steer_requested, 0);
+        chat.input(b"\x1b[27u");
+        assert!(chat.panel.is_none());
+
+        chat.input(b"\x1b[1;3A");
+        assert_eq!(chat.cancel_steer_requested, 1);
+        assert_eq!(chat.steers.len(), 2);
+        assert_eq!(chat.last_dispatched_steer_id(), Some(ids[1]));
+        assert!(chat.restore_steer(ids[1]));
+        assert_eq!(chat.draft, "two");
+        assert_eq!(chat.steers.len(), 1);
+
+        // Undelivered dispatched steer is restored before the existing draft on stop/error.
+        chat.finish(Err(anyhow::anyhow!("Stopped by user")));
+        assert!(chat.steers.is_empty());
+        assert_eq!(chat.draft, "one\n\ntwo");
+    }
+
+    #[test]
+    fn finish_ok_promotes_undispatched_steers_into_one_combined_submission() {
+        let mut chat = Chat {
+            status: Some("test".into()),
+            ..Default::default()
+        };
+        chat.input(b"start\r");
+        chat.submission.take();
+        chat.input(b"alpha\rbeta\r");
+        assert_eq!(chat.steers.len(), 2);
+        chat.finish(Ok(Reply {
+            estimate: Default::default(),
+            text: "done".into(),
+            usage: Default::default(),
+            effort: None,
+        }));
+        assert!(chat.waiting && chat.steers.is_empty());
+        let prompt = chat.submission.take().unwrap();
+        assert_eq!(prompt.text, "alpha\n\nbeta");
+        assert_eq!(
+            chat.messages,
+            [
+                ('›', "start".into()),
+                ('●', "done".into()),
+                ('›', "alpha".into()),
+                ('›', "beta".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_steers_stay_out_of_saved_chat_until_delivered() {
+        use crate::llm::Progress;
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = Chat {
+            status: Some("test".into()),
+            directory: Some(SessionDir::pending(
+                root.path(),
+                chrono::Local::now().date_naive(),
+            )),
+            ..Default::default()
+        };
+        chat.input(b"hello\r");
+        chat.save_chat().unwrap();
+        chat.input(b"unsent steer\r");
+        let id = chat.steers[0].id;
+        chat.save_chat().unwrap();
+        let path = chat
+            .directory
+            .as_ref()
+            .unwrap()
+            .writable_path()
+            .unwrap()
+            .join("chat.jsonl");
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("unsent steer")
+        );
+        chat.progress(Progress::Steered {
+            reply: None,
+            ids: vec![id],
+        });
+        chat.save_chat().unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("unsent steer")
+        );
+    }
+
+    #[test]
+    fn escape_dismisses_overlays_before_requesting_stop_and_keeps_the_draft() {
+        for escape in ["\x1b", "\x1b[27u", "\x1b[27;1;27~"] {
+            let mut chat = Chat::default();
+            let press = |chat: &mut Chat| {
+                for byte in escape.bytes() {
+                    chat.input(&[byte]);
+                }
+                chat.expire_escape();
+            };
+            press(&mut chat);
+            assert!(!chat.stop_requested);
+            chat.waiting = true;
+            chat.input(b"/ag\x14");
+            assert!(chat.panel.is_some());
+            press(&mut chat);
+            assert!(chat.panel.is_none() && !chat.stop_requested);
+            assert!(chat.suggestions().next().is_some());
+            press(&mut chat);
+            assert!(chat.suggestions().next().is_none() && !chat.stop_requested);
+            chat.input(b"\x1b[D\x1b[27;1:3u\x1b[");
+            chat.expire_escape();
+            assert!(!chat.stop_requested);
+            press(&mut chat);
+            assert!(chat.stop_requested && chat.waiting);
+            chat.finish(Err(anyhow::anyhow!("Stopped")));
+            assert_eq!(chat.draft, "/ag");
+            assert_eq!(chat.cursor, 2);
+        }
+    }
+
+    #[test]
+    fn steering_leaves_running_tools_active_while_stop_marks_them_interrupted() {
+        use crate::llm::Progress;
+        let mut chat = Chat {
+            status: Some("test".into()),
+            waiting: true,
+            ..Default::default()
+        };
+        chat.progress(Progress::Started {
+            name: "read".into(),
+            target: "file".into(),
+        });
+        chat.input(b"instead\r");
+        assert!(chat.activities[&0].running());
+        assert_eq!(chat.activities[&0].failures, 0);
+        chat.progress(Progress::Finished { error: None });
+        assert!(!chat.activities[&0].running());
+        assert_eq!(chat.activities[&0].failures, 0);
+
+        chat.progress(Progress::Started {
+            name: "exec".into(),
+            target: "sleep 5".into(),
+        });
+        chat.finish(Err(anyhow::anyhow!("Stopped")));
+        assert!(!chat.activities[&0].running());
+        assert_eq!(chat.activities[&0].failures, 1);
+        assert_eq!(chat.draft, "instead");
+    }
+
     #[test]
     fn pasted_images_follow_draft_order_and_undo_without_sending_labels() {
         let mut chat = Chat {

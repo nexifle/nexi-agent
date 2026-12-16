@@ -2,6 +2,8 @@
 mod calls;
 #[path = "llm/context.rs"]
 mod context;
+#[path = "llm/http.rs"]
+mod http;
 #[path = "llm/retry.rs"]
 mod retry;
 use calls::Calls;
@@ -18,8 +20,7 @@ use crate::usage::{Reply, Usage};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{
-    Url,
-    blocking::Client,
+    Client, Url,
     header::{HeaderMap, HeaderName, HeaderValue},
     redirect::Policy,
 };
@@ -374,6 +375,7 @@ fn set_path(body: &mut Value, path: &str, value: Value) {
 #[derive(Clone)]
 pub struct Llm {
     http: Client,
+    runtime: std::sync::Arc<tokio::runtime::Runtime>,
     endpoint: Url,
     key: Option<String>,
     headers: HeaderMap,
@@ -419,8 +421,14 @@ impl Llm {
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .build()?;
+        // Keep the connection driver running between reads and across cloned clients.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
         Ok(Self {
             http,
+            runtime: std::sync::Arc::new(runtime),
             endpoint,
             key,
             headers,
@@ -469,7 +477,9 @@ impl Llm {
     ) -> Result<Reply> {
         let start = tools.context.borrow().len();
         let result = self.run_turn(incoming, tools, &mut emit, &mut progress);
-        if result.is_err() {
+        // An interruption keeps the original request, delivered steers, and
+        // complete tool pairs. Partial model output is never ingested.
+        if result.is_err() && !tools.cancelled() {
             tools.context.borrow_mut().abort(start)?;
         }
         tools.context.borrow_mut().persist(start)?;
@@ -566,12 +576,60 @@ impl Llm {
                 &[],
             )
         };
+        let deliver_steers = |steers: Vec<tools::Steer>,
+                              reply: Option<&Reply>,
+                              body: &Value,
+                              keep_pending: bool,
+                              progress: &mut dyn FnMut(Progress) -> Result<()>|
+         -> Result<()> {
+            ensure!(!tools.cancelled(), "Stopped by user");
+            let mut ids = Vec::with_capacity(steers.len());
+            let mut prompts = Vec::with_capacity(steers.len());
+            for steer in steers {
+                ids.push(steer.id);
+                prompts.push(steer.prompt);
+            }
+            let combined = crate::chat::Prompt::combine(prompts);
+            let mut images = Vec::with_capacity(combined.images.len());
+            for path in &combined.images {
+                images.push(
+                    Image::from_bytes(&std::fs::read(path)?)
+                        .with_context(|| format!("Failed to load {}", path.display()))?,
+                );
+            }
+            ensure!(!tools.cancelled(), "Stopped by user");
+            let mut context = tools.context.borrow_mut();
+            let ui_reply = if let Some(reply) = reply {
+                context.ingest(&Message::Assistant(reply.text.clone()), &[])?;
+                context.after_response(self, body, reply.usage, Some(&reply.text));
+                (!reply.text.is_empty()).then(|| reply.text.clone())
+            } else {
+                None
+            };
+            let message = Message::User {
+                text: combined.text,
+                images,
+            };
+            context.ingest_with(&message, &[], keep_pending)?;
+            drop(context);
+            progress(Progress::Steered {
+                reply: ui_reply,
+                ids,
+            })
+        };
         if let Some(member) = &tools.member
-            && let Some(mail) = member.mail(false)?
+            && let Some(mail) = member.mail(false, false)?
         {
             mail_event(mail)?;
         }
         loop {
+            if tools.cancelled() {
+                bail!("Stopped by user");
+            }
+            let initial_steers = tools.take_steers();
+            if !initial_steers.is_empty() {
+                deliver_steers(initial_steers, None, &body, false, &mut progress)?;
+            }
             body[key].as_array_mut().unwrap().truncate(prefix);
             tools.context.borrow_mut().project(self, tools, &mut body)?;
             let mut retries = 0;
@@ -582,7 +640,8 @@ impl Llm {
                 // Discard incomplete tool arguments before replaying the same request.
                 let mut calls = Calls::default();
                 // Each request already includes the projected history and tool results.
-                let result = self.request_once(&mut body, mode, &mut calls, &mut emit);
+                let result =
+                    self.request_once(&mut body, mode, &mut calls, &mut emit, &tools.cancel);
                 match result {
                     Ok(reply) => break (reply, calls),
                     Err(error) => {
@@ -599,15 +658,22 @@ impl Llm {
                             "Retry {retries}/{limit} · {}s delay · {error}",
                             delay.as_secs()
                         )))?;
-                        std::thread::sleep(delay);
+                        let start = std::time::Instant::now();
+                        while let Some(left) = delay.checked_sub(start.elapsed()) {
+                            ensure!(!tools.cancelled(), "Stopped by user");
+                            std::thread::sleep(left.min(Duration::from_millis(25)));
+                        }
                     }
                 }
             };
             tools.context.borrow_mut().acknowledge();
+            if tools.cancelled() {
+                bail!("Stopped by user");
+            }
             let pending = calls.pending();
             if pending {
                 let mut round = json!({key: []});
-                let observations = calls.run(
+                let (observations, mut steered) = calls.run(
                     self.api,
                     tools,
                     &mut round,
@@ -623,28 +689,69 @@ impl Llm {
                     .context
                     .borrow_mut()
                     .after_response(self, &body, reply.usage, None);
-            }
-            // Deliver mail at complete protocol boundaries, never between a call
-            // and its output. Collect outstanding child results before returning.
-            if let Some(member) = &tools.member
-                && let Some(mail) = member.mail(!pending)?
-            {
-                if !pending {
-                    progress(Progress::Superseded)?;
+                if let Some(member) = &tools.member
+                    && let Some(mail) = member.mail(false, false)?
+                {
+                    mail_event(mail)?;
                 }
+                steered.extend(tools.take_steers());
+                if !steered.is_empty() {
+                    deliver_steers(steered, None, &body, true, &mut progress)?;
+                }
+                continue;
+            }
+            // Deliver mail and pending steers at complete protocol boundaries,
+            // never between a call and its output. Collect outstanding child
+            // results before returning, waking immediately if a steer arrives.
+            let mut mail = match &tools.member {
+                Some(member) => member.mail(false, false)?,
+                None => None,
+            };
+            let mut steered = tools.take_steers();
+            if mail.is_none()
+                && steered.is_empty()
+                && let Some(member) = &tools.member
+            {
+                loop {
+                    mail = member.mail(true, true)?;
+                    if mail.is_some() {
+                        break;
+                    }
+                    steered = tools.take_steers();
+                    if !steered.is_empty() || !member.has_active_children() {
+                        break;
+                    }
+                }
+            }
+            if let Some(mail) = mail {
+                progress(Progress::Superseded)?;
                 mail_event(mail)?;
-            } else if !pending {
-                tools
-                    .context
-                    .borrow_mut()
-                    .ingest(&Message::Assistant(reply.text.clone()), &[])?;
-                tools.context.borrow_mut().after_response(
-                    self,
-                    &body,
-                    reply.usage,
-                    Some(&reply.text),
-                );
-                return Ok(reply);
+                steered.extend(tools.take_steers());
+                if !steered.is_empty() {
+                    deliver_steers(steered, None, &body, false, &mut progress)?;
+                }
+            } else {
+                if steered.is_empty() {
+                    steered = tools.finish_if_idle();
+                } else {
+                    steered.extend(tools.take_steers());
+                }
+                if !steered.is_empty() {
+                    deliver_steers(steered, Some(&reply), &body, false, &mut progress)?;
+                } else {
+                    ensure!(!tools.cancelled(), "Stopped by user");
+                    tools
+                        .context
+                        .borrow_mut()
+                        .ingest(&Message::Assistant(reply.text.clone()), &[])?;
+                    tools.context.borrow_mut().after_response(
+                        self,
+                        &body,
+                        reply.usage,
+                        Some(&reply.text),
+                    );
+                    return Ok(reply);
+                }
             }
         }
     }
@@ -655,9 +762,26 @@ impl Llm {
         mode: Tristate,
         calls: &mut Calls,
         emit: impl FnMut(&str, Usage) -> Result<()>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Reply> {
+        let session = http::Session::new(&self.runtime, cancel);
+        let result = self.request_inner(body, mode, calls, emit, &session);
+        // The stream and JSON parsers wrap reader errors as retryable failures.
+        // Never retry a user cancellation.
+        session.check()?;
+        result
+    }
+
+    fn request_inner(
+        &self,
+        body: &mut Value,
+        mode: Tristate,
+        calls: &mut Calls,
+        emit: impl FnMut(&str, Usage) -> Result<()>,
+        session: &http::Session<'_>,
     ) -> Result<Reply> {
         let response = loop {
-            let response = self.post(body)?;
+            let response = session.wait(self.post(body))??;
             let status = response.status();
             if status.is_success() {
                 break response;
@@ -667,7 +791,7 @@ impl Llm {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
-            let raw = response.text().unwrap_or_default();
+            let raw = session.wait(response.text())?.unwrap_or_default();
             let error = serde_json::from_str::<Value>(&raw).unwrap_or_default();
             let message = error["error"]["message"]
                 .as_str()
@@ -725,7 +849,7 @@ impl Llm {
             bail!("HTTP {status}: {message}");
         };
         // Some compatible endpoints ignore stream=true or omit Content-Type.
-        let mut reader = BufReader::new(response);
+        let mut reader = BufReader::new(session.reader(response));
         while let Some(byte) = reader.fill_buf()?.first() {
             if !byte.is_ascii_whitespace() {
                 break;
@@ -760,7 +884,7 @@ impl Llm {
         })
     }
 
-    fn post(&self, body: &Value) -> Result<reqwest::blocking::Response> {
+    async fn post(&self, body: &Value) -> reqwest::Result<reqwest::Response> {
         let mut request = self
             .http
             .post(self.endpoint.clone())
@@ -768,7 +892,7 @@ impl Llm {
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
-        Ok(request.json(body).send()?)
+        request.json(body).send().await
     }
 }
 

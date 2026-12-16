@@ -68,12 +68,26 @@ pub(crate) fn workspace_guide(root: &Path) -> String {
     )
 }
 
+pub(crate) struct Steer {
+    pub(crate) id: u64,
+    pub(crate) prompt: crate::chat::Prompt,
+}
+
+#[derive(Default)]
+pub(crate) struct SteerQueue {
+    pub(crate) busy: bool,
+    pub(crate) turn: u64,
+    pub(crate) pending: Vec<Steer>,
+}
+
 pub struct Tools {
     pub(crate) root: PathBuf,
     pub(crate) member: Option<crate::team::Member>,
     tools: Vec<Box<dyn Tool>>,
     session: EditSession,
     exec: ExecTool,
+    pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) steers: Arc<std::sync::Mutex<SteerQueue>>,
     guide: std::cell::OnceCell<String>,
     pub(crate) context: std::cell::RefCell<super::context::Engine>,
     revision: std::sync::atomic::AtomicU64,
@@ -91,18 +105,22 @@ impl Tools {
             WriteTool::new(WriteConfig::new(), host.clone()).boxed(),
             EditTool::new(host.clone(), session.clone())?.boxed(),
         ];
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let exec = ExecToolBuilder::new(
             ShellSpec::new("/bin/sh", ShellKind::Posix)?,
             Arc::new(host),
             Arc::new(StdRunner),
         )
         .env(Arc::new(ShellEnv))
+        .cancel_flag(cancel.clone())
         .build()?;
         Ok(Self {
             root,
             tools,
             session,
             exec,
+            cancel,
+            steers: Default::default(),
             guide: Default::default(),
             revision: Default::default(),
             context: super::context::Engine::new()?.into(),
@@ -157,6 +175,39 @@ impl Tools {
             text.push_str(self.guide.get_or_init(|| workspace_guide(&self.root)));
         }
         Ok(text)
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn take_steers(&self) -> Vec<Steer> {
+        let mut state = self.steers.lock().unwrap();
+        if self.cancelled() {
+            return Vec::new();
+        }
+        std::mem::take(&mut state.pending)
+    }
+
+    pub(crate) fn finish_if_idle(&self) -> Vec<Steer> {
+        let mut state = self.steers.lock().unwrap();
+        if self.cancelled() {
+            return Vec::new();
+        }
+        if state.pending.is_empty() {
+            state.busy = false;
+            Vec::new()
+        } else {
+            std::mem::take(&mut state.pending)
+        }
+    }
+
+    pub(crate) fn end_turn(&self, turn: u64) {
+        let mut state = self.steers.lock().unwrap();
+        if state.turn == turn {
+            state.busy = false;
+            state.pending.clear();
+        }
     }
 
     pub(super) fn specs(&self) -> impl Iterator<Item = &ToolSpec> {

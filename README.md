@@ -49,6 +49,14 @@ On the first model request, Nexi reads `AGENTS.md` from the nearest Git root dow
 
 The selected text is sent to the provider in the initial user context, not in system instructions or tool definitions. Review project instructions before using an unfamiliar checkout. Nexi saves this context fragment once per session, even if no guide was found. All agents reuse it across turns, model changes, compaction and resume. Editing or deleting the file does not rewrite the session prefix. Sessions created before this feature keep their original prefix without a guide. Use `/new` or `/clear` to pick up changes.
 
+## Steer or stop a turn
+
+While Nexi is working, type a follow-up or correction and press **Enter** to steer without interrupting the active request or running tool call. Pending steering messages appear above the composer and stay out of the saved transcript until sent. When the current tool call finishes, Nexi skips any unstarted tool calls remaining in the same batch and sends all pending steering messages together in the next request, separated by blank lines. If the model finishes without calling tools, its reply is kept and all pending steering messages are sent immediately afterward.
+
+Press **Alt+↑** to cancel the latest pending steering message before it is sent and return it (with any pasted attachments) to the composer so you can edit it or clear it with **Ctrl+C**. Press it again to withdraw earlier pending messages. If your terminal intercepts Alt+↑, use **Ctrl+↑** or **Ctrl+P**.
+
+Press **Esc** to stop the main turn without sending or clearing your draft. An open menu or panel takes precedence. Nexi cancels network waits, retries and foreground shell commands, skips remaining calls, and returns any undelivered steering messages to the composer. File operations already in progress may finish. Stopping does not undo changes or stop independent subagents; manage them with `/agents`.
+
 ## Start or exit a session
 
 Use `/new` or its alias `/clear` to start a fresh conversation with the same working directory and model settings. Each new session has its own history, token counts and agents. The previous conversation stays available through `/resume`. Use `/exit` to close Nexi, just like Ctrl+D.
@@ -86,7 +94,7 @@ cargo run -- --model openai/gpt-4.1-mini --image screen.png --image diagram.jpg
 
 Each `--image` attaches one local image to the first message. Choose a model that accepts images. Supported formats include PNG, JPEG, WebP, and non-animated GIF. Nexi detects the format from the file header. The provider validates the contents.
 
-Nexi automatically selects context before each request. User prompts and their images stay in the working context and can incur repeated input charges. Replies appear as the provider sends text. You can scroll, copy text, and edit your next draft while waiting. Press Enter after the reply finishes to send it. If the first request fails, images remain attached for the next attempt.
+Nexi automatically selects context before each request. User prompts and their images stay in the working context and can incur repeated input charges. Replies appear as the provider sends text. You can scroll, copy text, and edit your next draft while waiting. If the first request fails, images remain attached for the next attempt.
 
 ### Agent tools
 

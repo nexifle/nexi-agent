@@ -678,10 +678,19 @@ impl Engine {
     }
 
     pub(super) fn ingest(&mut self, message: &Message, observations: &[Observation]) -> Result<Id> {
+        self.ingest_with(message, observations, false)
+    }
+
+    pub(super) fn ingest_with(
+        &mut self,
+        message: &Message,
+        observations: &[Observation],
+        keep_pending: bool,
+    ) -> Result<Id> {
         let id = self.archive_records(message, observations, false, false)?;
         if !observations.is_empty() {
             self.pending = Some(self.len());
-        } else if !matches!(message, Message::Exchange { .. }) {
+        } else if !keep_pending && !matches!(message, Message::Exchange { .. }) {
             self.acknowledge();
         }
         Ok(id)
@@ -2436,5 +2445,38 @@ mod tests {
                 .unwrap(),
             3
         );
+    }
+
+    #[test]
+    fn steer_ingest_preserves_pending_tool_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let mut engine = Engine::new().unwrap();
+        let obs = Observation::capture(
+            &tools,
+            "exec",
+            &json!({"command": "echo hi"}),
+            false,
+            Some(0),
+            0,
+        );
+        let id = engine
+            .ingest(
+                &Message::Exchange {
+                    endpoint: "http://example/v1".into(),
+                    model: "m".into(),
+                    items: vec![
+                        json!({"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"exec","arguments":"{}"}}]}),
+                        json!({"role":"tool","tool_call_id":"c1","content":"hi"}),
+                    ],
+                },
+                &[obs],
+            )
+            .unwrap();
+        assert_eq!(engine.pending, Some(id));
+        engine.ingest_with(&user("steer"), &[], true).unwrap();
+        assert_eq!(engine.pending, Some(id));
+        engine.ingest(&user("new turn"), &[]).unwrap();
+        assert_eq!(engine.pending, None);
     }
 }
