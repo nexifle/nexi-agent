@@ -85,7 +85,13 @@ impl Tools {
             .map_or(&self.revision, |member| member.revision())
     }
 
-    pub(super) fn execute(&self, id: &str, name: &str, args: &str) -> (ToolOutput, Option<i32>) {
+    pub(super) fn execute(
+        &self,
+        id: &str,
+        name: &str,
+        args: &str,
+        position: usize,
+    ) -> (ToolOutput, Option<i32>) {
         let Ok(input) = serde_json::from_str(args) else {
             return (ToolOutput::error_text("Invalid JSON arguments"), None);
         };
@@ -98,7 +104,7 @@ impl Tools {
             };
         }
         if matches!(name, "context_recall" | "context_record") {
-            let result = self.context.borrow().query(name, &input);
+            let result = self.context.borrow().query_at(name, &input, position);
             return (
                 result
                     .map(ToolOutput::text)
@@ -111,7 +117,7 @@ impl Tools {
 
     #[cfg(test)]
     fn call(&self, id: &str, name: &str, args: &str) -> ToolOutput {
-        self.execute(id, name, args).0
+        self.execute(id, name, args, 0).0
     }
 
     fn workspace_call(&self, id: &str, name: &str, input: serde_json::Value) -> ToolOutput {

@@ -622,7 +622,10 @@ mod tests {
 
     #[test]
     fn idle_child_keeps_the_answer_and_can_recall_evicted_tool_output() {
-        let f = Fixture::configured(true, json!({"context_window":200000}));
+        let f = Fixture::configured(
+            true,
+            json!({"context_window":200000,"max_output_tokens":160000}),
+        );
         let config: crate::config::Config = toml::from_str(
             r#"
             model_auto_compact_token_limit = 160000
@@ -641,6 +644,23 @@ mod tests {
             &[("read", json!({"path":"note"}))],
         );
         f.receive("archived observation")
+            .respond(Response::from_string(
+                json!({
+                    "choices":[{"message":{"content":"Still working"}}],
+                    "usage":{"prompt_tokens":39900,"completion_tokens":100,"total_tokens":40000}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        assert!(f.wait().contains("Still working"));
+        f.team.send(Some(0), 1, "Check again").unwrap();
+        let (request, before_threshold) = f.capture("Check again");
+        assert!(
+            before_threshold["messages"]
+                .to_string()
+                .contains("archived observation")
+        );
+        request
             .respond(Response::from_string(
                 json!({
                     "choices":[{"message":{"content":"Read complete"}}],

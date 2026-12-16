@@ -159,15 +159,18 @@ impl Calls {
                 },
             })?;
             let revision = tools.revision().load(std::sync::atomic::Ordering::SeqCst);
-            let (result, exit) = tools.execute(&call.id, &call.name, &call.arguments);
-            observations.push(context::Observation::capture(
+            let (result, exit) =
+                tools.execute(&call.id, &call.name, &call.arguments, observations.len());
+            let mut observation = context::Observation::capture(
                 tools,
                 &call.name,
                 &args,
                 result.is_error(),
                 exit,
                 revision,
-            ));
+            );
+            observation.images = result.images().len();
+            observations.push(observation);
             notify(Progress::Finished {
                 error: result.is_error().then(|| match call.name.as_str() {
                     "read" => match result.content().split(':').next() {

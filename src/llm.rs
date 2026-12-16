@@ -600,6 +600,7 @@ impl Llm {
                     }
                 }
             };
+            tools.context.borrow_mut().acknowledge();
             let pending = calls.pending();
             if pending {
                 let mut round = json!({key: []});

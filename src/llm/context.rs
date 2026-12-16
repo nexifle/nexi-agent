@@ -1,5 +1,5 @@
-//! Per-agent reversible context projection. IDs address complete protocol rounds,
-//! so eviction can never separate a function call from its output or reasoning.
+//! Per-agent reversible projection. Each tool observation has an event ID.
+//! The original provider envelope is preserved for complete batches.
 use super::{Llm, Message, Tools};
 use crate::{config::CompactScope, usage::Usage};
 use anyhow::{Context, Result, ensure};
@@ -17,7 +17,6 @@ type Id = usize;
 type Scope = (String, String);
 // Standalone journal record: a manual boundary does not consume an event ID.
 const COMPACT: &[u8] = b"{\"compact\":true}\n";
-const CHECKPOINT_INTERVAL: usize = 16;
 const PAGE: usize = 4096;
 
 pub(super) fn definitions() -> [Value; 2] {
@@ -46,6 +45,8 @@ pub(super) struct Observation {
     note: Option<String>,
     resolved: bool,
     dependencies: Vec<Id>,
+    #[serde(default)]
+    pub(super) images: usize,
 }
 
 fn event_id(text: &str) -> Option<Id> {
@@ -131,6 +132,7 @@ impl Observation {
             revision,
             note: decision.then(|| args["value"].as_str().unwrap_or_default().into()),
             resolved: decision && args["resolved"] == true,
+            images: 0,
             dependencies: if decision {
                 args["dependencies"]
                     .as_array()
@@ -145,6 +147,9 @@ impl Observation {
     }
 }
 
+#[cfg(test)]
+thread_local! { static ROW_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 #[derive(Default)]
 struct Index {
     // Both untyped and typed lookups retain version order.
@@ -154,29 +159,22 @@ struct Index {
     mail: Vec<Id>,
     files: HashMap<String, Id>,
     checks: HashMap<String, Vec<Id>>,
-    checkpoint: BTreeMap<(String, String), Value>,
+    checkpoint: std::cell::OnceCell<BTreeMap<(String, String), Value>>,
+    checkpoint_size: usize,
     checkpoint_at: Id,
-    rounds: usize,
+    changes: BTreeMap<(String, String), Option<(Id, Observation)>>,
+    revision: u64,
     stale_candidates: BTreeSet<Id>,
-    expiring_files: VecDeque<(Id, String)>,
 }
 
 impl Index {
-    fn expire(&mut self, id: Id) {
-        // Retain entity and version indexes for recall. Only the live view ages.
-        while let Some((source, _)) = self.expiring_files.front()
-            && id - source >= CHECKPOINT_INTERVAL
-        {
-            let (source, path) = self.expiring_files.pop_front().unwrap();
-            let key = ("file".into(), path);
-            if self
-                .live
-                .get(&key)
-                .is_some_and(|(current, _)| *current == source)
-            {
-                self.live.remove(&key);
-            }
-        }
+    fn checkpoint(&mut self, id: Id) {
+        // Defer serialization until projection. Only keys changed after
+        // this boundary need an old value to reconstruct the baseline.
+        self.checkpoint.take();
+        self.checkpoint_size = self.live.len();
+        self.checkpoint_at = id;
+        self.changes.clear();
     }
 
     fn record(&mut self, id: Id, o: &Observation) {
@@ -187,9 +185,6 @@ impl Index {
         // before it ran. Store its ID once, avoiding a file × test index.
         if matches!(o.kind.as_str(), "read" | "write" | "edit") {
             self.files.entry(o.entity.clone()).or_insert(id);
-            if !o.failed {
-                self.expiring_files.push_back((id, o.entity.clone()));
-            }
         }
         for kind in ["", &o.kind, "failed_test"] {
             if kind == "failed_test" && !(o.kind == "test" && o.failed) {
@@ -222,6 +217,11 @@ impl Index {
         {
             self.stale_candidates.insert(*previous);
         }
+        if self.checkpoint_at != 0 {
+            self.changes
+                .entry(key.clone())
+                .or_insert_with(|| self.live.get(&key).cloned());
+        }
         if o.resolved {
             self.live.remove(&key);
         } else {
@@ -230,72 +230,301 @@ impl Index {
     }
 
     fn rows(&self, revision: u64) -> BTreeMap<(String, String), Value> {
+        #[cfg(test)]
+        ROW_VISITS.with(|n| n.set(n.get() + self.live.len()));
         self.live
             .iter()
-            .map(|(key, (id, o))| {
-                let stale = o.revision != revision
-                    && matches!(
-                        o.kind.as_str(),
-                        "test" | "build" | "read" | "write" | "edit" | "exec"
-                    );
-                let status = if stale {
-                    "stale"
-                } else if o.failed {
-                    "failed"
-                } else {
-                    "passed"
-                };
-                let mut row = json!({
-                    "source": format!("event:{id}"), "kind": o.kind, "entity": o.entity,
-                    "revision": o.revision, "status": status
-                });
-                if let Some(exit) = o.exit {
-                    row["exit"] = json!(exit);
-                }
-                if let Some(note) = &o.note {
-                    row["agent_note"] = json!(note);
-                }
-                (key.clone(), row)
-            })
+            .map(|(key, (id, o))| (key.clone(), Self::row(*id, o, revision)))
             .collect()
     }
 
-    fn state(&self, revision: u64, total: Id, compact: bool, free: u64) -> Vec<Value> {
+    fn row(id: Id, o: &Observation, revision: u64) -> Value {
+        let stale = o.revision != revision
+            && matches!(
+                o.kind.as_str(),
+                "test" | "build" | "read" | "write" | "edit" | "exec"
+            );
+        let status = if stale {
+            "stale"
+        } else if o.failed {
+            "failed"
+        } else {
+            "passed"
+        };
+        let mut row = json!({
+            "source": format!("event:{id}"), "kind": o.kind, "entity": o.entity,
+            "revision": o.revision, "status": status
+        });
+        if let Some(exit) = o.exit {
+            row["exit"] = json!(exit);
+        }
+        if let Some(note) = &o.note {
+            row["agent_note"] = json!(note);
+        }
+        row
+    }
+
+    fn state(
+        &self,
+        revision: u64,
+        total: Id,
+        compact: bool,
+        free: u64,
+        with_history: u64,
+        mandatory: &BTreeSet<Id>,
+    ) -> Vec<Value> {
         let rows = self.rows(revision);
         if rows.is_empty() || (!compact && !rows.values().any(|v| v["status"] == "stale")) {
             return vec![];
         }
-        let full = || vec![state_item(total, &rows, "checkpoint")];
-        if self.checkpoint_at == 0
-            || self.checkpoint.iter().any(|(key, old)| {
-                rows.get(key)
-                    .is_none_or(|row| row["status"] == "stale" && row != old)
-            })
-        {
-            return full();
+        // Reserve active evidence and unresolved errors first. Fill the
+        // remaining state budget with whole facts, newest source first.
+        let full = |rows: BTreeMap<_, _>| {
+            let item = state_item(total, &rows, "checkpoint");
+            if items_cost(std::slice::from_ref(&item)) <= free {
+                return vec![item];
+            }
+            let mut selected = BTreeMap::new();
+            let mut optional = Vec::new();
+            for (key, row) in rows {
+                let (id, observation) = &self.live[&key];
+                if observation.failed || mandatory.contains(id) || key.0 == "decision" {
+                    selected.insert(key, row);
+                } else {
+                    optional.push((*id, key, row));
+                }
+            }
+            optional.sort_by_key(|(id, _, _)| std::cmp::Reverse(*id));
+            let mut used = items_cost(&[state_item(total, &selected, "checkpoint")]);
+            for (_, key, row) in optional {
+                // Facts are JSON inside a JSON string. Count both escaping
+                // layers and the comma separating adjacent facts.
+                let size =
+                    cost(&Value::String(row.to_string())) - 2 + u64::from(!selected.is_empty());
+                if size <= free.saturating_sub(used) {
+                    selected.insert(key, row);
+                    used += size;
+                }
+            }
+            if selected.is_empty() {
+                vec![]
+            } else {
+                vec![state_item(total, &selected, "checkpoint")]
+            }
+        };
+        if self.checkpoint_at == 0 || self.revision != revision {
+            return full(rows);
         }
-        let mut state = vec![state_item(
-            self.checkpoint_at,
-            &self.checkpoint,
-            "checkpoint",
-        )];
+        let checkpoint = self.checkpoint.get_or_init(|| {
+            let mut baseline = rows.clone();
+            for (key, previous) in &self.changes {
+                match previous {
+                    Some((id, obs)) => {
+                        baseline.insert(key.clone(), Self::row(*id, obs, revision));
+                    }
+                    None => {
+                        baseline.remove(key);
+                    }
+                }
+            }
+            baseline
+        });
+        if checkpoint.iter().any(|(key, old)| {
+            rows.get(key)
+                .is_none_or(|row| row["status"] == "stale" && row != old)
+        }) {
+            return full(rows);
+        }
+        let mut state = vec![state_item(self.checkpoint_at, checkpoint, "checkpoint")];
         let delta = rows
             .iter()
-            .filter(|(k, v)| self.checkpoint.get(*k) != Some(*v))
+            .filter(|(k, v)| checkpoint.get(*k) != Some(*v))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect::<BTreeMap<_, _>>();
         if !delta.is_empty() {
             state.push(state_item(total, &delta, "delta"));
         }
-        if items_cost(&state) > free {
-            full()
+        if items_cost(&state) > with_history {
+            full(rows)
         } else {
             state
         }
     }
 }
 
+// A batch is a transport envelope only. Each indexed observation can be
+// selected, versioned and recalled without any of its siblings.
+#[derive(Clone, Copy)]
+struct Batch {
+    shared: u64,
+    image_wrapper: u64,
+    first: Id,
+    last: Id,
+    offset: u64,
+    size: usize,
+}
+
+impl Batch {
+    // Reuse the provider's original order, reasoning and assistant fields.
+    // Only the selected calls, their (possibly paged) outputs and images vary.
+    fn render(self, file: &File, selected: &mut BTreeMap<Id, Vec<Value>>) -> Result<Vec<Value>> {
+        let Message::Exchange { items, .. } = self.read(file)? else {
+            anyhow::bail!("Expected a tool exchange");
+        };
+        let mut calls = self.first..=self.last;
+        let mut outputs = calls.clone();
+        let mut images = Vec::new();
+        let mut result = Vec::new();
+        for mut item in items {
+            if let Some(list) = item.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                list.retain(|_| calls.next().is_some_and(|id| selected.contains_key(&id)));
+            } else if item["type"] == "function_call" {
+                let id = calls.next().context("Unexpected call")?;
+                if !selected.contains_key(&id) {
+                    continue;
+                }
+            } else if item["type"] == "function_call_output" || item["role"] == "tool" {
+                let id = outputs.next().context("Unexpected output")?;
+                let Some(record) = selected.remove(&id) else {
+                    continue;
+                };
+                for part in record {
+                    if part["type"] == "function_call_output" || part["role"] == "tool" {
+                        result.push(part);
+                    } else if part["role"] == "user"
+                        && let Value::Array(parts) = &part["content"]
+                    {
+                        images.extend_from_slice(parts);
+                    }
+                }
+                continue;
+            } else if item["role"] == "user" && item["content"].is_array() {
+                if images.is_empty() {
+                    continue;
+                }
+                item["content"] = Value::Array(std::mem::take(&mut images));
+            }
+            result.push(item);
+        }
+        ensure!(outputs.next().is_none(), "Incomplete tool batch");
+        Ok(result)
+    }
+
+    fn read(self, file: &File) -> Result<Message> {
+        let mut bytes = vec![0; self.size];
+        file.read_exact_at(&mut bytes, self.offset)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+fn split_items(items: &[Value], observations: &[Observation]) -> Result<Vec<Vec<Value>>> {
+    let mut records = vec![Vec::new(); observations.len()];
+    let mut calls = 0;
+    let mut outputs = 0;
+    for item in items {
+        if let Some(list) = item["tool_calls"].as_array() {
+            ensure!(list.len() == records.len(), "Invalid tool batch");
+            for (i, call) in list.iter().enumerate() {
+                let mut message = if i == 0 {
+                    item.clone()
+                } else {
+                    json!({"role":"assistant","content":""})
+                };
+                message["tool_calls"] = json!([call]);
+                records[i].push(message);
+            }
+            calls = list.len();
+        } else if item["type"] == "function_call" {
+            records
+                .get_mut(calls)
+                .context("Unexpected call")?
+                .push(item.clone());
+            calls += 1;
+        } else if item["type"] == "function_call_output" || item["role"] == "tool" {
+            records
+                .get_mut(outputs)
+                .context("Unexpected output")?
+                .push(item.clone());
+            outputs += 1;
+        } else if item["role"] == "user" && item["content"].is_array() {
+            let mut images = item["content"].as_array().unwrap().iter();
+            for (record, obs) in records.iter_mut().zip(observations) {
+                if obs.images > 0 {
+                    let parts = images.by_ref().take(obs.images).collect::<Vec<_>>();
+                    ensure!(parts.len() == obs.images, "Missing tool image");
+                    record.push(json!({"role":"user","content":parts}));
+                }
+            }
+            ensure!(images.next().is_none(), "Unexpected tool image");
+        } else {
+            // Provider commentary and reasoning belong to the original response.
+            records[0].push(item.clone());
+        }
+    }
+    ensure!(
+        calls == records.len() && outputs == calls,
+        "Incomplete tool batch"
+    );
+    Ok(records)
+}
+
+// Array members contribute their own JSON and one separator. The common
+// envelope contributes everything else once per selected batch.
+fn member_cost(record: &[Value]) -> u64 {
+    record
+        .iter()
+        .map(|item| {
+            if let Some(calls) = item["tool_calls"].as_array() {
+                items_cost(calls)
+            } else if item["role"] == "user"
+                && let Some(images) = item["content"].as_array()
+            {
+                items_cost(images)
+            } else if item["type"] == "function_call"
+                || item["type"] == "function_call_output"
+                || item["role"] == "tool"
+            {
+                cost(item) + 1
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+#[derive(Clone, Default)]
+struct BatchCosts(BTreeMap<Id, (usize, usize)>);
+
+impl BatchCosts {
+    // Charge a wrapper on first insertion and refund it on last removal.
+    fn adjust(&mut self, entry: &Entry, add: bool) -> u64 {
+        let Some(batch) = entry.batch else {
+            return entry.optional_cost;
+        };
+        let (calls, images) = self.0.entry(batch.first).or_default();
+        let update = |count: &mut usize, wrapper| {
+            if add {
+                *count += 1;
+            } else {
+                *count -= 1;
+            }
+            if *count == usize::from(add) {
+                wrapper
+            } else {
+                0
+            }
+        };
+        let mut size = entry.optional_cost + update(calls, batch.shared);
+        if entry.has_images {
+            size += update(images, batch.image_wrapper);
+        }
+        size
+    }
+}
+
 struct Entry {
+    has_images: bool,
+    batch: Option<Batch>,
     offset: u64,
     size: usize,
     scope: Option<Scope>,
@@ -308,6 +537,9 @@ struct Entry {
 
 #[derive(Serialize, Deserialize)]
 struct SavedEvent {
+    // Older journals used one ID for the entire batch. Preserve those IDs.
+    #[serde(default)]
+    split: bool,
     message: Message,
     observations: Vec<Observation>,
     aborted: bool,
@@ -323,6 +555,7 @@ pub(crate) struct Engine {
     pins: Vec<Id>,
     task: String,
     recent: VecDeque<Id>,
+    pending: Option<Id>,
     pub(crate) estimate: Option<u64>,
 }
 
@@ -337,6 +570,7 @@ impl Engine {
             pins: vec![],
             task: String::new(),
             recent: VecDeque::new(),
+            pending: None,
             estimate: None,
         })
     }
@@ -373,7 +607,13 @@ impl Engine {
                 for o in &event.observations {
                     revision = revision.max(o.revision);
                 }
-                self.archive(
+                let save = if event.split {
+                    Self::archive_records
+                } else {
+                    Self::archive
+                };
+                save(
+                    self,
                     &event.message,
                     &event.observations,
                     event.aborted,
@@ -390,9 +630,21 @@ impl Engine {
         }
         let mut turn = Vec::new();
         for i in start..self.len() {
-            let (message, observations) = self.read(i + 1)?;
             let entry = &self.entries[i];
+            let (message, observations) = if let Some(batch) = entry.batch {
+                if i + 1 != batch.first {
+                    continue;
+                }
+                let mut observations = vec![];
+                for id in batch.first..=batch.last {
+                    observations.extend(self.read(id)?.1);
+                }
+                (batch.read(&self.file)?, observations)
+            } else {
+                self.read(i + 1)?
+            };
             turn.push(SavedEvent {
+                split: entry.batch.is_some(),
                 message,
                 observations,
                 aborted: entry.aborted,
@@ -426,7 +678,79 @@ impl Engine {
     }
 
     pub(super) fn ingest(&mut self, message: &Message, observations: &[Observation]) -> Result<Id> {
-        self.archive(message, observations, false, false)
+        let id = self.archive_records(message, observations, false, false)?;
+        if !observations.is_empty() {
+            self.pending = Some(self.len());
+        } else if !matches!(message, Message::Exchange { .. }) {
+            self.acknowledge();
+        }
+        Ok(id)
+    }
+
+    // A successful response acknowledges the previous calls even if team
+    // mail supersedes that response before the assistant text is recorded.
+    pub(super) fn acknowledge(&mut self) {
+        self.pending = None;
+    }
+
+    fn archive_records(
+        &mut self,
+        message: &Message,
+        observations: &[Observation],
+        aborted: bool,
+        compact_before: bool,
+    ) -> Result<Id> {
+        if observations.len() <= 1 {
+            return self.archive(message, observations, aborted, compact_before);
+        }
+        let Message::Exchange {
+            endpoint,
+            model,
+            items,
+        } = message
+        else {
+            anyhow::bail!("Expected a tool exchange");
+        };
+        let records = split_items(items, observations)?;
+        let bytes = serde_json::to_vec(message)?;
+        let image_wrapper = items
+            .iter()
+            .find_map(|item| {
+                if item["role"] != "user" {
+                    return None;
+                }
+                Some(cost(item) + 1 - items_cost(item["content"].as_array()?))
+            })
+            .unwrap_or_default();
+        let costs: Vec<_> = records.iter().map(|items| member_cost(items)).collect();
+        let batch = Batch {
+            shared: items_cost(items) - costs.iter().sum::<u64>() - image_wrapper,
+            image_wrapper,
+            first: self.len() + 1,
+            last: self.len() + records.len(),
+            offset: self.file.seek(SeekFrom::End(0))?,
+            size: bytes.len(),
+        };
+        self.file.write_all(&bytes)?;
+        for (i, (items, observation)) in records.into_iter().zip(observations).enumerate() {
+            let record = Message::Exchange {
+                endpoint: endpoint.clone(),
+                model: model.clone(),
+                items,
+            };
+            let id = self.archive(
+                &record,
+                std::slice::from_ref(observation),
+                aborted,
+                compact_before && i == 0,
+            )?;
+            self.entries[id - 1].batch = Some(batch);
+            self.entries[id - 1].optional_cost = costs[i];
+        }
+        if compact_before && !aborted {
+            self.compact_recent();
+        }
+        Ok(batch.first)
     }
 
     fn archive(
@@ -448,6 +772,8 @@ impl Engine {
             _ => None,
         };
         self.entries.push(Entry {
+            batch: None,
+            has_images: observations.iter().any(|o| o.images != 0),
             offset,
             size: bytes.len(),
             scope,
@@ -482,23 +808,28 @@ impl Engine {
                     .scopes
                     .entry((endpoint.clone(), model.clone()))
                     .or_default();
-                index.expire(id);
                 if observations.is_empty() {
                     index.mail.push(id);
                 }
+                // A delta as broad as its baseline no longer saves state rows.
+                // Rebuild from live observations only, including on journal replay.
+                let revision = index.revision;
                 for observation in observations {
                     index.record(id, observation);
+                    index.revision = index.revision.max(observation.revision);
                 }
-                index.rounds += 1;
-                if index.rounds.is_multiple_of(CHECKPOINT_INTERVAL) {
-                    index.checkpoint = index.rows(observations.last().map_or(0, |o| o.revision));
-                    index.checkpoint_at = id;
+                if index.checkpoint_at != 0
+                    && (index.revision != revision
+                        || index.changes.len() >= index.checkpoint_size
+                        || observations.iter().any(|o| o.resolved))
+                {
+                    index.checkpoint(id);
                 }
             }
             Message::Assistant(_) => {}
         }
         if self.entries[id - 1].compact_before {
-            self.recent.clear();
+            self.start_checkpoint(id);
         }
         // A checkpoint updates the index only. History stays eligible until a
         // compaction boundary or until the projected request runs out of space.
@@ -530,6 +861,7 @@ impl Engine {
         for entry in &mut self.entries[start..] {
             entry.aborted = true;
         }
+        self.acknowledge();
         self.scopes.clear();
         self.pins.clear();
         self.recent.clear();
@@ -538,12 +870,23 @@ impl Engine {
             if !self.entries[id - 1].aborted {
                 let (message, obs) = self.read(id)?;
                 self.reduce(id, &message, &obs);
+                if let Some(batch) = self.entries[id - 1].batch
+                    && id == batch.last
+                    && self.entries[batch.first - 1].compact_before
+                {
+                    self.compact_recent();
+                }
             }
         }
         Ok(())
     }
 
-    pub(super) fn query(&self, name: &str, args: &Value) -> Result<String> {
+    #[cfg(test)]
+    fn query(&self, name: &str, args: &Value) -> Result<String> {
+        self.query_at(name, args, 0)
+    }
+
+    pub(super) fn query_at(&self, name: &str, args: &Value, position: usize) -> Result<String> {
         let entity = args["entity"].as_str().unwrap_or_default();
         if name == "context_record" {
             ensure!(
@@ -560,7 +903,7 @@ impl Engine {
                     );
                 }
             }
-            return Ok(format!("Recorded at event:{}", self.len() + 1));
+            return Ok(format!("Recorded at event:{}", self.len() + position + 1));
         }
         ensure!(
             args.get("ref").is_some() == entity.is_empty(),
@@ -660,12 +1003,20 @@ impl Engine {
         Ok(true)
     }
 
+    fn start_checkpoint(&mut self, id: Id) {
+        self.recent.clear();
+        for index in self.scopes.values_mut() {
+            index.checkpoint(id);
+        }
+    }
+
     fn compact_recent(&mut self) {
         // A failed turn may have reserved IDs after the last valid reply.
         if let Some(&id) = self.recent.back() {
-            self.entries[id - 1].compact_before = true;
-            self.recent.clear();
-            self.recent.push_back(id);
+            let first = self.entries[id - 1].batch.map_or(id, |batch| batch.first);
+            self.entries[first - 1].compact_before = true;
+            self.start_checkpoint(id);
+            self.recent.extend(first..=id);
         }
     }
 
@@ -703,12 +1054,17 @@ impl Engine {
     pub(super) fn project(&mut self, client: &Llm, tools: &Tools, body: &mut Value) -> Result<()> {
         self.scope = (client.endpoint.to_string(), client.model.clone());
         let revision = tools.revision().load(Ordering::SeqCst);
+        // The body is reused across tool rounds. Restore the model ceiling
+        // before estimating the next request so an earlier cap cannot stick.
+        let automatic = automatic_output(client, body);
+        if let Some((key, maximum)) = automatic {
+            body[key] = json!(maximum);
+        }
         let budget = budget(client, body);
         let limit = budget.hard;
         let target = budget.target;
         let base = cost(body);
         let index = self.scopes.entry(self.scope.clone()).or_default();
-        index.expire(self.entries.len());
         let mut roots = self.pins.clone();
         let mut prefetch = Vec::new();
         roots.extend(&index.mail);
@@ -728,7 +1084,12 @@ impl Engine {
                 roots.push(*id);
             }
         }
-        let latest = self.recent.back().copied();
+        // The next provider request must acknowledge every pending call.
+        let latest = self
+            .pending
+            .iter()
+            .chain(self.recent.back())
+            .flat_map(|&id| self.entries[id - 1].batch.map_or(id, |batch| batch.first)..=id);
         let required = self.closure(roots);
         let mandatory = self.closure(
             required
@@ -739,9 +1100,15 @@ impl Engine {
         );
         let mut selected = BTreeMap::new();
         let mut used = base;
+        let mut batches = BatchCosts::default();
         for &id in &mandatory {
             let items = self.render(client, id)?;
-            used += items_cost(&items);
+            let entry = &self.entries[id - 1];
+            used += if entry.batch.is_some() {
+                batches.adjust(entry, true)
+            } else {
+                items_cost(&items)
+            };
             selected.insert(id, items);
         }
 
@@ -754,11 +1121,12 @@ impl Engine {
             .front()
             .is_some_and(|id| self.entries[id - 1].compact_before);
         let mut possible = used;
+        let mut all = batches.clone();
         for &id in &self.recent {
             if !self.visible(id) || mandatory.contains(&id) {
                 continue;
             }
-            possible += self.entries[id - 1].optional_cost;
+            possible += all.adjust(&self.entries[id - 1], true);
             candidates.push(id);
         }
         let state = index.state(
@@ -766,6 +1134,8 @@ impl Engine {
             self.len(),
             has_boundary || possible > target,
             target.saturating_sub(used),
+            target.saturating_sub(possible),
+            &mandatory,
         );
         let state_cost = items_cost(&state);
         used += state_cost;
@@ -776,7 +1146,7 @@ impl Engine {
                 if excess == 0 || !index.stale_candidates.contains(&id) {
                     return true;
                 }
-                excess = excess.saturating_sub(self.entries[id - 1].optional_cost);
+                excess = excess.saturating_sub(all.adjust(&self.entries[id - 1], false));
                 false
             });
         }
@@ -828,26 +1198,48 @@ impl Engine {
                 .collect();
             let size: u64 = missing
                 .iter()
-                .map(|id| self.entries[id - 1].optional_cost)
+                .map(|id| batches.adjust(&self.entries[id - 1], true))
                 .sum();
             if size <= target.saturating_sub(used) {
                 for id in missing {
                     selected.insert(id, self.render(client, id)?);
                 }
                 used += size;
+            } else {
+                for id in missing {
+                    batches.adjust(&self.entries[id - 1], false);
+                }
             }
         }
         let input = body[client.api.input_key()]
             .as_array_mut()
             .context("Expected a message list")?;
         input.extend(state);
-        input.extend(selected.into_values().flatten());
+        while let Some((&id, _)) = selected.first_key_value() {
+            if let Some(batch) = self.entries[id - 1].batch {
+                input.extend(batch.render(&self.file, &mut selected)?);
+            } else {
+                input.extend(selected.pop_first().unwrap().1);
+            }
+        }
         let actual = cost(body);
         ensure!(
             actual <= limit,
             "CONTEXT_OVERFLOW: rendered request exceeds the input budget"
         );
-        self.estimate = Some(actual.div_ceil(4));
+        if let Some((key, maximum)) = automatic {
+            let remaining = budget.window.saturating_sub(actual.div_ceil(4));
+            ensure!(remaining > 0, "CONTEXT_OVERFLOW: no room for model output");
+            body[key] = json!(maximum.min(remaining));
+        }
+        self.estimate = Some(
+            if automatic.is_some() {
+                cost(body)
+            } else {
+                actual
+            }
+            .div_ceil(4),
+        );
         Ok(())
     }
 }
@@ -889,7 +1281,31 @@ fn items_cost(items: &[Value]) -> u64 {
     items.iter().map(|item| cost(item) + 1).sum()
 }
 
+const OUTPUT_FIELDS: [&str; 3] = ["max_tokens", "max_output_tokens", "max_completion_tokens"];
+
+// Metadata describes a ceiling. A user-specified request limit, including
+// advanced overrides, is a reservation and must never be silently rewritten.
+fn automatic_output(client: &Llm, body: &Value) -> Option<(&'static str, u64)> {
+    let settings = &client.settings;
+    let maximum = settings.max_output_tokens?.get();
+    if settings.default_output_tokens.is_some()
+        || settings.advanced.as_ref().is_some_and(|advanced| {
+            OUTPUT_FIELDS
+                .iter()
+                .any(|key| advanced.extra_params.contains_key(*key))
+        })
+    {
+        return None;
+    }
+    let key = match client.api {
+        super::Api::ChatCompletions => "max_tokens",
+        super::Api::Responses => "max_output_tokens",
+    };
+    body[key].as_u64().map(|_| (key, maximum))
+}
+
 struct Budget {
+    window: u64,
     // The projector works in estimated bytes. Response usage is in tokens.
     hard: u64,
     target: u64,
@@ -899,24 +1315,47 @@ struct Budget {
 fn budget(client: &Llm, body: &Value) -> Budget {
     let settings = &client.settings;
     let window = settings.context_window.map_or(128_000, |n| n.get());
-    let output = ["max_tokens", "max_output_tokens", "max_completion_tokens"]
+    let fallback = (window / 8).min(4096);
+    let requested = OUTPUT_FIELDS
         .into_iter()
         .filter_map(|key| body[key].as_u64())
-        .max()
-        .unwrap_or((window / 8).min(4096));
+        .max();
+    let automatic = automatic_output(client, body).is_some() || requested.is_none();
+    let ceiling = if automatic {
+        settings
+            .max_output_tokens
+            .map_or(window, |limit| limit.get())
+    } else {
+        requested.unwrap_or(fallback)
+    };
+    let output = if automatic {
+        ceiling.min(fallback)
+    } else {
+        ceiling
+    };
     let input = window.saturating_sub(output);
     let hard = settings
         .max_input_tokens
         .map_or(input, |n| input.min(n.get()));
     let reserve = match client.compaction.scope {
+        CompactScope::Total if automatic => {
+            output.min(client.compaction.limit.unwrap_or(window) / 8)
+        }
         CompactScope::Total => output,
         CompactScope::Input => 0,
     };
-    let capacity = hard.saturating_add(reserve).min(window);
+    let capacity = match client.compaction.scope {
+        CompactScope::Total => hard.saturating_add(ceiling).min(window),
+        CompactScope::Input => hard,
+    };
     let threshold = client.compaction.limit.unwrap_or(capacity).min(capacity);
     Budget {
+        window,
         hard: hard.saturating_mul(4),
-        target: threshold.saturating_sub(reserve).saturating_mul(4),
+        target: threshold
+            .saturating_sub(reserve)
+            .min(hard)
+            .saturating_mul(4),
         threshold,
     }
 }
@@ -1146,10 +1585,12 @@ mod tests {
     }
 
     #[test]
-    fn twenty_percent_usage_keeps_earlier_rounds_across_checkpoints() {
+    fn twenty_percent_usage_keeps_all_observations_with_a_large_output_ceiling() {
         let (mut client, tools, _dir) = fixture();
         client.settings.context_window = NonZeroU64::new(200_000);
         client.settings.max_output_tokens = NonZeroU64::new(128_000);
+        client.compaction.limit = Some(160_000);
+        client.compaction.post_turn_percent = Some(80);
         let mut body = client.request(&tools);
         client.api.output_limit(&mut body, &client.settings);
         let usage = Usage::parse(&json!({"prompt_tokens":39_900,"completion_tokens":100}));
@@ -1179,6 +1620,402 @@ mod tests {
                 projected.contains(&format!("evidence-{n:02}")),
                 "lost round {n} at 20% usage"
             );
+        }
+    }
+
+    #[test]
+    fn automatic_output_fits_remaining_space_and_explicit_limits_stay_fixed() {
+        for api in [
+            super::super::Api::ChatCompletions,
+            super::super::Api::Responses,
+        ] {
+            let (mut client, tools, _dir) = fixture();
+            client.api = api;
+            client.settings.context_window = NonZeroU64::new(10_000);
+            client.settings.max_output_tokens = NonZeroU64::new(10_000);
+            let mut body = client.request(&tools);
+            api.output_limit(&mut body, &client.settings);
+            let (key, _) = automatic_output(&client, &body).unwrap();
+            let mut engine = tools.context.borrow_mut();
+            engine.ingest(&user(&"x".repeat(8000)), &[]).unwrap();
+            engine.project(&client, &tools, &mut body).unwrap();
+            let cap = body[key].as_u64().unwrap();
+            assert!(cap + cost(&body).div_ceil(4) <= 10_000);
+            assert!(cap > 7000);
+            client.settings.default_output_tokens = NonZeroU64::new(9000);
+            let mut body = client.request(&tools);
+            api.output_limit(&mut body, &client.settings);
+            let error = engine.project(&client, &tools, &mut body).unwrap_err();
+            assert!(error.to_string().contains("CONTEXT_OVERFLOW"));
+            assert_eq!(body[key], 9000);
+        }
+    }
+
+    #[test]
+    fn unrelated_files_do_not_expire_or_overflow_the_active_task() {
+        let (mut client, tools, _dir) = fixture();
+        for id in 0..100 {
+            round(
+                &client,
+                &tools,
+                "read",
+                json!({"path":format!("file-{id}")}),
+                &format!("original-{id}"),
+                false,
+            );
+        }
+        tools.context.borrow_mut().compact().unwrap();
+        let full = frame(&client, &tools);
+        assert!(
+            full["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("file-0")
+        );
+        client.settings.max_input_tokens = NonZeroU64::new(1000);
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&user("Use file-0"), &[])
+            .unwrap();
+        let small = frame(&client, &tools);
+        assert!(cost(&small) <= 4000);
+        assert!(small.to_string().contains("original-0"));
+        let engine = tools.context.borrow();
+        assert!(
+            engine
+                .query("context_recall", &json!({"entity":"file-42"}))
+                .unwrap()
+                .contains("original-42")
+        );
+    }
+
+    fn tool_pair(client: &Llm, tools: &Tools, first: &str) -> Vec<Value> {
+        let args = json!({"path":"same"});
+        let obs = Observation::capture(tools, "read", &args, false, None, 0);
+        let items = if client.api == super::super::Api::ChatCompletions {
+            vec![
+                json!({"role":"assistant","content":"checking","reasoning_content":"shared-reasoning","tool_calls":[
+                    {"id":"a","type":"function","function":{"name":"read","arguments":args.to_string()}},
+                    {"id":"b","type":"function","function":{"name":"read","arguments":args.to_string()}}
+                ]}),
+                json!({"role":"tool","tool_call_id":"a","content":first}),
+                json!({"role":"tool","tool_call_id":"b","content":"second-result"}),
+            ]
+        } else {
+            vec![
+                json!({"type":"reasoning","id":"shared-reasoning"}),
+                json!({"type":"function_call","call_id":"a","name":"read","arguments":args.to_string()}),
+                json!({"type":"function_call","call_id":"b","name":"read","arguments":args.to_string()}),
+                json!({"type":"function_call_output","call_id":"a","output":first}),
+                json!({"type":"function_call_output","call_id":"b","output":"second-result"}),
+            ]
+        };
+        tools
+            .context
+            .borrow_mut()
+            .ingest(
+                &Message::Exchange {
+                    endpoint: client.endpoint.to_string(),
+                    model: client.model.clone(),
+                    items: items.clone(),
+                },
+                &[obs.clone(), obs],
+            )
+            .unwrap();
+        items
+    }
+
+    #[test]
+    fn regression_pending_calls_survive_mail() {
+        let (mut client, tools, _dir) = fixture();
+        tool_pair(&client, &tools, "first-result");
+        tools
+            .context
+            .borrow_mut()
+            .ingest(
+                &Message::Exchange {
+                    endpoint: client.endpoint.to_string(),
+                    model: client.model.clone(),
+                    items: vec![json!({"role":"user","content":"Team updates"})],
+                },
+                &[],
+            )
+            .unwrap();
+        client.compaction.scope = CompactScope::Input;
+        client.compaction.limit = Some(100);
+        let request = frame(&client, &tools).to_string();
+        assert!(request.contains("Team updates"));
+        assert!(
+            request.contains("first-result") && request.contains("second-result"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn regression_shared_reasoning() {
+        for api in [
+            super::super::Api::ChatCompletions,
+            super::super::Api::Responses,
+        ] {
+            let (mut client, tools, _dir) = fixture();
+            client.api = api;
+            tool_pair(&client, &tools, "first-result");
+            let mut engine = tools.context.borrow_mut();
+            engine
+                .ingest(&Message::Assistant("done".into()), &[])
+                .unwrap();
+            engine.compact().unwrap();
+            engine.ingest(&user("Need event:2"), &[]).unwrap();
+            drop(engine);
+            let request = frame(&client, &tools).to_string();
+            assert!(request.contains("second-result") && !request.contains("first-result"));
+            assert_eq!(request.matches("shared-reasoning").count(), 1);
+        }
+    }
+
+    #[test]
+    fn regression_paged_batch_keeps_one_envelope() {
+        let (mut client, tools, _dir) = fixture();
+        tool_pair(&client, &tools, &"x".repeat(8000));
+        client.settings.max_input_tokens = NonZeroU64::new(1000);
+        let request = frame(&client, &tools).to_string();
+        assert!(request.contains("Archived at event:1") && request.contains("second-result"));
+        assert_eq!(request.matches("tool_calls").count(), 1);
+        assert_eq!(request.matches("shared-reasoning").count(), 1);
+    }
+
+    #[test]
+    fn regression_full_batch_exact_budget() {
+        let (mut client, tools, _dir) = fixture();
+        tool_pair(&client, &tools, "first-result");
+        let expected = frame(&client, &tools);
+        client.settings.max_input_tokens = NonZeroU64::new(cost(&expected).div_ceil(4));
+        assert_eq!(expected, frame(&client, &tools));
+    }
+
+    #[test]
+    fn regression_total_capacity() {
+        let (mut client, tools, _dir) = fixture();
+        client.settings.context_window = NonZeroU64::new(200_000);
+        client.settings.max_input_tokens = NonZeroU64::new(50_000);
+        client.settings.max_output_tokens = NonZeroU64::new(100_000);
+        client.compaction.post_turn_percent = Some(80);
+        let mut body = client.request(&tools);
+        client.api.output_limit(&mut body, &client.settings);
+        let limits = budget(&client, &body);
+        assert_eq!(limits.threshold, 150_000);
+        let mut engine = tools.context.borrow_mut();
+        engine.ingest(&user("task"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("done".into()), &[])
+            .unwrap();
+        for (tokens, remaining) in [(119999, 2), (120000, 1)] {
+            engine.after_response(
+                &client,
+                &body,
+                Usage {
+                    total: Some(tokens),
+                    ..Default::default()
+                },
+                Some("done"),
+            );
+            assert_eq!(engine.recent.len(), remaining);
+        }
+    }
+
+    #[test]
+    fn regression_checkpoint_work_is_deferred() {
+        let (client, tools, dir) = fixture();
+        let path = dir.path().join("journal");
+        tools.context.borrow_mut().attach(&path).unwrap();
+        round(
+            &client,
+            &tools,
+            "read",
+            json!({"path":"file-0"}),
+            "old",
+            false,
+        );
+        let mut engine = tools.context.borrow_mut();
+        engine
+            .ingest(&Message::Assistant("ok".into()), &[])
+            .unwrap();
+        engine.persist(0).unwrap();
+        engine.compact().unwrap();
+        drop(engine);
+        ROW_VISITS.with(|n| n.set(0));
+        for n in 0..100 {
+            round(
+                &client,
+                &tools,
+                "write",
+                json!({"path":format!("file-{n}")}),
+                "ok",
+                false,
+            );
+        }
+        assert_eq!(ROW_VISITS.with(|n| n.get()), 0);
+        let expected = frame(&client, &tools);
+        assert_eq!(ROW_VISITS.with(|n| n.get()), 100);
+        tools.context.borrow_mut().persist(2).unwrap();
+        ROW_VISITS.with(|n| n.set(0));
+        let mut restored = Engine::new().unwrap();
+        restored.attach(&path).unwrap();
+        restored.abort(restored.len()).unwrap();
+        assert_eq!(ROW_VISITS.with(|n| n.get()), 0);
+        tools.context.replace(restored);
+        assert_eq!(expected, frame(&client, &tools));
+        assert_eq!(ROW_VISITS.with(|n| n.get()), 100);
+    }
+
+    #[test]
+    fn individual_records_keep_versions_and_original_transport_across_resume() {
+        for chat in [true, false] {
+            let (mut client, tools, dir) = fixture();
+            if !chat {
+                client.api = super::super::Api::Responses;
+            }
+            let path = dir.path().join("journal");
+            tools.context.borrow_mut().attach(&path).unwrap();
+            tools
+                .context
+                .borrow_mut()
+                .ingest(&user("keep this"), &[])
+                .unwrap();
+            let items = tool_pair(&client, &tools, "first-result");
+            let mut engine = tools.context.borrow_mut();
+            assert_eq!(engine.len(), 3);
+            engine.compact_recent();
+            engine.persist(0).unwrap();
+            drop(engine);
+            let original = frame(&client, &tools);
+            assert!(
+                original[client.api.input_key()]
+                    .as_array()
+                    .unwrap()
+                    .ends_with(&items)
+            );
+            let mut restored = Engine::new().unwrap();
+            restored.attach(&path).unwrap();
+            restored.abort(3).unwrap();
+            tools.context.replace(restored);
+            assert_eq!(original, frame(&client, &tools));
+            let mut engine = tools.context.borrow_mut();
+            let previous = engine
+                .query(
+                    "context_recall",
+                    &json!({"entity":"same","version":"previous"}),
+                )
+                .unwrap();
+            let latest = engine
+                .query("context_recall", &json!({"entity":"same"}))
+                .unwrap();
+            assert!(previous.contains("first-result") && !previous.contains("second-result"));
+            assert!(latest.contains("second-result") && !latest.contains("first-result"));
+            engine
+                .ingest(&Message::Assistant("done".into()), &[])
+                .unwrap();
+            engine.compact().unwrap();
+            engine.ingest(&user("Need event:3"), &[]).unwrap();
+            drop(engine);
+            let projected = frame(&client, &tools).to_string();
+            assert!(projected.contains("second-result") && !projected.contains("first-result"));
+        }
+    }
+
+    #[test]
+    fn indexed_evidence_matches_scan_across_repeated_projections() {
+        let (mut client, tools, _dir) = fixture();
+        client.compaction.scope = CompactScope::Input;
+        for n in 0..6 {
+            tools
+                .context
+                .borrow_mut()
+                .ingest(&user(&format!("Rule-{n}")), &[])
+                .unwrap();
+        }
+        frame(&client, &tools);
+        let mut log = vec![];
+        let mut observations = vec![];
+        for n in 0..160 {
+            let key = format!("component_{}", n % 32);
+            let id = round(
+                &client,
+                &tools,
+                "read",
+                json!({"path":key}),
+                &format!("state[{n}]"),
+                false,
+            );
+            log.push((key, id, n));
+            observations.push(round(
+                &client,
+                &tools,
+                "read",
+                json!({"path":format!("job_{n}")}),
+                &format!("trace[{n}]"),
+                false,
+            ));
+            if n < 39 || (n + 1) % 10 != 0 {
+                continue;
+            }
+            let mut required = Vec::new();
+            let mut prior = String::new();
+            for (key, back) in [("component_1", 0), ("component_2", 0), ("component_0", 1)] {
+                let (_, id, version) = log
+                    .iter()
+                    .rev()
+                    .filter(|(k, _, _)| k == key)
+                    .nth(back)
+                    .unwrap();
+                let result = tools
+                    .context
+                    .borrow()
+                    .query(
+                        "context_recall",
+                        &json!({
+                            "entity":key, "version":if back == 0 {"latest"} else {"previous"}
+                        }),
+                    )
+                    .unwrap();
+                let record: Value = serde_json::from_str(&result).unwrap();
+                assert_eq!(record["ref"], format!("event:{id}"));
+                if back == 1 {
+                    prior = record["ref"].as_str().unwrap().to_owned();
+                }
+                required.push(format!("state[{version}]"));
+            }
+            let mut engine = tools.context.borrow_mut();
+            let task = format!(
+                "component_1 component_2 event:{} event:{} {prior}",
+                observations[0],
+                observations[n / 2]
+            );
+            // Synthetic query requirements are separate from the six rules.
+            engine
+                .ingest(&Message::Assistant("done".into()), &[])
+                .unwrap();
+            engine.compact().unwrap();
+            engine.task = task;
+            drop(engine);
+            required.extend([String::from("trace[0]"), format!("trace[{}]", n / 2)]);
+            for limit in [512, 1024, 2048] {
+                client.compaction.limit = Some(limit);
+                let projected = frame(&client, &tools);
+                assert!(
+                    cost(&projected) <= 4 * limit,
+                    "size {} at {n}",
+                    cost(&projected)
+                );
+                let text = projected.to_string();
+                for item in &required {
+                    assert_eq!(text.matches(item).count(), 1, "{item}");
+                }
+                for i in 0..6 {
+                    assert!(text.contains(&format!("Rule-{i}")));
+                }
+            }
         }
     }
 
@@ -1410,7 +2247,7 @@ mod tests {
             "old dependency",
             false,
         );
-        for _ in 0..(CHECKPOINT_INTERVAL * 2 - 1) {
+        for _ in 0..64 {
             round(
                 &client,
                 &tools,
