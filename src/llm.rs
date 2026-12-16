@@ -520,7 +520,7 @@ impl Llm {
                     .insert(0, json!({"role":"system","content":prompt})),
                 Api::Responses => {
                     body["instructions"] = match body.get("instructions").and_then(Value::as_str) {
-                        Some(existing) => json!(format!("{existing}\n\n{prompt}")),
+                        Some(existing) => json!(format!("{prompt}\n\n{existing}")),
                         None => json!(prompt),
                     };
                 }
@@ -1488,6 +1488,12 @@ mod tests {
             assert_eq!(first["role"], "system");
             first["content"].clone()
         };
+        assert!(
+            prompt
+                .as_str()
+                .unwrap()
+                .starts_with("You are Nexi Agent, a coding agent developed by Nexifle Labs. ")
+        );
         assert!(prompt.as_str().unwrap().contains("workspace root"));
         let key = if path.ends_with("/responses") {
             "input"
@@ -1955,5 +1961,58 @@ mod tests {
         );
         assert_eq!(body["thinking"], json!({"budget_tokens":4096}));
         assert!(body.get("reasoning_effort").is_none(), "{body}");
+    }
+
+    #[test]
+    fn responses_extra_instructions_are_appended_after_shared_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let expected_base = tools.instructions();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = bare_provider();
+        provider.api = Api::Responses;
+        provider.base_url = format!("http://{}/v1/", server.server_addr());
+        provider.settings = std::collections::BTreeMap::from([(
+            "test".to_owned(),
+            ModelSettings {
+                advanced: Some(Advanced {
+                    extra_params: std::collections::BTreeMap::from([(
+                        "instructions".to_owned(),
+                        toml::Value::String("Always reply briefly.".into()),
+                    )]),
+                    ..Advanced::default()
+                }),
+                ..ModelSettings::default()
+            },
+        )]);
+        let worker = std::thread::spawn(move || {
+            Llm::new(&provider, "test").unwrap().turn(
+                &[Message::User {
+                    text: "hi".into(),
+                    images: vec![],
+                }],
+                &tools,
+                |_, _| Ok(()),
+                |_| Ok(()),
+            )
+        });
+        let mut req = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+        req.respond(Response::from_string(
+            json!({
+                "status":"completed",
+                "output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(worker.join().unwrap().unwrap().text, "ok");
+        assert_eq!(
+            body["instructions"].as_str(),
+            Some(format!("{expected_base}\n\nAlways reply briefly.").as_str())
+        );
     }
 }

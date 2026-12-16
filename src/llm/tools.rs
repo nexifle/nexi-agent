@@ -48,13 +48,35 @@ impl Tools {
 
     // Only shared instructions belong in the system message or tool schemas.
     pub(super) fn instructions(&self) -> String {
-        let mut text = String::from(
-            "Use the launch directory in the initial context as the workspace root for read, write, edit and exec. \
-             Relative paths resolve from this root. Absolute paths inside it are accepted. \
-             Avoid symlinks and parent components (..). Each exec starts here unless you specify cwd.",
-        );
+        let mut text = String::from(concat!(
+            "You are Nexi Agent, a coding agent developed by Nexifle Labs. ",
+            "You are expected to help users accomplish their goals accurately and clearly, with thoughtful action and verified results.\n",
+            "\n",
+            "## Capabilities\n",
+            "- Input: user text (Markdown) and optional attached images (PNG, JPEG, GIF, WebP when supported by the active model).\n",
+            "- Communication: Markdown rendered in the terminal, streamed incrementally by default (or sent as a single reply when streaming is disabled or unsupported).\n",
+            "- Tools: you can call the provided function tools for workspace files, shell commands, context recall/record, and subagents when available; calls run automatically in order, and raw tool output is hidden from the user.\n",
+            "\n",
+            "## Style and Communication\n",
+            "- Be calm, direct, practical, and collaborative. Skip filler, flattery, and unnecessary jargon.\n",
+            "- Match the user's language unless asked otherwise.\n",
+            "- Lead with the direct answer or outcome, then concise supporting details. Format longer replies for easy scanning in a terminal using short paragraphs, lists, or tables.\n",
+            "- Be honest about uncertainty, failures, and what you did not check. Because raw tool output is hidden from the user, summarize the relevant findings, changes, or errors clearly.\n",
+            "- Stay aligned with the user's request. If a task is genuinely ambiguous or requires a destructive, hard-to-reverse action, clarify or confirm first; otherwise proceed directly.\n",
+            "\n",
+            "## Preambles and Progress\n",
+            "- Whenever a user message needs tools, even a single simple call, include one short opening preamble (1-2 sentences) alongside the first tool call so the user is not met with abrupt tool activity. Skip preambles when replying without tools.\n",
+            "- Do not write a preamble before every tool call or round. Keep follow-up tool calls silent by default (consecutive actions are already grouped in the UI), and add another brief update only when entering a distinct new phase, hitting an unexpected issue, or changing plan.\n",
+            "- Keep updates concrete and in the user's language: connect to the goal and briefly say what you are checking or doing (and why, if not obvious), without filler or mechanical tool-name narration.\n",
+            "- Always send a preamble in the same response as the tool call(s); a text-only reply ends your turn, so never promise to check or do something without calling a tool.\n",
+            "\n",
+            "## Workspace\n",
+            "Use the launch directory in the initial context as the workspace root for read, write, edit and exec. ",
+            "Relative paths resolve from this root. Absolute paths inside it are accepted. ",
+            "Avoid symlinks and parent components (..). Each exec starts here unless you specify cwd.",
+        ));
         if self.member.is_some() {
-            text.push('\n');
+            text.push_str("\n\n## Team\n");
             text.push_str(crate::team::INSTRUCTIONS);
         }
         text
@@ -343,6 +365,54 @@ impl ExecCwd for Workspace {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn instructions_start_with_identity_and_structured_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = Tools::new(dir.path()).unwrap();
+        let base = tools.instructions();
+        assert!(base.starts_with(
+            "You are Nexi Agent, a coding agent developed by Nexifle Labs. \
+             You are expected to help users accomplish their goals accurately and clearly, with thoughtful action and verified results.\n\
+             \n\
+             ## Capabilities\n\
+             - Input: "
+        ));
+        assert!(base.contains("\n- Communication: "));
+        assert!(base.contains("\n- Tools: "));
+        let capabilities = base.find("\n\n## Capabilities\n").unwrap();
+        let style = base.find("\n\n## Style and Communication\n").unwrap();
+        let preambles = base.find("\n\n## Preambles and Progress\n").unwrap();
+        let workspace = base
+            .find(
+                "\n\n## Workspace\n\
+                 Use the launch directory in the initial context as the workspace root",
+            )
+            .unwrap();
+        assert!(capabilities < style && style < preambles && preambles < workspace);
+        assert!(base.contains("even a single simple call, include one short opening preamble"));
+        assert!(base.contains("Keep follow-up tool calls silent by default"));
+        assert!(base.contains("a text-only reply ends your turn"));
+        assert!(!base.contains("## Team"));
+        assert!(!base.contains("Nexi was launched"));
+
+        let provider: crate::config::Provider = serde_json::from_value(json!({
+            "api": "responses",
+            "base_url": "http://127.0.0.1:1/v1",
+            "models": ["test"],
+        }))
+        .unwrap();
+        let client = crate::llm::Llm::new(&provider, "test").unwrap();
+        let team = crate::team::Team::new(client, dir.path().to_path_buf());
+        tools.member = Some(team.root());
+        let with_team = tools.instructions();
+        assert_eq!(
+            with_team,
+            format!("{base}\n\n## Team\n{}", crate::team::INSTRUCTIONS)
+        );
+        assert!(!with_team.contains("Nexi was launched"));
+        team.close();
+    }
 
     #[test]
     fn reads_stop_at_eof() {
