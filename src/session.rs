@@ -258,12 +258,13 @@ impl Session {
         images: Vec<Image>,
         directory: Option<&crate::storage::SessionDir>,
     ) -> Result<Start> {
-        let Some((provider, id)) = resolve_selection(&config, requested.as_deref())? else {
+        let runtime = config.with_efforts();
+        let Some((provider, id)) = resolve_selection(&runtime, requested.as_deref())? else {
             // Local mode: identical to a first run, plus a one-time hint. The
             // file is never rewritten here.
             return Ok(Start::local(Some(config), Some(path)));
         };
-        let client = build_client(&config, requested.as_deref())?;
+        let client = build_client(&runtime, requested.as_deref())?;
         let (effort, context_window) = selection_values(&provider, &id);
         let attachments = images.len();
         let mut status = selection_label(
@@ -460,8 +461,9 @@ impl Session {
 
     fn apply(&self, config: Config, selection: Option<&str>) -> Result<()> {
         config.validate()?;
-        let client = build_client(&config, selection)?;
-        let Some((provider, model)) = resolve_selection(&config, selection)? else {
+        let runtime = config.with_efforts();
+        let client = build_client(&runtime, selection)?;
+        let Some((provider, model)) = resolve_selection(&runtime, selection)? else {
             bail!("There is no active model to switch to");
         };
         let (effort, context_window) = selection_values(&provider, &model);

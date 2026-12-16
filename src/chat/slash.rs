@@ -18,7 +18,7 @@ impl Default for Registry {
             "Adjust thinking effort for the active model",
             Chat::open_effort,
         );
-        commands.register("/models", "Choose a model for this run", Chat::open_models);
+        commands.register("/models", "Choose and remember a model", Chat::open_models);
         commands.register("/new", "Start a new session", Chat::new_session);
         commands.register(
             "/clear",

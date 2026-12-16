@@ -1,6 +1,8 @@
 //! Shared search and navigation for sessions, models and thinking effort.
 use super::*;
-use crate::config::{Effort, EffortValue, ModelSettings, Tristate};
+#[cfg(test)]
+use crate::config::Tristate;
+use crate::config::{Effort, supports_effort};
 use crate::storage::Summary;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,16 +120,6 @@ impl Picker {
     }
 }
 
-fn supports(settings: Option<&ModelSettings>, level: Effort) -> bool {
-    settings.and_then(|s| s.thinking.as_ref()).is_none_or(|t| {
-        t.support != Some(Tristate::Disabled)
-            && t.efforts
-                .as_ref()
-                .is_none_or(|levels| levels.contains(&level))
-            && t.mapping.get(&level) != Some(&EffortValue::Unsupported)
-    })
-}
-
 impl Chat {
     fn open_picker(&mut self, source: Source) {
         let query = self
@@ -221,30 +213,8 @@ impl Chat {
     pub fn active_effort_override(&self) -> Option<Effort> {
         let id = self.active_model_id()?;
         let (key, model) = id.split_once('/')?;
-        let level = *self.effort_overrides.get(&id)?;
-        supports(self.config.model_settings(key, model), level).then_some(level)
-    }
-
-    // Apply per-model choices to a copy so the provider wizard never saves them.
-    pub fn runtime_config(&self) -> Config {
-        self.config_with_efforts(&self.effort_overrides)
-    }
-
-    pub fn config_with_efforts(&self, overrides: &BTreeMap<String, Effort>) -> Config {
-        let mut config = self.config.clone();
-        for (id, level) in overrides {
-            if let Some((key, model)) = id.split_once('/')
-                && config.select(Some(id)).is_ok()
-                && supports(config.model_settings(key, model), *level)
-            {
-                config
-                    .model_settings_mut(key, model)
-                    .thinking
-                    .get_or_insert_default()
-                    .default_effort = Some(*level);
-            }
-        }
-        config
+        let level = *self.config.effort_overrides.get(&id)?;
+        supports_effort(self.config.model_settings(key, model), level).then_some(level)
     }
 
     pub(super) fn open_effort(&mut self) {
@@ -259,7 +229,7 @@ impl Chat {
         let mut items = Vec::new();
         for level in std::iter::once(None).chain(Effort::ALL.map(Some)) {
             if let Some(level) = level {
-                if !supports(Some(&settings), level) {
+                if !supports_effort(Some(&settings), level) {
                     continue;
                 }
                 settings.thinking.get_or_insert_default().default_effort = Some(level);
@@ -430,7 +400,8 @@ mod tests {
             )
             .unwrap(),
         );
-        chat.effort_overrides
+        chat.config
+            .effort_overrides
             .insert("alpha/one".into(), Effort::High);
         chat.input(b"/effort\r");
         let p = chat.picker.as_ref().unwrap();
@@ -443,7 +414,8 @@ mod tests {
         chat.model_override = Some("beta/lab/two".into());
         assert_eq!(chat.active_effort_override(), None);
         assert!(
-            chat.runtime_config()
+            chat.config
+                .with_efforts()
                 .model_settings("beta", "lab/two")
                 .is_none()
         );

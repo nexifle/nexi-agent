@@ -1314,7 +1314,7 @@ mod tests {
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains("› /agents"));
         assert!(frame.contains("Adjust thinking effort for the active model"));
-        assert!(frame.contains("Choose a model for this run"));
+        assert!(frame.contains("Choose and remember a model"));
         let heading = format!(" ─ Commands {}{RESET}", "─".repeat(87));
         assert!(frame.find(&heading).unwrap() < frame.find("› /agents").unwrap());
         assert!(frame.contains(&format!("Tab{MUTED} complete")));

@@ -148,9 +148,10 @@ fn apply_selection(
 ) -> anyhow::Result<()> {
     use anyhow::Context;
     use chat::picker::Selection;
-    match selection {
+    let effort_model = match selection {
         Selection::Model(id) => {
-            let config = chat.runtime_config();
+            let mut config = chat.config.clone();
+            config.default_model = id.clone();
             match session {
                 Some(active) => active.switch_model(config, &id)?,
                 None => {
@@ -164,20 +165,33 @@ fn apply_selection(
                     .session
                 }
             }
+            chat.config.default_model = id.clone();
             chat.model_override = Some(id);
+            None
         }
         Selection::Effort(level) => {
             let active = session.as_ref().context("Select a model first")?;
             let id = chat.active_model_id().context("Select a model first")?;
-            let mut overrides = chat.effort_overrides.clone();
+            let mut config = chat.config.clone();
             if let Some(level) = level {
-                overrides.insert(id, level);
+                config.effort_overrides.insert(id.clone(), level);
             } else {
-                overrides.remove(&id);
+                config.effort_overrides.remove(&id);
             }
-            active.reconfigure(chat.config_with_efforts(&overrides))?;
-            chat.effort_overrides = overrides;
+            active.reconfigure(config.clone())?;
+            chat.config = config;
+            Some(id)
         }
+    };
+    if let Err(error) = chat
+        .config
+        .save_choice(&chat.config_path, effort_model.as_deref())
+    {
+        chat.messages.push((
+            '!',
+            format!("Selection applied but could not save configuration: {error}"),
+        ));
+        chat.scroll.push(chat::Scroll::Bottom);
     }
     Ok(())
 }
@@ -228,7 +242,7 @@ fn main() -> anyhow::Result<()> {
         // A wizard save applies to the running session without a restart: the
         // worker receives the new client and the footer updates immediately.
         if chat.take_config_change().is_some() {
-            let config = chat.runtime_config();
+            let config = chat.config.clone();
             previous_size = None;
             match &session {
                 Some(active) => match active.reconfigure(config.clone()) {
@@ -388,7 +402,7 @@ fn main() -> anyhow::Result<()> {
                         SessionAction::Exit => unreachable!("Exit is handled by the input loop"),
                     };
                     let next = session::Session::start_in(
-                        chat.runtime_config(),
+                        chat.config.clone(),
                         chat.config_path.clone(),
                         chat.model_override.clone(),
                         Vec::new(),

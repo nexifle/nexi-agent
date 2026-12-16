@@ -135,7 +135,6 @@ impl Chat {
         let mut next = Self::default();
         next.restore_chat(dir)?;
         next.model_override = self.model_override.take();
-        next.effort_overrides = std::mem::take(&mut self.effort_overrides);
         next.workdir = std::mem::take(&mut self.workdir);
         next.config = std::mem::take(&mut self.config);
         next.config_path = std::mem::take(&mut self.config_path);

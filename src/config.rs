@@ -14,6 +14,8 @@ use std::{
 pub struct Config {
     #[serde(default)]
     pub default_model: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub effort_overrides: BTreeMap<String, Effort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_auto_compact_token_limit: Option<NonZeroU64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,6 +41,7 @@ pub struct Config {
 impl PartialEq for Config {
     fn eq(&self, other: &Self) -> bool {
         self.default_model == other.default_model
+            && self.effort_overrides == other.effort_overrides
             && self.providers == other.providers
             && self.model_auto_compact_token_limit == other.model_auto_compact_token_limit
             && self.model_auto_compact_token_limit_scope
@@ -78,7 +81,74 @@ pub(crate) struct Compaction {
     pub post_turn_percent: Option<u8>,
 }
 
+pub fn supports_effort(settings: Option<&ModelSettings>, level: Effort) -> bool {
+    settings.and_then(|s| s.thinking.as_ref()).is_none_or(|t| {
+        t.support != Some(Tristate::Disabled)
+            && t.efforts
+                .as_ref()
+                .is_none_or(|levels| levels.contains(&level))
+            && t.mapping.get(&level) != Some(&EffortValue::Unsupported)
+    })
+}
+
 impl Config {
+    /// Resolve logical levels against the current mapping without changing provider defaults.
+    pub fn with_efforts(&self) -> Self {
+        let mut runtime = self.clone();
+        for (id, level) in &self.effort_overrides {
+            if let Some((key, model)) = id.split_once('/')
+                && self.select(Some(id)).is_ok()
+                && supports_effort(self.model_settings(key, model), *level)
+            {
+                runtime
+                    .model_settings_mut(key, model)
+                    .thinking
+                    .get_or_insert_default()
+                    .default_effort = Some(*level);
+            }
+        }
+        runtime
+    }
+
+    /// Edit only the selected key in the latest file, preserving comments and other CLI edits.
+    pub fn save_choice(&self, path: &Path, effort_model: Option<&str>) -> Result<()> {
+        use toml_edit::{DocumentMut, Item, Table, Value};
+        let resolved = path.canonicalize()?;
+        let path = resolved.as_path();
+        let directory = fs::File::open(path.parent().context("Missing config directory")?)?;
+        directory.lock()?;
+        let mut doc = fs::read_to_string(path)?
+            .parse::<DocumentMut>()
+            .map_err(|_| anyhow::anyhow!("Invalid TOML in configuration"))?;
+        let set = |slot: &mut Item, value: &str| {
+            let mut next = Value::from(value);
+            if let Some(previous) = slot.as_value() {
+                *next.decor_mut() = previous.decor().clone();
+            }
+            *slot = Item::Value(next);
+        };
+        if let Some(id) = effort_model {
+            let item = doc
+                .entry("effort_overrides")
+                .or_insert(Item::Table(Table::new()));
+            let table = item
+                .as_table_like_mut()
+                .context("Expected an effort_overrides table")?;
+            if let Some(level) = self.effort_overrides.get(id) {
+                set(table.entry(id).or_insert(Item::None), level.as_str());
+            } else {
+                table.remove(id);
+            }
+        } else {
+            set(&mut doc["default_model"], &self.default_model);
+        }
+        let text = doc.to_string();
+        let updated: Config =
+            toml::from_str(&text).map_err(|_| anyhow::anyhow!("Invalid configuration"))?;
+        updated.validate()?;
+        Self::save_text(path, &text)
+    }
+
     pub(crate) fn compaction(&self) -> Compaction {
         Compaction {
             limit: self.model_auto_compact_token_limit.map(NonZeroU64::get),
@@ -759,8 +829,7 @@ pub fn validate_base_url(url: &str) -> Result<()> {
 impl Config {
     /// Rejects configurations that must never reach the network or the disk.
     /// The errors are short English sentences because the wizard shows them
-    /// verbatim in its status line. Nothing is written here: `save` stays the
-    /// only writer and never validates on its own.
+    /// verbatim in its status line. Validation itself never writes to disk.
     #[allow(dead_code, reason = "validates a config before the wizard writes it")]
     pub fn validate(&self) -> Result<()> {
         for (key, provider) in &self.providers {
@@ -910,7 +979,10 @@ impl Config {
     /// temporary file in the same directory as `path`, then renamed over it. The
     /// file is created with mode `0o600` on unix.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let text = toml::to_string(self)?;
+        Self::save_text(path, &toml::to_string(self)?)
+    }
+
+    fn save_text(path: &Path, text: &str) -> Result<()> {
         let parent = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
@@ -928,7 +1000,7 @@ impl Config {
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        write_atomic(&temporary, path, &text).with_context(|| path.display().to_string())?;
+        write_atomic(&temporary, path, text).with_context(|| path.display().to_string())?;
         Ok(())
     }
 
@@ -1365,6 +1437,66 @@ mod tests {
     }
 
     // C09
+    #[test]
+    fn picker_updates_only_its_key_and_preserves_provider_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = r#"default_model = "demo/a" # active
+[providers.demo]
+api = "chat-completions"
+base_url = "https://example.org"
+models = ["a", "lab/b"]
+[providers.demo.settings."lab/b".thinking]
+default_effort = "low"
+[providers.demo.settings."lab/b".thinking.mapping]
+high = 8192 # custom budget
+"#;
+        fs::write(&path, original).unwrap();
+        let mut first = Config::load(&path).unwrap().unwrap();
+        let mut second = first.clone();
+        first.default_model = "demo/lab/b".into();
+        first.save_choice(&path, None).unwrap();
+        second
+            .effort_overrides
+            .insert("demo/lab/b".into(), Effort::High);
+        second.save_choice(&path, Some("demo/lab/b")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&original.replace("demo/a", "demo/lab/b")));
+        let mut saved = Config::load(&path).unwrap().unwrap();
+        let level = |c: &Config| {
+            c.model_settings("demo", "lab/b")
+                .unwrap()
+                .thinking
+                .as_ref()
+                .unwrap()
+                .default_effort
+        };
+        assert_eq!(level(&saved), Some(Effort::Low));
+        assert_eq!(level(&saved.with_efforts()), Some(Effort::High));
+        saved
+            .model_settings_mut("demo", "lab/b")
+            .thinking
+            .as_mut()
+            .unwrap()
+            .mapping
+            .insert(Effort::High, EffortValue::Unsupported);
+        assert_eq!(level(&saved.with_efforts()), Some(Effort::Low));
+        saved.effort_overrides.clear();
+        saved.save_choice(&path, Some("demo/lab/b")).unwrap();
+        let reloaded = Config::load(&path).unwrap().unwrap();
+        assert!(reloaded.effort_overrides.is_empty());
+        assert_eq!(level(&reloaded.with_efforts()), Some(Effort::Low));
+    }
+
+    #[test]
+    fn picker_refuses_to_overwrite_a_broken_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[unfinished").unwrap();
+        assert!(Config::default().save_choice(&path, None).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "[unfinished");
+    }
+
     #[test]
     fn save_creates_missing_parent_directories() {
         let dir = tempfile::tempdir().unwrap();

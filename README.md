@@ -28,11 +28,18 @@ Nexi creates `~/.nexi-agent/sessions/YYYY-MM-DD/<uuid>/` when you send the first
 
 Run `/models` to open the model list below the composer. Type to search by provider, model ID, or display name, or start with `/models query`. The check mark identifies the active model. Move the arrow with ↑/↓, Page Up/Down, Home/End, or the mouse wheel. Press Enter to switch or Esc to cancel.
 
-The selection takes effect on the next message and keeps the current conversation. It overrides `--model` for the rest of this run, including after `/new` and `/resume`. It leaves the saved default unchanged. Use `/provider` to add or enable models or set a persistent default.
+The selection takes effect on the next message and keeps the current conversation. Nexi remembers your choice across restarts, working directories, `/new`, and `/resume`. At startup, `--model` takes precedence for that run only. Selecting a model updates `default_model` in `config.toml` immediately.
 
 ## Adjust thinking effort
 
-Open `/effort` to choose the active model's thinking level. Type to filter the list, or start with `/effort high`. Press Enter to apply the highlighted choice or Esc to cancel. Select **Default** to restore the model's configured behavior. Choices are remembered separately for each model during this run and do not change the configuration file.
+Open `/effort` to choose the active model's thinking level. Type to filter the list, or start with `/effort high`. Press Enter to apply the highlighted choice or Esc to cancel. Select **Default** to restore the model's configured behavior. Nexi remembers the level separately for each provider/model across restarts and applies the current provider mapping. **Default** removes that saved level.
+
+Nexi saves effort choices in `config.toml` without changing `thinking.default_effort` or the provider mapping. Unsupported levels are ignored.
+
+```toml
+[effort_overrides]
+"acme/model-a" = "high"
+```
 
 The panel previews the value sent to the provider, including mapped strings, booleans, token budgets, and custom fields. **Omit** sends no thinking parameter. Levels marked `unsupported` or excluded by `thinking.efforts` are hidden. Without an explicit list, Nexi offers the standard levels unless thinking is disabled. Check the provider's accepted levels before using an unconfigured model.
 

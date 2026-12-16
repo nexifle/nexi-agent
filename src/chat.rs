@@ -376,7 +376,6 @@ pub struct Chat {
     pub picker: Option<picker::Picker>,
     pub model_override: Option<String>,
     pub selection: Option<picker::Selection>,
-    pub effort_overrides: BTreeMap<String, crate::config::Effort>,
     pub session_action: Option<SessionAction>,
     pub panel: Option<agents::Panel>,
     pub team: Option<crate::team::Team>,
