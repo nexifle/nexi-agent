@@ -343,10 +343,18 @@ pub fn fit(text: &str, width: usize) -> String {
     out
 }
 
+/// Spaces separating the widest label from the left-aligned value column.
+pub const COLUMN_GAP: usize = 4;
+
+/// Maximum label-column width before a single outlier row falls back to a
+/// local gap, keeping short labels closely paired with their values.
+pub const MAX_LABEL_COLUMN: usize = 40;
+
 /// Render `label` with `value` right-aligned against `width`.
 ///
 /// Output never exceeds `width` display cells and never panics, whatever the
 /// width is.
+#[cfg(test)]
 pub fn pad(label: &str, value: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
@@ -366,6 +374,82 @@ pub fn pad(label: &str, value: &str, width: usize) -> String {
         return fit(value, width);
     }
     format!("{label} {}", fit(value, keep))
+}
+
+/// Shared value column (0-based display cell) for plain label/value pairs
+/// without a marker prefix.
+pub fn pair_column(labels: &[&str]) -> usize {
+    let widest = labels
+        .iter()
+        .map(|label| width_of(label))
+        .max()
+        .unwrap_or(0);
+    if widest == 0 {
+        0
+    } else {
+        widest.min(MAX_LABEL_COLUMN) + COLUMN_GAP
+    }
+}
+
+/// Split a compact two-column row into `(label, gap, value)` whose combined
+/// display width never exceeds `width`.
+///
+/// Values start at `column.max(label_width + COLUMN_GAP)` so sibling rows share
+/// one vertical column close to their labels even on ultra-wide terminals,
+/// while long values can still use all remaining terminal width. On narrow
+/// terminals the gap tightens before truncating.
+pub fn pad_column_parts(
+    label: &str,
+    value: &str,
+    column: usize,
+    width: usize,
+) -> (String, usize, String) {
+    if width == 0 {
+        return (String::new(), 0, String::new());
+    }
+    if value.is_empty() {
+        return (fit(label, width), 0, String::new());
+    }
+    let fitted_label = fit(label, width);
+    let label_width = width_of(&fitted_label);
+    let value_width = width_of(value);
+    let target = column.max(label_width.saturating_add(COLUMN_GAP));
+    if target.saturating_add(value_width) <= width {
+        return (fitted_label, target - label_width, value.to_owned());
+    }
+    // Tighten only the alignment gap first when the full value still fits.
+    if label_width.saturating_add(1).saturating_add(value_width) <= width {
+        let gap = width - label_width - value_width;
+        return (fitted_label, gap, value.to_owned());
+    }
+    // Truncate `value`, keeping shared column alignment when enough room stays
+    // at `column` (e.g. a very long URL or description on a wide terminal).
+    let aligned_target = column.max(label_width.saturating_add(1));
+    if width.saturating_sub(aligned_target) >= 8 {
+        let keep = width - aligned_target;
+        return (fitted_label, aligned_target - label_width, fit(value, keep));
+    }
+    let keep = width.saturating_sub(label_width.saturating_add(1));
+    if keep == 0 {
+        if value_width < width.saturating_sub(2) {
+            let label_keep = width - value_width - 1;
+            return (fit(label, label_keep), 1, value.to_owned());
+        }
+        return (String::new(), 0, fit(value, width));
+    }
+    (fitted_label, 1, fit(value, keep))
+}
+
+/// Render `label` with `value` left-aligned on `column` inside `width`.
+pub fn pad_column(label: &str, value: &str, column: usize, width: usize) -> String {
+    let (head, gap, tail) = pad_column_parts(label, value, column, width);
+    if tail.is_empty() {
+        head
+    } else if head.is_empty() {
+        tail
+    } else {
+        format!("{head}{}{tail}", " ".repeat(gap))
+    }
 }
 
 fn marker(marked: bool) -> &'static str {
@@ -421,14 +505,25 @@ pub struct RowView {
 }
 
 impl RowView {
-    /// Plain-text rendering fitted exactly to `width` cells.
-    pub fn line(&self, width: usize) -> String {
+    /// Leading prefix (`› ` / `  `, optional checkbox `◉ ` / `○ `) plus label.
+    pub fn head(&self) -> String {
         let mut head = String::from(marker(self.marker));
         if let Some(checked) = self.checkbox {
             head.push_str(checkbox(checked));
         }
         head.push_str(&self.label);
-        pad(&head, &self.note, width)
+        head
+    }
+
+    /// Plain-text rendering fitted exactly to `width` cells.
+    #[cfg(test)]
+    pub fn line(&self, width: usize) -> String {
+        pad(&self.head(), &self.note, width)
+    }
+
+    /// Plain-text rendering with `note` left-aligned on `column` inside `width`.
+    pub fn line_aligned(&self, width: usize, column: usize) -> String {
+        pad_column(&self.head(), &self.note, column, width)
     }
 }
 
@@ -510,6 +605,26 @@ impl Select {
             return 0;
         }
         window(self.top, self.selected, self.rows.len(), visible)
+    }
+
+    /// Shared value column (0-based display cell within inner width) for rows
+    /// that carry a note.
+    pub fn value_column(&self) -> usize {
+        let widest = self
+            .rows
+            .iter()
+            .filter(|row| !row.note.is_empty())
+            .map(|row| {
+                let prefix = if row.checked.is_some() { 4 } else { 2 };
+                prefix + width_of(&row.label)
+            })
+            .max()
+            .unwrap_or(0);
+        if widest == 0 {
+            0
+        } else {
+            widest.min(MAX_LABEL_COLUMN) + COLUMN_GAP
+        }
     }
 
     pub fn up(&mut self, visible: usize) {
@@ -824,6 +939,23 @@ impl MultiSelect {
         }
         let selected = self.selected.min(len - 1);
         window(self.top.min(selected), selected, len, visible)
+    }
+
+    /// Shared value column (0-based display cell within inner width) for
+    /// filtered rows that carry a note or registered badge.
+    pub fn value_column(&self, registered_note: &str) -> usize {
+        let widest = self
+            .visible_rows()
+            .into_iter()
+            .filter(|row| !row.note.is_empty() || (row.registered && !registered_note.is_empty()))
+            .map(|row| 4 + width_of(&row.label))
+            .max()
+            .unwrap_or(0);
+        if widest == 0 {
+            0
+        } else {
+            widest.min(MAX_LABEL_COLUMN) + COLUMN_GAP
+        }
     }
 
     /// Rows of the current viewport. Also normalises the scroll offset so the
@@ -1152,6 +1284,23 @@ impl SettingsList {
             return 0;
         }
         window(self.top, self.selected, self.rows.len(), visible)
+    }
+
+    /// Shared value column (0-based display cell within inner width) for
+    /// non-action rows that carry a value.
+    pub fn value_column(&self) -> usize {
+        let widest = self
+            .rows
+            .iter()
+            .filter(|row| !row.action && !row.value.is_empty())
+            .map(|row| 2 + width_of(&row.label))
+            .max()
+            .unwrap_or(0);
+        if widest == 0 {
+            0
+        } else {
+            widest.min(MAX_LABEL_COLUMN) + COLUMN_GAP
+        }
     }
 
     pub fn up(&mut self, visible: usize) {
@@ -1823,5 +1972,60 @@ mod tests {
         assert_eq!(multi.visible_indices().len(), 2);
         multi.end();
         assert_eq!(multi.view_start(8), 0);
+    }
+
+    #[test]
+    fn pad_column_aligns_close_on_wide_terminals_and_fits_narrow_widths() {
+        let col = pair_column(&["Display name", "Model ID", "API protocol", "Enabled"]);
+        assert_eq!(col, "Display name".len() + COLUMN_GAP);
+
+        // Wide terminals keep fields and values close together, aligned on `col`.
+        let r1 = pad_column("Display name", "Unset", col, 200);
+        let r2 = pad_column("Model ID", "deepseek-ai/deepseek-v4.1-flash-1017", col, 200);
+        let r3 = pad_column("Enabled", "Enabled", col, 200);
+        assert_eq!(r1, "Display name    Unset");
+        assert_eq!(r2, "Model ID        deepseek-ai/deepseek-v4.1-flash-1017");
+        assert_eq!(r3, "Enabled         Enabled");
+        assert_eq!(r1.rfind("Unset"), r2.find("deepseek-ai"));
+        assert_eq!(r1.rfind("Unset"), r3.rfind("Enabled"));
+
+        // Long values still use the wide terminal's full remaining space.
+        let long_url = "https://gateway.example.com/openai/compatible/v1/chat/completions/custom";
+        let wide = pad_column("Base URL", long_url, col, 200);
+        assert!(
+            wide.ends_with(long_url),
+            "no premature truncation: {wide:?}"
+        );
+        assert_eq!(wide.find("https://"), Some(col));
+
+        // Outlier label longer than MAX_LABEL_COLUMN uses a local gap without
+        // pushing short sibling rows out past MAX_LABEL_COLUMN + COLUMN_GAP.
+        let giant = "x".repeat(MAX_LABEL_COLUMN + 15);
+        let capped = pair_column(&["Short", &giant]);
+        assert_eq!(capped, MAX_LABEL_COLUMN + COLUMN_GAP);
+        let outlier = pad_column(&giant, "128K", capped, 200);
+        assert_eq!(outlier, format!("{giant}    128K"));
+
+        // Narrow terminals tighten the gap before truncating, and never exceed
+        // `width` for any width or multi-byte input.
+        let tight = pad_column("Display name", "Unset", col, 18);
+        assert_eq!(tight, "Display name Unset");
+        assert_eq!(width_of(&tight), 18);
+        for (label, value) in [
+            ("Display name", "Unset"),
+            ("Àcme 界", "Unsupported ●•"),
+            ("🇮🇩 label", "https://example.com/very/long/path"),
+            ("e\u{301}e\u{301}", "val"),
+            ("", "only"),
+            ("only", ""),
+        ] {
+            for width in 0..=40 {
+                let rendered = pad_column(label, value, col, width);
+                assert!(
+                    width_of(&rendered) <= width,
+                    "pad_column({label:?}, {value:?}, {col}, {width}) = {rendered:?}"
+                );
+            }
+        }
     }
 }

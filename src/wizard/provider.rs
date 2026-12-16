@@ -17,10 +17,11 @@
 //! worker thread; it is never rendered, logged or put into an error string.
 
 use super::components::{
-    Confirm, MultiRow, MultiSelect, Row, RowView, SecretInput, Select, SettingsList, SettingsRow,
-    TextInput, fit, pad, width_of,
+    COLUMN_GAP, Confirm, MAX_LABEL_COLUMN, MultiRow, MultiSelect, Row, RowView, SecretInput,
+    Select, SettingsList, SettingsRow, TextInput, fit, pad_column, pad_column_parts, pair_column,
+    width_of,
 };
-use super::{Key, Page, Wizard, row_line};
+use super::{Key, Page, Wizard, row_line, row_line_aligned};
 use crate::config::{
     Advanced, Budget, Capabilities, Compatibility, Config, Effort, EffortValue, Modality,
     ModelSettings, Pricing, Provider, RequestFormat, Thinking, Tristate, validate_base_url,
@@ -967,6 +968,7 @@ fn fetch_rows(
     let visible = visible.min(len);
     let start = list.view_start(visible);
     let selected = list.selected.min(len - 1);
+    let column = list.value_column(registered_note);
     let mut out = Vec::with_capacity(visible);
     for (offset, row) in rows[start..(start + visible).min(len)].iter().enumerate() {
         // A registered row keeps its metadata and gains the marker, so an
@@ -982,7 +984,7 @@ fn fetch_rows(
         } else {
             row.note.clone()
         };
-        out.push(row_line(
+        out.push(row_line_aligned(
             &RowView {
                 marker: start + offset == selected,
                 checkbox: Some(row.checked),
@@ -990,6 +992,7 @@ fn fetch_rows(
                 note,
             },
             width,
+            column,
         ));
     }
     out
@@ -1938,6 +1941,7 @@ fn settings_lines(
     width: usize,
     inline: Option<(usize, String)>,
 ) -> Vec<String> {
+    let column = list.value_column();
     list.view_indexed(visible)
         .into_iter()
         .map(|(index, mut view)| {
@@ -1946,7 +1950,7 @@ fn settings_lines(
             {
                 view.note = text.clone();
             }
-            row_line(&view, width)
+            row_line_aligned(&view, width, column)
         })
         .collect()
 }
@@ -1957,27 +1961,32 @@ fn settings_lines(
 /// line: at a narrow terminal the note is truncated or dropped and the head is
 /// fitted into what is left, so no width (1 cell and up), note length or
 /// multi-byte content can panic or overflow the requested width.
-fn row_line_note(view: &RowView, width: usize, muted: bool) -> String {
+fn row_line_note(view: &RowView, width: usize, column: usize, muted: bool) -> String {
     if !muted || view.note.is_empty() || width <= 2 {
-        return row_line(view, width);
+        return row_line_aligned(view, width, column);
     }
     let inner = width - 2;
-    // Keep one cell for the gap between the label and the note.
-    let note = fit(&view.note, inner.saturating_sub(1));
-    let note_width = width_of(&note);
-    let mut head_view = view.clone();
-    head_view.note.clear();
-    let head = head_view
-        .line(inner.saturating_sub(note_width))
-        .trim_end()
-        .to_owned();
-    let gap = inner.saturating_sub(width_of(&head) + note_width);
-    format!(
-        "  {head}{}{}{note}{}",
-        " ".repeat(gap),
-        super::MUTED,
-        super::RESET
-    )
+    let (head, gap, tail) = pad_column_parts(&view.head(), &view.note, column, inner);
+    if tail.is_empty() {
+        return row_line_aligned(view, width, column);
+    }
+    if view.marker && !head.is_empty() {
+        format!(
+            "{}  {head}{}{}{}{tail}{}",
+            super::ACCENT,
+            super::RESET,
+            " ".repeat(gap),
+            super::MUTED,
+            super::RESET
+        )
+    } else {
+        format!(
+            "  {head}{}{}{tail}{}",
+            " ".repeat(gap),
+            super::MUTED,
+            super::RESET
+        )
+    }
 }
 
 /// Shared navigation of a [`SettingsList`] page.
@@ -2058,12 +2067,13 @@ fn separated_click(
     (index < end).then_some(index)
 }
 
-/// One list row drawn with the shared margin + accent marker treatment.
+/// List rows drawn with the shared margin, accent marker and two-column notes.
 fn list_lines(select: &Select, visible: usize, width: usize) -> Vec<String> {
+    let column = select.value_column();
     select
         .view(visible)
         .iter()
-        .map(|view| row_line(view, width))
+        .map(|view| row_line_aligned(view, width, column))
         .collect()
 }
 
@@ -2093,17 +2103,13 @@ fn secret_caret(secret: &SecretInput) -> String {
 }
 
 /// One read-only info row of the authentication sub-page: label on the left,
-/// value right-aligned against the full width.
-fn info_row(label: &str, value: &str, width: usize) -> String {
+/// value aligned on the shared column.
+fn info_row(label: &str, value: &str, column: usize, width: usize) -> String {
     let inner = width.saturating_sub(4);
-    fit(&format!("    {}", pad(label, value, inner)), width)
-}
-
-/// Right-aligned header value, truncated with `…` when the name leaves no
-/// room. `width_of` keeps the marker/margin/space out of the value budget.
-fn header_note(name: &str, value: &str, width: usize) -> String {
-    let room = width.saturating_sub(width_of(name) + 3);
-    fit(value, room)
+    fit(
+        &format!("    {}", pad_column(label, value, column, inner)),
+        width,
+    )
 }
 
 /// Seed an edit field with `value`. The field is shared between the name and
@@ -2350,12 +2356,13 @@ impl Wizard {
     /// Settings rows plus the command rows, with a blank line before the
     /// commands (as in the sample frame).
     fn detail_body(&self, width: usize) -> Vec<String> {
+        let column = self.manage.detail.value_column();
         let mut body = Vec::with_capacity(DETAIL_VISIBLE + 1);
         for (index, view) in self.manage.detail.view_indexed(DETAIL_VISIBLE) {
             if index == DETAIL_FIRST_ACTION && !body.is_empty() {
                 body.push(String::new());
             }
-            body.push(row_line(&view, width));
+            body.push(row_line_aligned(&view, width, column));
         }
         body
     }
@@ -2367,12 +2374,13 @@ impl Wizard {
         if len == 0 {
             return vec![muted_line("  No models configured", width)];
         }
+        let column = self.manage.submenu.value_column();
         let mut body = Vec::with_capacity(MODEL_VISIBLE + 1);
         for (index, view) in self.manage.submenu.view_indexed(MODEL_VISIBLE) {
             if index == MODEL_ACTIONS && !body.is_empty() {
                 body.push(String::new());
             }
-            body.push(row_line(&view, width));
+            body.push(row_line_aligned(&view, width, column));
         }
         body
     }
@@ -2454,6 +2462,7 @@ impl Wizard {
         if self.manage.remove.is_empty() {
             return vec![muted_line("  No models configured", width)];
         }
+        let column = self.manage.remove.value_column("");
         let mut body: Vec<String> = self
             .manage
             .remove
@@ -2461,7 +2470,7 @@ impl Wizard {
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                row_line(
+                row_line_aligned(
                     &RowView {
                         marker: index
                             == self
@@ -2474,6 +2483,7 @@ impl Wizard {
                         note: row.note.clone(),
                     },
                     width,
+                    column,
                 )
             })
             .collect();
@@ -2521,29 +2531,32 @@ impl Wizard {
             _ => None,
         };
         let kind = kind.unwrap_or("None");
-        let mut body = vec![info_row("Type", kind, width)];
+        let column = if kind == "API key" {
+            pair_column(&["Type", "API key"])
+        } else {
+            pair_column(&["Type"])
+        };
+        let mut body = vec![info_row("Type", kind, column, width)];
         if kind == "API key" {
-            body.push(info_row("API key", BULLETS, width));
+            body.push(info_row("API key", BULLETS, column, width));
         }
         body.push(String::new());
         body.extend(list_lines(&self.manage.auth, 3, width));
         body
     }
 
-    /// Header rows (name left, value right-aligned) plus `+ Add header`.
+    /// Header rows (name and value aligned in two columns) plus `+ Add header`.
     fn headers_body(&self, width: usize) -> Vec<String> {
         // The last row is the add action, not a header.
         let headers = self.manage.headers.len().saturating_sub(1);
+        let column = self.manage.headers.value_column();
         let mut body = Vec::new();
-        for (index, mut view) in self.manage.headers.view_indexed(HEADER_VISIBLE) {
+        for (index, view) in self.manage.headers.view_indexed(HEADER_VISIBLE) {
             // A blank line separates the headers from the add action.
             if index == headers && !body.is_empty() {
                 body.push(String::new());
             }
-            if index < headers {
-                view.note = header_note(&view.label, &view.note, width);
-            }
-            body.push(row_line(&view, width));
+            body.push(row_line_aligned(&view, width, column));
         }
         body
     }
@@ -2603,15 +2616,24 @@ impl Wizard {
             ),
             AuthChoice::None => ("Authentication", "None".to_owned()),
         };
+        let column = pair_column(&[auth_label, "Models"]);
         let mut body = vec![
             fit(&format!("  {name}"), width),
             fit(&format!("  {}", protocol_label(self.add.api())), width),
             fit(&format!("  {base_url}"), width),
-            fit(&format!("  {}", pad(auth_label, &auth_note, inner)), width),
+            fit(
+                &format!("  {}", pad_column(auth_label, &auth_note, column, inner)),
+                width,
+            ),
             fit(
                 &format!(
                     "  {}",
-                    pad("Models", &self.add.model_ids.len().to_string(), inner)
+                    pad_column(
+                        "Models",
+                        &self.add.model_ids.len().to_string(),
+                        column,
+                        inner
+                    )
                 ),
                 width,
             ),
@@ -2643,6 +2665,7 @@ impl Wizard {
         }
         match self.current() {
             Page::ModelDetail { .. } => {
+                let column = self.model.detail.value_column();
                 let inline = self.inline(self.model.detail.selected);
                 let mut body = Vec::new();
                 for (index, mut view) in self
@@ -2658,7 +2681,7 @@ impl Wizard {
                     {
                         view.note = text.clone();
                     }
-                    body.push(row_line(&view, width));
+                    body.push(row_line_aligned(&view, width, column));
                 }
                 body
             }
@@ -2720,6 +2743,7 @@ impl Wizard {
             .thinking
             .unwrap_or_default();
         let efforts = supported_efforts(&thinking);
+        let column = self.model.mapping.value_column();
         let inline = self.inline(self.model.mapping.selected);
         self.model
             .mapping
@@ -2730,12 +2754,12 @@ impl Wizard {
                     && index == *row
                 {
                     view.note = text.clone();
-                    return row_line(&view, width);
+                    return row_line_aligned(&view, width, column);
                 }
                 let muted = efforts
                     .get(index)
                     .is_some_and(|effort| effort_value_is_unsupported(&thinking, *effort));
-                row_line_note(&view, width, muted)
+                row_line_note(&view, width, column, muted)
             })
             .collect()
     }
@@ -2769,6 +2793,13 @@ impl Wizard {
     /// Header/parameter rows plus the add action, with the inline editor.
     fn key_rows_body(&self, rows: &Select, width: usize) -> Vec<String> {
         let last = rows.len().saturating_sub(1);
+        let mut column = rows.value_column();
+        if self.model.editing
+            && rows.selected == last
+            && let Some(name) = &self.model.pending
+        {
+            column = column.max((2 + width_of(name)).min(MAX_LABEL_COLUMN) + COLUMN_GAP);
+        }
         let mut body = Vec::new();
         for (index, mut view) in rows.view_indexed(render_all(rows.len())) {
             if index == last && !body.is_empty() {
@@ -2791,7 +2822,7 @@ impl Wizard {
                     view.note = text;
                 }
             }
-            body.push(row_line(&view, width));
+            body.push(row_line_aligned(&view, width, column));
         }
         body
     }
@@ -6475,12 +6506,11 @@ mod tests {
             lines[7].trim_end(),
             "  ↑↓ select    enter continue    esc back"
         );
-        // Breadcrumb + step counter are right aligned on the step pages.
+        // Breadcrumb + step counter stay closely paired even on wide terminals.
         open_name(&mut wizard);
         let header = plain(&wizard.lines(80)[0]);
-        assert!(header.starts_with("  Providers / Add"), "{header:?}");
-        assert!(header.ends_with("2/6"), "{header:?}");
-        assert_eq!(header.chars().count(), 80);
+        assert_eq!(header, "  Providers / Add    2/6");
+        assert_eq!(plain(&wizard.lines(200)[0]), header);
     }
 
     #[test]
@@ -6974,8 +7004,19 @@ mod tests {
         let second = plain(&lines[4]);
         assert!(first.trim_end().ends_with("1M"), "{first:?}");
         assert!(second.trim_end().ends_with("200K"), "{second:?}");
-        assert_eq!(crate::wizard::components::width_of(&first), 80);
-        assert_eq!(crate::wizard::components::width_of(&second), 80);
+        let col_of = |line: &str, needle: &str| {
+            let byte = line
+                .rfind(needle)
+                .unwrap_or_else(|| panic!("{needle:?} missing in {line:?}"));
+            width_of(&line[..byte])
+        };
+        assert_eq!(
+            col_of(&first, "1M"),
+            col_of(&second, "200K"),
+            "context notes align in one column: {first:?} vs {second:?}"
+        );
+        assert_eq!(plain(&wizard.lines(200)[3]), first);
+        assert_eq!(plain(&wizard.lines(200)[4]), second);
         assert!(!frame.contains(KEY), "the key is never rendered");
     }
 
@@ -7760,7 +7801,7 @@ mod tests {
                         label: label.to_owned(),
                         note: note.to_owned(),
                     };
-                    let line = row_line_note(&view, width, muted);
+                    let line = row_line_note(&view, width, 12, muted);
                     let readable = plain(&line);
                     assert!(
                         crate::wizard::components::width_of(&readable) <= width,
@@ -7870,9 +7911,21 @@ mod tests {
         assert!(plain(&lines[5]).contains("Mike"));
         assert!(plain(&lines[6]).contains("Zulu"));
         let first = plain(&lines[4]);
+        let third = plain(&lines[6]);
         assert!(first.trim_end().ends_with("1 models"), "{first:?}");
-        assert_eq!(crate::wizard::components::width_of(&first), 80);
-        assert!(plain(&lines[6]).trim_end().ends_with("3 models"));
+        assert!(third.trim_end().ends_with("3 models"), "{third:?}");
+        let col_of = |line: &str, needle: &str| {
+            let byte = line
+                .rfind(needle)
+                .unwrap_or_else(|| panic!("{needle:?} missing in {line:?}"));
+            width_of(&line[..byte])
+        };
+        assert_eq!(
+            col_of(&first, "1 models"),
+            col_of(&third, "3 models"),
+            "model counts align in one compact column: {first:?} vs {third:?}"
+        );
+        assert_eq!(plain(&wizard.lines(200)[4]), first);
 
         // Clicking the second provider row selects it (row 6, 1-based: the
         // search row and its blank line take rows 3 and 4).
@@ -7952,9 +8005,23 @@ mod tests {
         assert!(text.contains("Chat Completions"), "{text:?}");
         assert!(text.contains("https://example.com/v1"), "{text:?}");
         assert!(text.contains("API key"), "{text:?}");
-        let name_row = plain(&wizard.lines(80)[2]);
+        let lines = wizard.lines(80);
+        let name_row = plain(&lines[2]);
+        let auth_row = plain(&lines[5]);
         assert!(name_row.trim_end().ends_with("OpenRouter"), "{name_row:?}");
-        assert_eq!(crate::wizard::components::width_of(&name_row), 80);
+        assert!(auth_row.trim_end().ends_with("API key"), "{auth_row:?}");
+        let col_of = |line: &str, needle: &str| {
+            let byte = line
+                .rfind(needle)
+                .unwrap_or_else(|| panic!("{needle:?} missing in {line:?}"));
+            width_of(&line[..byte])
+        };
+        assert_eq!(
+            col_of(&name_row, "OpenRouter"),
+            col_of(&auth_row, "API key"),
+            "detail values share one compact column: {name_row:?} vs {auth_row:?}"
+        );
+        assert_eq!(plain(&wizard.lines(200)[2]), name_row);
         assert!(text.contains("› Name"), "first row is selected: {text:?}");
         // The secrets never reach the frame.
         assert!(!text.contains(KEY), "{text:?}");
@@ -9160,5 +9227,105 @@ mod tests {
         assert_eq!(wizard.add.fetch_models.view_start(VISIBLE), 4);
         feed(&mut wizard, b"\x1b[<0;3;4M"); // first visible model row = index 4
         assert_eq!(wizard.add.fetch_models.selected, 4);
+    }
+
+    #[test]
+    fn wide_terminals_keep_wizard_values_aligned_close_to_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(&dir);
+        let long_desc = "Fast reasoning model configured for long-context code review and edits";
+        let mut provider = seeded(
+            "Riksa",
+            &["deepseek-ai/deepseek-v4.1-flash-1017"],
+            Some(KEY),
+            0,
+        );
+        provider.settings.insert(
+            "deepseek-ai/deepseek-v4.1-flash-1017".to_owned(),
+            ModelSettings {
+                description: Some(long_desc.to_owned()),
+                thinking: Some(Thinking {
+                    mapping: BTreeMap::from([
+                        (Effort::Off, EffortValue::Unsupported),
+                        (Effort::Minimal, EffortValue::String("minimal".to_owned())),
+                    ]),
+                    ..Thinking::default()
+                }),
+                ..ModelSettings::default()
+            },
+        );
+        let config = seeded_config(&path, vec![("riksa", provider)]);
+        let mut wizard = Wizard::new(config, path);
+        wizard.set_rows(40);
+
+        let col_of = |line: &str, needle: &str| {
+            let byte = line
+                .rfind(needle)
+                .unwrap_or_else(|| panic!("{needle:?} missing in {line:?}"));
+            width_of(&line[..byte])
+        };
+
+        // 1. Provider detail at 200 cols: all 6 values share one vertical column
+        // right next to the widest field ("Authentication").
+        open_detail(&mut wizard, 0);
+        let lines: Vec<String> = wizard.lines(200).into_iter().map(|l| plain(&l)).collect();
+        let expected_col = width_of("    Authentication    ");
+        for (row_idx, needle) in [
+            (2, "Riksa"),
+            (3, "Chat Completions"),
+            (4, "https://example.com/v1"),
+            (5, "API key"),
+            (6, "0"),
+            (7, "1"),
+        ] {
+            assert_eq!(
+                col_of(&lines[row_idx], needle),
+                expected_col,
+                "provider detail row {row_idx} ({needle}) misaligned at 200 cols:\n{}",
+                lines.join("\n")
+            );
+        }
+
+        // 2. Model detail at 200 cols: all 5 values share one vertical column
+        // right next to "Display name", and the long description is not truncated.
+        enter_detail_row(&mut wizard, 5); // Models
+        feed(&mut wizard, b"\r"); // View models
+        feed(&mut wizard, b"\r"); // deepseek-ai/deepseek-v4.1-flash-1017
+        let lines: Vec<String> = wizard.lines(200).into_iter().map(|l| plain(&l)).collect();
+        let expected_col = width_of("    Display name    ");
+        for (row_idx, needle) in [
+            (2, "Unset"),
+            (3, "deepseek-ai/deepseek-v4.1-flash-1017"),
+            (4, "Inherit"),
+            (5, "Enabled"),
+            (6, long_desc),
+        ] {
+            assert_eq!(
+                col_of(&lines[row_idx], needle),
+                expected_col,
+                "model detail row {row_idx} ({needle}) misaligned at 200 cols:\n{}",
+                lines.join("\n")
+            );
+            assert!(
+                lines[row_idx].ends_with(needle),
+                "wide terminal must not truncate {needle}: {:?}",
+                lines[row_idx]
+            );
+        }
+
+        // 3. Effort mapping with muted `Unsupported` keeps the exact same
+        // aligned column as non-muted rows.
+        enter_detail_row(&mut wizard, 6); // Thinking
+        enter_detail_row(&mut wizard, 3); // Effort mapping
+        let map_lines: Vec<String> = wizard.lines(200).into_iter().map(|l| plain(&l)).collect();
+        let off_col = col_of(&map_lines[2], "Unsupported");
+        let minimal_col = col_of(&map_lines[3], "minimal");
+        assert_eq!(
+            off_col,
+            minimal_col,
+            "muted Unsupported value must align with sibling values:\n{}",
+            map_lines.join("\n")
+        );
+        assert!(off_col < 20, "effort mapping stays compact: col={off_col}");
     }
 }

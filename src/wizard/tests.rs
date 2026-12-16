@@ -138,21 +138,22 @@ fn root_render_shows_sample_strings_and_one_marker() {
         "exactly one selection marker in frame {text:?}"
     );
 
-    // Provider count is right-aligned against the content width.
+    // Provider count stays closely paired next to the label in two columns,
+    // even on wide terminals.
     let lines = wizard.lines(80);
     let manage = lines
         .iter()
         .find(|line| plain(line).contains("Manage provider"))
         .expect("manage row is rendered");
     let manage = plain(manage);
-    assert!(
-        manage.trim_end().ends_with(" 3"),
-        "manage row carries the provider count: {manage:?}"
+    assert_eq!(
+        manage, "    Manage provider    3",
+        "manage row carries the provider count close to the label: {manage:?}"
     );
     assert_eq!(
-        components::width_of(&manage),
-        80,
-        "the count is right-aligned across the full width"
+        plain(&wizard.lines(200)[3]),
+        manage,
+        "wide terminal keeps the count close to the label"
     );
     assert_eq!(wizard.breadcrumb(), "Providers");
     assert_eq!(wizard.hints(), "↑↓ select    enter continue    esc close");
@@ -618,20 +619,20 @@ fn root_without_providers_only_offers_add() {
 }
 
 #[test]
-fn root_with_providers_shows_count_right_aligned() {
+fn root_with_providers_shows_count_in_compact_column() {
     let wizard = wizard(3);
     let labels = labels(&wizard);
     assert_eq!(labels.len(), 3);
     assert!(labels[0].ends_with("Add provider"));
     let manage = &labels[1];
-    assert!(
-        manage.starts_with("    Manage provider") && manage.ends_with(" 3"),
+    assert_eq!(
+        manage, "    Manage provider    3",
         "unexpected manage row: {manage:?}"
     );
     assert_eq!(
-        components::width_of(&plain(&wizard.lines(80)[3])),
-        80,
-        "count is right-aligned on the content width"
+        plain(&wizard.lines(200)[3]),
+        plain(&wizard.lines(80)[3]),
+        "wide terminal keeps the count paired with the label"
     );
     assert!(labels[2].ends_with("Delete provider"));
 }

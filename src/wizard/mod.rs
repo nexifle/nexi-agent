@@ -29,7 +29,7 @@ pub(crate) use provider::{
 };
 
 use crate::config::Config;
-use components::{KeyParser, Row, RowView, Select, fit, pad};
+use components::{KeyParser, Row, RowView, Select, fit, pad_column};
 use provider::{ManageFlow, ModelFlow, ProviderFlow};
 use std::fmt;
 use std::path::PathBuf;
@@ -299,7 +299,7 @@ impl Wizard {
         {
             let mut title = format!("  {}", frame.crumb);
             if let Some(step) = frame.step {
-                title = pad(&title, step, width);
+                title = pad_column(&title, step, 0, width);
             }
             let mut body = Vec::new();
             if let Some(label) = frame.label {
@@ -595,10 +595,11 @@ impl Wizard {
     // -- rendering --------------------------------------------------------
 
     fn root_lines(&self, width: usize) -> Vec<String> {
+        let column = self.root.value_column();
         self.root
             .view(VISIBLE)
             .iter()
-            .map(|view| row_line(view, width))
+            .map(|view| row_line_aligned(view, width, column))
             .collect()
     }
 }
@@ -633,10 +634,15 @@ fn muted(text: &str, width: usize) -> String {
 /// One list row: two-space margin, selected row in the accent colour (which
 /// also colours its `›` marker) and reset at the end.
 pub(crate) fn row_line(view: &RowView, width: usize) -> String {
+    row_line_aligned(view, width, 0)
+}
+
+/// One list row whose note/value column is left-aligned at `column`.
+pub(crate) fn row_line_aligned(view: &RowView, width: usize, column: usize) -> String {
     if width <= 2 {
-        return view.line(width);
+        return view.line_aligned(width, column);
     }
-    let line = format!("  {}", view.line(width - 2));
+    let line = format!("  {}", view.line_aligned(width - 2, column));
     if view.marker {
         accent(&line, width)
     } else {
