@@ -1,6 +1,7 @@
 //! Per-agent reversible context projection. IDs address complete protocol rounds,
 //! so eviction can never separate a function call from its output or reasoning.
 use super::{Llm, Message, Tools};
+use crate::{config::CompactScope, usage::Usage};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -304,6 +305,8 @@ struct Entry {
     size: usize,
     scope: Option<Scope>,
     aborted: bool,
+    compact_before: bool,
+    contains_recall: bool,
     // User messages are always required and their rendering depends on the API.
     optional_cost: u64,
 }
@@ -354,6 +357,8 @@ impl Engine {
             size: bytes.len(),
             scope,
             aborted: false,
+            compact_before: false,
+            contains_recall: observations.iter().any(|o| o.kind == "context_recall"),
             optional_cost: match message {
                 Message::User { .. } => 0,
                 Message::Assistant(text) => {
@@ -394,6 +399,9 @@ impl Engine {
                 }
             }
             Message::Assistant(_) => {}
+        }
+        if self.entries[id - 1].compact_before {
+            self.recent.clear();
         }
         self.recent.push_back(id);
         if self.recent.len() > RECENT {
@@ -547,10 +555,46 @@ impl Engine {
         })
     }
 
+    // Apply a boundary to the optional tail only. Keep the round that
+    // triggered it, and replay the boundary if a later turn is rolled back.
+    pub(super) fn after_response(
+        &mut self,
+        client: &Llm,
+        body: &Value,
+        usage: Usage,
+        final_text: Option<&str>,
+    ) {
+        let policy = client.compaction;
+        let percent = match (final_text, policy.post_turn_percent, policy.limit) {
+            (Some(_), Some(percent), _) => percent,
+            (_, _, Some(_)) => 100,
+            _ => return,
+        };
+        let input = usage.input.unwrap_or(self.estimate.unwrap_or_default());
+        let tokens = match policy.scope {
+            CompactScope::Input => input,
+            CompactScope::Total => usage.total.unwrap_or_else(|| {
+                let output = usage.output.unwrap_or_else(|| {
+                    final_text.map_or(0, |text| (text.len() as u64).div_ceil(4))
+                });
+                input.saturating_add(output)
+            }),
+        };
+        let threshold = budget(client, body).threshold;
+        if u128::from(tokens) * 100 >= u128::from(threshold) * u128::from(percent) {
+            let id = self.len();
+            self.entries[id - 1].compact_before = true;
+            self.recent.clear();
+            self.recent.push_back(id);
+        }
+    }
+
     pub(super) fn project(&mut self, client: &Llm, tools: &Tools, body: &mut Value) -> Result<()> {
         self.scope = (client.endpoint.to_string(), client.model.clone());
         let revision = tools.revision().load(Ordering::SeqCst);
-        let limit = budget(client, body);
+        let budget = budget(client, body);
+        let limit = budget.hard;
+        let target = budget.target;
         let base = cost(body);
         let index = self.scopes.entry(self.scope.clone()).or_default();
         index.expire(self.entries.len());
@@ -594,7 +638,11 @@ impl Engine {
         // protocol events can be selected, never a previous projected frame.
         let index = &self.scopes[&self.scope];
         let mut candidates = Vec::new();
-        let mut compact = self.len() > RECENT;
+        let mut compact = self.len() > RECENT
+            || self
+                .recent
+                .front()
+                .is_some_and(|id| self.entries[id - 1].compact_before);
         let mut possible = used;
         for &id in self.recent.iter().rev() {
             if !self.visible(id) || mandatory.contains(&id) {
@@ -606,15 +654,20 @@ impl Engine {
             possible += self.entries[id - 1].optional_cost;
             candidates.push(id);
         }
-        compact |= possible > limit;
-        let state = index.state(revision, self.len(), compact, limit.saturating_sub(used));
+        compact |= possible > target;
+        let state = index.state(revision, self.len(), compact, target.saturating_sub(used));
         used += items_cost(&state);
 
         // Explicit evidence links are mandatory. Large inferred observations can
         // use a page reference, retaining the protocol envelope and source ID.
         for &id in mandatory.difference(&required) {
-            if used <= limit {
+            if used <= target {
                 break;
+            }
+            // A low global target must not page out the very evidence the
+            // agent just requested. The model's hard limit still applies.
+            if used <= limit && self.entries[id - 1].contains_recall {
+                continue;
             }
             let items = selected.get_mut(&id).unwrap();
             let before = items_cost(items);
@@ -654,7 +707,7 @@ impl Engine {
                 .iter()
                 .map(|id| self.entries[id - 1].optional_cost)
                 .sum();
-            if size <= limit - used {
+            if size <= target.saturating_sub(used) {
                 for id in missing {
                     selected.insert(id, self.render(client, id)?);
                 }
@@ -713,7 +766,14 @@ fn items_cost(items: &[Value]) -> u64 {
     items.iter().map(|item| cost(item) + 1).sum()
 }
 
-fn budget(client: &Llm, body: &Value) -> u64 {
+struct Budget {
+    // The projector works in estimated bytes. Response usage is in tokens.
+    hard: u64,
+    target: u64,
+    threshold: u64,
+}
+
+fn budget(client: &Llm, body: &Value) -> Budget {
     let settings = &client.settings;
     let window = settings.context_window.map_or(128_000, |n| n.get());
     let output = ["max_tokens", "max_output_tokens", "max_completion_tokens"]
@@ -722,10 +782,20 @@ fn budget(client: &Llm, body: &Value) -> u64 {
         .max()
         .unwrap_or((window / 8).min(4096));
     let input = window.saturating_sub(output);
-    settings
+    let hard = settings
         .max_input_tokens
-        .map_or(input, |n| input.min(n.get()))
-        .saturating_mul(4)
+        .map_or(input, |n| input.min(n.get()));
+    let reserve = match client.compaction.scope {
+        CompactScope::Total => output,
+        CompactScope::Input => 0,
+    };
+    let capacity = hard.saturating_add(reserve).min(window);
+    let threshold = client.compaction.limit.unwrap_or(capacity).min(capacity);
+    Budget {
+        hard: hard.saturating_mul(4),
+        target: threshold.saturating_sub(reserve).saturating_mul(4),
+        threshold,
+    }
 }
 
 #[cfg(test)]
@@ -798,6 +868,110 @@ mod tests {
                 &[obs],
             )
             .unwrap()
+    }
+
+    #[test]
+    fn global_limit_reserves_output_only_for_total_and_respects_model_limits() {
+        let (mut client, tools, _dir) = fixture();
+        client.settings.context_window = NonZeroU64::new(200_000);
+        client.compaction.limit = Some(160_000);
+        let body = json!({"max_output_tokens": 8192});
+        let limits = budget(&client, &body);
+        assert_eq!(limits.threshold, 160_000);
+        assert_eq!(limits.target / 4, 151_808);
+        assert_eq!(limits.hard / 4, 191_808);
+        client.compaction.scope = CompactScope::Input;
+        assert_eq!(budget(&client, &body).target / 4, 160_000);
+        client.settings.max_input_tokens = NonZeroU64::new(50_000);
+        assert_eq!(budget(&client, &body).threshold, 50_000);
+
+        // Compaction can discard optional history, never a required instruction.
+        client.compaction.limit = Some(500);
+        let mut engine = tools.context.borrow_mut();
+        engine
+            .ingest(&Message::Assistant("optional".repeat(500)), &[])
+            .unwrap();
+        engine.ingest(&user(&"required".repeat(300)), &[]).unwrap();
+        drop(engine);
+        let projected = frame(&client, &tools).to_string();
+        assert!(projected.contains("required"));
+        assert!(!projected.contains("optional"));
+        round(
+            &client,
+            &tools,
+            "context_recall",
+            json!({"ref":"event:1"}),
+            &"returned evidence".repeat(40),
+            false,
+        );
+        assert!(
+            frame(&client, &tools)
+                .to_string()
+                .contains("returned evidence")
+        );
+    }
+
+    #[test]
+    fn post_turn_compaction_uses_final_request_usage_and_survives_rollback() {
+        let (mut client, tools, _dir) = fixture();
+        client.settings.context_window = NonZeroU64::new(200_000);
+        client.compaction.limit = Some(160_000);
+        client.compaction.post_turn_percent = Some(80);
+        let mut engine = tools.context.borrow_mut();
+        engine.ingest(&user("Keep this constraint"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("old detail".into()), &[])
+            .unwrap();
+        let mut usage = Usage {
+            input: Some(127_999),
+            output: Some(0),
+            ..Default::default()
+        };
+        let body = json!({});
+        engine.after_response(&client, &body, usage, Some("old detail"));
+        assert_eq!(engine.recent.len(), 2);
+        usage.output = Some(1);
+        engine.after_response(&client, &body, usage, None);
+        assert_eq!(engine.recent.len(), 2);
+        engine
+            .ingest(&Message::Assistant("last answer".into()), &[])
+            .unwrap();
+        client.compaction.scope = CompactScope::Input;
+        engine.after_response(&client, &body, usage, Some("last answer"));
+        assert_eq!(engine.recent.len(), 3);
+        client.compaction.scope = CompactScope::Total;
+        engine.after_response(&client, &body, usage, Some("last answer"));
+        assert_eq!(engine.recent.len(), 1);
+        engine.ingest(&user("failed turn"), &[]).unwrap();
+        engine.abort(3).unwrap();
+        engine.ingest(&user("follow up"), &[]).unwrap();
+        drop(engine);
+        let projected = frame(&client, &tools).to_string();
+        assert!(projected.contains("Keep this constraint") && projected.contains("last answer"));
+        assert!(!projected.contains("old detail"));
+        assert!(
+            tools
+                .context
+                .borrow()
+                .query("context_recall", &json!({"ref":"event:2"}))
+                .unwrap()
+                .contains("old detail")
+        );
+    }
+
+    #[test]
+    fn percentage_alone_uses_model_window_and_estimates_missing_usage() {
+        let (mut client, tools, _dir) = fixture();
+        client.settings.context_window = NonZeroU64::new(10000);
+        client.compaction.post_turn_percent = Some(80);
+        let mut engine = tools.context.borrow_mut();
+        engine.ingest(&user("task"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("done".into()), &[])
+            .unwrap();
+        engine.estimate = Some(7999);
+        engine.after_response(&client, &json!({}), Usage::default(), Some("done"));
+        assert_eq!(engine.recent.len(), 1);
     }
 
     #[test]

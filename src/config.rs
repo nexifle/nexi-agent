@@ -14,6 +14,12 @@ use std::{
 pub struct Config {
     #[serde(default)]
     pub default_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_auto_compact_token_limit: Option<NonZeroU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_auto_compact_token_limit_scope: Option<CompactScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_post_turn_compact_threshold_percent: Option<CompactPercent>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, Provider>,
     /// Scratch slot used by [`Config::model_settings_mut`] when the caller asks
@@ -32,7 +38,57 @@ pub struct Config {
 /// edit and is not part of the configuration on disk.
 impl PartialEq for Config {
     fn eq(&self, other: &Self) -> bool {
-        self.default_model == other.default_model && self.providers == other.providers
+        self.default_model == other.default_model
+            && self.providers == other.providers
+            && self.model_auto_compact_token_limit == other.model_auto_compact_token_limit
+            && self.model_auto_compact_token_limit_scope
+                == other.model_auto_compact_token_limit_scope
+            && self.model_post_turn_compact_threshold_percent
+                == other.model_post_turn_compact_threshold_percent
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactScope {
+    #[default]
+    Total,
+    Input,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "u8")]
+pub struct CompactPercent(u8);
+
+impl TryFrom<u8> for CompactPercent {
+    type Error = &'static str;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1..=100 => Ok(Self(value)),
+            _ => Err("model_post_turn_compact_threshold_percent must be between 1 and 100"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Compaction {
+    pub limit: Option<u64>,
+    pub scope: CompactScope,
+    pub post_turn_percent: Option<u8>,
+}
+
+impl Config {
+    pub(crate) fn compaction(&self) -> Compaction {
+        Compaction {
+            limit: self.model_auto_compact_token_limit.map(NonZeroU64::get),
+            scope: self
+                .model_auto_compact_token_limit_scope
+                .unwrap_or_default(),
+            post_turn_percent: self
+                .model_post_turn_compact_threshold_percent
+                .map(|percent| percent.0),
+        }
     }
 }
 

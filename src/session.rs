@@ -155,7 +155,9 @@ fn build_client(config: &Config, pinned: Option<&str>) -> Result<Llm> {
     {
         bail!("Model {model} is disabled: enable it in the model detail page first");
     }
-    Llm::new(&provider, &model)
+    let mut client = Llm::new(&provider, &model)?;
+    client.compaction = config.compaction();
+    Ok(client)
 }
 
 fn selection_label(provider: &Provider, selection: &str, model: &str) -> String {
@@ -521,6 +523,42 @@ mod tests {
             default_model: default_model.to_owned(),
             providers: BTreeMap::from([("acme".to_owned(), provider(models))]),
             ..Config::default()
+        }
+    }
+
+    #[test]
+    fn global_compaction_round_trips_and_follows_model_selection() {
+        let mut config: Config = toml::from_str(
+            r#"
+            default_model = "acme/m1"
+            model_auto_compact_token_limit = 160000
+            model_auto_compact_token_limit_scope = "total"
+            model_post_turn_compact_threshold_percent = 80
+        "#,
+        )
+        .unwrap();
+        config
+            .providers
+            .insert("acme".into(), provider(&["m1", "m2"]));
+        config.validate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        config.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap().unwrap();
+        assert_eq!(loaded, config);
+        for selection in [None, Some("acme/m2")] {
+            let policy = build_client(&loaded, selection).unwrap().compaction;
+            assert_eq!(policy.limit, Some(160000));
+            assert_eq!(policy.scope, crate::config::CompactScope::Total);
+            assert_eq!(policy.post_turn_percent, Some(80));
+        }
+        for bad in [
+            "model_auto_compact_token_limit = 0",
+            "model_auto_compact_token_limit_scope = 'unknown'",
+            "model_post_turn_compact_threshold_percent = 0",
+            "model_post_turn_compact_threshold_percent = 101",
+        ] {
+            assert!(toml::from_str::<Config>(bad).is_err(), "{bad}");
         }
     }
 

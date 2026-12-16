@@ -500,6 +500,46 @@ mod tests {
     }
 
     #[test]
+    fn idle_child_keeps_the_answer_and_can_recall_evicted_tool_output() {
+        let f = Fixture::configured(true, json!({"context_window":200000}));
+        let config: crate::config::Config = toml::from_str(
+            r#"
+            model_auto_compact_token_limit = 160000
+            model_auto_compact_token_limit_scope = "total"
+            model_post_turn_compact_threshold_percent = 80
+        "#,
+        )
+        .unwrap();
+        f.team.0.state.lock().unwrap().client.compaction = config.compaction();
+        std::fs::write(f._dir.path().join("note"), "archived observation").unwrap();
+        f.team
+            .spawn(0, "Reader".into(), "Keep this requirement".into())
+            .unwrap();
+        f.calls(
+            f.receive("Keep this requirement"),
+            &[("read", json!({"path":"note"}))],
+        );
+        f.receive("archived observation")
+            .respond(Response::from_string(
+                json!({
+                    "choices":[{"message":{"content":"Read complete"}}],
+                    "usage":{"prompt_tokens":127999,"completion_tokens":1,"total_tokens":128000}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        assert!(f.wait().contains("Read complete"));
+        f.team.send(Some(0), 1, "Continue").unwrap();
+        let (req, body) = f.capture("Continue");
+        let messages = body["messages"].to_string();
+        assert!(messages.contains("Keep this requirement") && messages.contains("Read complete"));
+        assert!(!messages.contains("archived observation"));
+        f.calls(req, &[("context_recall", json!({"ref":"event:2"}))]);
+        f.answer(f.receive("archived observation"), "Recovered");
+        assert!(f.wait().contains("Recovered"));
+    }
+
+    #[test]
     fn main_and_child_page_archived_rounds_on_both_protocols() {
         for chat in [true, false] {
             for child in [true, false] {

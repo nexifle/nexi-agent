@@ -78,6 +78,20 @@ Nexi keeps instructions and tool definitions stable across agents. The first con
 
 Main and every subagent use Reversible Context Projection before each inference, including tool follow-ups. Compaction makes no model requests. Each worker appends the original messages and complete tool rounds to a private temporary file. A round includes provider reasoning items returned with calls, the calls, their outputs and images. The archive retains what the tool returned, including any truncation that the tool already applied.
 
+Set these optional global keys at the top of `config.toml`, before the first provider table. They apply to every model, including overrides selected with `--model`, and to all agents.
+
+```toml
+model_auto_compact_token_limit = 160000
+model_auto_compact_token_limit_scope = "total"
+model_post_turn_compact_threshold_percent = 80
+```
+
+- `model_auto_compact_token_limit` sets a positive token target for automatic compaction. The model's capacity still takes precedence. Required context can exceed the target up to the hard model limit.
+- `model_auto_compact_token_limit_scope` defaults to `"total"`. This counts input plus output and reserves the requested output allowance before inference. Use `"input"` to apply the target to input only. Both modes respect the model's output reservation.
+- `model_post_turn_compact_threshold_percent` accepts integers from 1 through 100. The example compacts after a completed turn at 128,000 tokens if the model supports the full 160,000-token target. With no explicit token target, the percentage uses the available model capacity for the selected scope.
+
+Nexi checks usage from the last provider request in the turn, falling back to local estimates. At the threshold it drops earlier optional events from the recent context, retaining the latest answer for continuity. Required events and archived evidence remain available. Tool follow-ups use the full token target. Omitting all three keys preserves the standard projection behavior, including the 16-event recent window.
+
 Event IDs start at `event:1` within each agent. An idle agent keeps its archive. Closing its worker removes the file, so recall does not survive a restart. Archive size grows with the conversation. Failed turns are excluded from future projections and recall. Completed commands and edits still take effect. Switching endpoints or models preserves user prompts and final replies. Tool rounds, team updates and their indexes stay scoped to their original endpoint and model.
 
 - Nexi keeps the system instructions, user prompts, images and team updates verbatim. It treats every user message as potentially containing constraints. The latest prompt drives lookup of explicit event references and matching entity names.

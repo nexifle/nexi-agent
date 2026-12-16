@@ -380,6 +380,7 @@ pub struct Llm {
     api: Api,
     model: String,
     settings: ModelSettings,
+    pub(crate) compaction: crate::config::Compaction,
     pub effort: Option<String>,
 }
 
@@ -430,6 +431,7 @@ impl Llm {
                 None => settings.reasoning_effort.clone(),
             },
             settings,
+            compaction: Default::default(),
         })
     }
 
@@ -609,6 +611,10 @@ impl Llm {
                     std::mem::take(round[key].as_array_mut().unwrap()),
                     &observations,
                 )?;
+                tools
+                    .context
+                    .borrow_mut()
+                    .after_response(self, &body, reply.usage, None);
             }
             // Deliver mail at complete protocol boundaries, never between a call
             // and its output. Collect outstanding child results before returning.
@@ -624,6 +630,12 @@ impl Llm {
                     .context
                     .borrow_mut()
                     .ingest(&Message::Assistant(reply.text.clone()), &[])?;
+                tools.context.borrow_mut().after_response(
+                    self,
+                    &body,
+                    reply.usage,
+                    Some(&reply.text),
+                );
                 reply.usage = usage;
                 return Ok(reply);
             }
