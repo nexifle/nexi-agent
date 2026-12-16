@@ -43,6 +43,12 @@ Nexi saves effort choices in `config.toml` without changing `thinking.default_ef
 
 The panel previews the value sent to the provider, including mapped strings, booleans, token budgets, and custom fields. **Omit** sends no thinking parameter. Levels marked `unsupported` or excluded by `thinking.efforts` are hidden. Without an explicit list, Nexi offers the standard levels unless thinking is disabled. Check the provider's accepted levels before using an unconfigured model.
 
+## Project instructions (`AGENTS.md`)
+
+On the first model request, Nexi reads `AGENTS.md` from the nearest Git root down to the launch directory. Outside Git it checks only the launch directory. More specific files take precedence. Nexi does not scan descendant directories. It skips links, non-regular files, unreadable, empty or invalid UTF-8 files, and files that do not fit the combined 32 KiB budget. It considers the closest files first and never includes a partial file.
+
+The selected text is sent to the provider in the initial user context, not in system instructions or tool definitions. Review project instructions before using an unfamiliar checkout. Nexi saves this context fragment once per session, even if no guide was found. All agents reuse it across turns, model changes, compaction and resume. Editing or deleting the file does not rewrite the session prefix. Sessions created before this feature keep their original prefix without a guide. Use `/new` or `/clear` to pick up changes.
+
 ## Start or exit a session
 
 Use `/new` or its alias `/clear` to start a fresh conversation with the same working directory and model settings. Each new session has its own history, token counts and agents. The previous conversation stays available through `/resume`. Use `/exit` to close Nexi, just like Ctrl+D.
@@ -55,7 +61,7 @@ In chat, type `/resume` to see sessions from this directory, newest first. Nexi 
 
 Nexi uses the current model configuration, including any `--model` override. It restores completed model turns and keeps local-only messages in the transcript. Open `/agents` to review subagent logs and send follow-ups. Interrupted workers wait for a new message. Resuming never reruns a tool automatically.
 
-The session directory contains `chat.jsonl` for the transcript and attachments, `agents.json` for team logs and mailboxes, and `context-<id>.jsonl` for each agent's model history. These private files are unencrypted and may contain sensitive prompts, images, provider responses and tool output. To delete a conversation, close it and remove its UUID directory.
+The session directory contains `chat.jsonl` for the transcript and attachments, `workspace-guide.json` for the initial project instructions, `agents.json` for team logs and mailboxes, and `context-<id>.jsonl` for each agent's model history. These private files are unencrypted and may contain sensitive prompts, images, provider responses and tool output. To delete a conversation, close it and remove its UUID directory.
 
 ## LLM configuration
 

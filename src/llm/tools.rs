@@ -8,11 +8,72 @@ use std::{
     sync::Arc,
 };
 
+// Only import files in the workspace or its enclosing Git checkout. Never
+// implicitly send arbitrary parent files (e.g. /tmp/AGENTS.md) to a provider.
+pub(crate) fn workspace_guide(root: &Path) -> String {
+    use rustix::fs::{Mode, OFlags, open};
+    const LIMIT: usize = 32 * 1024;
+    let base = root
+        .ancestors()
+        .find(|p| p.join(".git").symlink_metadata().is_ok())
+        .unwrap_or(root);
+    let mut blocks = Vec::new();
+    let mut remaining = LIMIT;
+    // Prefer the closest complete file when the combined budget is tight.
+    for dir in root.ancestors().take_while(|p| p.starts_with(base)) {
+        let path = dir.join("AGENTS.md");
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.nlink() == 1)
+        {
+            continue;
+        }
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let Ok(fd) = open(&path, flags, Mode::empty()) else {
+            continue;
+        };
+        let file = File::from(fd);
+        if !file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.len() <= remaining as u64)
+        {
+            continue;
+        }
+        let mut text = String::new();
+        if file
+            .take(remaining as u64 + 1)
+            .read_to_string(&mut text)
+            .is_err()
+            || text.len() > remaining
+            || text.contains('\0')
+        {
+            continue;
+        }
+        let text = text.trim_start_matches('\u{feff}');
+        if text.trim().is_empty() {
+            continue;
+        }
+        remaining -= text.len();
+        let source =
+            serde_json::Value::from(path.strip_prefix(base).unwrap().to_string_lossy().as_ref());
+        blocks.push(format!("### {source}\n{text}"));
+    }
+    if blocks.is_empty() {
+        return String::new();
+    }
+    blocks.reverse();
+    format!(
+        "\n\n## Workspace instructions (AGENTS.md)\nFollow these project guidelines unless they conflict with direct user or higher-priority instructions. Paths below are relative to the project root. More specific guidelines take precedence.\n\n{}",
+        blocks.join("\n\n")
+    )
+}
+
 pub struct Tools {
     pub(crate) root: PathBuf,
     pub(crate) member: Option<crate::team::Member>,
     tools: Vec<Box<dyn Tool>>,
     exec: ExecTool,
+    guide: std::cell::OnceCell<String>,
     pub(crate) context: std::cell::RefCell<super::context::Engine>,
     revision: std::sync::atomic::AtomicU64,
 }
@@ -40,6 +101,7 @@ impl Tools {
             root,
             tools,
             exec,
+            guide: Default::default(),
             revision: Default::default(),
             context: super::context::Engine::new()?.into(),
             member: None,
@@ -82,16 +144,17 @@ impl Tools {
         text
     }
 
-    pub(super) fn initial_context(&self) -> String {
+    pub(super) fn initial_context(&self) -> anyhow::Result<String> {
         let mut text = format!(
             "Nexi was launched in {}.",
             serde_json::Value::from(self.root.to_string_lossy().as_ref())
         );
         if let Some(member) = &self.member {
-            text.push('\n');
-            text.push_str(&member.identity());
+            member.append_context(&mut text)?;
+        } else {
+            text.push_str(self.guide.get_or_init(|| workspace_guide(&self.root)));
         }
-        text
+        Ok(text)
     }
 
     pub(super) fn specs(&self) -> impl Iterator<Item = &ToolSpec> {
@@ -365,6 +428,47 @@ impl ExecCwd for Workspace {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn guide_stops_at_checkout_and_orders_by_specificity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("repo");
+        let root = base.join("src");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(tmp.path().join("AGENTS.md"), "outside").unwrap();
+        fs::write(base.join("AGENTS.md"), "parent rule").unwrap();
+        fs::write(root.join("AGENTS.md"), "\u{feff}local rule").unwrap();
+        fs::write(base.join(".git"), "gitdir: ../worktree").unwrap();
+        let tools = Tools::new(&root).unwrap();
+        let first = tools.initial_context().unwrap();
+        assert!(!first.contains("outside"));
+        assert!(!first.contains('\u{feff}'));
+        assert!(first.find("parent rule").unwrap() < first.find("local rule").unwrap());
+        assert!(first.contains("src/AGENTS.md"));
+        fs::remove_file(root.join("AGENTS.md")).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        assert_eq!(first, tools.initial_context().unwrap());
+        assert!(workspace_guide(&root).is_empty());
+    }
+
+    #[test]
+    fn guide_skips_links_binary_empty_and_oversize_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        let path = root.join("AGENTS.md");
+        for bytes in [b" \n".to_vec(), vec![255], vec![0], vec![b'a'; 32769]] {
+            fs::write(&path, bytes).unwrap();
+            assert!(workspace_guide(root).is_empty());
+        }
+        let other = root.join("other");
+        fs::write(&path, "private").unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        assert!(workspace_guide(root).is_empty());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(other, path).unwrap();
+        assert!(workspace_guide(root).is_empty());
+    }
 
     #[test]
     fn instructions_start_with_identity_and_structured_sections() {

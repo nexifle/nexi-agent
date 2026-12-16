@@ -435,14 +435,14 @@ impl Llm {
         })
     }
 
-    fn request(&self, tools: &Tools) -> Value {
-        let input = vec![self.api.user_message(&tools.initial_context(), &[])];
+    fn request(&self, tools: &Tools) -> Result<Value> {
+        let input = vec![self.api.user_message(&tools.initial_context()?, &[])];
         let mut body = json!({"model":self.model});
         body[self.api.input_key()] = Value::Array(input);
         if self.api == Api::Responses {
             body["store"] = json!(false);
         }
-        body
+        Ok(body)
     }
 
     #[cfg(test)]
@@ -492,7 +492,7 @@ impl Llm {
             .as_ref()
             .and_then(|c| c.streaming)
             .unwrap_or(Tristate::Auto);
-        let mut body = self.request(tools);
+        let mut body = self.request(tools)?;
         self.api.thinking(&mut body, &self.settings);
         self.api.output_limit(&mut body, &self.settings);
         apply_advanced(&mut body, &self.settings);
@@ -963,7 +963,7 @@ mod tests {
             tools.context.borrow_mut().ingest(message, &[]).unwrap();
         }
         let projected = |client: &Llm| {
-            let mut body = client.request(&tools);
+            let mut body = client.request(&tools).unwrap();
             tools
                 .context
                 .borrow_mut()

@@ -1441,7 +1441,7 @@ mod tests {
     }
 
     fn frame(client: &Llm, tools: &Tools) -> Value {
-        let mut body = client.request(tools);
+        let mut body = client.request(tools).unwrap();
         tools
             .context
             .borrow_mut()
@@ -1591,7 +1591,7 @@ mod tests {
         client.settings.max_output_tokens = NonZeroU64::new(128_000);
         client.compaction.limit = Some(160_000);
         client.compaction.post_turn_percent = Some(80);
-        let mut body = client.request(&tools);
+        let mut body = client.request(&tools).unwrap();
         client.api.output_limit(&mut body, &client.settings);
         let usage = Usage::parse(&json!({"prompt_tokens":39_900,"completion_tokens":100}));
         let data = "word ".repeat(920);
@@ -1633,7 +1633,7 @@ mod tests {
             client.api = api;
             client.settings.context_window = NonZeroU64::new(10_000);
             client.settings.max_output_tokens = NonZeroU64::new(10_000);
-            let mut body = client.request(&tools);
+            let mut body = client.request(&tools).unwrap();
             api.output_limit(&mut body, &client.settings);
             let (key, _) = automatic_output(&client, &body).unwrap();
             let mut engine = tools.context.borrow_mut();
@@ -1643,7 +1643,7 @@ mod tests {
             assert!(cap + cost(&body).div_ceil(4) <= 10_000);
             assert!(cap > 7000);
             client.settings.default_output_tokens = NonZeroU64::new(9000);
-            let mut body = client.request(&tools);
+            let mut body = client.request(&tools).unwrap();
             api.output_limit(&mut body, &client.settings);
             let error = engine.project(&client, &tools, &mut body).unwrap_err();
             assert!(error.to_string().contains("CONTEXT_OVERFLOW"));
@@ -1801,7 +1801,7 @@ mod tests {
         client.settings.max_input_tokens = NonZeroU64::new(50_000);
         client.settings.max_output_tokens = NonZeroU64::new(100_000);
         client.compaction.post_turn_percent = Some(80);
-        let mut body = client.request(&tools);
+        let mut body = client.request(&tools).unwrap();
         client.api.output_limit(&mut body, &client.settings);
         let limits = budget(&client, &body);
         assert_eq!(limits.threshold, 150_000);
@@ -2308,7 +2308,7 @@ mod tests {
             .ingest(&user("Require event:1"), &[])
             .unwrap();
         client.settings.max_input_tokens = NonZeroU64::new(500);
-        let mut body = client.request(&tools);
+        let mut body = client.request(&tools).unwrap();
         let err = tools
             .context
             .borrow_mut()

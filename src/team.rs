@@ -57,6 +57,7 @@ impl Agent {
 
 struct State {
     directory: Option<crate::storage::SessionDir>,
+    guide: Option<String>,
     save: bool,
     agents: Vec<Agent>,
     client: Llm,
@@ -88,6 +89,7 @@ impl Team {
             revision: Default::default(),
             state: Mutex::new(State {
                 directory: None,
+                guide: None,
                 save: false,
                 agents: vec![Agent::new("Main".into(), None)],
                 client,
@@ -99,6 +101,18 @@ impl Team {
     pub fn attach(&self, directory: &crate::storage::SessionDir, tools: &mut Tools) -> Result<()> {
         let path = directory.path().join("agents.json");
         let mut s = self.0.state.lock().unwrap();
+        let snapshot = directory.path().join("workspace-guide.json");
+        s.guide = if snapshot.try_exists()? {
+            Some(serde_json::from_reader(std::fs::File::open(snapshot)?)?)
+        } else if path.try_exists()?
+            || directory.path().join("context-0.jsonl").try_exists()?
+            || directory.path().join("chat.jsonl").try_exists()?
+        {
+            // Pre-snapshot sessions never had a guide in their prefix.
+            Some(String::new())
+        } else {
+            None
+        };
         s.directory = Some(directory.clone());
         if path.try_exists()? {
             let mut agents: Vec<Agent> = serde_json::from_reader(std::fs::File::open(path)?)?;
@@ -316,12 +330,32 @@ impl Member {
         &self.team.0.revision
     }
 
-    pub fn identity(&self) -> String {
-        let s = self.team.0.state.lock().unwrap();
+    pub fn append_context(&self, text: &mut String) -> Result<()> {
+        let mut s = self.team.0.state.lock().unwrap();
+        // Commit even an empty snapshot before the first provider request.
+        // Browsing sessions or opening a blank chat must not create files.
+        if s.guide.is_none() {
+            let guide = crate::llm::tools::workspace_guide(&self.team.0.root);
+            if let Some(dir) = &s.directory {
+                crate::storage::atomic_write(
+                    &dir.writable_path()?.join("workspace-guide.json"),
+                    |out| {
+                        serde_json::to_writer(out, &guide)?;
+                        Ok(())
+                    },
+                )?;
+            }
+            s.guide = Some(guide);
+        }
+        text.push_str(s.guide.as_deref().unwrap());
         let parent = s.agents[self.id]
             .parent
             .map_or("the user".into(), |p| format!("#{p}"));
-        format!("You are agent #{}. Your invoker is {parent}.", self.id)
+        text.push_str(&format!(
+            "\nYou are agent #{}. Your invoker is {parent}.",
+            self.id
+        ));
+        Ok(())
     }
     pub fn check(&self) -> Result<()> {
         let s = self.team.0.state.lock().unwrap();
@@ -503,6 +537,40 @@ mod tests {
     }
 
     #[test]
+    fn absent_and_legacy_guides_stay_absent_until_a_new_session() {
+        let f = Fixture::new(false);
+        let root = f._dir.path();
+        let client = f.team.0.state.lock().unwrap().client.clone();
+        let load = |dir: &crate::storage::SessionDir| {
+            let team = Team::new(client.clone(), root.into());
+            team.attach(dir, &mut Tools::new(root).unwrap()).unwrap();
+            let mut text = String::new();
+            team.root().append_context(&mut text).unwrap();
+            team.close();
+            text
+        };
+        let new = || crate::storage::SessionDir::pending(root, chrono::Local::now().date_naive());
+        let dir = new();
+        let first = load(&dir);
+        assert_eq!(first, "\nYou are agent #0. Your invoker is the user.");
+        std::fs::write(root.join("AGENTS.md"), "new rule").unwrap();
+        assert_eq!(first, load(&dir));
+        let legacy = new();
+        std::fs::write(
+            legacy.writable_path().unwrap().join("context-0.jsonl"),
+            "[]\n",
+        )
+        .unwrap();
+        assert_eq!(first, load(&legacy));
+        let fresh = new();
+        let updated = load(&fresh);
+        assert!(updated.contains("new rule"));
+        std::fs::remove_file(root.join("AGENTS.md")).unwrap();
+        assert_eq!(updated, load(&fresh));
+        assert_eq!(first, load(&new()));
+    }
+
+    #[test]
     fn resumed_child_reuses_its_id_history_and_tool_results_only_when_messaged() {
         for chat in [true, false] {
             let mut f = Fixture::new(chat);
@@ -515,11 +583,16 @@ mod tests {
                 .unwrap();
             f.team.save(false).unwrap();
             assert!(!dir.path().exists());
+            let guide = f._dir.path().join("AGENTS.md");
+            std::fs::write(&guide, "original guide").unwrap();
             std::fs::write(f._dir.path().join("note"), "saved observation").unwrap();
             f.team
                 .spawn(0, "Reader".into(), "first task".into())
                 .unwrap();
-            f.calls(f.receive("first task"), &[("read", json!({"path":"note"}))]);
+            let (req, first) = f.capture("first task");
+            assert_eq!(first.to_string().matches("original guide").count(), 1);
+            std::fs::write(guide, "modified guide").unwrap();
+            f.calls(req, &[("read", json!({"path":"note"}))]);
             f.answer(f.receive("saved observation"), "first answer");
             assert!(f.wait().contains("first answer"));
             f.team.save(false).unwrap();
@@ -534,6 +607,18 @@ mod tests {
             assert!(agents[1].log.last().unwrap().contains("first answer"));
             f.team.send(None, 1, "follow up").unwrap();
             let (req, body) = f.capture("follow up");
+            let key = if chat { "messages" } else { "input" };
+            // Resume may insert a stale-observation checkpoint before the task,
+            // but the entire static prefix must remain byte-for-byte identical.
+            let prefix = 1 + usize::from(chat);
+            assert_eq!(body["instructions"], first["instructions"]);
+            assert_eq!(body["tools"], first["tools"]);
+            assert_eq!(
+                &body[key].as_array().unwrap()[..prefix],
+                &first[key].as_array().unwrap()[..prefix]
+            );
+            assert_eq!(body.to_string().matches("original guide").count(), 1);
+            assert!(!body.to_string().contains("modified guide"));
             let text = body.to_string();
             for expected in ["first task", "saved observation", "first answer"] {
                 assert!(text.contains(expected));
@@ -795,12 +880,25 @@ mod tests {
                         "capabilities":{"system_message":if system{"enabled"}else{"disabled"},"prompt_caching":"enabled"}
                     }),
                 );
+                let guide = f._dir.path().join("AGENTS.md");
+                std::fs::write(&guide, "shared workspace rule").unwrap();
                 let key = if chat { "messages" } else { "input" };
                 let start = usize::from(chat && system);
                 f.team
                     .spawn(0, "First".into(), "Check changes".into())
                     .unwrap();
                 let (req, first) = f.capture("Check changes");
+                assert!(
+                    first[key][start]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("shared workspace rule")
+                );
+                assert_eq!(
+                    first.to_string().matches("shared workspace rule").count(),
+                    1
+                );
+                std::fs::remove_file(guide).unwrap();
                 assert_eq!(first["prompt_cache_key"], "nexi-v1");
                 assert!(
                     first[key][start]["content"]
@@ -845,6 +943,12 @@ mod tests {
                     .spawn(0, "Second".into(), "Independent task".into())
                     .unwrap();
                 let (req, second) = f.capture("Independent task");
+                assert!(
+                    second[key][start]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("shared workspace rule")
+                );
                 assert_eq!(first["tools"], second["tools"]);
                 assert_eq!(first["prompt_cache_key"], second["prompt_cache_key"]);
                 assert_eq!(first["instructions"], second["instructions"]);
