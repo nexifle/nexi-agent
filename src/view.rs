@@ -469,7 +469,17 @@ impl History {
                 continue;
             }
             // Adjacent bubbles of the same role share their padding row.
-            if pad && id > 0 && chat.messages[id - 1].0 == *mark {
+            // A bubble following an activity block shares the activity's
+            // trailing blank row the same way: the block already closes
+            // with a base-background blank, so the bubble's leading
+            // padding would otherwise double it (two blank rows) instead
+            // of the single spacer every other transition gets. Pop the
+            // activity sentinel; the bubble's own rows take its place.
+            if pad
+                && id > 0
+                && (chat.messages[id - 1].0 == *mark
+                    || chat.activities.contains_key(&(id - 1)))
+            {
                 self.extra.pop();
             }
             let len = visible.len();
@@ -2929,5 +2939,59 @@ mod tests {
         for needle in ["Save provider", "Edit configuration", "Discard"] {
             assert!(frame.contains(needle), "missing {needle}: {frame:?}");
         }
+    }
+
+    #[test]
+    fn bubble_after_activity_shares_its_trailing_blank_row() {
+        use crate::llm::Progress::*;
+        let mut chat = Chat::default();
+        chat.status = Some("test".into());
+        let mut renderer = Renderer::default();
+        chat.input(b"check\r");
+        renderer.render(&mut chat, (80, 24));
+        // Commentary -> single-action activity -> commentary, twice, then
+        // a final reply. Each transition gets exactly one blank row.
+        for (commentary, command) in [("First", "git log"), ("Second", "git diff")] {
+            chat.progress(Commentary(commentary.into()));
+            renderer.render(&mut chat, (80, 24));
+            chat.progress(Started {
+                name: "exec".into(),
+                target: command.into(),
+            });
+            renderer.render(&mut chat, (80, 24));
+            chat.progress(Finished { error: None });
+            renderer.render(&mut chat, (80, 24));
+        }
+        chat.finish(Ok(crate::usage::Reply {
+            estimate: Default::default(),
+            text: "Done".into(),
+            usage: Default::default(),
+            effort: None,
+        }));
+        renderer.render(&mut chat, (80, 24));
+        let lines: Vec<_> = (0..renderer.history.indexed + renderer.history.extra.len())
+            .map(|row| renderer.history.line(&chat, row))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (' ', ""),
+                ('›', "check"),
+                (' ', ""),
+                (' ', ""),
+                ('●', "First"),
+                (' ', ""),
+                // Activity implicit row: `line` reports the blank marker,
+                // but the viewport draws the single action here.
+                (' ', ""),
+                (' ', ""),
+                ('●', "Second"),
+                (' ', ""),
+                (' ', ""),
+                (' ', ""),
+                ('●', "Done"),
+                (' ', ""),
+            ]
+        );
     }
 }
