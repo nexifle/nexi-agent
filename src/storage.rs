@@ -23,10 +23,10 @@ pub struct SessionDir {
 impl SessionDir {
     pub fn open() -> Result<Self> {
         let root = env::home_dir()
-            .context("HOME tidak ditemukan")?
+            .context("Could not determine the home directory")?
             .join(".nexi-agent/sessions");
         Self::create(&root, Local::now().date_naive())
-            .with_context(|| format!("Gagal membuka sesi di {}", root.display()))
+            .with_context(|| format!("Failed to open session at {}", root.display()))
     }
 
     fn create(root: &Path, today: NaiveDate) -> Result<Self> {
@@ -39,15 +39,15 @@ impl SessionDir {
     }
 
     pub fn paste(&mut self) -> Result<Paste> {
-        let mut clipboard = Clipboard::new().context("Clipboard desktop tidak tersedia")?;
+        let mut clipboard = Clipboard::new().context("Desktop clipboard unavailable")?;
         match clipboard.get_image() {
             Ok(image) => self
                 .save_image(image)
-                .context("Gagal menyimpan gambar clipboard"),
+                .context("Failed to save clipboard image"),
             Err(_) => Ok(Paste::Text(
                 clipboard
                     .get_text()
-                    .context("Clipboard tidak berisi gambar atau teks")?,
+                    .context("The clipboard contains no image or text")?,
             )),
         }
     }

@@ -1,3 +1,5 @@
+#[path = "chat/slash.rs"]
+mod slash;
 use crate::config::Config;
 use crate::storage::{Paste, SessionDir};
 use crate::usage::{Reply, Usage};
@@ -152,6 +154,7 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
     } // Key release
     let key = key.parse::<u8>().ok()?;
     match (key, modifiers) {
+        (9 | 27, 0) => Some(key),
         (13, 0) => Some(b'\r'),
         (13, 1) | (10, 0) => Some(b'\n'),
         (b'v' | b'V', 2) => Some(22),
@@ -300,6 +303,8 @@ pub struct Chat {
     pub draft: String,
     pub cursor: usize,
     pub composer: Composer,
+    pub commands: slash::Registry,
+    menu: slash::Menu,
     /// Live configuration; replaced when the wizard saves a new one.
     pub config: Config,
     /// Configuration the wizard saved and the host has not picked up yet.
@@ -342,6 +347,7 @@ impl Chat {
             attachments: removed,
             cursor: self.cursor,
         };
+        self.menu = slash::Menu::default();
         self.draft.replace_range(range, text);
         self.cursor = end;
         inverse
@@ -632,6 +638,7 @@ impl Chat {
             Command::DraftEnd => self.cursor = self.draft.len(),
             Command::Delete => self.edit(self.cursor..self.right(), ""),
             Command::DeleteWord => self.edit(self.cursor..self.word_right(), ""),
+            Command::Vertical(step) if self.move_suggestion(step) => return,
             Command::Vertical(step) => return self.vertical(step),
             Command::Page(step) => {
                 let page = self.composer.area.len().saturating_sub(1).max(1);
@@ -651,28 +658,6 @@ impl Chat {
             // The last line owns the separator before it.
             self.edit(start.saturating_sub(1)..self.draft.len(), "");
         }
-    }
-
-    /// Composer line that starts with `/` never reaches the chat history.
-    fn slash(&mut self) {
-        let command = self.draft.split_whitespace().next().unwrap_or_default();
-        if command == "/provider" {
-            self.wizard = Some(Wizard::new(self.config.clone(), self.config_path.clone()));
-            // The typed line (and any attachments still bound to the draft
-            // bytes) is restored verbatim when the wizard closes.
-            self.stash = Some(std::mem::take(&mut self.draft));
-            self.cursor = 0;
-        } else {
-            self.messages
-                .push(('!', format!("Unknown command: {command}")));
-            self.scroll.push(Scroll::Bottom);
-            self.draft.clear();
-            self.cursor = 0;
-            self.attachments.clear();
-        }
-        self.undo = History::default();
-        self.redo = History::default();
-        self.typing = false;
     }
 
     fn submit(&mut self) {
@@ -726,10 +711,16 @@ impl Chat {
         self.saved_config.take()
     }
 
-    pub fn expire_escape(&mut self) {
+    pub fn expire_escape(&mut self) -> bool {
+        if self.pending == [27] && self.suggestions().next().is_some() {
+            self.pending.clear();
+            self.menu.dismissed = true;
+            return true;
+        }
         if self.pending.first() == Some(&27) {
             self.pending.clear();
         }
+        false
     }
 
     // Reads can split both UTF-8 characters and terminal escape sequences.
@@ -798,6 +789,10 @@ impl Chat {
                     && let Some(control) = control_byte(&self.pending)
                 {
                     self.pending.clear();
+                    if control == 27 {
+                        self.menu.dismissed = true;
+                        continue;
+                    }
                     byte = control;
                 } else {
                     let seq = self.pending.as_slice();
@@ -857,6 +852,7 @@ impl Chat {
                     self.typing = false;
                     self.pending.push(byte);
                 }
+                9 => self.complete_slash(),
                 7 => self.copy_latest = true,
                 3 => self.edit(0..self.draft.len(), ""),
                 26 => self.restore(true),
@@ -963,13 +959,13 @@ mod tests {
             "\x1b[27;3;8~",
         ] {
             let mut chat = Chat::default();
-            chat.input("satu naïve  ".as_bytes());
+            chat.input("one naïve  ".as_bytes());
             for byte in key.bytes() {
                 assert!(chat.input(&[byte]));
             }
-            assert_eq!(chat.draft, "satu ", "{key:?}");
+            assert_eq!(chat.draft, "one ", "{key:?}");
             chat.input(b"\x1a");
-            assert_eq!(chat.draft, "satu naïve  ");
+            assert_eq!(chat.draft, "one naïve  ");
         }
         let mut chat = Chat {
             backspace_is_bs: true,
@@ -1050,14 +1046,14 @@ mod tests {
     #[test]
     fn history_groups_typing_and_resets_on_submit_or_new_edits() {
         let mut chat = Chat::default();
-        chat.input("hello dunia\x1a".as_bytes());
+        chat.input("hello world\x1a".as_bytes());
         assert_eq!(chat.draft, "hello ");
         chat.input(b"\x19\n\x1b[200~a\rb\x1b[201~\x1a");
-        assert_eq!(chat.draft, "hello dunia\n");
+        assert_eq!(chat.draft, "hello world\n");
         chat.input(b"\x1a");
-        assert_eq!(chat.draft, "hello dunia");
+        assert_eq!(chat.draft, "hello world");
         chat.input(b"!\x19");
-        assert_eq!(chat.draft, "hello dunia!");
+        assert_eq!(chat.draft, "hello world!");
         chat.input(b"\r\x1a\x19");
         assert!(chat.draft.is_empty());
         assert_eq!(chat.messages.len(), 1);

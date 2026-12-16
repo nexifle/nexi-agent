@@ -74,7 +74,7 @@ display_name = "GPT-4.1 mini"
 context_window = 1047576
 
 # Reasoning models: describe how thinking is exposed by the provider.
-# [providers.openai.settings."ID-MODEL".thinking]
+# [providers.openai.settings."MODEL-ID".thinking]
 # support = "enabled"
 # default_effort = "medium"                      # off … max
 # efforts = ["minimal", "low", "medium", "high"] # efforts the model accepts
@@ -84,12 +84,12 @@ context_window = 1047576
 #                                                # custom:thinking.budget_tokens
 # budget = 4096                                  # "auto" or a token count
 #
-# [providers.openai.settings."ID-MODEL".thinking.mapping]
+# [providers.openai.settings."MODEL-ID".thinking.mapping]
 # low = "low"            # a provider specific string
 # medium = 4096          # a token count
 # high = "omit"          # send no thinking payload for this effort
 # xhigh = "unsupported"  # the provider has no equivalent
 
-# Untuk model reasoning yang juga terdaftar di models:
-# [providers.openai.settings."ID-MODEL"]
+# For a reasoning model listed in models:
+# [providers.openai.settings."MODEL-ID"]
 # reasoning_effort = "medium"

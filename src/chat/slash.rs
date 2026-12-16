@@ -1,0 +1,213 @@
+//! One registry for command discovery, completion, highlighting and dispatch.
+use super::{Chat, Wizard};
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+struct Entry {
+    description: String,
+    run: fn(&mut Chat),
+}
+
+pub struct Registry(BTreeMap<String, Entry>);
+
+impl Default for Registry {
+    fn default() -> Self {
+        let mut commands = Self(BTreeMap::new());
+        commands.register("/provider", "Manage providers and models", |chat| {
+            chat.wizard = Some(Wizard::new(chat.config.clone(), chat.config_path.clone()));
+            chat.stash = Some(std::mem::take(&mut chat.draft));
+            chat.cursor = 0;
+        });
+        commands
+    }
+}
+
+impl Registry {
+    // A new command cannot shadow an existing one or inject terminal escapes.
+    pub fn register(&mut self, name: &str, description: &str, run: fn(&mut Chat)) -> bool {
+        if !name.starts_with('/')
+            || name.len() == 1
+            || name.chars().any(|c| c.is_whitespace() || c.is_control())
+            || self.0.contains_key(name)
+        {
+            return false;
+        }
+        let description = super::clean(description).replace('\n', " ");
+        self.0.insert(name.to_owned(), Entry { description, run });
+        true
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Menu {
+    pub(super) selected: usize,
+    pub(super) dismissed: bool,
+}
+
+impl Chat {
+    fn slash_token(&self) -> Option<&str> {
+        let text = self.draft.trim_start();
+        text.starts_with('/')
+            .then(|| text.split_whitespace().next().unwrap())
+    }
+
+    pub fn command_range(&self) -> Option<Range<usize>> {
+        let token = self.slash_token()?;
+        self.commands.0.get(token)?;
+        let start = self.draft.len() - self.draft.trim_start().len();
+        Some(start..start + token.len())
+    }
+
+    pub fn suggestions(&self) -> impl Iterator<Item = (&str, &str)> {
+        let prefix = self.draft.trim_start();
+        let active = !self.menu.dismissed
+            && self.wizard.is_none()
+            && self.cursor == self.draft.len()
+            && prefix.starts_with('/');
+        self.commands
+            .0
+            .iter()
+            .filter(move |(name, _)| active && name.starts_with(prefix))
+            .map(|(name, entry)| (name.as_str(), entry.description.as_str()))
+    }
+
+    pub fn selected_suggestion(&self) -> usize {
+        self.menu.selected
+    }
+
+    pub(super) fn move_suggestion(&mut self, step: isize) -> bool {
+        let count = self.suggestions().count();
+        if count == 0 {
+            return false;
+        }
+        self.menu.selected =
+            (self.menu.selected as isize + step).rem_euclid(count as isize) as usize;
+        true
+    }
+
+    pub(super) fn complete_slash(&mut self) {
+        let Some(name) = self
+            .suggestions()
+            .nth(self.menu.selected)
+            .map(|(name, _)| name.to_owned())
+        else {
+            return;
+        };
+        let prefix = self.draft.trim_start();
+        if name != prefix {
+            self.edit(self.cursor..self.cursor, &name[prefix.len()..]);
+        }
+        self.menu.dismissed = true;
+    }
+
+    pub(super) fn slash(&mut self) {
+        self.complete_slash();
+        let Some(token) = self.slash_token() else {
+            return;
+        };
+        if let Some(entry) = self.commands.0.get(token) {
+            (entry.run)(self);
+        } else {
+            self.messages
+                .push(('!', format!("Unknown command: {token}")));
+            self.scroll.push(super::Scroll::Bottom);
+            self.draft.clear();
+            self.cursor = 0;
+            self.attachments.clear();
+        }
+        self.menu.dismissed = true;
+        self.undo = super::History::default();
+        self.redo = super::History::default();
+        self.typing = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_registration_drives_filter_completion_and_dispatch() {
+        let mut chat = Chat::default();
+        chat.input(b"  /");
+        assert!(chat.commands.register("/plan", "Create a plan", |chat| {
+            chat.messages.push(('!', chat.draft.clone()));
+        }));
+        assert!(!chat.commands.register("/provider", "duplicate", |_| {}));
+        assert!(!chat.commands.register("/bad name", "", |_| {}));
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["/plan", "/provider"]
+        );
+        chat.input(b"pl");
+        assert_eq!(chat.suggestions().count(), 1);
+        assert_eq!(chat.command_range(), None);
+        chat.input(b"\t");
+        assert_eq!(chat.draft, "  /plan");
+        assert_eq!(chat.command_range(), Some(2..7));
+        assert_eq!(chat.suggestions().count(), 0);
+        chat.input(b" topic\r");
+        assert_eq!(chat.messages, [('!', "  /plan topic".into())]);
+        assert!(chat.submission.is_none());
+    }
+
+    #[test]
+    fn selection_wraps_and_completion_is_undoable_across_key_encodings() {
+        for (up, down, tab) in [
+            ("\x1b[A", "\x1b[B", "\t"),
+            ("\x1bOA", "\x1bOB", "\x1b[27;1;9~"),
+            ("\x1b[57352u", "\x1b[57353u", "\x1b[9u"),
+        ] {
+            let mut chat = Chat::default();
+            chat.commands.register("/plan", "", |_| {});
+            chat.input(b"/p");
+            for byte in up.bytes() {
+                chat.input(&[byte]);
+            }
+            assert_eq!(chat.selected_suggestion(), 1);
+            chat.input(down.as_bytes());
+            assert_eq!(chat.selected_suggestion(), 0);
+            chat.input(tab.as_bytes());
+            assert_eq!(chat.draft, "/plan");
+            chat.input(&[26]);
+            assert_eq!(chat.draft, "/p");
+            chat.input(down.as_bytes());
+            chat.input(b"\r");
+            assert!(chat.wizard.is_some());
+            assert_eq!(chat.stash.as_deref(), Some("/provider"));
+            chat.input(b"\x1b");
+            assert_eq!(chat.suggestions().count(), 0);
+        }
+    }
+
+    #[test]
+    fn dismiss_preserves_text_and_non_commands_stay_plain() {
+        for escape in ["\x1b", "\x1b[27u", "\x1b[27;1;27~"] {
+            let mut chat = Chat::default();
+            chat.input(b"/pr");
+            chat.input(escape.as_bytes());
+            chat.expire_escape();
+            assert_eq!(chat.suggestions().count(), 0);
+            assert_eq!(chat.draft, "/pr");
+            chat.input(b"o");
+            assert_eq!(chat.suggestions().count(), 1);
+            chat.input(b"\n");
+            assert_eq!(chat.draft, "/pro\n");
+            assert_eq!(chat.suggestions().count(), 0);
+            chat.input(&[3]);
+            assert!(chat.draft.is_empty());
+            assert!(!chat.input(&[4]));
+        }
+        for text in [
+            "a /provider",
+            "/providers",
+            "/tmp/x",
+            "https://example.org/",
+        ] {
+            let mut chat = Chat::default();
+            chat.input(text.as_bytes());
+            assert_eq!(chat.command_range(), None);
+            assert_eq!(chat.suggestions().count(), 0);
+        }
+    }
+}

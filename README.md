@@ -1,32 +1,32 @@
 # Nexi Agent
 
-CLI coding berbasis Rust untuk terminal Unix yang mendukung ANSI. TUI digambar langsung tanpa pustaka TUI. Jalankan dengan Rust stable dan Cargo.
+Nexi Agent is a Rust coding CLI for ANSI-compatible Unix terminals. It renders the interface directly using ANSI escape sequences. To start, install stable Rust and Cargo and run the following command.
 
 ```sh
 cargo run
 ```
 
-Tanpa konfigurasi, chat berjalan lokal dan pesan hanya tampil selama sesi. Enter mengirim pesan. Ctrl+D keluar. Ctrl+C mengosongkan draft atau keluar jika draft sudah kosong.
+Without a configuration file, Nexi runs locally and displays messages for the current session only. Press Enter to send, Ctrl+D to quit, or Ctrl+C to clear the draft. Ctrl+C exits when the draft is empty.
 
-## Markdown di chat
+## Markdown in chat
 
-Pesan pengguna dan balasan model mendukung judul, teks tebal, miring, coret, kutipan, daftar, kotak centang, tabel, tautan, serta kode inline dan blok kode. Composer menampilkan sumber Markdown dan model menerima teks aslinya. Nexi menampilkan alamat tautan di samping judulnya. Kode inline memakai teks tebal dengan latar karamel. Tabel mengikuti perataan kolom Markdown. Sel panjang membungkus teks dan tabel yang terlalu lebar beralih ke tampilan vertikal. Blok kode mempertahankan indentasi dan memakai latar berbeda.
+User messages and model replies support headings, bold, italics, strikethrough, block quotes, lists, checkboxes, tables, links, inline code, and code blocks. The composer shows Markdown source and sends the original text to the model. Links show the URL beside the title. Inline code appears in bold on a caramel background. Code blocks preserve indentation and have a distinct background.
 
-Nexi memakai `pulldown-cmark` tanpa fitur bawaan untuk membaca Markdown. Hasilnya disimpan dan pesan bertabel ditata ulang saat lebar terminal berubah. Renderer ANSI Nexi mengatur gaya dan pemenggalan baris sesuai lebar terminal.
+Nexi parses Markdown with `pulldown-cmark` with default features disabled. The renderer caches parsed messages and reflows tables on resize. Tables follow Markdown column alignment, wrap long cells, and switch to a vertical layout when the columns no longer fit.
 
-## Gambar dan folder sesi
+## Images and session folders
 
-Salin gambar atau tangkapan layar, lalu tekan **Ctrl+V** atau **Alt+V** di composer. Nexi mengambil gambar dari clipboard desktop dan menyimpannya sebagai PNG. Jika clipboard berisi teks, Nexi memasukkannya ke draft. Pintasan paste bawaan terminal seperti Ctrl+Shift+V biasanya hanya meneruskan teks. Akses clipboard memerlukan sesi desktop yang tersedia bagi proses Nexi, termasuk saat menggunakan tmux.
+Copy an image or screenshot and press **Ctrl+V** or **Alt+V** in the composer. Nexi saves clipboard images as PNG files and inserts clipboard text into the draft. Terminal paste shortcuts such as Ctrl+Shift+V typically forward only text. Nexi needs access to the desktop clipboard, including when running in tmux.
 
-Setiap gambar muncul sebagai satu lampiran, misalnya `[#image 1]` dan `[#image 2]`. Nomornya mengikuti urutan paste dalam sesi. Anda bisa memindahkan kursor melewati lampiran, menghapusnya, serta memakai undo dan redo. Tekan Enter untuk mengirim gambar dengan atau tanpa teks. Model menerima gambar sesuai urutannya di draft. Menghapus lampiran dari draft membatalkan pengiriman gambar itu. File PNG tetap tersimpan di folder sesi.
+Attachments appear as `[#image 1]`, `[#image 2]`, and so on, numbered in paste order within each session. You can move across an attachment, delete it, undo, or redo. Press Enter to send images with or without text. The model receives images in draft order. Removing an attachment from the draft excludes it from the message and leaves the PNG in the session folder.
 
-Tekan **Ctrl+klik** pada label gambar bergaris bawah di composer atau riwayat untuk membuka PNG dengan aplikasi desktop. Label yang diketik sendiri tidak membuka file. Nexi menyediakan tautan OSC 8 dan juga menangani Ctrl+klik jika terminal meneruskan input mouse SGR. Beberapa terminal memakai pintasan sendiri untuk membuka tautan. Jika keduanya tidak tersedia, buka file langsung dari folder sesi.
+**Ctrl+click** an underlined image label in the draft or chat history to open its PNG in a desktop app. Manually typed labels cannot open files. Nexi provides OSC 8 links and handles Ctrl+click when the terminal forwards SGR mouse events. Some terminals use their own link shortcuts. You can also open the file directly from the session folder.
 
-Setiap kali CLI dijalankan, termasuk dalam mode lokal, Nexi membuat folder baru di `~/.nexi-agent/sessions/YYYY-MM-DD/<uuid>/` dengan tanggal lokal. Gambar disimpan sebagai `image-1.png`, `image-2.png`, dan seterusnya. Nexi juga memeriksa sesi lama setiap kali dijalankan. Hanya folder UUID kosong dengan tanggal minimal tujuh hari kalender yang lalu yang dihapus. Folder yang berisi file tetap disimpan. Riwayat percakapan belum ditulis ke JSONL.
+Each launch, including local mode, creates `~/.nexi-agent/sessions/YYYY-MM-DD/<uuid>/` using the local date. Images are named `image-1.png`, `image-2.png`, and so on. At startup, Nexi removes only empty UUID directories dated at least seven calendar days ago. It keeps directories containing files. Chat history is not yet written to JSONL.
 
-## Konfigurasi LLM
+## LLM configuration
 
-Salin [contoh konfigurasi](config.example.toml) dan isi variabel lingkungan `OPENAI_API_KEY` di shell sebelum menjalankan Nexi.
+Set `OPENAI_API_KEY` in your shell and copy the [example configuration](config.example.toml) before starting Nexi.
 
 ```sh
 mkdir -p ~/.config/nexi-agent
@@ -34,24 +34,24 @@ cp -n config.example.toml ~/.config/nexi-agent/config.toml
 cargo run
 ```
 
-Konfigurasi dibaca dari `$XDG_CONFIG_HOME/nexi-agent/config.toml`, dan dari `~/.config/nexi-agent/config.toml` bila variabel itu tidak diset atau tidak absolut. Berkas lama di `~/.local/nexi-agent/config.toml` dipindahkan otomatis satu kali ke lokasi baru; bila pemindahan tidak memungkinkan (direktori hanya-baca atau beda filesystem), Nexi tetap membaca berkas lama di tempatnya tanpa mengubah isinya.
+Nexi reads `$XDG_CONFIG_HOME/nexi-agent/config.toml`. If the variable is unset or relative, it uses `~/.config/nexi-agent/config.toml`. Nexi automatically migrates the legacy file at `~/.local/nexi-agent/config.toml` once. If migration fails, for example on a read-only directory or across filesystems, Nexi reads the original file in place without modifying it.
 
-Folder sesi dan gambar tidak ikut berpindah: keduanya tetap di `~/.nexi-agent/sessions/`.
+Session folders and images stay in `~/.nexi-agent/sessions/`.
 
-Contoh memakai Responses API secara default. Untuk memilih Chat Completions atau model lain saat memulai sesi, gunakan nama provider dan ID model yang terdaftar.
+The example defaults to the Responses API. To use Chat Completions or another model at startup, specify a registered provider and model ID.
 
 ```sh
 cargo run -- --model openai-chat/gpt-4.1
-cargo run -- --model openai/gpt-4.1-mini --image layar.png --image diagram.jpg
+cargo run -- --model openai/gpt-4.1-mini --image screen.png --image diagram.jpg
 ```
 
-Setiap `--image` melampirkan satu gambar lokal ke pesan pertama. Pilih model yang menerima gambar. Format yang didukung meliputi PNG, JPEG, WebP, dan GIF nonanimasi. Nexi mengenali format berdasarkan header file. Provider memvalidasi isi gambar.
+Each `--image` attaches one local image to the first message. Choose a model that accepts images. Supported formats include PNG, JPEG, WebP, and non-animated GIF. Nexi detects the format from the file header. The provider validates the contents.
 
-Nexi mengirim ulang riwayat sesi, termasuk gambar, pada setiap permintaan ke provider yang dipilih. Ini dapat menambah biaya token. Jawaban muncul setelah permintaan selesai. Saat menunggu, Anda bisa mengetik pesan berikutnya. Jika permintaan pertama gagal, gambar tetap terlampir untuk percobaan berikutnya.
+Nexi resends session history, including images, with every request to the selected provider. This can increase token costs. Replies appear when requests finish. You can draft your next message while waiting. If the first request fails, images remain attached for the next attempt.
 
-## Menambah provider
+## Adding a provider
 
-Tambahkan blok berikut ke TOML untuk server lokal yang kompatibel, lalu sesuaikan URL dan ID model.
+For a compatible local server, add this block to your TOML file and adjust the URL and model IDs.
 
 ```toml
 [providers.local]
@@ -60,38 +60,42 @@ base_url = "http://127.0.0.1:8080/v1"
 models = ["model-a", "model-b"]
 ```
 
-Gunakan `--model local/model-a` atau ubah `default_model` di bagian atas TOML. Nilai `api` menentukan endpoint yang ditambahkan ke `base_url`, yaitu `chat-completions` untuk `/chat/completions` atau `responses` untuk `/responses`. Bila perlu autentikasi Bearer, isi `api_key_env` dengan nama variabel lingkungan yang menyimpan kunci. Gunakan HTTPS untuk server jarak jauh.
+Start with `--model local/model-a` or change `default_model` at the top of the file. Nexi appends `/chat/completions` to `base_url` for `chat-completions` and `/responses` for `responses`. For Bearer authentication, set `api_key_env` to the name of the environment variable holding the key. Use HTTPS for remote servers.
 
-## Wizard `/provider`
+## Slash commands
 
-Ketik `/provider` di composer untuk membuka wizard. Pilih `Add provider` untuk mengisi protokol, nama, base URL, lalu autentikasi dan model. Pilih `Manage provider` untuk membuka daftar provider, mengubah pengaturan, menguji koneksi, menduplikasi, atau menghapusnya; `Delete provider` membuka konfirmasi dengan pilihan awal `Cancel`. Konfigurasi baru ditulis ke TOML hanya saat Anda memilih `Save provider`, dan langsung berlaku tanpa memulai ulang CLI. Semua label di dalam wizard berbahasa Inggris.
+Type `/` at the start of a message to open **Commands** above the composer. Keep typing to filter the list. Use ↑ and ↓ to select, Tab to complete, Enter to run, or Esc to close the list without changing the draft. Recognized commands appear in bold green. Arguments keep the terminal text color.
 
-### Model dan metadata
+## Provider wizard
 
-Baris `Models` pada detail provider membuka submenu yang memuat lima aksi lalu daftar model terdaftar:
+Type `/provider` to open the wizard. Choose `Add provider` to set the protocol, name, base URL, authentication, and models. Use `Manage provider` to edit a provider, test its connection, duplicate it, or delete it. The `Delete provider` confirmation defaults to `Cancel`. New providers are written to TOML when you choose `Save provider` and take effect immediately.
 
-| Aksi | Perilaku |
+### Models and metadata
+
+Open `Models` in the provider details to see five actions followed by the registered models.
+
+| Action | Behavior |
 | --- | --- |
-| `View models` | Daftar model hanya-baca; baris menampilkan nama tampilan (atau ID), konteks terformat (`1M`, `200K`, `2,048`) bila diketahui, dan `IMG` bila `input_modalities` memuat `image`. Kolom yang tidak diketahui dilewati, bukan diganti tanda `-`. Model aktif membawa penanda terpilih. Footer berisi jumlah model. |
-| `Fetch available models` | Mengambil `GET {base_url}/models` di latar belakang, lalu multi-select dengan pencarian. Model yang sudah terdaftar ditandai `Added` dan tidak bisa dipilih lagi. Footer berbunyi `{dipilih} selected · {baru} new · {terdaftar} existing`. `enter` menambahkan ID baru beserta metadata dari respons. Halaman gagal menyediakan `Retry`, `Edit API key`, `Edit base URL`, `Add manually`, dan `Back`. |
-| `Add model manually` | ID dipisah koma atau spasi. Masukan kosong, ID duplikat, dan ID yang sudah terdaftar ditolak dengan pesan status; tidak ada yang ditulis saat ditolak. |
-| `Remove models` | Multi-select model terdaftar, lalu konfirmasi `Delete model(s)?` dengan pilihan awal `Cancel`. Setelah dihapus, `default_model` diperbaiki dengan aturan yang sama seperti penghapusan provider. |
-| `Refresh metadata` | Multi-select model terdaftar yang respons servernya kini membawa metadata. `enter` mengisi **hanya** kolom yang masih kosong: `context_window`, `max_input_tokens`, `max_output_tokens`, `input_modalities`, `output_modalities`, dan `pricing`. Nilai yang sudah Anda isi tidak pernah ditimpa, dan status berbunyi `Updated N models` atau `No metadata changes`. |
+| `View models` | Browse a read-only list showing the display name or ID, context size when known (`1M`, `200K`, `2,048`), and `IMG` for image input. Unknown fields are omitted. The active model is marked and the footer shows the model count. |
+| `Fetch available models` | Fetch `GET {base_url}/models` in the background and search the results. Existing models are marked `Added` and cannot be selected again. The footer shows `{count} selected · {new} new · {existing} existing`. Enter adds selected IDs and metadata. On failure, choose `Retry`, `Edit API key`, `Edit base URL`, `Add manually`, or `Back`. |
+| `Add model manually` | Separate IDs with commas or spaces. Empty input, duplicates, and existing IDs trigger a status message and leave the file unchanged. |
+| `Remove models` | Select models and confirm `Delete model(s)?`. The default is `Cancel`. Removal updates `default_model` using the same rules as provider deletion. |
+| `Refresh metadata` | Select registered models with available server metadata. Enter fills only missing values for `context_window`, `max_input_tokens`, `max_output_tokens`, `input_modalities`, `output_modalities`, and `pricing`. The status reads `Updated N models` or `No metadata changes`. |
 
-Pembacaan `/models` menerima bentuk OpenAI `{"data":[{"id": …}]}` dan kolom tambahan OpenRouter: `context_length`, `top_provider.context_length`, `max_context_length`, `pricing.prompt`/`pricing.completion` (USD per token, dikalikan 1e6 untuk harga per satu juta token), `architecture.input_modalities`/`output_modalities`, serta `supported_parameters` (`tools` menjadi `capabilities.tool_calling`, `reasoning` menjadi `thinking.support = "auto"`). Kolom yang tidak ada dibiarkan kosong, dan entri yang tidak terbaca dilewati tanpa menggagalkan pengambilan daftar.
+Nexi accepts OpenAI-style `{"data":[{"id": …}]}` responses from `/models` and reads OpenRouter fields including `context_length`, `top_provider.context_length`, `max_context_length`, `pricing.prompt`, `pricing.completion`, `architecture.input_modalities`, and `architecture.output_modalities`. It converts USD per token to USD per million tokens. In `supported_parameters`, `tools` maps to `capabilities.tool_calling` and `reasoning` sets `thinking.support = "auto"`. Missing fields remain unset and malformed entries are skipped.
 
-### Perubahan konfigurasi langsung berlaku
+### Live configuration updates
 
-Setiap penyimpanan dari wizard diterapkan ke sesi yang sedang berjalan. Status model, effort, dan `context_window` di footer diperbarui seketika tanpa menunggu balasan, sedangkan klien HTTP dibangun ulang di thread pekerja sehingga riwayat percakapan tetap utuh. Model yang tidak aktif (`enabled = false`) dan konfigurasi yang gagal validasi ditolak dengan pesan, bukan gagal diam-diam. Bila klien baru tidak bisa dibangun, kesalahannya muncul sebagai pesan error di chat sementara klien lama tetap dipakai, sehingga percobaan kirim dapat diulang. Mengaktifkan model lain melalui `Set as default`, penghapusan model, atau penyimpanan yang mengubah `default_model` berlaku pada permintaan berikutnya.
+Saving in the wizard updates the current session. The footer immediately reflects the model, effort, and context window. A worker thread rebuilds the HTTP client while preserving conversation history. Disabled models and invalid configurations trigger an error. If the new client fails to initialize, Nexi shows the error in chat and keeps the previous client for retries. Changing the default model through `Set as default`, deletion, or another save affects the next request.
 
-## Pengembangan
+## Development
 
-- `src/main.rs`, `chat.rs`, dan `view.rs` mengatur terminal, composer, serta tampilan chat.
-- `src/config.rs` membaca TOML dan memeriksa pilihan provider serta model.
-- `src/session.rs` mengelola riwayat dan menjalankan permintaan di thread terpisah.
-- `src/llm.rs` menangani HTTP, format pesan, dan konversi byte gambar melalui `Image::from_bytes`.
+- `src/main.rs`, `src/chat.rs`, and `src/view.rs` handle the terminal, composer, and chat display.
+- `src/config.rs` reads TOML and validates provider and model selections.
+- `src/session.rs` manages history and runs requests on a worker thread.
+- `src/llm.rs` handles HTTP, message formatting, and image conversion with `Image::from_bytes`.
 
-Jalankan `cargo test` untuk menguji TUI, konfigurasi, dan kedua protokol dengan server HTTP lokal tanpa API key.
+Run `cargo test` to test the TUI, configuration, and both protocols with a local HTTP server. No API key is required.
 
 ## How to verify
 
@@ -103,123 +107,123 @@ The release checks and the manual QA walkthrough live in two versioned procedure
 
 ## Composer
 
-Tekan **Enter** untuk mengirim seluruh draft. Gunakan **Shift+Enter** atau **Ctrl+J** untuk membuat baris baru. Jika terminal mengirim kode yang sama untuk Shift+Enter dan Enter, gunakan Ctrl+J. Nexi mengenali protokol keyboard Kitty dan xterm modifyOtherKeys.
+Press **Enter** to send the entire draft. Use **Shift+Enter** or **Ctrl+J** for a newline. If your terminal sends the same code for Shift+Enter and Enter, use Ctrl+J. Nexi supports the Kitty keyboard protocol and xterm modifyOtherKeys.
 
-Paste beberapa baris sekaligus untuk memasukkannya ke composer. Tekan **Enter** setelah selesai mengedit untuk mengirim. Nexi memakai *bracketed paste*. Pada terminal tanpa dukungan ini, Nexi mengenali teks yang masuk beruntun. Jika terminal mengirim pemisah baris secara terpisah dengan jeda panjang, pemisah itu bisa terbaca sebagai Enter.
+Paste multiple lines into the composer and press **Enter** when ready to send. Nexi uses bracketed paste and falls back to detecting bursts of text. Without bracketed paste, a long delay before a line break may cause Nexi to interpret it as Enter.
 
-Paste lebih dari 30 baris atau 4.000 karakter tampil sebagai satu lampiran teks, misalnya `[#255 lines]`. Gunakan ← dan → untuk melewatinya, **Backspace** dari kanan atau **Delete** dari kiri untuk menghapusnya sekaligus. Anda bisa menyisipkan teks dan baris baru di kedua sisinya. Riwayat chat menampilkan label ringkas. Model menerima isi lampiran di posisi label saat pesan dikirim.
+Pasting more than 30 lines or 4,000 characters creates a single text attachment such as `[#255 lines]`. Move across it with ← or →. Delete it with **Backspace** from the right or **Delete** from the left. You can insert text and newlines on either side. Chat history shows the compact label. The model receives the full text at the label’s position.
 
-Gunakan **Ctrl+←** untuk menuju awal kata dan **Ctrl+→** untuk menuju akhir kata. Navigasi ini bisa melewati pergantian baris dan memperlakukan setiap lampiran sebagai satu kata. Jika terminal menangkap pintasan tersebut, coba **Alt+← / →** atau **Alt+B / Alt+F**.
+**Ctrl+←** moves to the start of a word and **Ctrl+→** to the end. Navigation crosses line breaks and treats each attachment as one word. If the terminal intercepts these keys, try **Alt+← / →** or **Alt+B / Alt+F**.
 
-Tekan **Ctrl+Backspace** atau **Alt+Backspace** untuk menghapus sampai awal kata sebelumnya. **Ctrl+W** juga bisa digunakan jika terminal mengirim kode yang sama untuk Ctrl+Backspace dan Backspace biasa. **Ctrl+Delete** atau **Alt+Delete** menghapus sampai akhir kata berikutnya. Setiap lampiran dihitung sebagai satu kata.
+**Ctrl+Backspace** or **Alt+Backspace** deletes back to the previous word boundary. Use **Ctrl+W** if Ctrl+Backspace and Backspace send the same code. **Ctrl+Delete** or **Alt+Delete** deletes through the next word. Each attachment counts as one word.
 
-Gunakan **Ctrl+Z** untuk membatalkan perubahan dan **Ctrl+Y** untuk mengulanginya. **Ctrl+Shift+Z** juga bisa digunakan untuk redo jika terminal membedakannya dari Ctrl+Z. Ketikan berurutan dikelompokkan per kata. Paste dan penghapusan seluruh draft dengan **Ctrl+C** masing-masing bisa dibatalkan dalam satu langkah, termasuk lampiran dan posisi kursor. Riwayat undo dihapus saat draft dikirim.
+Press **Ctrl+Z** to undo or **Ctrl+Y** to redo. **Ctrl+Shift+Z** also works when the terminal distinguishes it from Ctrl+Z. Nexi groups consecutive typing by word. Each paste or **Ctrl+C** draft clear can be undone in one step, restoring attachments and cursor position. Sending clears undo history.
 
-Tekan **Ctrl+K** untuk menghapus seluruh baris tempat kursor berada, termasuk lampiran di baris itu. Teks yang terbungkus otomatis tetap dianggap satu baris sampai ada pemisah baris.
+**Ctrl+K** deletes the current logical line, including attachments. Soft wraps remain part of the same line.
 
-Saat draft lebih dari satu baris, ↑ dan ↓ memindahkan kursor antarbaris, termasuk baris yang terbungkus otomatis. Gulir dengan roda mouse di atas teks composer atau seret scrollbar di sisi kanannya untuk melihat bagian lain tanpa memindahkan kursor. Saat Anda mengetik lagi, composer kembali menampilkan kursor.
+In a multiline draft, ↑ and ↓ move between visual lines, including soft wraps. Scroll over the composer or drag its scrollbar to read other lines without moving the cursor. Typing brings the cursor back into view.
 
-Klik teks untuk memindahkan kursor. Indikator `↑ 2 baris` dan `↓ 3 baris` menunjukkan jumlah baris yang tersembunyi di atas dan di bawah composer, termasuk baris yang terbungkus otomatis.
+Click text to position the cursor. Indicators such as `↑ 2 lines` and `↓ 3 lines` count hidden lines above and below the composer, including soft wraps.
 
-| Tinggi terminal | Maksimum baris teks composer |
+| Terminal height in rows | Maximum composer text rows |
 | --- | --- |
 | 3–5 | 1 |
 | 6–11 | 2 |
 | 12–19 | 3 |
-| 20 ke atas | 40% dari tinggi terminal, dibulatkan ke bawah |
+| 20 or more | 40% of terminal height, rounded down |
 
-Composer tumbuh mengikuti isi draft. Pada terminal setinggi 24, 43, dan 60 baris, batasnya masing-masing 9, 17, dan 24 baris teks.
+The composer grows with the draft. Terminals with 24, 43, and 60 rows allow up to 9, 17, and 24 text rows respectively.
 
-## Menyalin pesan
+## Copying messages
 
-Klik **⧉** di kanan atas pesan pengguna atau balasan model. Ikon berubah selama sekitar 1,5 detik menjadi **✓** jika berhasil atau **×** jika gagal. **Ctrl+G** menyalin pesan paling bawah yang terlihat. Pintasan ini juga tersedia saat lebar terminal kurang dari 16 kolom dan ikon disembunyikan.
+Click **⧉** at the top right of a user message or model reply. For about 1.5 seconds the icon shows **✓** on success or **×** on failure. **Ctrl+G** copies the bottommost visible message, even when the terminal is narrower than 16 columns and hides the icons.
 
-Nexi menyalin Markdown asli dan isi lengkap lampiran teks. Gambar tetap berupa label seperti `[#image 1]`. Fitur ini memerlukan akses ke clipboard desktop tempat Nexi berjalan.
+Nexi copies the original Markdown and full text attachments. Images remain labels such as `[#image 1]`. Copying requires access to the desktop clipboard where Nexi runs.
 
-## Navigasi chat
+## Chat navigation
 
-Scrollbar muncul di sisi kanan saat riwayat melebihi ruang chat. Composer tetap di bawah. Saat Anda membaca pesan lama, jawaban baru tidak menggeser posisi baca. Kirim pesan atau kembali ke bawah untuk mengikuti pesan terbaru.
+A scrollbar appears on the right when history exceeds the chat area. The composer stays at the bottom. New replies preserve your reading position while you browse older messages. Send a message or scroll to the bottom to follow new replies.
 
-| Kontrol | Fungsi |
+| Control | Action |
 | --- | --- |
-| ↑ / ↓ | Gulir satu baris chat saat draft kosong atau satu baris |
-| Roda mouse | Gulir tiga baris pada terminal dengan dukungan mouse SGR |
-| Klik atau seret scrollbar | Lompat ke posisi yang dipilih atau geser dengan tombol kiri mouse |
-| Home / End | Ke awal atau akhir baris aktif, termasuk bagian yang terbungkus otomatis |
-| Ctrl+Home / Ctrl+End | Ke awal atau akhir draft. Saat draft kosong, ke awal atau akhir riwayat chat |
-| Ctrl+A / Ctrl+E | Ke awal atau akhir draft |
-| Page Up / Page Down | Pindah satu halaman di composer jika ada baris tersembunyi. Jika seluruh draft terlihat, gulir riwayat chat |
-| Ctrl+Page Up / Ctrl+Page Down | Gulir satu halaman riwayat chat meski composer bisa digulir |
+| ↑ / ↓ | Scroll one chat row when the draft is empty or fits on one line |
+| Mouse wheel | Scroll three rows on terminals with SGR mouse support |
+| Click or drag the scrollbar | Jump to a position or drag with the left mouse button |
+| Home / End | Move to the start or end of the current visual line, including soft wraps |
+| Ctrl+Home / Ctrl+End | Move to the start or end of the draft, or chat history if the draft is empty |
+| Ctrl+A / Ctrl+E | Move to the start or end of the draft |
+| Page Up / Page Down | Page through the composer when it has hidden lines, otherwise page through chat history |
+| Ctrl+Page Up / Ctrl+Page Down | Page through chat history even when the composer can scroll |
 
-Untuk memilih teks dengan mouse, tahan Shift jika terminal mendukungnya.
+Hold Shift to select text with the mouse if your terminal supports it.
 
-## Status sesi
+## Session status
 
-Di bawah composer, Nexi menampilkan model, thinking effort, direktori kerja dan penggunaan token dari permintaan terakhir yang berhasil. `local` berarti belum ada koneksi LLM. Nilai `default` berarti provider menentukan effort dan belum melaporkan nilainya.
+The footer shows `(Provider) Model`, thinking effort, and usage from the last successful request on the left. Nexi uses configured display names when available. Otherwise it shows the provider key and the final segment of the model ID. The working directory stays on the right, with `~` for the home directory. `local` means there is no LLM connection. `default` means the provider controls the effort and has not reported its value.
 
-| Indikator | Arti |
+| Indicator | Meaning |
 | --- | --- |
-| `ctx` | Estimasi porsi konteks dari total token dibagi kapasitas model. Persentase tampil jika kapasitas model diketahui. |
-| `in` / `out` | Token masukan dan keluaran |
-| `total` | Total token untuk satu permintaan, termasuk riwayat yang dikirim ulang |
-| `cache` | Persentase token masukan yang berasal dari cache provider |
+| `ctx` | Estimated context usage as a percentage of model capacity, shown when capacity is known |
+| `↑` / `↓` | Input and output tokens |
+| `tokens` | Total tokens for one request, including resubmitted history |
+| `cache` | Percentage of input tokens served from the provider cache |
 
-Nexi hanya menampilkan statistik yang tersedia, termasuk nilai nol. Statistik sejajar dengan model dan thinking effort, lalu turun ke baris berikutnya saat ruang tidak cukup. Footer disembunyikan jika terminal lebih kecil dari 28 kolom atau 8 baris.
+Nexi abbreviates large counts (for example, `125.4K` for 125,400 tokens) and hides the cache rate when it is zero. Statistics appear next to the model and thinking effort and wrap when space runs out. The footer hides below 28 columns or 8 rows.
 
-Tambahkan pengaturan di bawah ini untuk model yang terdaftar di provider. Ganti `ID-MODEL` dan kapasitas sesuai endpoint. Isi `reasoning_effort` hanya jika model mendukungnya. Nilai tersebut ikut dikirim ke API.
+Replace `MODEL-ID` with a registered model ID and adjust the capacity to match your endpoint. Set `reasoning_effort` only for models that support it. Nexi sends the value to the API.
 
 ```toml
-[providers.openai.settings."ID-MODEL"]
+[providers.openai.settings."MODEL-ID"]
 context_window = 128000
 reasoning_effort = "medium"
 ```
 
-## Pengaturan model
+## Model settings
 
-Setiap model bisa membawa metadata dan pengaturan permintaan sendiri di tabel `providers.<provider>.settings."<id model>"`. Semua kunci opsional; model tanpa tabel settings memakai pengaturan provider. Nexi hanya menulis pengaturan yang Anda isi, jadi TOML lama tetap terbaca dan tetap ditulis dengan bentuk yang sama. Salinan lengkap ada di [contoh konfigurasi](config.example.toml).
+Each model can define metadata and request options in `providers.<provider>.settings."<model ID>"`. All keys are optional. Models without a settings table inherit provider defaults. Nexi writes only configured settings, preserving compatibility with older TOML files. See the [full example](config.example.toml).
 
-| Kunci | Arti |
+| Key | Meaning |
 | --- | --- |
-| `display_name` | Label di daftar model. Tanpa nilai, ID model yang dipakai. |
-| `description` | Catatan pendek tentang model. Tidak dikirim ke API. |
-| `enabled` | `false` menyembunyikan model. Tanpa nilai berarti aktif. |
-| `api` | `responses` atau `chat-completions` untuk model ini saja. Tanpa nilai mengikuti provider. |
-| `context_window` | Total kapasitas konteks. Dipakai footer `ctx`. |
-| `max_input_tokens`, `max_output_tokens` | Batas masukan dan keluaran. Tidak boleh melebihi `context_window`. |
-| `default_output_tokens` | Batas keluaran yang dikirim setiap permintaan. Tanpa nilai berarti `auto`. Tidak boleh melebihi `max_output_tokens`. |
-| `reasoning_effort` | Nilai effort lama, misalnya `medium`. Tetap didukung. |
-| `input_modalities`, `output_modalities` | `text`, `image`, `audio`, `video`, `file`. Tanpa nilai berarti tidak ditentukan. |
-| `thinking` | Cara model menerima pengaturan reasoning. Lihat di bawah. |
-| `capabilities` | `tool_calling`, `parallel_tool_calls`, `streaming`, `structured_output`, `system_message`, `prompt_caching`. Masing-masing `auto`, `enabled`, atau `disabled`. |
-| `pricing` | `input_per_million`, `output_per_million`, `cache_read_per_million`, `cache_write_per_million` dalam USD per satu juta token. Harus bilangan terbatas dan tidak negatif. |
-| `advanced` | `temperature` (0.0–2.0), `top_p` (0.0–1.0), `max_retries`, `request_timeout_secs` (bawaan 120 detik), `headers`, `extra_params`, dan `compatibility`. |
+| `display_name` | Label in the model list. Defaults to the model ID. |
+| `description` | Short note about the model, excluded from API requests. |
+| `enabled` | Set to `false` to hide the model. Defaults to enabled. |
+| `api` | Protocol override for this model, either `responses` or `chat-completions`. Defaults to the provider protocol. |
+| `context_window` | Total context capacity used by the footer’s `ctx` indicator. |
+| `max_input_tokens`, `max_output_tokens` | Input and output limits. Neither may exceed `context_window`. |
+| `default_output_tokens` | Output limit sent on every request. Defaults to `auto` and must not exceed `max_output_tokens`. |
+| `reasoning_effort` | Legacy effort setting such as `medium`. Still supported. |
+| `input_modalities`, `output_modalities` | Lists of `text`, `image`, `audio`, `video`, or `file`. Unspecified by default. |
+| `thinking` | Reasoning settings described below. |
+| `capabilities` | Set `tool_calling`, `parallel_tool_calls`, `streaming`, `structured_output`, `system_message`, and `prompt_caching` individually to `auto`, `enabled`, or `disabled`. |
+| `pricing` | `input_per_million`, `output_per_million`, `cache_read_per_million`, and `cache_write_per_million` in USD per million tokens. Values must be finite and nonnegative. |
+| `advanced` | `temperature` (0.0–2.0), `top_p` (0.0–1.0), `max_retries`, `request_timeout_secs` (default 120 seconds), `headers`, `extra_params`, and `compatibility`. |
 
-`advanced.headers` digabungkan di atas header provider, dan nilai dari sisi model menang. `advanced.extra_params` digabungkan ke badan permintaan JSON dan menimpa nilai bawaan Nexi, kecuali `messages`, `model`, dan `stream` yang tidak pernah bisa ditimpa. Batas keluaran dikirim sebagai `max_tokens` pada Chat Completions dan `max_output_tokens` pada Responses. `compatibility.max_tokens_field = "enabled"` meminta `max_tokens`; Chat Completions memang sudah memakainya, sedangkan Responses tidak punya kolom itu sehingga tetap memakai `max_output_tokens`.
+Model-specific `advanced.headers` override matching provider headers. Nexi merges `advanced.extra_params` into the JSON request body. Custom values override defaults except for the protected fields `messages`, `model`, and `stream`. Chat Completions uses `max_tokens` for the output limit. Responses uses `max_output_tokens` even when `compatibility.max_tokens_field = "enabled"`, because Responses has no `max_tokens` field.
 
-Model reasoning bisa menjelaskan bentuk payload yang diterima provider:
+For reasoning models, describe the payload the provider accepts in the `thinking` table.
 
 ```toml
-[providers.openai.settings."ID-MODEL".thinking]
+[providers.openai.settings."MODEL-ID".thinking]
 support = "enabled"
 default_effort = "medium"
 efforts = ["minimal", "low", "medium", "high"]
 format = "thinking-budget"
 budget = 4096
 
-[providers.openai.settings."ID-MODEL".thinking.mapping]
+[providers.openai.settings."MODEL-ID".thinking.mapping]
 low = "low"
 medium = 4096
 high = "omit"
 xhigh = "unsupported"
 ```
 
-`format` berisi `auto` (bentuk bawaan tiap protokol), `reasoning-effort` (kolom `reasoning_effort` di akar badan), `reasoning-effort-nested` (`reasoning.effort`), `thinking-budget` (`thinking.budget_tokens`), atau `custom:jalur.bertitik` untuk kolom lain. `budget` berisi `auto` atau jumlah token. Nilai `mapping` boleh berupa teks apa pun, bilangan bulat, `true`/`false`, `omit` (tidak ada payload thinking untuk effort itu), atau `unsupported`. Tanpa blok `thinking`, perilakunya sama seperti sebelumnya: `reasoning.effort` untuk Responses dan `reasoning_effort` di akar untuk Chat Completions.
+Set `format` to `auto` for protocol defaults, `reasoning-effort` for root-level `reasoning_effort`, `reasoning-effort-nested` for `reasoning.effort`, `thinking-budget` for `thinking.budget_tokens`, or `custom:dotted.path` for another field. The `budget` accepts `auto` or a token count. Each `mapping` value may be a string, integer, boolean, `omit` to skip the thinking payload for that effort, or `unsupported`. Without a `thinking` block, Responses uses `reasoning.effort` and Chat Completions uses root-level `reasoning_effort`.
 
-Sebelum konfigurasi dipakai, Nexi memeriksa kunci provider (slug huruf kecil), `base_url`, pasangan `api_key`/`api_key_env`, nama variabel lingkungan, ID model yang kosong atau ganda, kunci `settings` yang tidak terdaftar di `models`, batas token yang saling bertentangan, effort yang tidak ada di `efforts`, rentang `temperature`/`top_p`, nilai `pricing`, dan `default_model` yang harus menunjuk provider/model yang terdaftar. Konfigurasi yang gagal pemeriksaan tidak pernah ditulis ke disk.
+Nexi validates lowercase provider slugs, `base_url`, the `api_key` and `api_key_env` options, environment variable names, empty or duplicate model IDs, settings for unregistered models, conflicting token limits, allowed efforts, `temperature` and `top_p` ranges, and pricing. The default model must reference a registered provider and model. Nexi never writes invalid configurations to disk.
 
-## Mengukur renderer
+## Renderer benchmarks
 
-Jalankan benchmark di mode release. Setiap skenario menggunakan 10.000 pesan sintetis pada terminal 120 × 40. Waktu mencakup pemrosesan input dan pembuatan ANSI di memori. Benchmark tidak menulis frame ke terminal dan tidak menghubungi LLM.
+Run benchmarks in release mode. Each scenario uses 10,000 synthetic messages in a 120 × 40 terminal. Timings cover input processing and in-memory ANSI generation. The benchmark skips terminal output and makes no LLM requests.
 
 ```sh
 cargo build --release --example render
@@ -228,4 +232,4 @@ for scenario in typing long scroll resize; do
 done
 ```
 
-`cold` mengukur frame pertama. `steady` menunjukkan rata-rata per frame setelah indeks terbentuk. Skenario `long` menambahkan pesan Unicode panjang, sedangkan `resize` bergantian antara 119 dan 120 kolom tanpa mengubah pembungkusan teks. Jika lebar baru mengubah pembungkusan, renderer menghitung ulang indeks baris.
+`cold` measures the first frame. `steady` gives the average frame time after indexing. The `long` scenario adds a long Unicode message. The `resize` scenario alternates between 119 and 120 columns without changing line wrapping. When a width change affects wrapping, the renderer rebuilds its row index.

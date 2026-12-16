@@ -104,12 +104,12 @@ pub(crate) fn resolve_selection(
             match unique_model(config, name) {
                 Some((provider, model)) => Ok(Some((provider.clone(), model.to_owned()))),
                 None => Err(anyhow::anyhow!(
-                    "--model harus menunjuk provider/model yang terdaftar: {name}"
+                    "--model must refer to a registered provider/model: {name}"
                 )),
             }
         }
         Err(_) if requested.is_none() => Ok(None),
-        Err(error) => Err(error.context("--model harus menunjuk provider/model yang terdaftar")),
+        Err(error) => Err(error.context("--model must refer to a registered provider/model")),
     }
 }
 
@@ -145,6 +145,23 @@ fn build_client(config: &Config, pinned: Option<&str>) -> Result<Llm> {
     Llm::new(&provider, &model)
 }
 
+fn selection_label(provider: &Provider, selection: &str, model: &str) -> String {
+    let key = selection.split('/').next().unwrap_or(selection);
+    let name = provider
+        .settings
+        .get(model)
+        .and_then(|settings| settings.display_name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| {
+            model
+                .rsplit('/')
+                .find(|part| !part.is_empty())
+                .unwrap_or(model)
+        });
+    format!("({}) {name}", provider.display(key).trim())
+}
+
 /// The effort and context window of a selection, read from the settings exactly
 /// like `Llm::new` does, without building a client.
 fn selection_values(provider: &Provider, model: &str) -> (Option<String>, Option<u64>) {
@@ -171,16 +188,19 @@ impl Session {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--model" => {
-                    model = Some(args.next().context("--model memerlukan provider/model")?)
+                    model = Some(
+                        args.next()
+                            .context("--model requires a provider/model argument")?,
+                    )
                 }
-                "--image" => paths.push(args.next().context("--image memerlukan path")?),
+                "--image" => paths.push(args.next().context("--image requires a file path")?),
                 "--help" | "-h" => {
                     println!(
-                        "nexi [--model provider/model] [--image FILE]...\nKonfigurasi: $XDG_CONFIG_HOME/nexi-agent/config.toml (bawaan ~/.config/nexi-agent/config.toml)"
+                        "nexi [--model provider/model] [--image FILE]...\nConfig: $XDG_CONFIG_HOME/nexi-agent/config.toml (default: ~/.config/nexi-agent/config.toml)"
                     );
                     std::process::exit(0);
                 }
-                _ => bail!("Argumen tidak dikenal: {arg}"),
+                _ => bail!("Unknown argument: {arg}"),
             }
         }
         // One resolution for both the path and the content: a legacy file is
@@ -189,7 +209,7 @@ impl Session {
         let Some(config) = loaded else {
             ensure!(
                 model.is_none() && paths.is_empty(),
-                "Buat {} terlebih dahulu",
+                "Create {} first",
                 path.display()
             );
             return Ok(Start::local(None, Some(path)));
@@ -219,12 +239,16 @@ impl Session {
         let client = build_client(&config, requested.as_deref())?;
         let (effort, context_window) = selection_values(&provider, &id);
         let attachments = images.len();
-        let mut status = match &requested {
-            Some(name) => name.clone(),
-            None => config.default_model.clone(),
-        };
+        let mut status = selection_label(
+            &provider,
+            requested.as_deref().unwrap_or(&config.default_model),
+            &id,
+        );
         if attachments > 0 {
-            status.push_str(&format!(" · {attachments} gambar"));
+            status.push_str(&format!(
+                " · {attachments} {}",
+                if attachments == 1 { "image" } else { "images" }
+            ));
         }
         let session = Self::spawn(
             Live {
@@ -296,7 +320,7 @@ impl Session {
                     .iter()
                     .map(|path| {
                         Image::from_bytes(&fs::read(path)?)
-                            .with_context(|| format!("Gagal memuat {}", path.display()))
+                            .with_context(|| format!("Failed to load {}", path.display()))
                     })
                     .collect::<Result<Vec<_>>>();
                 let pasted = match pasted {
@@ -386,10 +410,11 @@ impl Session {
             bail!("Model {model} is disabled: enable it in the model detail page first");
         }
         let (effort, context_window) = selection_values(&provider, &model);
-        let status = match &self.pinned {
-            Some(name) => name.clone(),
-            None => config.default_model.clone(),
-        };
+        let status = selection_label(
+            &provider,
+            self.pinned.as_deref().unwrap_or(&config.default_model),
+            &model,
+        );
         {
             let mut live = self.live.borrow_mut();
             live.status = status;
@@ -399,20 +424,20 @@ impl Session {
         }
         self.commands
             .send(Command::Config(Box::new(config)))
-            .context("Koneksi LLM terputus")
+            .context("Lost connection to the LLM")
     }
 
     pub fn send(&self, prompt: Prompt) -> Result<()> {
         self.commands
             .send(Command::Prompt(prompt))
-            .context("Koneksi LLM terputus")
+            .context("Lost connection to the LLM")
     }
 
     pub fn poll(&self) -> Result<Option<Result<Reply>>> {
         match self.replies.try_recv() {
             Ok(reply) => Ok(Some(reply)),
             Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => bail!("Koneksi LLM terputus"),
+            Err(TryRecvError::Disconnected) => bail!("Lost connection to the LLM"),
         }
     }
 }
@@ -443,6 +468,22 @@ mod tests {
             providers: BTreeMap::from([("acme".to_owned(), provider(models))]),
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn footer_uses_display_names_or_the_provider_key_and_last_model_segment() {
+        let id = "org/family/model";
+        let mut provider = provider(&[id]);
+        let selection = "acme/org/family/model";
+        assert_eq!(selection_label(&provider, selection, id), "(Acme) model");
+        provider.name = None;
+        provider.settings.entry(id.into()).or_default().display_name = Some("  ".into());
+        assert_eq!(selection_label(&provider, selection, id), "(acme) model");
+        provider.settings.get_mut(id).unwrap().display_name = Some("Custom / Pro".into());
+        assert_eq!(
+            selection_label(&provider, selection, id),
+            "(acme) Custom / Pro"
+        );
     }
 
     #[test]
@@ -545,7 +586,7 @@ mod tests {
             .context_window = NonZeroU64::new(2_000);
         session.reconfigure(second).expect("the save applies");
         // The footer state is correct before any reply arrives.
-        assert_eq!(session.status(), "acme/m1");
+        assert_eq!(session.status(), "(Acme) m1");
         assert_eq!(session.context_window(), Some(2_000));
         assert_eq!(session.config().default_model, "acme/m1");
 

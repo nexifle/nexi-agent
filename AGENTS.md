@@ -1,11 +1,17 @@
-# Panduan pengembangan Nexi Agent
+# Nexi Agent development guide
 
-## Kompatibilitas lintas terminal
+## Language
 
-Setiap implementasi wajib mendukung berbagai jenis terminal. Pertahankan fungsi utama CLI dan TUI di terminal dengan kemampuan berbeda, termasuk saat dijalankan melalui tmux.
+- Write all code in English, including identifiers, comments, documentation, examples, and tests.
+- Use English for every application-authored CLI and TUI string, including commands, labels, placeholders, hints, help, status messages, validation messages, and errors.
+- Preserve user input and provider content in their original language. Tests may include other languages when needed to verify multilingual input, rendering, or language checks.
 
-- Gunakan perilaku terminal standar sebagai dasar. Sediakan alternatif yang tetap berfungsi jika terminal tidak mendukung fitur tambahan seperti protokol keyboard Kitty, xterm modifyOtherKeys, mouse SGR, atau truecolor.
-- Jangan mengandalkan satu urutan byte untuk satu tombol. Pertahankan Ctrl+C untuk mengosongkan draft atau keluar saat draft kosong, Ctrl+D untuk keluar, Enter untuk mengirim, dan Ctrl+J untuk membuat baris baru ketika terminal tidak membedakan Shift+Enter dari Enter.
-- Pastikan navigasi tetap bisa dilakukan dengan keyboard tanpa mouse. Jaga keterbacaan saat ukuran terminal berubah dan pulihkan mode terminal saat aplikasi keluar.
-- Untuk setiap perubahan yang memengaruhi terminal, uji perilaku standar dan fitur tambahan yang relevan. Cakup beberapa keluarga terminal seperti Ghostty atau Kitty, xterm atau VTE, serta sesi tmux. Tambahkan tes regresi untuk variasi input yang ditemukan.
-- Laporkan lingkungan yang diuji langsung, skenario yang hanya disimulasikan, dan keterbatasan yang belum diverifikasi. Pengujian urutan byte di tmux tidak membuktikan kompatibilitas langsung dengan emulator asalnya.
+## Cross-terminal compatibility
+
+Every implementation must support multiple terminal families. Preserve core CLI and TUI behavior across terminal capabilities, including sessions running under tmux.
+
+- Start with standard terminal behavior. Provide working fallbacks for optional features such as the Kitty keyboard protocol, xterm modifyOtherKeys, SGR mouse reporting, and truecolor.
+- Support multiple byte sequences for the same key. Keep Ctrl+C for clearing the draft or exiting when empty, Ctrl+D for exiting, Enter for sending, and Ctrl+J for inserting a newline when the terminal sends the same code for Shift+Enter and Enter.
+- Keep all navigation accessible by keyboard. Maintain readability on resize and restore terminal modes on exit.
+- For every terminal change, test standard behavior and relevant optional features. Cover several terminal families such as Ghostty or Kitty, xterm or VTE, and tmux sessions. Add regression tests for input variants you discover.
+- Report which environments you tested directly, which scenarios you simulated, and what remains unverified. Replaying byte sequences in tmux does not establish direct compatibility with the originating emulator.

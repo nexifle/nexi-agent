@@ -376,15 +376,15 @@ mod tests {
 
     #[test]
     fn blocks_and_inline_styles() {
-        let doc = parse("# Judul\n\n> **tebal *miring***\n\n- [x] ~~lama~~\n- [baru](https://example.org)\n\n3. tiga",80,std::iter::empty()).unwrap();
+        let doc = parse("# Title\n\n> **bold *italic***\n\n- [x] ~~old~~\n- [new](https://example.org)\n\n3. three",80,std::iter::empty()).unwrap();
         assert_eq!(
             doc.text,
-            "Judul\n│ tebal miring\n• [x] lama\n• baru (https://example.org)\n3. tiga"
+            "Title\n│ bold italic\n• [x] old\n• new (https://example.org)\n3. three"
         );
         assert!(
             doc.spans
                 .iter()
-                .any(|(range, style)| &doc.text[range.clone()] == "miring"
+                .any(|(range, style)| &doc.text[range.clone()] == "italic"
                     && *style == BOLD | ITALIC)
         );
         assert!(doc.spans.iter().any(|(_, style)| *style == STRIKE));
@@ -401,11 +401,11 @@ mod tests {
 
     #[test]
     fn columns_use_terminal_width_and_markdown_alignment() {
-        let source = "Nama | Status | Jumlah\n:---|:---:|---:\n界 | **OK** | 2\n\nSelesai";
+        let source = "Name | Status | Amount\n:---|:---:|---:\n界 | **OK** | 2\n\nDone";
         let doc = parse(source, 40, std::iter::empty()).unwrap();
         assert_eq!(
             doc.text,
-            "Nama │ Status │ Jumlah\n─────┼────────┼───────\n界   │   OK   │      2\n\nSelesai"
+            "Name │ Status │ Amount\n─────┼────────┼───────\n界   │   OK   │      2\n\nDone"
         );
         let narrow = parse(source, 10, std::iter::empty()).unwrap();
         assert!(narrow.text.contains("1. 界\n2. OK\n3. 2"));

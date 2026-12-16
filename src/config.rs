@@ -695,7 +695,7 @@ pub fn validate_base_url(url: &str) -> Result<()> {
         parsed.is_some_and(|parsed| matches!(parsed.scheme(), "http" | "https")
             && parsed.query().is_none()
             && parsed.fragment().is_none()),
-        "base_url tidak valid: {url}"
+        "Invalid base_url: {url}"
     );
     Ok(())
 }
@@ -712,8 +712,7 @@ impl Config {
                 valid_provider_key(key),
                 "provider '{key}' key must be a lowercase slug: letters, digits and dashes without a leading or trailing dash"
             );
-            // `validate_base_url` keeps its own (legacy, Indonesian) message for
-            // its other callers; the configuration validator reports English.
+            // Include the provider key so users can locate the invalid URL.
             if validate_base_url(&provider.base_url).is_err() {
                 bail!(
                     "provider '{key}' base_url '{}' must be an absolute http(s) URL without query or fragment",
@@ -891,7 +890,7 @@ impl Config {
 
     /// Startup entry point: [`Config::load_at`] with the process environment.
     pub fn load_default() -> Result<(Option<Self>, PathBuf)> {
-        let home = std::env::home_dir().context("HOME tidak ditemukan")?;
+        let home = std::env::home_dir().context("Could not determine the home directory")?;
         let xdg = std::env::var_os("XDG_CONFIG_HOME");
         Self::load_at(xdg.as_deref(), &home)
     }
@@ -915,14 +914,14 @@ impl Config {
         let name = name.unwrap_or(&self.default_model);
         let (provider, model) = name
             .split_once('/')
-            .context("Gunakan format provider/model")?;
+            .context("Use the provider/model format")?;
         let settings = self
             .providers
             .get(provider)
-            .with_context(|| format!("Provider tidak dikenal: {provider}"))?;
+            .with_context(|| format!("Unknown provider: {provider}"))?;
         ensure!(
             !model.is_empty() && settings.models.iter().any(|id| id == model),
-            "Model tidak terdaftar: {name}"
+            "Unregistered model: {name}"
         );
         Ok((settings, model))
     }
@@ -1173,21 +1172,21 @@ mod tests {
         assert_eq!(model, "gpt-4.1");
         assert_eq!(
             config.select(Some("nope")).unwrap_err().to_string(),
-            "Gunakan format provider/model"
+            "Use the provider/model format"
         );
         assert_eq!(
             config
                 .select(Some("unknown/model"))
                 .unwrap_err()
                 .to_string(),
-            "Provider tidak dikenal: unknown"
+            "Unknown provider: unknown"
         );
         assert_eq!(
             config
                 .select(Some("openai/unknown"))
                 .unwrap_err()
                 .to_string(),
-            "Model tidak terdaftar: openai/unknown"
+            "Unregistered model: openai/unknown"
         );
         assert!(config.select(Some("openai/")).is_err());
     }
@@ -1535,10 +1534,7 @@ mod tests {
             "ws://example.com",
         ] {
             let error = validate_base_url(rejected).unwrap_err().to_string();
-            assert!(
-                error.contains("base_url tidak valid"),
-                "{rejected}: {error}"
-            );
+            assert!(error.contains("Invalid base_url"), "{rejected}: {error}");
         }
     }
 
@@ -1966,7 +1962,7 @@ mod tests {
             ),
             "{error}"
         );
-        assert!(!error.contains("tidak valid"), "{error}");
+        assert!(!error.contains("Invalid base_url"), "{error}");
     }
 
     // B1-07

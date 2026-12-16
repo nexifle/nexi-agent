@@ -19,6 +19,7 @@ mod components;
 mod provider;
 
 pub use components::Key;
+pub(crate) use components::fit;
 // The `/models` parser and the "fill only unset fields" merge are pure, so the
 // acceptance tests drive them without a terminal. They stay crate visible: the
 // CLI is the only consumer.
@@ -29,7 +30,7 @@ pub(crate) use provider::{
 };
 
 use crate::config::Config;
-use components::{KeyParser, Row, RowView, Select, fit, pad_column, pad_column_parts};
+use components::{KeyParser, Row, RowView, Select, pad_column, pad_column_parts};
 use provider::{ManageFlow, ModelFlow, ProviderFlow};
 use std::fmt;
 use std::path::PathBuf;

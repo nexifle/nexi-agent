@@ -1949,7 +1949,7 @@ fn b2_local_mode_with_a_valid_default_model_is_unchanged() {
     chat.status = Some(format!("{PROVIDER}/{MODEL}"));
     assert_eq!(
         crate::view::placeholder(&chat),
-        "Tulis pesan…",
+        "Type a message…",
         "a resolved model shows the normal placeholder, never the hint"
     );
     let footer = footer_text(&chat);

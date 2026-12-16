@@ -43,9 +43,7 @@ impl FromStr for Api {
         match value {
             "chat-completions" => Ok(Self::ChatCompletions),
             "responses" => Ok(Self::Responses),
-            other => bail!(
-                "protokol tidak dikenal: '{other}' (gunakan 'chat-completions' atau 'responses')"
-            ),
+            other => bail!("Unknown protocol '{other}' (use 'chat-completions' or 'responses')"),
         }
     }
 }
@@ -59,7 +57,7 @@ impl Image {
             [255, 216, 255, ..] => "image/jpeg",
             [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
             _ if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") => "image/webp",
-            _ => bail!("Format gambar harus PNG, JPEG, GIF, atau WebP"),
+            _ => bail!("Image must be a PNG, JPEG, GIF, or WebP file"),
         };
         Ok(Self(format!(
             "data:{mime};base64,{}",
@@ -249,7 +247,7 @@ impl Api {
                 let choice = &body["choices"][0];
                 ensure!(
                     choice["finish_reason"] != "length",
-                    "Jawaban terpotong oleh batas token"
+                    "The response reached the token limit and was truncated"
                 );
                 let message = &choice["message"];
                 message["content"]
@@ -262,22 +260,28 @@ impl Api {
                 if let Some(status) = body["status"].as_str() {
                     ensure!(
                         status == "completed",
-                        "Status Responses API: {status} ({})",
+                        "Responses API status: {status} ({})",
                         body["incomplete_details"]["reason"]
                     );
                 }
                 let mut parts = Vec::new();
-                for item in body["output"].as_array().context("Respons tanpa output")? {
+                for item in body["output"]
+                    .as_array()
+                    .context("Response is missing the output array")?
+                {
                     if item["type"] != "message" {
                         continue;
                     }
-                    for part in item["content"].as_array().context("Pesan tanpa content")? {
+                    for part in item["content"]
+                        .as_array()
+                        .context("Message is missing the content array")?
+                    {
                         match part["type"].as_str() {
                             Some("output_text") => {
-                                parts.push(part["text"].as_str().context("Teks tidak valid")?)
+                                parts.push(part["text"].as_str().context("Invalid text")?)
                             }
                             Some("refusal") => {
-                                parts.push(part["refusal"].as_str().context("Refusal tidak valid")?)
+                                parts.push(part["refusal"].as_str().context("Invalid refusal")?)
                             }
                             _ => {}
                         }
@@ -286,7 +290,7 @@ impl Api {
                 parts.join("\n")
             }
         };
-        ensure!(!text.trim().is_empty(), "Provider tidak mengembalikan teks");
+        ensure!(!text.trim().is_empty(), "The provider returned no text");
         Ok(text)
     }
 }
@@ -358,7 +362,7 @@ impl Llm {
                 env::var(name)
                     .ok()
                     .filter(|s| !s.trim().is_empty())
-                    .with_context(|| format!("Variabel {name} belum diisi"))?,
+                    .with_context(|| format!("Environment variable {name} is not set"))?,
             ),
             None => provider.api_key.clone().filter(|s| !s.trim().is_empty()),
         };
@@ -422,7 +426,7 @@ impl Llm {
             let body = response.json::<Value>().unwrap_or_default();
             let message = body["error"]["message"]
                 .as_str()
-                .unwrap_or("Permintaan gagal");
+                .unwrap_or("Request failed");
             bail!("HTTP {status}: {message}");
         }
         let body: Value = response.json()?;
@@ -492,9 +496,9 @@ fn custom_headers(
             continue;
         }
         let name = HeaderName::from_bytes(name.as_bytes())
-            .with_context(|| format!("Nama header tidak valid: {name}"))?;
+            .with_context(|| format!("Invalid header name: {name}"))?;
         let value = HeaderValue::from_str(value)
-            .with_context(|| format!("Nilai header {name} tidak valid"))?;
+            .with_context(|| format!("Invalid value for header {name}"))?;
         headers.insert(name, value);
     }
     Ok(headers)
@@ -518,12 +522,12 @@ mod tests {
         let worker = std::thread::spawn(move || {
             client.complete(&[
                 Message::User {
-                    text: "awal".into(),
+                    text: "start".into(),
                     images: vec![],
                 },
-                Message::Assistant("jawab".into()),
+                Message::Assistant("reply".into()),
                 Message::User {
-                    text: "lihat".into(),
+                    text: "look".into(),
                     images: vec![
                         Image::from_bytes(b"GIF89a").unwrap(),
                         Image::from_bytes(&[255, 216, 255]).unwrap(),
@@ -545,7 +549,7 @@ mod tests {
         let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
         req.respond(Response::from_string(reply.to_string()))
             .unwrap();
-        assert_eq!(worker.join().unwrap().unwrap().text, "satu\ndua");
+        assert_eq!(worker.join().unwrap().unwrap().text, "one\ntwo");
         assert_eq!(body["model"], "test");
         if api == "chat-completions" {
             assert_eq!(body["reasoning_effort"], "medium");
@@ -559,17 +563,17 @@ mod tests {
             "chat-completions",
             "/v1/chat/completions",
             json!({
-                "choices":[{"message":{"content":"satu\ndua"}}]
+                "choices":[{"message":{"content":"one\ntwo"}}]
             }),
         );
         assert_eq!(
             body["messages"][1],
-            json!({"role":"assistant","content":"jawab"})
+            json!({"role":"assistant","content":"reply"})
         );
         assert_eq!(
             body["messages"][2]["content"],
             json!([
-                {"type":"text","text":"lihat"},
+                {"type":"text","text":"look"},
                 {"type":"image_url","image_url":{"url":"data:image/gif;base64,R0lGODlh"}},
                 {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,/9j/"}}
             ])
@@ -583,7 +587,7 @@ mod tests {
             "/v1/responses",
             json!({
                 "status":"completed","output":[{"type":"reasoning"},{"type":"message","content":[
-                    {"type":"output_text","text":"satu"},{"type":"output_text","text":"dua"}
+                    {"type":"output_text","text":"one"},{"type":"output_text","text":"two"}
                 ]}]
             }),
         );
@@ -591,12 +595,12 @@ mod tests {
         assert_eq!(body["reasoning"]["effort"], "medium");
         assert_eq!(
             body["input"][1],
-            json!({"role":"assistant","content":"jawab"})
+            json!({"role":"assistant","content":"reply"})
         );
         assert_eq!(
             body["input"][2]["content"],
             json!([
-                {"type":"input_text","text":"lihat"},
+                {"type":"input_text","text":"look"},
                 {"type":"input_image","image_url":"data:image/gif;base64,R0lGODlh","detail":"auto"},
                 {"type":"input_image","image_url":"data:image/jpeg;base64,/9j/","detail":"auto"}
             ])
@@ -765,7 +769,7 @@ mod tests {
         provider.api_key = Some("sk-inline-789".into());
         provider.api_key_env = Some("NEXI_B1_ENV_MISSING".into());
         let error = Llm::new(&provider, "test").err().unwrap().to_string();
-        assert_eq!(error, "Variabel NEXI_B1_ENV_MISSING belum diisi");
+        assert_eq!(error, "Environment variable NEXI_B1_ENV_MISSING is not set");
         assert!(error.contains("NEXI_B1_ENV_MISSING"), "{error}");
         assert!(!error.contains("sk-inline-789"), "{error}");
 

@@ -24,7 +24,7 @@ struct Terminal(Termios);
 impl Terminal {
     fn enter() -> io::Result<Self> {
         if !stdin().is_terminal() || !stdout().is_terminal() {
-            return Err(io::Error::other("Jalankan nexi di terminal interaktif."));
+            return Err(io::Error::other("Run nexi in an interactive terminal."));
         }
         let original = termios::tcgetattr(stdin())?;
         let mut raw = original.clone();
@@ -153,7 +153,13 @@ fn main() -> anyhow::Result<()> {
     chat.directory = Some(directory);
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
     chat.status = session.as_ref().map(|s| s.status());
-    chat.workdir = std::env::current_dir()?.display().to_string();
+    let cwd = std::env::current_dir()?;
+    chat.workdir = std::env::home_dir()
+        .and_then(|home| cwd.strip_prefix(home).ok())
+        .map(|relative| std::path::PathBuf::from("~").join(relative))
+        .unwrap_or(cwd)
+        .display()
+        .to_string();
     // First run (no config yet): the wizard still knows where to save.
     chat.config_path = loaded_path
         .clone()
@@ -265,7 +271,9 @@ fn main() -> anyhow::Result<()> {
             rustix::io::read(stdin(), &mut buffer[..])?
         };
         if count == 0 {
-            chat.expire_escape();
+            if chat.expire_escape() {
+                previous_size = None;
+            }
         } else {
             if !read_input(&stdin(), &mut chat, &buffer[..count])? {
                 return Ok(());
@@ -290,7 +298,7 @@ fn main() -> anyhow::Result<()> {
                 && let Err(error) = open_image(path)
             {
                 chat.messages
-                    .push(('!', format!("Gagal membuka gambar ({error})")));
+                    .push(('!', format!("Failed to open image ({error})")));
                 chat.scroll.push(chat::Scroll::Bottom);
             }
             if let (Some(session), Some(prompt)) = (&session, chat.submission.take()) {

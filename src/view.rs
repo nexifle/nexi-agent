@@ -16,6 +16,7 @@ fn copy_column(cols: usize) -> Option<usize> {
     (cols >= 16).then(|| cols - 2)
 }
 const BASE: &str = RESET;
+const COMMAND: &str = "\x1b[1;32m";
 pub(crate) const ACCENT: &str = "\x1b[22;33m";
 pub(crate) const MUTED: &str = "\x1b[39;2m";
 const RESET: &str = "\x1b[0m";
@@ -34,8 +35,23 @@ pub(crate) fn placeholder(chat: &Chat) -> &'static str {
     if chat.status.is_none() && !chat.config.providers.is_empty() {
         LOCAL_NOTE
     } else {
-        "Tulis pesan…"
+        "Type a message…"
     }
+}
+
+fn decimal(value: f64) -> String {
+    format!("{value:.1}").trim_end_matches(".0").to_owned()
+}
+
+fn tokens(count: u64) -> String {
+    let mut value = count as f64;
+    for unit in ["", "K", "M", "B", "T", "P", "E"] {
+        if value < 999.95 {
+            return format!("{}{unit}", decimal(value));
+        }
+        value /= 1000.0;
+    }
+    count.to_string()
 }
 
 // Build the footer only when the session data or terminal dimensions change.
@@ -45,46 +61,66 @@ pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) 
     }
     let width = cols - 4;
     let usage = chat.usage;
-    let mut items = Vec::new();
-    if let Some(effort) = chat
-        .effort
-        .as_deref()
-        .or(chat.status.as_ref().map(|_| "default"))
-    {
-        items.push(format!("thinking {}", compact(effort, 12)));
-    }
-    if let (Some(n), Some(window)) = (usage.total, chat.context_window) {
-        items.push(format!("ctx {:.1}%", 100.0 * n as f64 / window as f64));
-    }
-    for (label, value) in [
-        ("in", usage.input),
-        ("out", usage.output),
-        ("total", usage.total),
-    ] {
-        if let Some(value) = value {
-            items.push(format!("{label} {value}"));
-        }
-    }
-    if let Some(rate) = usage.cache_rate() {
-        items.push(format!("cache {rate:.1}%"));
-    }
-
     let model = compact(chat.status.as_deref().unwrap_or("local"), width);
     let mut used = model.width();
     let mut lines = vec![format!("{ACCENT}{model}{MUTED}")];
-    for item in items {
-        let item = compact(&item, width);
-        if used + 3 + item.width() > width {
+    // Measure plain text only. Escape sequences never consume terminal cells.
+    let mut field = |gap: &str, label: &str, number: &str, suffix: &str| {
+        let cells = label.width() + number.width() + suffix.width();
+        if used + gap.width() + cells > width {
             lines.push(String::new());
             used = 0;
         }
         let line = lines.last_mut().unwrap();
         if used > 0 {
-            line.push_str(" · ");
-            used += 3;
+            line.push_str(gap);
+            used += gap.width();
         }
-        line.push_str(&item);
-        used += item.width();
+        line.push_str(label);
+        if !number.is_empty() {
+            write!(line, "{BASE}{number}{MUTED}").unwrap();
+        }
+        line.push_str(suffix);
+        used += cells;
+    };
+    let sep = " · ";
+    if let Some(effort) = chat
+        .effort
+        .as_deref()
+        .or(chat.status.as_ref().map(|_| "default"))
+    {
+        field(sep, &format!("thinking {}", compact(effort, 12)), "", "");
+    }
+    if let (Some(n), Some(window)) = (usage.total, chat.context_window) {
+        let percent = decimal(100.0 * n as f64 / window as f64);
+        field(sep, "ctx ", &compact(&percent, width - 5), "%");
+    }
+    if let Some(n) = usage.input {
+        field(sep, "↑ ", &tokens(n), "");
+    }
+    if let Some(n) = usage.output {
+        field(
+            if usage.input.is_some() { "  " } else { sep },
+            "↓ ",
+            &tokens(n),
+            "",
+        );
+    }
+    if let Some(n) = usage.total {
+        field(
+            sep,
+            "",
+            &tokens(n),
+            if n == 1 { " token" } else { " tokens" },
+        );
+    }
+    if let Some(rate) = usage.cache_rate().filter(|rate| *rate > 0.0) {
+        let percent = if rate < 0.05 {
+            "<0.1".to_owned()
+        } else {
+            decimal(rate)
+        };
+        field(sep, "cache ", &percent, "%");
     }
 
     // Give the project directory the free space at the right edge.
@@ -151,6 +187,10 @@ struct History {
     grab: Option<(bool, usize)>,
 }
 
+fn has_padding(role: char) -> bool {
+    matches!(role, '›' | '●')
+}
+
 impl History {
     // Continuation k of the index occupies visual row message_id + k + 1.
     fn start(&self, row: usize) -> (usize, usize) {
@@ -174,7 +214,7 @@ impl History {
             anchor = self.top.map(|i| self.start(i));
             if let Some((id, offset)) = &mut anchor
                 && self.padded != padded
-                && chat.messages[*id].0 == '›'
+                && has_padding(chat.messages[*id].0)
             {
                 *offset = if padded {
                     *offset + 1
@@ -204,10 +244,10 @@ impl History {
                 .documents
                 .get(&id)
                 .map_or(text.as_str(), |d| d.text.as_str());
-            if padded && *mark == '›' {
+            if padded && has_padding(*mark) {
                 // The next bubble's implicit first row replaces the trailing
                 // padding of the previous one, even across incremental updates.
-                if id > 0 && chat.messages[id - 1].0 == '›' {
+                if id > 0 && chat.messages[id - 1].0 == *mark {
                     self.extra.pop();
                 }
                 self.max_width = self.max_width.max(text.len());
@@ -324,7 +364,7 @@ impl History {
         if !matches!(role, '›' | '●') {
             return false;
         }
-        if self.padded && *role == '›' {
+        if self.padded {
             let len = self
                 .documents
                 .get(&id)
@@ -346,7 +386,7 @@ impl History {
             .documents
             .get(&id)
             .map_or(text.as_str(), |d| d.text.as_str());
-        let padded = self.padded && *mark == '›';
+        let padded = self.padded && has_padding(*mark);
         let end = match self.extra.get(i - id) {
             Some(&(next, offset)) if next == id => offset,
             _ => text.len() + usize::from(padded),
@@ -507,6 +547,7 @@ impl Viewport {
                 let (mark, text) = history.line(chat, index);
                 let (id, start) = history.start(index);
                 let doc = history.documents.get(&id);
+                let offset = start.saturating_sub(usize::from(history.padded));
                 let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
                 if user {
                     write!(frame, "{surface}\x1b[K").unwrap();
@@ -516,7 +557,6 @@ impl Viewport {
                         frame.push_str("   ");
                     }
 
-                    let offset = start.saturating_sub(usize::from(history.padded));
                     linked_text(
                         frame,
                         links,
@@ -531,7 +571,7 @@ impl Viewport {
                     let color = if mark == '!' { "\x1b[31m" } else { ACCENT };
                     write!(frame, " {color}{mark}{BASE} ").unwrap();
                     if let Some(doc) = doc {
-                        doc.draw(frame, text, start, BASE)
+                        doc.draw(frame, text, offset, BASE)
                     } else {
                         frame.push_str(text)
                     }
@@ -573,6 +613,7 @@ pub struct Renderer {
     pub feedback: Option<(usize, bool)>,
     usage: crate::usage::Usage,
     footer_lines: usize,
+    menu_height: usize,
     hidden: (usize, usize),
     effort: Option<String>,
     /// Session label the last footer was built from. Part of the cache key: a
@@ -581,6 +622,100 @@ pub struct Renderer {
     /// Context window the last footer was built from. A live reconfigure can
     /// change only this, and the `ctx %` item must not stay stale.
     context_window: Option<u64>,
+}
+
+fn draw_suggestions(
+    frame: &mut String,
+    chat: &Chat,
+    top: usize,
+    height: usize,
+    cols: usize,
+    count: usize,
+) {
+    let selected = chat.selected_suggestion();
+    // Keep the command first on short screens, then shortcuts and the heading.
+    let header = usize::from(height >= 3);
+    let items = height.saturating_sub(1 + header).clamp(1, 6).min(count);
+    let gaps = height.saturating_sub(header + items + 1);
+    let start = top + header + usize::from(gaps >= 3);
+    let footer = start + items + usize::from(gaps >= 1);
+    for row in top..top + height {
+        if !(start..start + items).contains(&row) {
+            write!(frame, "\x1b[{row};1H{BASE}\x1b[K").unwrap();
+        }
+    }
+    if header > 0 {
+        let prefix = if cols >= 18 { " ─ Commands " } else { " " };
+        write!(frame, "\x1b[{top};1H{MUTED}{prefix}").unwrap();
+        frame.extend(std::iter::repeat_n('─', cols - prefix.width() - 1));
+        frame.push_str(RESET);
+    }
+    let first = (selected + 1).saturating_sub(items);
+    let rows = chat.suggestions().skip(first).take(items);
+    for (i, (name, description)) in rows.enumerate() {
+        let active = first + i == selected;
+        let marker = if active { "›" } else { " " };
+        let style = if active { "\x1b[1;33m" } else { BASE };
+        let name = crate::wizard::fit(name, cols - TEXT_COL);
+        write!(
+            frame,
+            "\x1b[{};1H{BASE}\x1b[K{style} {marker} {name}",
+            start + i
+        )
+        .unwrap();
+        let space = cols.saturating_sub(TEXT_COL + name.width() + 3);
+        if space >= 8 {
+            let desc = crate::wizard::fit(description, space);
+            write!(frame, "{BASE}{MUTED}   {desc}").unwrap();
+        }
+        frame.push_str(RESET);
+    }
+    if height > items {
+        write!(frame, "\x1b[{footer};4H{BASE}").unwrap();
+        let position = if count > 1 {
+            format!("{}/{count}", selected + 1)
+        } else {
+            String::new()
+        };
+        let width = cols - TEXT_COL;
+        let budget = width.saturating_sub(if count > 1 { position.len() + 3 } else { 0 });
+        let hints = [
+            ("↑↓", "select"),
+            ("Tab", "complete"),
+            ("Enter", "run"),
+            ("Esc", "close"),
+        ];
+        let hints = &hints[usize::from(count == 1)..];
+        let full_width = hints
+            .iter()
+            .map(|(key, label)| key.width() + 1 + label.len())
+            .sum::<usize>()
+            + 3 * (hints.len() - 1);
+        let mut used = 0;
+        for &(key, label) in hints {
+            let gap = if used == 0 {
+                ""
+            } else if full_width <= budget {
+                "   "
+            } else {
+                " "
+            };
+            if used + gap.len() + key.width() > budget {
+                break;
+            }
+            write!(frame, "{gap}{key}").unwrap();
+            used += gap.len() + key.width();
+            if full_width <= budget {
+                write!(frame, "{MUTED} {label}{BASE}").unwrap();
+                used += label.len() + 1;
+            }
+        }
+        if count > 1 && position.len() <= width {
+            let gap = if used > 0 { "   " } else { "" };
+            write!(frame, "{gap}\x1b[1m{position}").unwrap();
+        }
+        frame.push_str(RESET);
+    }
 }
 
 fn composer_limit(rows: usize) -> usize {
@@ -712,16 +847,27 @@ impl Renderer {
         } else if !composer.manual {
             composer.top = composer.top.clamp((line + 1).saturating_sub(height), line);
         }
-        let visible = divider - 1 - pad;
-        let layout_changed =
-            resized || old_lines != self.footer_lines || self.viewport.height != visible;
+        // Reuse the divider for the menu footer and keep one history row.
+        let available = divider - 1 - pad;
+        let count = chat.suggestions().count();
+        let menu_height = if count == 0 {
+            0
+        } else {
+            (count.min(6) + 5).min(available)
+        };
+        let visible = available - menu_height.saturating_sub(1);
+        let layout_changed = resized
+            || old_lines != self.footer_lines
+            || self.viewport.height != visible
+            || self.menu_height != menu_height;
+        self.menu_height = menu_height;
         let chat_width = if copy_column(cols).is_some() {
             width - COPY_GUTTER
         } else {
             width
         };
         self.history
-            .update(chat, chat_width, rows >= 8 && cols >= 10);
+            .update(chat, chat_width, rows >= 8 && cols >= 10 && visible > 1);
         let (top, total) = self
             .history
             .position(chat, visible, divider..divider + height);
@@ -765,7 +911,10 @@ impl Renderer {
                     write!(frame, "\x1b[{row};1H{surface}\x1b[K").unwrap();
                     if count > 0 {
                         let label = if cols >= 20 {
-                            format!("{arrow} {count} baris")
+                            format!(
+                                "{arrow} {count} {}",
+                                if count == 1 { "line" } else { "lines" }
+                            )
                         } else {
                             format!("{arrow}{count}")
                         };
@@ -784,6 +933,9 @@ impl Renderer {
                 }
                 frame.push_str(RESET);
             }
+        }
+        if menu_height > 0 {
+            draw_suggestions(frame, chat, visible + 1, menu_height, cols, count);
         }
         if wizard.is_some() {
             // The wizard replaces the whole composer block: background and
@@ -821,6 +973,7 @@ impl Renderer {
             }
             return frame;
         }
+        let command = chat.command_range();
         for i in first..first + height {
             let end = draft.get(i + 1).copied().unwrap_or(chat.draft.len());
             write!(frame, "\x1b[{};1H{surface}\x1b[K", divider + 1 + i - first).unwrap();
@@ -838,12 +991,30 @@ impl Renderer {
                 }
             } else {
                 let text = chat.draft[draft[i]..end].trim_end_matches('\n');
+                // Only leading whitespace can precede a command. Keep the rest
+                // of the row on the normal attachment/link rendering path.
+                let mut consumed = 0;
+                if let Some(token) = &command
+                    && token.start < draft[i] + text.len()
+                    && token.end > draft[i]
+                {
+                    let start = token.start.saturating_sub(draft[i]);
+                    consumed = (token.end - draft[i]).min(text.len());
+                    frame.push_str(&text[..start]);
+                    frame.push_str(COMMAND);
+                    frame.push_str(&text[start..consumed]);
+                    frame.push_str(surface);
+                }
                 linked_text(
                     frame,
                     &mut self.links,
-                    (divider + i - first, TEXT_COL, surface),
-                    text,
-                    draft[i],
+                    (
+                        divider + i - first,
+                        TEXT_COL + text[..consumed].width(),
+                        surface,
+                    ),
+                    &text[consumed..],
+                    draft[i] + consumed,
                     chat.images(None),
                     None,
                 );
@@ -876,6 +1047,79 @@ mod tests {
     use super::*;
 
     const SURFACE: &str = "\x1b[0;48;2;30;30;30m";
+
+    #[test]
+    fn slash_suggestions_use_the_divider_and_restore_history() {
+        let mut chat = Chat::default();
+        chat.messages.push(('●', "latest".into()));
+        let mut renderer = Renderer::default();
+        let size = (100, 20);
+        renderer.render(&mut chat, size);
+        let height = renderer.viewport.height;
+        chat.input(b"/");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("› /provider"));
+        assert!(frame.contains("Manage providers and models"));
+        let heading = format!(" ─ Commands {}{RESET}", "─".repeat(87));
+        assert!(frame.find(&heading).unwrap() < frame.find("› /provider").unwrap());
+        assert!(frame.contains(&format!("Tab{MUTED} complete")));
+        assert!(!frame.contains("↑↓"));
+        assert!(frame.contains(&format!("\x1b[{height};4H{BASE}")));
+        assert!(!frame.contains("1/1"));
+        assert!(!frame.contains(COMMAND));
+        for n in 0..9 {
+            chat.commands.register(&format!("/test{n}"), "test", |_| {});
+        }
+        chat.input(b"\x1b[A");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("\x1b[1;33m › /test8"));
+        assert!(frame.contains("\x1b[1m10/10"));
+        assert!(!frame.contains("/test2"));
+        let footer = format!("\x1b[{height};4H{BASE}↑↓{MUTED} select");
+        assert!(frame.contains(&footer));
+        assert_eq!(renderer.viewport.height, height - 10);
+        chat.input(b"\x1b[B");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains(&footer));
+        assert!(frame.contains("\x1b[1m1/10"));
+        assert!(frame.contains("› /provider"));
+        let narrow = renderer.render(&mut chat, (30, 12));
+        assert!(narrow.contains("─ Commands ─"));
+        assert!(narrow.contains("↑↓ Tab Enter Esc"));
+        assert!(narrow.contains("\x1b[1m1/10"));
+        renderer.render(&mut chat, size);
+        chat.input(b"\x1b");
+        assert!(chat.expire_escape());
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("latest"));
+        assert!(!frame.contains("─ Commands"));
+        assert_eq!(renderer.viewport.height, height);
+        for rows in 3..=20 {
+            chat.input(b"\x03/");
+            assert!(renderer.render(&mut chat, (8, rows)).contains("› /pr…"));
+        }
+    }
+
+    #[test]
+    fn slash_highlight_preserves_wrap_arguments_and_attachment_columns() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        renderer.set_background([0; 3]);
+        chat.input(b"/prov\t");
+        let frame = renderer.render(&mut chat, (9, 20));
+        assert!(frame.contains(&format!("{COMMAND}/prov{SURFACE}")));
+        assert!(frame.contains(&format!("{COMMAND}ider{SURFACE}")));
+        assert!(!frame.contains("Manage providers"));
+        chat.input(b" arg ");
+        chat.attach_image(1, "/tmp/s.png".into());
+        let frame = renderer.render(&mut chat, (80, 24));
+        assert!(frame.contains(&format!("{COMMAND}/provider{SURFACE} arg ")));
+        assert_eq!(
+            renderer.links[0].columns.start,
+            TEXT_COL + "/provider arg ".len()
+        );
+        assert_eq!(chat.draft, "/provider arg [#image 1]");
+    }
 
     #[test]
     fn terminal_background_is_default_until_a_reply_repaints_both_surfaces() {
@@ -911,10 +1155,12 @@ mod tests {
         for (offset, col, expected) in [
             (1, 48, Some(0)),
             (2, 48, None),
-            (3, 47, Some(1)),
-            (3, 50, None),
-            (4, 48, None),
+            (3, 48, None),
+            (4, 47, Some(1)),
+            (4, 50, None),
             (5, 48, None),
+            (6, 48, None),
+            (7, 48, None),
         ] {
             chat.input(
                 format!(
@@ -999,11 +1245,11 @@ mod tests {
         chat.input(b"\r");
         assert_eq!(chat.submission.as_ref().unwrap().text, "**hello**");
         chat.waiting = false;
-        chat.messages.push(('●', "*jawaban*".into()));
+        chat.messages.push(('●', "*answer*".into()));
         let frame = r.render(&mut chat, (60, 24));
         assert!(frame.contains(&format!("\x1b[1mhello{RESET}{SURFACE}")));
-        assert!(frame.contains(&format!("\x1b[3mjawaban{RESET}{BASE}")));
-        assert_eq!(chat.messages[1].1, "*jawaban*");
+        assert!(frame.contains(&format!("\x1b[3manswer{RESET}{BASE}")));
+        assert_eq!(chat.messages[1].1, "*answer*");
     }
 
     #[test]
@@ -1090,10 +1336,10 @@ mod tests {
         let mut r = Renderer::default();
         chat.input(b"one\ntwo\nthree\nfour\nfive\nsix\nseven\neight");
         let size = (60, 16);
-        assert!(r.render(&mut chat, size).contains("↑ 5 baris"));
+        assert!(r.render(&mut chat, size).contains("↑ 5 lines"));
         chat.input(b"\x1b[<64;5;13M");
         let frame = r.render(&mut chat, size);
-        assert!(frame.contains("↑ 2 baris") && frame.contains("↓ 3 baris"));
+        assert!(frame.contains("↑ 2 lines") && frame.contains("↓ 3 lines"));
         chat.input(b"\x1b[<0;5;13M\x1b[<0;5;13mX");
         assert!(chat.draft.contains("fXour"));
         assert!(r.render(&mut chat, size).ends_with("\x1b[13;6H\x1b[?25h"));
@@ -1101,7 +1347,7 @@ mod tests {
         assert_eq!(chat.cursor, "one\ntwo\nthree\nfX".len());
         chat.input(b"\r");
         let frame = r.render(&mut chat, size);
-        assert!(!frame.contains("baris"));
+        assert!(!frame.contains("lines"));
         assert_eq!(r.hidden, (0, 0));
     }
     #[test]
@@ -1204,6 +1450,39 @@ mod tests {
         assert_eq!(chat.cursor, 8);
     }
     #[test]
+    fn agent_replies_share_one_spacer_and_keep_wrapped_markdown_aligned() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.messages.push(('●', "first".into()));
+        r.render(&mut chat, (12, 20));
+        chat.messages.push(('●', "**abcdefghij**".into()));
+        let frame = r.render(&mut chat, (12, 20));
+        assert!(frame.contains("\x1b[1mabcdefgh\x1b[0m"));
+        assert!(frame.contains("\x1b[1mij\x1b[0m"));
+        let lines = (0..r.viewport.total)
+            .map(|row| r.history.line(&chat, row))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                (' ', ""),
+                ('●', "first"),
+                (' ', ""),
+                ('●', "abcdefgh"),
+                (' ', "ij"),
+                (' ', ""),
+            ]
+        );
+        assert_eq!(chat.copy_text(1), "**abcdefghij**");
+        r.render(&mut chat, (12, 6));
+        assert_eq!(r.viewport.total, 3);
+        assert_eq!(r.history.line(&chat, 1), ('●', "abcdefgh"));
+        r.render(&mut chat, (80, 24));
+        assert_eq!(r.viewport.total, 5);
+        assert_eq!(r.history.line(&chat, 3), ('●', "abcdefghij"));
+    }
+
+    #[test]
     fn adjacent_user_messages_share_one_padding_row() {
         let mut chat = Chat::default();
         let mut history = History::default();
@@ -1235,7 +1514,9 @@ mod tests {
                 (' ', ""),
                 ('›', "d"),
                 (' ', ""),
+                (' ', ""),
                 ('●', "ok"),
+                (' ', ""),
                 (' ', ""),
                 ('›', "e"),
                 (' ', ""),
@@ -1265,9 +1546,31 @@ mod tests {
         assert_eq!(chat.messages[0].1, "abcde界d");
     }
     #[test]
+    fn footer_compacts_token_counts_and_keeps_usage_on_the_left() {
+        assert_eq!(tokens(999), "999");
+        assert_eq!(tokens(1000), "1K");
+        assert_eq!(tokens(125400), "125.4K");
+        assert_eq!(tokens(999999), "1M");
+        let mut chat = Chat::default();
+        chat.status = Some("(Riksa) flash".into());
+        chat.usage = crate::usage::Usage {
+            input: Some(31),
+            output: Some(32),
+            total: Some(63),
+            cached: Some(0),
+        };
+        chat.workdir = "~/project".into();
+        let mut frame = String::new();
+        assert_eq!(footer(&mut frame, &chat, 180, 20), 1);
+        assert!(frame.contains(&format!("{ACCENT}(Riksa) flash{MUTED} · thinking default · ↑ {BASE}31{MUTED}  ↓ {BASE}32{MUTED} · {BASE}63{MUTED} tokens")));
+        assert!(frame.ends_with(&format!("~/project{RESET}")));
+        assert!(!frame.contains("cache"));
+    }
+
+    #[test]
     fn footer_wraps_whole_fields_and_preserves_reported_zeroes() {
         let mut chat = Chat::default();
-        chat.status = Some("cloud/model".into());
+        chat.status = Some("(Cloud) model".into());
         chat.workdir = "~/project".into();
         let mut frame = String::new();
         assert_eq!(footer(&mut frame, &chat, 80, 24), 1);
@@ -1277,11 +1580,12 @@ mod tests {
         chat.usage.cached = Some(0);
         frame.clear();
         assert_eq!(footer(&mut frame, &chat, 100, 24), 1);
-        assert!(frame.contains("in 100 · out 0 · cache 0.0%"));
+        assert!(frame.contains(&format!("↑ {BASE}100{MUTED}  ↓ {BASE}0{MUTED}")));
+        assert!(!frame.contains("cache"));
         assert!(!frame.contains("total "));
         frame.clear();
         assert!(footer(&mut frame, &chat, 36, 24) > 1);
-        assert!(frame.contains("cache 0.0%"));
+        assert!(!frame.contains("cache"));
     }
 
     #[test]
@@ -1309,7 +1613,7 @@ mod tests {
     #[test]
     fn footer_reports_last_usage_and_escapes_terminal_controls() {
         let mut chat = Chat::default();
-        chat.status = Some("cloud/model".into());
+        chat.status = Some("(Cloud) model".into());
         chat.workdir = "/test/\x1b[2Jdir".into();
         chat.context_window = Some(2000);
         let mut r = Renderer::default();
@@ -1329,14 +1633,15 @@ mod tests {
             },
         }));
         let frame = r.render(&mut chat, (100, 20));
+        let frame = frame.replace(BASE, "").replace(MUTED, "");
         for part in [
-            "ctx 25.0%",
-            "in 400",
-            "out 100",
-            "total 500",
-            "cache 20.0%",
+            "ctx 25%",
+            "↑ 400",
+            "↓ 100",
+            "500 tokens",
+            "cache 20%",
             "thinking high",
-            "cloud/model",
+            "(Cloud) model",
             "dir",
         ] {
             assert!(frame.contains(part), "{part}");
@@ -1510,9 +1815,9 @@ mod tests {
         );
 
         // A new model repaints just as eagerly.
-        chat.status = Some("acme/m2".to_owned());
+        chat.status = Some("(Acme) m2".to_owned());
         let third = renderer.render(&mut chat, size).to_owned();
-        assert!(third.contains("acme/m2"), "{third:?}");
+        assert!(third.contains("(Acme) m2"), "{third:?}");
         assert!(!third.contains("local"), "{third:?}");
     }
 
@@ -1547,14 +1852,17 @@ mod tests {
         let size = (48, 40);
         let frame = r.render(&mut chat, size).to_owned();
         let area = chat.composer.area.clone();
-        assert!(!frame.contains("Tulis pesan…"), "no composer placeholder");
+        assert!(
+            !frame.contains("Type a message…"),
+            "no composer placeholder"
+        );
         assert!(
             !frame.contains("\x1b[?25h"),
             "the caret stays hidden while the wizard is open"
         );
         assert!(frame.contains("Add provider"), "root menu label");
         assert!(frame.contains("↑↓ select"), "root hints");
-        assert!(!frame.contains("baris"), "no hidden-line draft markers");
+        assert!(!frame.contains("lines"), "no hidden-line draft markers");
         assert_eq!(area.len(), 5, "root menu height follows the content");
 
         // Same history rendered without the wizard: everything above the
