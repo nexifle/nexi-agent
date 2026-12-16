@@ -65,6 +65,15 @@ pub(super) fn read_with_calls(
             .into_iter()
             .find_map(Value::as_str)
             .unwrap_or("Incomplete response");
+            if super::retry::provider_error(&chunk["error"])
+                || super::retry::provider_error(&chunk["response"]["error"])
+                || super::retry::provider_error(&chunk)
+            {
+                return Err(super::retry::failure(
+                    format!("Provider stream failed: {reason}"),
+                    None,
+                ));
+            }
             bail!("Provider stream failed: {reason}");
         }
         let usage = Usage::parse(
@@ -123,7 +132,12 @@ pub(super) fn read_with_calls(
         }
         event.clear();
     }
-    ensure!(finished, "Response stream ended before completion");
+    if !finished {
+        return Err(super::retry::failure(
+            "Response stream ended before completion".into(),
+            None,
+        ));
+    }
     ensure!(
         calls.pending() || !reply.text.trim().is_empty(),
         "The provider returned no text"

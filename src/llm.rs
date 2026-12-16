@@ -1,5 +1,7 @@
 #[path = "llm/calls.rs"]
 mod calls;
+#[path = "llm/retry.rs"]
+mod retry;
 use calls::Calls;
 pub use calls::Progress;
 use tools::Tools;
@@ -401,17 +403,12 @@ impl Llm {
         let timeout = advanced
             .and_then(|advanced| advanced.request_timeout_secs)
             .unwrap_or(120);
-        let mut builder = Client::builder()
+        // One retry budget covers transport, HTTP and stream failures.
+        let http = Client::builder()
             .timeout(Duration::from_secs(timeout))
-            .redirect(Policy::none());
-        if let Some(retries) = advanced.and_then(|advanced| advanced.max_retries) {
-            // `max_retries` drives reqwest's retry budget for this host; without
-            // it the client keeps reqwest's default policy.
-            let host = base.host_str().unwrap_or_default().to_owned();
-            builder =
-                builder.retry(reqwest::retry::for_host(host).max_retries_per_request(retries));
-        }
-        let http = builder.build()?;
+            .redirect(Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
         Ok(Self {
             http,
             endpoint,
@@ -494,12 +491,41 @@ impl Llm {
         {
             body["parallel_tool_calls"] = json!(setting.resolve());
         }
+        let limit = self
+            .settings
+            .advanced
+            .as_ref()
+            .and_then(|a| a.max_retries)
+            .unwrap_or(3);
         let mut usage = Usage::default();
         loop {
-            let mut calls = Calls::default();
-            let mut reply = self.request_once(&mut body, mode, &mut calls, |text, counts| {
-                emit(text, usage.plus(counts))
-            })?;
+            let mut retries = 0;
+            let (mut reply, calls) = loop {
+                // Discard incomplete tool arguments before replaying the same request.
+                let mut calls = Calls::default();
+                let result = self.request_once(&mut body, mode, &mut calls, |text, counts| {
+                    emit(text, usage.plus(counts))
+                });
+                match result {
+                    Ok(reply) => break (reply, calls),
+                    Err(error) => {
+                        let delay = retry::delay(&error, retries).filter(|_| retries < limit);
+                        let Some(delay) = delay else {
+                            if retries == 0 {
+                                return Err(error);
+                            }
+                            let label = if retries == 1 { "retry" } else { "retries" };
+                            bail!("Request failed after {retries} {label}\n{error:#}");
+                        };
+                        retries += 1;
+                        progress(Progress::Retrying(format!(
+                            "Retry {retries}/{limit} · {}s delay · {error}",
+                            delay.as_secs()
+                        )))?;
+                        std::thread::sleep(delay);
+                    }
+                }
+            };
             usage = usage.plus(reply.usage);
             if !calls.pending() {
                 reply.usage = usage;
@@ -522,11 +548,30 @@ impl Llm {
             if status.is_success() {
                 break response;
             }
-            let error = response.json::<Value>().unwrap_or_default();
+            let after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let raw = response.text().unwrap_or_default();
+            let error = serde_json::from_str::<Value>(&raw).unwrap_or_default();
             let message = error["error"]["message"]
                 .as_str()
+                .or_else(|| error["message"].as_str())
+                .or_else(|| error["error"].as_str())
+                .or_else(|| error["detail"].as_str())
+                .or_else(|| {
+                    (error.is_null() && !raw.trim_start().starts_with('<')).then_some(raw.trim())
+                })
+                .filter(|s| !s.is_empty())
                 .unwrap_or("Request failed");
-            // Only retry explicit parameter rejections, never a partially read answer.
+            if retry::status(status.as_u16()) {
+                return Err(retry::failure(
+                    format!("HTTP {status}: {message}"),
+                    after.as_deref(),
+                ));
+            }
+            // Explicit streaming parameter rejections have a separate fallback.
             let reason = format!("{} {message}", error["error"]["param"]).to_lowercase();
             if matches!(status.as_u16(), 400 | 422) && body.get("stream").is_some() {
                 if reason.contains("stream_options")
@@ -565,6 +610,15 @@ impl Llm {
             return Ok(reply);
         }
         let body: Value = serde_json::from_reader(reader)?;
+        if retry::provider_error(&body["error"]) {
+            return Err(retry::failure(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Provider error")
+                    .to_owned(),
+                None,
+            ));
+        }
         calls.collect(self.api, &body)?;
         Ok(Reply {
             text: self.api.reply_text(&body, calls.pending())?,
@@ -765,6 +819,126 @@ mod tests {
             headers: std::collections::BTreeMap::new(),
             settings: std::collections::BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn retry_policy_respects_status_and_retry_after() {
+        for code in [408, 429, 500, 502, 503, 504] {
+            assert!(retry::status(code));
+        }
+        for code in [400, 401, 403, 404, 422] {
+            assert!(!retry::status(code));
+        }
+        let error = retry::failure("busy".into(), Some("10"));
+        assert_eq!(retry::delay(&error, 0), Some(Duration::from_secs(10)));
+        let error = retry::failure("busy".into(), None);
+        for (index, seconds) in [1, 2, 4].into_iter().enumerate() {
+            assert_eq!(
+                retry::delay(&error, index as u32),
+                Some(Duration::from_secs(seconds))
+            );
+        }
+    }
+
+    #[test]
+    fn retry_limit_reports_last_error_and_skips_permanent_errors() {
+        for (limit, status, expected) in [(1, 429, 2), (0, 503, 1), (3, 401, 1)] {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let mut provider = bare_provider();
+            provider.base_url = format!("http://{}/v1", server.server_addr());
+            provider.settings.insert(
+                "test".into(),
+                ModelSettings {
+                    advanced: Some(Advanced {
+                        max_retries: Some(limit),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            let worker =
+                std::thread::spawn(move || Llm::new(&provider, "test").unwrap().complete(&[]));
+            for index in 1..=expected {
+                let req = server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                req.respond(
+                    Response::from_string(
+                        json!({"error":{"message":format!("reason {index}")}}).to_string(),
+                    )
+                    .with_status_code(status),
+                )
+                .unwrap();
+            }
+            drop(server);
+            let error = worker.join().unwrap().err().unwrap().to_string();
+            assert!(error.contains(&format!("reason {expected}")), "{error}");
+            assert_eq!(error.contains("after 1 retry"), expected == 2);
+        }
+    }
+
+    #[test]
+    fn interrupted_stream_retries_only_the_current_tool_round() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = bare_provider();
+        provider.base_url = format!("http://{}/v1", server.server_addr());
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let reply = Llm::new(&provider, "test")
+                .unwrap()
+                .turn(
+                    &[],
+                    &tools,
+                    |_, _| Ok(()),
+                    |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            (reply, events)
+        });
+        let receive = || {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .unwrap();
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            (req, body)
+        };
+        let call = json!({"id":"1","type":"function","function":{"name":"exec","arguments":r#"{"command":"printf x >> runs"}"#}});
+        let (req, initial) = receive();
+        req.respond(Response::from_string("upstream busy").with_status_code(503))
+            .unwrap();
+        let (req, replay) = receive();
+        assert_eq!(initial, replay);
+        req.respond(Response::from_string(
+            json!({"choices":[{"message":{"tool_calls":[call]}}]}).to_string(),
+        ))
+        .unwrap();
+        let (req, body) = receive();
+        assert_eq!(body["messages"][2]["role"], "tool");
+        let delta = json!({"choices":[{"delta":{"content":"partial","tool_calls":[call]}}]});
+        req.respond(Response::from_string(format!("data: {delta}\n\n")))
+            .unwrap();
+        let (req, replay) = receive();
+        assert_eq!(body, replay);
+        req.respond(Response::from_string(
+            r#"{"choices":[{"message":{"content":"recovered"}}]}"#,
+        ))
+        .unwrap();
+        let (reply, events) = worker.join().unwrap();
+        assert_eq!(reply.text, "recovered");
+        assert!(
+            matches!(events.first(), Some(Progress::Retrying(message)) if message.contains("upstream busy"))
+        );
+        assert!(
+            matches!(events.last(), Some(Progress::Retrying(message)) if message.starts_with("Retry 1/3"))
+        );
+        assert_eq!(std::fs::read(dir.path().join("runs")).unwrap(), b"x");
     }
 
     #[test]

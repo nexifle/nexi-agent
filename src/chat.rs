@@ -327,6 +327,8 @@ pub struct Chat {
     pub usage: Usage,
     pub estimate: crate::usage::Estimate,
     pub waiting: bool,
+    pub retry: Option<String>,
+    pub retry_epoch: usize,
     pub streaming: Option<usize>,
     pub submission: Option<Prompt>,
     pub directory: Option<SessionDir>,
@@ -600,7 +602,15 @@ impl Chat {
 
     pub fn progress(&mut self, event: crate::llm::Progress) {
         use crate::llm::Progress;
+        self.retry = None;
         match event {
+            Progress::Retrying(message) => {
+                if let Some(id) = self.streaming.take() {
+                    self.messages.remove(id);
+                }
+                self.retry_epoch += 1;
+                self.retry = Some(clean(&message).replace('\n', " "));
+            }
             Progress::Commentary(text) => {
                 // The completed round is authoritative even for buffered responses.
                 let text = clean(text.trim());
@@ -641,6 +651,7 @@ impl Chat {
     }
 
     pub fn append_delta(&mut self, text: &str) {
+        self.retry = None;
         let id = *self.streaming.get_or_insert_with(|| {
             self.messages.push(('●', String::new()));
             self.messages.len() - 1
@@ -650,6 +661,7 @@ impl Chat {
 
     pub fn finish(&mut self, result: anyhow::Result<Reply>) {
         self.waiting = false;
+        self.retry = None;
         let partial = self.streaming.take();
         let (mark, text) = match result {
             Ok(reply) => {

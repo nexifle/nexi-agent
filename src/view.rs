@@ -679,6 +679,7 @@ struct Viewport {
     total: usize,
     height: usize,
     waiting: bool,
+    retry_epoch: usize,
     stream: Option<(usize, usize)>,
     feedback: Option<(usize, bool)>,
 }
@@ -705,6 +706,7 @@ impl Viewport {
         let shift = previous.height == height
             && previous.total == total
             && previous.waiting == self.waiting
+            && previous.retry_epoch == self.retry_epoch
             && previous.stream == self.stream
             && previous.feedback == self.feedback
             && delta != 0
@@ -751,7 +753,7 @@ impl Viewport {
                     write!(
                         frame,
                         " {ACCENT}◦{BASE} {MUTED}{}{RESET}",
-                        prefix("Thinking…", history.width)
+                        prefix(chat.retry.as_deref().unwrap_or("Thinking…"), history.width)
                     )
                     .unwrap();
                 } else if user {
@@ -1079,6 +1081,14 @@ impl Renderer {
         } else {
             width
         };
+        // A replacement stream may reuse the same message ID and byte length.
+        if self.viewport.retry_epoch != chat.retry_epoch && self.history.stream.is_some() {
+            self.history = History {
+                surface: self.history.surface.take(),
+                top: self.history.top,
+                ..Default::default()
+            };
+        }
         self.history
             .update(chat, chat_width, rows >= 8 && cols >= 10 && visible > 1);
         let (top, total) = self
@@ -1091,6 +1101,7 @@ impl Renderer {
             total,
             height: visible,
             waiting: chat.waiting,
+            retry_epoch: chat.retry_epoch,
             stream: self.history.stream,
             feedback: self.feedback,
         };
@@ -2011,6 +2022,31 @@ mod tests {
         chat.input(b"new\r");
         r.render(&mut chat, (10, 5));
         assert_eq!(r.history.top, None);
+    }
+
+    #[test]
+    fn retry_replaces_partial_stream_and_shows_last_error() {
+        use crate::llm::Progress::Retrying;
+        let mut chat = Chat::default();
+        chat.status = Some("test".into());
+        chat.input(b"inspect\r");
+        let mut renderer = Renderer::default();
+        chat.append_delta("stale");
+        renderer.render(&mut chat, (80, 24));
+        chat.progress(Retrying("Retry 1/2 · busy\x1b[2J".into()));
+        let frame = renderer.render(&mut chat, (80, 24));
+        assert!(frame.contains("Retry 1/2") && !frame.contains("stale"));
+        assert!(!frame.contains("busy\x1b"));
+        chat.progress(Retrying("Retry 2/2".into()));
+        assert!(renderer.render(&mut chat, (80, 24)).contains("Retry 2/2"));
+        chat.append_delta("fresh");
+        assert!(renderer.render(&mut chat, (38, 12)).contains("fresh"));
+        chat.finish(Err(anyhow::anyhow!(
+            "Request failed after 2 retries: overloaded"
+        )));
+        let frame = renderer.render(&mut chat, (80, 24));
+        assert!(frame.contains("overloaded") && !frame.contains("Retry 2/2"));
+        assert_eq!(chat.messages[1].1, "fresh");
     }
 
     #[test]

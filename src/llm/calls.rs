@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 #[derive(Debug, PartialEq)]
 pub enum Progress {
     Commentary(String),
+    Retrying(String),
     Started { name: String, target: String },
     Finished { error: Option<&'static str> },
 }

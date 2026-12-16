@@ -359,7 +359,8 @@ impl Session {
                     ..Default::default()
                 };
                 let mut first = None;
-                let mut bytes = 0u64;
+                let bytes = std::cell::Cell::new(0u64);
+                let completed = std::cell::Cell::new(0u64);
                 let result = client.turn(
                     &history,
                     &tools,
@@ -367,14 +368,19 @@ impl Session {
                         if !delta.is_empty() {
                             let now = std::time::Instant::now();
                             estimate.elapsed = now.duration_since(*first.get_or_insert(now));
-                            bytes += delta.len() as u64;
-                            estimate.output = Some(bytes.div_ceil(4));
+                            bytes.set(bytes.get() + delta.len() as u64);
+                            estimate.output = Some(bytes.get().div_ceil(4));
                         }
                         responses
                             .send(Event::Delta(delta.to_owned(), usage, estimate))
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
                     |progress| {
+                        match &progress {
+                            crate::llm::Progress::Retrying(_) => bytes.set(completed.get()),
+                            crate::llm::Progress::Started { .. } => completed.set(bytes.get()),
+                            _ => {}
+                        }
                         responses
                             .send(Event::Progress(progress))
                             .map_err(|_| anyhow::anyhow!("Session closed"))

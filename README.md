@@ -72,7 +72,9 @@ Only the final answer and original prompt carry over to later turns. If a reques
 
 ### Streaming responses
 
-Chat Completions and Responses both support server-sent events. Nexi updates a single Markdown message and its token counts as text arrives. If a stream fails, the partial text stays visible with an error. Nexi excludes that failed turn from subsequent requests.
+Chat Completions and Responses both support server-sent events. Nexi updates a single Markdown message and its token counts as text arrives. Nexi retries temporary connection failures, timeouts, HTTP 408, 429 and 5xx responses, interrupted streams and recognized transient provider errors. By default it retries three times after delays of 1, 2 and 4 seconds. Longer `Retry-After` values extend the delay up to 120 seconds. Set `advanced.max_retries` per model to change the number of retries or set it to `0` to disable them.
+
+The chat shows the retry count and reason. Each retry replaces the interrupted draft and resends only the current model request, including any completed tool results. The provider may charge for additional requests. If retries run out, Nexi displays the last error and keeps any text from the final attempt. It excludes the failed turn from subsequent requests.
 
 Set `streaming` in the model’s `capabilities` table. The default `auto` requests streaming and falls back to a regular request if the provider explicitly rejects the streaming parameter. Use `enabled` to request streaming without that fallback or `disabled` to request a single response. Nexi also accepts providers that return a complete JSON reply to a streaming request.
 
