@@ -10,6 +10,8 @@ mod llm;
 mod markdown;
 #[path = "../src/storage.rs"]
 mod storage;
+#[path = "../src/team.rs"]
+mod team;
 #[path = "../src/usage.rs"]
 mod usage;
 #[path = "../src/view.rs"]

@@ -43,7 +43,14 @@ pub enum Event {
     Finished(Result<Reply>),
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.team.close();
+    }
+}
+
 pub struct Session {
+    pub team: crate::team::Team,
     commands: Sender<Command>,
     replies: Receiver<Event>,
     /// Interior mutability keeps [`Session::reconfigure`] a `&self` method, so
@@ -301,6 +308,10 @@ impl Session {
         let (responses, replies) = mpsc::channel();
         // Keep network I/O and the full multimodal history off the UI thread.
         let worker_pinned = pinned.clone();
+        let mut tools = tools;
+        let team = crate::team::Team::new(client.clone(), tools.root.clone());
+        tools.member = Some(team.root());
+        let workers = team.clone();
         thread::spawn(move || {
             let mut history = Vec::new();
             let mut images = images;
@@ -312,7 +323,10 @@ impl Session {
                     // broken save can never take the chat down.
                     Command::Config(config) => {
                         match build_client(&config, worker_pinned.as_deref()) {
-                            Ok(next) => client = next,
+                            Ok(next) => {
+                                workers.configure(next.clone());
+                                client = next
+                            }
                             Err(error) => {
                                 if responses.send(Event::Finished(Err(error))).is_err() {
                                     break;
@@ -348,12 +362,7 @@ impl Session {
                     images: attached,
                 });
                 // Measure arrival on the network thread, before UI batching.
-                let input_bytes = history
-                    .iter()
-                    .map(|message| match message {
-                        Message::User { text, .. } | Message::Assistant(text) => text.len() as u64,
-                    })
-                    .sum::<u64>();
+                let input_bytes = client.input_text_bytes(&history);
                 let mut estimate = Estimate {
                     input: (input_bytes > 0).then_some(input_bytes.div_ceil(4)),
                     ..Default::default()
@@ -362,7 +371,7 @@ impl Session {
                 let bytes = std::cell::Cell::new(0u64);
                 let completed = std::cell::Cell::new(0u64);
                 let result = client.turn(
-                    &history,
+                    &mut history,
                     &tools,
                     |delta, usage| {
                         if !delta.is_empty() {
@@ -377,7 +386,8 @@ impl Session {
                     },
                     |progress| {
                         match &progress {
-                            crate::llm::Progress::Retrying(_) => bytes.set(completed.get()),
+                            crate::llm::Progress::Superseded
+                            | crate::llm::Progress::Retrying(_) => bytes.set(completed.get()),
                             crate::llm::Progress::Started { .. } => completed.set(bytes.get()),
                             _ => {}
                         }
@@ -386,14 +396,11 @@ impl Session {
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
                 );
-                match &result {
-                    Ok(reply) => history.push(Message::Assistant(reply.text.clone())),
-                    Err(_) => {
-                        if let Some(Message::User { images: retry, .. }) = history.pop() {
-                            images = retry;
-                            images.truncate(initial);
-                        }
-                    }
+                if result.is_err()
+                    && let Some(Message::User { images: retry, .. }) = history.pop()
+                {
+                    images = retry;
+                    images.truncate(initial);
                 }
                 if responses.send(Event::Finished(result)).is_err() {
                     break;
@@ -401,6 +408,7 @@ impl Session {
             }
         });
         Self {
+            team,
             commands,
             replies,
             live: RefCell::new(live),
@@ -587,7 +595,19 @@ mod tests {
                     .iter()
                     .map(|item| item["function"]["name"].as_str().unwrap())
                     .collect();
-                assert_eq!(names, ["read", "write", "edit", "exec"]);
+                assert_eq!(
+                    names,
+                    [
+                        "read",
+                        "write",
+                        "edit",
+                        "exec",
+                        "spawn_agent",
+                        "list_agents",
+                        "send_message",
+                        "wait_agent"
+                    ]
+                );
                 let _ = seen.send(request.url().to_owned());
                 let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
                 let header: tiny_http::Header = "Content-Type: application/json"

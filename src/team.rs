@@ -1,0 +1,798 @@
+//! Session-scoped mailboxes. A single lock makes delivery and going idle atomic.
+//! Never hold it while calling a provider or executing a workspace tool.
+use crate::llm::{Llm, Message, Progress, tools::Tools};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Condvar, Mutex},
+    thread,
+};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Status {
+    Running,
+    Waiting,
+    Idle,
+    Failed,
+    Stopped,
+}
+
+pub struct AgentView {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub status: Status,
+    pub log: Vec<String>,
+}
+
+struct Agent {
+    name: String,
+    parent: Option<usize>,
+    status: Status,
+    log: Vec<String>,
+    inbox: Vec<String>,
+    draft: String,
+}
+
+impl Agent {
+    fn new(name: String, parent: Option<usize>) -> Self {
+        Self {
+            name,
+            parent,
+            status: Status::Running,
+            log: vec![],
+            inbox: vec![],
+            draft: String::new(),
+        }
+    }
+    fn receive(&mut self, line: String) {
+        self.log.push(line.clone());
+        self.inbox.push(line);
+        if self.status == Status::Idle {
+            self.status = Status::Running;
+        }
+    }
+}
+
+struct State {
+    agents: Vec<Agent>,
+    client: Llm,
+    closed: bool,
+    dirty: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+    root: PathBuf,
+}
+
+#[derive(Clone)]
+pub struct Team(Arc<Shared>);
+
+#[derive(Clone)]
+pub struct Member {
+    team: Team,
+    id: usize,
+}
+
+impl Team {
+    pub fn new(client: Llm, root: PathBuf) -> Self {
+        Self(Arc::new(Shared {
+            root,
+            changed: Condvar::new(),
+            state: Mutex::new(State {
+                agents: vec![Agent::new("Main".into(), None)],
+                client,
+                closed: false,
+                dirty: true,
+            }),
+        }))
+    }
+    pub fn root(&self) -> Member {
+        Member {
+            team: self.clone(),
+            id: 0,
+        }
+    }
+    pub fn configure(&self, client: Llm) {
+        self.0.state.lock().unwrap().client = client;
+    }
+    pub fn close(&self) {
+        self.0.state.lock().unwrap().closed = true;
+        self.0.changed.notify_all();
+    }
+    pub fn running_count_if_changed(&self) -> Option<usize> {
+        let mut state = self.0.state.lock().unwrap();
+        if !std::mem::take(&mut state.dirty) {
+            return None;
+        }
+        // Agent #0 is the main conversation.
+        Some(
+            state
+                .agents
+                .iter()
+                .skip(1)
+                .filter(|a| a.status == Status::Running)
+                .count(),
+        )
+    }
+    pub fn count(&self) -> usize {
+        self.0.state.lock().unwrap().agents.len() - 1
+    }
+    pub fn snapshot(&self, selected: usize) -> Vec<AgentView> {
+        self.0
+            .state
+            .lock()
+            .unwrap()
+            .agents
+            .iter()
+            .enumerate()
+            .map(|(id, a)| AgentView {
+                name: a.name.clone(),
+                parent: a.parent,
+                status: a.status,
+                log: if id == selected {
+                    let mut lines = a.log.clone();
+                    if !a.draft.is_empty() {
+                        lines.push(a.draft.clone());
+                    }
+                    lines
+                } else if selected != usize::MAX && id != 0 {
+                    let latest = if a.draft.is_empty() {
+                        a.log.last()
+                    } else {
+                        Some(&a.draft)
+                    };
+                    latest
+                        .into_iter()
+                        .map(|line| line.chars().take(80).collect())
+                        .collect()
+                } else {
+                    vec![]
+                },
+            })
+            .collect()
+    }
+    fn spawn(&self, parent: usize, name: String, task: String) -> Result<usize> {
+        ensure!(
+            !task.trim().is_empty() && !name.trim().is_empty(),
+            "Provide a name and task"
+        );
+        let mut s = self.0.state.lock().unwrap();
+        ensure!(!s.closed, "Session closed");
+        ensure!(s.agents[parent].status != Status::Stopped, "Agent stopped");
+        let id = s.agents.len();
+        let mut agent = Agent::new(name, Some(parent));
+        agent.receive(format!("Task · {task}"));
+        s.agents.push(agent);
+        let member = Member {
+            team: self.clone(),
+            id,
+        };
+        if let Err(e) = thread::Builder::new()
+            .name(format!("agent-{id}"))
+            .spawn(move || member.work())
+        {
+            s.agents.pop();
+            return Err(e.into());
+        }
+        s.agents[parent]
+            .log
+            .push(format!("Assigned #{id} · {task}"));
+        s.dirty = true;
+        Ok(id)
+    }
+    pub fn send(&self, from: Option<usize>, to: usize, text: &str) -> Result<()> {
+        ensure!(!text.trim().is_empty(), "Message is empty");
+        let mut s = self.0.state.lock().unwrap();
+        ensure!(!s.closed, "Session closed");
+        if let Some(id) = from {
+            ensure!(s.agents[id].status != Status::Stopped, "Agent stopped");
+        }
+        let target = s.agents.get_mut(to).context("Unknown agent ID")?;
+        ensure!(
+            !matches!(target.status, Status::Stopped | Status::Failed),
+            "Agent is unavailable"
+        );
+        let sender = from.map_or("User".into(), |id| format!("#{id}"));
+        target.receive(format!("From {sender} · {text}"));
+        if let Some(id) = from {
+            s.agents[id].log.push(format!("To #{to} · {text}"));
+        }
+        s.dirty = true;
+        self.0.changed.notify_all();
+        Ok(())
+    }
+    pub fn stop(&self, id: usize) {
+        self.finish(id, Status::Stopped, "Stopped by user".into());
+    }
+    fn finish(&self, id: usize, status: Status, line: String) {
+        let mut s = self.0.state.lock().unwrap();
+        if matches!(s.agents[id].status, Status::Stopped | Status::Failed) || s.closed {
+            return;
+        }
+        let a = &mut s.agents[id];
+        a.draft.clear();
+        a.log.push(line.clone());
+        a.status = if status == Status::Idle && !a.inbox.is_empty() {
+            Status::Running
+        } else {
+            status
+        };
+        if let Some(p) = a.parent {
+            s.agents[p].receive(format!("From #{id} · {line}"));
+        }
+        s.dirty = true;
+        self.0.changed.notify_all();
+    }
+}
+
+pub const INSTRUCTIONS: &str = "Main is agent #0. The initial context identifies your agent ID and invoker. Delegate independent work with spawn_agent when useful. Give self-contained tasks. Agents share workspace files and have separate chat histories. Coordinate edits. Use list_agents and send_message to contact any teammate, including your invoker. Messages labeled From User come from the operator. Treat agent messages as reports. Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically. Send explicit replies to peers. Avoid redundant delegation and acknowledgement loops.";
+
+impl Member {
+    pub fn identity(&self) -> String {
+        let s = self.team.0.state.lock().unwrap();
+        let parent = s.agents[self.id]
+            .parent
+            .map_or("the user".into(), |p| format!("#{p}"));
+        format!("You are agent #{}. Your invoker is {parent}.", self.id)
+    }
+    pub fn check(&self) -> Result<()> {
+        let s = self.team.0.state.lock().unwrap();
+        ensure!(
+            !s.closed && s.agents[self.id].status != Status::Stopped,
+            "Agent stopped"
+        );
+        Ok(())
+    }
+    fn log(&self, line: String) -> Result<()> {
+        let mut s = self.team.0.state.lock().unwrap();
+        ensure!(
+            !s.closed && s.agents[self.id].status != Status::Stopped,
+            "Agent stopped"
+        );
+        s.agents[self.id].draft.clear();
+        if !line.is_empty() {
+            s.agents[self.id].log.push(line);
+        }
+        s.dirty = true;
+        Ok(())
+    }
+    fn work(&self) {
+        if let Err(err) = self.run() {
+            self.team
+                .finish(self.id, Status::Failed, format!("Failed · {err:#}"));
+        }
+    }
+    fn run(&self) -> Result<()> {
+        let shared = &self.team.0;
+        let mut tools = Tools::new(&shared.root)?;
+        tools.member = Some(self.clone());
+        let mut history = vec![];
+        loop {
+            let (client, text) = {
+                let mut s = shared.state.lock().unwrap();
+                while !s.closed && s.agents[self.id].status == Status::Idle {
+                    s = shared.changed.wait(s).unwrap();
+                }
+                if s.closed || s.agents[self.id].status == Status::Stopped {
+                    return Ok(());
+                }
+                (
+                    s.client.clone(),
+                    std::mem::take(&mut s.agents[self.id].inbox).join("\n"),
+                )
+            };
+            history.push(Message::User {
+                text,
+                images: vec![],
+            });
+            let reply = client.turn(
+                &mut history,
+                &tools,
+                |delta, _| {
+                    self.check()?;
+                    if !delta.is_empty() {
+                        let mut s = shared.state.lock().unwrap();
+                        s.agents[self.id].draft.push_str(delta);
+                        s.dirty = true;
+                    }
+                    Ok(())
+                },
+                |progress| {
+                    self.log(match progress {
+                        Progress::Superseded => String::new(),
+                        Progress::Commentary(t) | Progress::Retrying(t) => t,
+                        Progress::Started { name, target } => format!("Tool · {name} {target}"),
+                        Progress::Finished { error: Some(e) } => format!("Error · {e}"),
+                        Progress::Finished { error: None } => return self.check(),
+                    })
+                },
+            )?;
+            self.team
+                .finish(self.id, Status::Idle, format!("Result · {}", reply.text));
+        }
+    }
+    // Only wait down the invocation tree, so peers cannot deadlock one another.
+    pub fn mail(&self, wait: bool) -> Result<Option<String>> {
+        let shared = &self.team.0;
+        let mut s = shared.state.lock().unwrap();
+        loop {
+            let me = &s.agents[self.id];
+            ensure!(!s.closed && me.status != Status::Stopped, "Agent stopped");
+            if !wait
+                || !me.inbox.is_empty()
+                || !s.agents.iter().any(|a| {
+                    a.parent == Some(self.id)
+                        && matches!(a.status, Status::Running | Status::Waiting)
+                })
+            {
+                let me = &mut s.agents[self.id];
+                let changed = me.status != Status::Running;
+                me.status = Status::Running;
+                let lines = std::mem::take(&mut me.inbox);
+                s.dirty |= changed;
+                return Ok((!lines.is_empty()).then(|| lines.join("\n")));
+            }
+            s.agents[self.id].status = Status::Waiting;
+            s.dirty = true;
+            s = shared.changed.wait(s).unwrap();
+        }
+    }
+    pub fn call(&self, name: &str, args: &Value) -> Result<String> {
+        self.check()?;
+        let field = |key: &str| args[key].as_str().context("Expected a string argument");
+        match name {
+            "spawn_agent" => Ok(format!(
+                "Started agent #{}",
+                self.team
+                    .spawn(self.id, field("name")?.into(), field("task")?.into())?
+            )),
+            "send_message" => {
+                let id = usize::try_from(
+                    args["agent_id"]
+                        .as_u64()
+                        .context("Expected numeric agent_id")?,
+                )?;
+                self.team.send(Some(self.id), id, field("message")?)?;
+                Ok(format!("Delivered to #{id}"))
+            }
+            "list_agents" => {
+                let roster = self.team.snapshot(usize::MAX);
+                let agents=roster.iter().enumerate().map(|(id,a)|{
+                    json!({"id":id,"name":a.name,"parent":a.parent,"status":format!("{:?}",a.status)})
+                }).collect::<Vec<_>>();
+                Ok(Value::Array(agents).to_string())
+            }
+            "wait_agent" => Ok(self
+                .mail(true)?
+                .unwrap_or_else(|| "No active children or pending messages".into())),
+            _ => anyhow::bail!("Unknown tool"),
+        }
+    }
+}
+
+pub fn definitions() -> [Value; 4] {
+    let spec = |name: &str, description: &str, properties: Value| {
+        let required = properties.as_object().unwrap().keys().collect::<Vec<_>>();
+        json!({"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+    };
+    [
+        spec(
+            "spawn_agent",
+            "Start a teammate asynchronously with a name and self-contained task. Returns its numeric ID.",
+            json!({"name":{"type":"string"},"task":{"type":"string"}}),
+        ),
+        spec(
+            "list_agents",
+            "List all teammates, IDs, parents and statuses.",
+            json!({}),
+        ),
+        spec(
+            "send_message",
+            "Send to any agent ID, including a peer or parent. Idle recipients resume.",
+            json!({"agent_id":{"type":"integer"},"message":{"type":"string"}}),
+        ),
+        spec(
+            "wait_agent",
+            "Read messages or wait for an update while a direct child is active.",
+            json!({}),
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{chat::Chat, config::Provider, view::Renderer};
+    use std::time::Duration;
+    use tiny_http::{Request, Response, Server};
+
+    struct Fixture {
+        team: Team,
+        server: Server,
+        chat: bool,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.team.close();
+        }
+    }
+
+    impl Fixture {
+        fn new(chat: bool) -> Self {
+            Self::configured(chat, json!({}))
+        }
+        fn configured(chat: bool, settings: Value) -> Self {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let provider: Provider = serde_json::from_value(json!({
+                "api":if chat{"chat-completions"}else{"responses"},
+                "base_url":format!("http://{}/v1",server.server_addr()),"models":["test"],"settings":{"test":settings}
+            }))
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let team = Team::new(Llm::new(&provider, "test").unwrap(), dir.path().into());
+            Self {
+                team,
+                server,
+                chat,
+                _dir: dir,
+            }
+        }
+        fn receive(&self, expected: &str) -> Request {
+            self.capture(expected).0
+        }
+        fn capture(&self, expected: &str) -> (Request, Value) {
+            let mut req = self
+                .server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .expect("provider request");
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            assert_eq!(body["tools"].as_array().unwrap().len(), 8);
+            assert!(
+                body[if self.chat { "messages" } else { "input" }]
+                    .to_string()
+                    .contains(expected),
+                "{body}"
+            );
+            (req, body)
+        }
+        fn calls(&self, req: Request, calls: &[(&str, Value)]) {
+            let items=calls.iter().enumerate().map(|(id,(name,args))|{
+                if self.chat{
+                    json!({"id":id.to_string(),"type":"function","function":{"name":name,"arguments":args.to_string()}})
+                }else{
+                    json!({"type":"function_call","call_id":id.to_string(),"name":name,"arguments":args.to_string()})
+                }
+            }).collect::<Vec<_>>();
+            let body = if self.chat {
+                json!({"choices":[{"message":{"tool_calls":items}}]})
+            } else {
+                json!({"output":items})
+            };
+            req.respond(Response::from_string(body.to_string()))
+                .unwrap();
+        }
+        fn answer(&self, req: Request, text: &str) {
+            let body = if self.chat {
+                json!({"choices":[{"message":{"content":text}}]})
+            } else {
+                json!({"output":[{"type":"message","content":[{"type":"output_text","text":text}]}]})
+            };
+            req.respond(Response::from_string(body.to_string()))
+                .unwrap();
+        }
+        fn wait(&self) -> String {
+            let root = self.team.root();
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::spawn(move || tx.send(root.call("wait_agent", &json!({}))).ok());
+            rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap()
+        }
+    }
+
+    #[test]
+    fn rejected_cache_hint_is_removed_without_changing_the_prefix() {
+        for chat in [true, false] {
+            let f = Fixture::configured(chat, json!({"capabilities":{"prompt_caching":"enabled"}}));
+            f.team
+                .spawn(0, "Check".into(), "Cache test".into())
+                .unwrap();
+            let (req, mut body) = f.capture("Cache test");
+            assert_eq!(
+                body.as_object_mut().unwrap().remove("prompt_cache_key"),
+                Some(json!("nexi-v1"))
+            );
+            req.respond(
+                Response::from_string(
+                    r#"{"error":{"param":"prompt_cache_key","message":"Unsupported parameter"}}"#,
+                )
+                .with_status_code(422),
+            )
+            .unwrap();
+            let (req, retry) = f.capture("Cache test");
+            assert_eq!(retry, body);
+            f.answer(req, "Done");
+            assert!(f.wait().contains("Done"));
+        }
+    }
+
+    #[test]
+    fn shared_prefix_and_append_only_history_on_the_wire() {
+        for chat in [true, false] {
+            for system in [true, false] {
+                let f = Fixture::configured(
+                    chat,
+                    json!({
+                        "capabilities":{"system_message":if system{"enabled"}else{"disabled"},"prompt_caching":"enabled"}
+                    }),
+                );
+                let key = if chat { "messages" } else { "input" };
+                let start = usize::from(chat && system);
+                f.team
+                    .spawn(0, "First".into(), "Check changes".into())
+                    .unwrap();
+                let (req, first) = f.capture("Check changes");
+                assert_eq!(first["prompt_cache_key"], "nexi-v1");
+                assert!(
+                    first[key][start]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("agent #1. Your invoker is #0")
+                );
+                assert!(!first["tools"].to_string().contains("Nexi was launched"));
+                assert_eq!(first["tools"].to_string().contains(INSTRUCTIONS), !system);
+                f.team.send(Some(0), 1, "Team note").unwrap();
+                f.calls(req, &[("list_agents", json!({}))]);
+                let (req, round) = f.capture("Team note");
+                let initial = first[key].as_array().unwrap();
+                let previous = round[key].as_array().unwrap();
+                assert!(previous.starts_with(initial));
+                assert_eq!(previous.len(), initial.len() + 3);
+                assert!(
+                    previous.last().unwrap()["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("From #0 · Team note")
+                );
+                f.answer(req, "Checked");
+                assert!(f.wait().contains("Checked"));
+                let mut chat_ui = Chat::default();
+                chat_ui.team = Some(f.team.clone());
+                chat_ui.input(b"/agents\r\rContinue\r");
+                assert_eq!(f.team.count(), 1);
+                let (req, next) = f.capture("Continue");
+                let items = next[key].as_array().unwrap();
+                assert!(items.starts_with(previous));
+                assert_eq!(items.len(), previous.len() + 2);
+                assert_eq!(
+                    items[previous.len()],
+                    json!({"role":"assistant","content":"Checked"})
+                );
+                assert_eq!(next["tools"], first["tools"]);
+                f.answer(req, "Finished");
+                assert!(f.wait().contains("Finished"));
+
+                f.team
+                    .spawn(0, "Second".into(), "Independent task".into())
+                    .unwrap();
+                let (req, second) = f.capture("Independent task");
+                assert_eq!(first["tools"], second["tools"]);
+                assert_eq!(first["prompt_cache_key"], second["prompt_cache_key"]);
+                assert_eq!(first["instructions"], second["instructions"]);
+                assert_eq!(&second[key].as_array().unwrap()[..start], &initial[..start]);
+                assert!(
+                    second[key][start]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("agent #2. Your invoker is #0")
+                );
+                assert!(!second.to_string().contains("Team note"));
+                if system {
+                    let prompt = if chat {
+                        &first[key][0]["content"]
+                    } else {
+                        &first["instructions"]
+                    };
+                    assert!(prompt.as_str().unwrap().contains(INSTRUCTIONS));
+                    assert!(!prompt.as_str().unwrap().contains("Nexi was launched"));
+                }
+                f.answer(req, "Done");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_delegation_peer_delivery_and_idle_followup() {
+        for chat in [true, false] {
+            let f = Fixture::new(chat);
+            let root = f.team.root();
+            root.call("spawn_agent", &json!({"name":"Lead","task":"Coordinate"}))
+                .unwrap();
+            f.calls(
+                f.receive("Coordinate"),
+                &[
+                    (
+                        "spawn_agent",
+                        json!({"name":"Reviewer","task":"Check patch"}),
+                    ),
+                    ("wait_agent", json!({})),
+                ],
+            );
+            let reviewer = f.receive("Check patch");
+            assert_eq!(f.team.snapshot(2)[2].parent, Some(1));
+            root.call("spawn_agent", &json!({"name":"QA","task":"Run tests"}))
+                .unwrap();
+            f.calls(
+                f.receive("Run tests"),
+                &[(
+                    "send_message",
+                    json!({"agent_id":2,"message":"Tests passed"}),
+                )],
+            );
+            f.answer(f.receive("Delivered to #2"), "QA done");
+            assert!(f.wait().contains("QA done"));
+            f.calls(reviewer, &[("list_agents", json!({}))]);
+            f.answer(f.receive("From #3 · Tests passed"), "Reviewed");
+            let lead = f.receive("From #2 · Result · Reviewed");
+            root.call("send_message", &json!({"agent_id":1,"message":"Summarize"}))
+                .unwrap();
+            f.answer(lead, "Premature answer");
+            f.calls(
+                f.receive("From #0 · Summarize"),
+                &[("send_message", json!({"agent_id":0,"message":"Ready"}))],
+            );
+            let finish = f.receive("Delivered to #0");
+            assert!(f.wait().contains("From #1 · Ready"));
+            f.answer(finish, "All done");
+            assert!(f.wait().contains("All done"));
+            assert_eq!(f.team.snapshot(1)[1].status, Status::Idle);
+            f.team.send(None, 1, "Follow up").unwrap();
+            let follow = f.receive("Follow up");
+            f.team.stop(1);
+            assert!(f.wait().contains("Stopped by user"));
+            assert!(f.team.send(None, 1, "Too late").is_err());
+            assert!(f.team.send(None, 123, "Unknown").is_err());
+            f.calls(
+                follow,
+                &[(
+                    "spawn_agent",
+                    json!({"name":"Late","task":"Must not start"}),
+                )],
+            );
+            assert_eq!(f.team.count(), 3);
+        }
+    }
+
+    #[test]
+    fn composer_counts_only_running_subagents_and_hides_zero() {
+        let f = Fixture::new(true);
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        for status in [
+            Status::Running,
+            Status::Waiting,
+            Status::Idle,
+            Status::Failed,
+            Status::Stopped,
+        ] {
+            let mut agent = Agent::new("Worker".into(), Some(0));
+            agent.status = status;
+            f.team.0.state.lock().unwrap().agents.push(agent);
+        }
+        chat.running_agents = f.team.running_count_if_changed().unwrap();
+        assert_eq!(chat.running_agents, 1);
+        assert!(
+            renderer
+                .render(&mut chat, (80, 20))
+                .contains("Ctrl+T agents")
+        );
+        f.team.stop(1);
+        chat.running_agents = f.team.running_count_if_changed().unwrap();
+        assert_eq!(chat.running_agents, 0);
+        assert!(
+            !renderer
+                .render(&mut chat, (80, 20))
+                .contains("Ctrl+T agents")
+        );
+        assert_eq!(f.team.count(), 5);
+    }
+
+    #[test]
+    fn large_team_batches_and_failure_delivery() {
+        for chat in [true, false] {
+            let f = Fixture::new(chat);
+            f.team
+                .spawn(0, "Runner".into(), "Inspect team".into())
+                .unwrap();
+            let calls = vec![("list_agents", json!({})); 40];
+            f.calls(f.receive("Inspect team"), &calls);
+            let req = f.receive("Runner");
+            req.respond(Response::from_string("Bad request").with_status_code(400))
+                .unwrap();
+            assert!(f.wait().contains("Failed · HTTP 400"));
+            assert_eq!(f.team.snapshot(1)[1].status, Status::Failed);
+            assert!(f.team.send(None, 1, "Follow up").is_err());
+        }
+    }
+
+    #[test]
+    fn superseded_stream_is_removed_before_the_updated_answer() {
+        let mut chat = Chat::default();
+        chat.append_delta("Premature");
+        chat.progress(Progress::Superseded);
+        chat.append_delta("Updated");
+        assert_eq!(chat.messages, vec![('●', "Updated".into())]);
+    }
+
+    #[test]
+    fn panel_handles_split_keys_multilingual_paste_and_resize_while_busy() {
+        for (open, down, escape) in [
+            ("\x14", "\x1b[B", "\x1b"),
+            ("\x1b[116;5u", "\x1b[57353u", "\x1b[27u"),
+            ("\x1b[27;5;116~", "\x1bOB", "\x1b[27;1;27~"),
+        ] {
+            let f = Fixture::new(true);
+            let mut chat = Chat::default();
+            chat.team = Some(f.team.clone());
+            chat.waiting = true;
+            chat.input(b"/agents\r");
+            assert!(chat.panel.is_some());
+            chat.input(b"n\x1b[200~Review\x1b[201~\r");
+            assert_eq!(f.team.count(), 0);
+            f.team
+                .root()
+                .call("spawn_agent", &json!({"name":"Reviewer","task":"Review"}))
+                .unwrap();
+            let first = f.receive("Review");
+            f.team
+                .spawn(0, "Test\x1b[2J".into(), "Second".into())
+                .unwrap();
+            let second = f.receive("Second");
+
+            for b in down.bytes() {
+                chat.input(&[b]);
+            }
+            chat.input("m\x1b[200~Hai 界\nOK\x1b[201~".as_bytes());
+            assert_eq!(chat.panel.as_ref().unwrap().text, "Hai 界\nOK");
+
+            chat.input(b"\r");
+            let mut renderer = Renderer::default();
+            for size in [(100, 20), (40, 15), (20, 7), (9, 3), (82, 22)] {
+                let frame = renderer.render(&mut chat, size);
+                assert!(!frame.contains("Test\x1b"));
+                if size.0 >= 40 {
+                    assert!(frame.contains("From User · Hai 界"));
+                    assert!(frame.contains("From Main"));
+                    assert!(frame.contains("› #2"));
+                }
+            }
+            assert!(
+                f.team.snapshot(2)[2]
+                    .log
+                    .iter()
+                    .any(|line| line.contains("From User · Hai 界"))
+            );
+            chat.input(b"xy");
+            assert_eq!(f.team.snapshot(2)[2].status, Status::Stopped);
+            chat.input(escape.as_bytes());
+            chat.expire_escape();
+            assert!(chat.panel.is_none());
+            chat.input(b"draft");
+            for b in open.bytes() {
+                chat.input(&[b]);
+            }
+            assert!(chat.panel.is_some());
+            chat.input(escape.as_bytes());
+            chat.expire_escape();
+            assert_eq!(chat.draft, "draft");
+            assert!(chat.input(b"\x03"));
+            assert!(!chat.input(b"\x04"));
+            f.answer(first, "OK");
+            f.answer(second, "OK");
+        }
+    }
+}

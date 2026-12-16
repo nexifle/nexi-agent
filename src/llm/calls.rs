@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 #[derive(Debug, PartialEq)]
 pub enum Progress {
     Commentary(String),
+    Superseded,
     Retrying(String),
     Started { name: String, target: String },
     Finished { error: Option<&'static str> },
@@ -29,7 +30,7 @@ pub(super) struct Calls {
 }
 
 impl Calls {
-    pub fn chat_delta(&mut self, part: &Value) -> Result<()> {
+    pub fn chat_delta(&mut self, part: &Value) {
         if let Some(text) = part["reasoning_content"].as_str() {
             self.reasoning.push_str(text)
         }
@@ -43,19 +44,17 @@ impl Calls {
                     .push_str(function["name"].as_str().unwrap_or_default());
                 call.arguments
                     .push_str(function["arguments"].as_str().unwrap_or_default());
-                ensure!(self.chat.len() <= 32, "Too many tool calls");
             }
         }
-        Ok(())
     }
 
     pub fn finished_item(&mut self, item: &Value) {
         self.output.push(item.clone());
     }
 
-    pub fn collect(&mut self, api: Api, body: &Value) -> Result<()> {
+    pub fn collect(&mut self, api: Api, body: &Value) {
         match api {
-            Api::ChatCompletions => self.chat_delta(&body["choices"][0]["message"])?,
+            Api::ChatCompletions => self.chat_delta(&body["choices"][0]["message"]),
             Api::Responses => {
                 if let Some(items) = body["output"].as_array()
                     && !items.is_empty()
@@ -64,7 +63,6 @@ impl Calls {
                 }
             }
         }
-        Ok(())
     }
 
     pub fn pending(&self) -> bool {
@@ -92,18 +90,26 @@ impl Calls {
                 })
                 .collect(),
         };
+        // Streaming can split function names across deltas. Only apply the
+        // workspace batch limit once all names have been assembled.
+        let workspace_calls = calls
+            .iter()
+            .filter(|c| {
+                !matches!(
+                    c.name.as_str(),
+                    "spawn_agent" | "list_agents" | "send_message" | "wait_agent"
+                )
+            })
+            .count();
+        ensure!(workspace_calls <= 32, "Too many workspace tool calls");
         let mut ids = HashSet::new();
         ensure!(
-            calls.len() <= 32
-                && calls
-                    .iter()
-                    .all(|c| !c.id.is_empty() && !c.name.is_empty() && ids.insert(&c.id)),
+            calls
+                .iter()
+                .all(|c| !c.id.is_empty() && !c.name.is_empty() && ids.insert(&c.id)),
             "Invalid or duplicate tool call"
         );
-        let key = match api {
-            Api::ChatCompletions => "messages",
-            Api::Responses => "input",
-        };
+        let key = api.input_key();
         let messages = body[key]
             .as_array_mut()
             .context("Expected a message list")?;
@@ -129,15 +135,25 @@ impl Calls {
         }
         let mut images = Vec::new();
         for call in calls {
-            let field = if call.name == "exec" {
-                "command"
-            } else {
-                "path"
+            if let Some(member) = &tools.member {
+                member.check()?;
+            }
+            let field = match call.name.as_str() {
+                "exec" => "command",
+                "spawn_agent" => "name",
+                "send_message" => "agent_id",
+                _ => "path",
             };
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
             notify(Progress::Started {
                 name: call.name.clone(),
-                target: args[field].as_str().unwrap_or_default().to_owned(),
+                target: match call.name.as_str() {
+                    "list_agents" | "wait_agent" => "team".into(),
+                    _ => args[field]
+                        .as_u64()
+                        .map(|id| format!("#{id}"))
+                        .unwrap_or_else(|| args[field].as_str().unwrap_or_default().to_owned()),
+                },
             })?;
             let result = tools.call(&call.id, &call.name, &call.arguments);
             notify(Progress::Finished {
@@ -192,13 +208,19 @@ pub(super) fn definitions(api: Api, tools: &Tools, fallback: Option<&str>) -> Va
         tools
             .specs()
             .map(|spec| {
-                let mut function = json!({
+                json!({
                     "name":spec.name(),
                     "description":spec.description(),
                     "parameters":spec.input_schema()
-                });
+                })
+            })
+            .chain(tools.member.iter().flat_map(|_| crate::team::definitions()))
+            .map(|mut function| {
                 if let Some(prompt) = fallback {
-                    function["description"] = json!(format!("{}\n{prompt}", spec.description()));
+                    function["description"] = json!(format!(
+                        "{}\n{prompt}",
+                        function["description"].as_str().unwrap()
+                    ));
                 }
                 match api {
                     Api::ChatCompletions => json!({"type":"function","function":function}),
@@ -236,7 +258,7 @@ mod tests {
             let mut events = Vec::new();
             let reply = client
                 .turn(
-                    &[],
+                    &mut vec![],
                     &tools,
                     |_, _| Ok(()),
                     |event| {
@@ -253,7 +275,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-            assert_eq!(body["messages"].as_array().unwrap().len(), 1 + round * 2);
+            assert_eq!(body["messages"].as_array().unwrap().len(), 2 + round * 2);
             let message = if round == 14 {
                 json!({"content":"Done"})
             } else {
@@ -312,7 +334,7 @@ mod tests {
     fn tool_descriptions_can_carry_the_workspace_for_both_apis() {
         let dir = tempfile::tempdir().unwrap();
         let tools = Tools::new(dir.path()).unwrap();
-        let prompt = tools.workspace_prompt();
+        let prompt = tools.instructions();
         for api in [Api::ChatCompletions, Api::Responses] {
             let specs = definitions(api, &tools, Some(&prompt));
             for spec in specs.as_array().unwrap() {
@@ -342,8 +364,9 @@ mod tests {
                     }}
                 })).unwrap();
                 let client = Llm::new(&provider, "test").unwrap();
-                let worker =
-                    std::thread::spawn(move || client.turn(&[], &tools, |_, _| Ok(()), |_| Ok(())));
+                let worker = std::thread::spawn(move || {
+                    client.turn(&mut vec![], &tools, |_, _| Ok(()), |_| Ok(()))
+                });
                 let receive = || {
                     let mut req = server
                         .recv_timeout(Duration::from_secs(3))
@@ -352,9 +375,9 @@ mod tests {
                     let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
                     assert_eq!(body["tools"].as_array().unwrap().len(), 4);
                     let prompt = if chat {
-                        &body["messages"][0]["content"]
+                        &body["messages"][1]["content"]
                     } else {
-                        &body["instructions"]
+                        &body["input"][0]["content"]
                     };
                     assert!(
                         prompt
@@ -395,11 +418,11 @@ mod tests {
                 let (req, body) = receive();
                 assert_eq!(std::fs::read(dir.path().join("file")).unwrap(), b"hello");
                 let final_reply = if chat {
-                    assert_eq!(body["messages"][2]["tool_call_id"], "c1");
+                    assert_eq!(body["messages"][3]["tool_call_id"], "c1");
                     json!({"choices":[{"message":{"content":"done"}}],"usage":{"total_tokens":4}})
                 } else {
-                    assert_eq!(body["input"][1]["call_id"], "c1");
-                    assert_eq!(body["input"][1]["type"], "function_call_output");
+                    assert_eq!(body["input"][2]["call_id"], "c1");
+                    assert_eq!(body["input"][2]["type"], "function_call_output");
                     json!({"output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}],"usage":{"total_tokens":4}})
                 };
                 req.respond(Response::from_string(final_reply.to_string()))

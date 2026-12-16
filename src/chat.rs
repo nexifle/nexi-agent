@@ -1,3 +1,5 @@
+#[path = "chat/agents.rs"]
+pub mod agents;
 #[path = "chat/slash.rs"]
 mod slash;
 use crate::config::Config;
@@ -206,7 +208,7 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
         (8 | 127, 2 | 4) => Some(23), // Ctrl+W
         (b'a'..=b'z' | b'A'..=b'Z', 4) => Some(key & 0x1f),
         (b'z' | b'Z' | 26, 5) => Some(25), // Ctrl+Shift+Z maps to Ctrl+Y
-        (3 | 4 | 7 | 10 | 11 | 22 | 23 | 25 | 26, 4) => Some(key),
+        (3 | 4 | 7 | 10 | 11 | 20 | 22 | 23 | 25 | 26, 4) => Some(key),
         _ => None,
     }
 }
@@ -358,6 +360,9 @@ impl Activity {
 
 #[derive(Default)]
 pub struct Chat {
+    pub panel: Option<agents::Panel>,
+    pub team: Option<crate::team::Team>,
+    pub running_agents: usize,
     pub activities: BTreeMap<usize, Activity>,
     pub messages: Vec<(char, String)>,
     message_attachments: BTreeMap<usize, Vec<Attachment>>,
@@ -488,6 +493,10 @@ impl Chat {
             text = text.replace("\r\n", "\n").replace('\r', "\n");
         }
         text.retain(|c| matches!(c, '\n' | '\t') || !c.is_control());
+        if let Some(panel) = &mut self.panel {
+            panel.insert(&clean(&text));
+            return;
+        }
         let lines = text.lines().count();
         let start = self.cursor;
         if lines > 30 || text.chars().count() > 4000 {
@@ -648,6 +657,11 @@ impl Chat {
         use crate::llm::Progress;
         self.retry = None;
         match event {
+            Progress::Superseded => {
+                if let Some(id) = self.streaming.take() {
+                    self.messages.remove(id);
+                }
+            }
             Progress::Retrying(message) => {
                 if let Some(id) = self.streaming.take() {
                     self.messages.remove(id);
@@ -811,7 +825,13 @@ impl Chat {
     }
 
     fn submit(&mut self) {
-        if self.waiting {
+        if self.waiting
+            && self.draft.trim() != "/agents"
+            && !matches!(
+                self.suggestions().nth(self.selected_suggestion()),
+                Some(("/agents", _))
+            )
+        {
             return;
         }
         if self.draft.trim_start().starts_with('/') {
@@ -863,6 +883,11 @@ impl Chat {
     }
 
     pub fn expire_escape(&mut self) -> bool {
+        if self.pending == [27] && self.panel.is_some() {
+            self.pending.clear();
+            self.panel_escape();
+            return true;
+        }
         if self.pending == [27] && self.suggestions().next().is_some() {
             self.pending.clear();
             self.menu.dismissed = true;
@@ -941,6 +966,7 @@ impl Chat {
                 {
                     self.pending.clear();
                     if control == 27 {
+                        self.panel_escape();
                         self.menu.dismissed = true;
                         continue;
                     }
@@ -948,7 +974,12 @@ impl Chat {
                 } else {
                     let seq = self.pending.as_slice();
                     if let Some(action) = command(seq) {
-                        self.run_command(action);
+                        if let Some(panel) = &mut self.panel {
+                            panel
+                                .navigate(action, self.team.as_ref().map_or(0, |team| team.count()))
+                        } else {
+                            self.run_command(action);
+                        }
                         self.pending.clear();
                         continue;
                     }
@@ -961,6 +992,11 @@ impl Chat {
                         b"\x1b[" | b"\x1bO" => continue,
                         b"\x1b[200~" => self.paste = Some(Vec::new()),
                         seq if seq.starts_with(b"\x1b[<") && matches!(byte, b'M' | b'm') => {
+                            if self.panel.is_some() {
+                                self.panel_pointer(pointer(seq));
+                                self.pending.clear();
+                                continue;
+                            }
                             match pointer(seq) {
                                 Some(Scroll::Press {
                                     col,
@@ -988,6 +1024,12 @@ impl Chat {
                     continue;
                 }
             }
+            if byte != 27 && self.panel.is_some() {
+                if !self.panel_key(byte) {
+                    return false;
+                }
+                continue;
+            }
             if byte == 4 || (byte == 3 && self.draft.is_empty()) {
                 return false;
             }
@@ -1003,6 +1045,7 @@ impl Chat {
                     self.typing = false;
                     self.pending.push(byte);
                 }
+                20 => self.open_agents(),
                 9 => self.complete_slash(),
                 7 => self.copy_latest = true,
                 3 => self.edit(0..self.draft.len(), ""),

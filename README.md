@@ -60,15 +60,42 @@ Run `nexi` in the project directory with a model that supports function calls. E
 | `edit` | Apply a batch of line operations against a revision from `read`. Read again after a conflict. |
 | `exec` | Run a command with `/bin/sh` and return captured output. |
 
-**Calls run automatically and results go to the provider.** Use trusted projects and providers. Nexi sends the absolute launch directory to the model in the system prompt, or in tool descriptions when system messages are disabled. All four tools accept paths relative to this directory and absolute paths inside it. Each `exec` starts there unless given a different workspace `cwd`. File tools reject symlinks, parent components and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
+**Calls run automatically and results go to the provider.** Use trusted projects and providers. Nexi sends the absolute launch directory in the initial context of each conversation. All four tools accept paths relative to this directory and absolute paths inside it. Each `exec` starts there unless given a different workspace `cwd`. File tools reject symlinks, parent components and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
 
 **Shell commands run with your account privileges.** The initial working directory must be inside the project, but commands can access files outside it and use the network. Use an isolated environment for untrusted work.
 
-Nexi runs up to 32 calls in order per round. It continues until the model answers or an error occurs. There is no round limit, so long tasks can incur additional provider charges. Press Ctrl+D to exit.
+Nexi runs calls in order and accepts up to 32 workspace tool calls per round. Team operations are separate from this count. It continues until the model answers or an error occurs. There is no round limit, so long tasks can incur additional provider charges. Press Ctrl+D to exit.
 
 The transcript keeps the model’s progress notes and groups consecutive actions. Each row shows a command or file path, with a status for running and failed actions. The final answer has its own copy button. Raw tool output stays out of the transcript.
 
-Only the final answer and original prompt carry over to later turns. If a request fails, completed file changes and commands still take effect.
+### Prompt caching and history
+
+Nexi keeps instructions and tool definitions stable across agents. The first context message supplies the workspace path, agent ID and invoker. When system messages are disabled, the shared instructions go in the tool descriptions. New tasks and team updates follow the existing conversation.
+
+Each successful turn preserves the exact sequence of tool calls, results, tool images and team updates for later requests to the same endpoint and model. Switching endpoints or models carries over the original prompts and final replies. Failed turns leave history unchanged. Completed commands and file changes still take effect.
+
+The extra history consumes memory and context space. Providers may charge for repeated input. A stable prefix makes reuse possible, and the provider determines whether the prefix qualifies for caching. Check the cache percentage in the footer when the provider reports cached tokens.
+
+By default, Nexi relies on provider-managed caching. Set `capabilities.prompt_caching = "enabled"` to send the shared routing hint `prompt_cache_key = "nexi-v1"`. If the endpoint rejects this generated key with HTTP 400 or 422 and identifies the parameter, Nexi retries without it. The `auto` and `disabled` settings omit the generated hint. Providers can still cache automatically. Use `advanced.extra_params` to supply a custom key or provider-supported retention setting. Nexi preserves explicit parameters.
+
+### Working with subagents
+
+Only the main model and its subagents can create subagents. Open **/agents** to monitor their work, send a follow-up or stop an agent. **Ctrl+T** opens the same panel while a reply is streaming and preserves your chat draft. The panel shows each agent's ID, status, invoker and activity. On narrow terminals the roster moves above the selected agent's log.
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ or j / k | Select an agent |
+| PgUp / PgDn, Home / End | Scroll the log or jump to its beginning or end |
+| m or Enter | Message the selected agent, including an idle one |
+| Enter / Ctrl+J | Send the draft or insert a newline |
+| x then y | Stop the selected agent |
+| Esc | Cancel the current action or return to chat |
+
+Each agent can use `spawn_agent`, `list_agents`, `send_message` and `wait_agent`. Main is #0. Agents can delegate recursively and send messages across branches. Messages arrive between provider requests. An agent can wait for updates from its active children and receives their results automatically. An idle subagent resumes with its own conversation history when messaged. Messages for an idle main agent are collected on its next turn.
+
+Agents share the project directory, workspace tools and account permissions. They have separate conversations and use the active model when starting a turn. Coordinate edits to shared files. Stopping an agent prevents further calls and leaves its children independent. An in-flight request or command may still finish. The team and activity logs live in memory for this session.
+
+Nexi sets no limit on team size or delegation depth. Each subagent uses a worker thread and can incur provider charges. The chat footer counts the main agent's usage only. Machine resources and provider limits still apply.
 
 ### Streaming responses
 
@@ -230,7 +257,7 @@ Each model can define metadata and request options in `providers.<provider>.sett
 | `pricing` | `input_per_million`, `output_per_million`, `cache_read_per_million`, and `cache_write_per_million` in USD per million tokens. Values must be finite and nonnegative. |
 | `advanced` | `temperature` (0.0–2.0), `top_p` (0.0–1.0), `max_retries`, `request_timeout_secs` (default 120 seconds), `headers`, `extra_params`, and `compatibility`. |
 
-Model-specific `advanced.headers` override matching provider headers. Nexi merges `advanced.extra_params` into the JSON request body. Custom values override defaults except for the protected fields `messages`, `model`, `stream`, and `tools`. Nexi treats `tool_choice = "none"` as `"auto"` and keeps `capabilities.tool_calling` as provider metadata only. Chat Completions uses `max_tokens` for the output limit. Responses uses `max_output_tokens` even when `compatibility.max_tokens_field = "enabled"`, because Responses has no `max_tokens` field.
+Model-specific `advanced.headers` override matching provider headers. Nexi merges `advanced.extra_params` into the JSON request body. Custom values override defaults except for the protected fields `messages`, `input`, `model`, `stream`, and `tools`. Nexi treats `tool_choice = "none"` as `"auto"` and keeps `capabilities.tool_calling` as provider metadata only. Chat Completions uses `max_tokens` for the output limit. Responses uses `max_output_tokens` even when `compatibility.max_tokens_field = "enabled"`, because Responses has no `max_tokens` field.
 
 For reasoning models, describe the payload the provider accepts in the `thinking` table.
 

@@ -39,6 +39,7 @@ parallel_tool_calls = "auto"
 streaming = "auto"
 structured_output = "enabled"
 system_message = "enabled"
+# "enabled" adds a shared prompt_cache_key. "auto" uses provider defaults.
 prompt_caching = "auto"
 
 # Published prices in USD per million tokens.
@@ -62,6 +63,9 @@ X-Title = "Nexi Agent"
 # [providers.openai.settings."gpt-4.1-mini".advanced.extra_params]
 # verbosity = "low"
 # seed = 7
+# Optional overrides for endpoints that accept these fields.
+# prompt_cache_key = "nexi-v1"
+# prompt_cache_retention = "in-memory"
 
 # [providers.openai.settings."gpt-4.1-mini".advanced.compatibility]
 # max_tokens_field = "enabled"

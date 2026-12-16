@@ -1,3 +1,5 @@
+#[path = "view/agents.rs"]
+mod agents;
 use crate::chat::{Chat, Scroll, clean, draft_rows, prefix, wrap, wrap_words};
 use crate::markdown::{self, Document};
 use std::collections::BTreeMap;
@@ -91,6 +93,9 @@ pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) 
         used += cells;
     };
     let sep = " · ";
+    if chat.running_agents > 0 {
+        field(sep, "Ctrl+T agents ", &chat.running_agents.to_string(), "");
+    }
     if let Some(effort) = chat
         .effort
         .as_deref()
@@ -257,6 +262,10 @@ fn draw_activity(frame: &mut String, group: &crate::chat::Activity, row: usize, 
         "exec" => ("Running", "Ran"),
         "write" => ("Writing", "Wrote"),
         "edit" => ("Editing", "Edited"),
+        "spawn_agent" => ("Starting", "Started"),
+        "send_message" => ("Messaging", "Messaged"),
+        "list_agents" => ("Listing", "Listed"),
+        "wait_agent" => ("Waiting for", "Checked"),
         _ => ("Calling", "Called"),
     };
     let (label, tint) = match action.state {
@@ -805,6 +814,7 @@ pub struct Renderer {
     usage: crate::usage::Usage,
     estimate: crate::usage::Estimate,
     footer_lines: usize,
+    running_agents: usize,
     menu_height: usize,
     hidden: (usize, usize),
     effort: Option<String>,
@@ -984,6 +994,12 @@ impl Renderer {
         if cols < 8 || rows < 3 {
             return frame;
         }
+        if chat.panel.is_some() {
+            self.size = (0, 0);
+            self.links.clear();
+            agents::draw(frame, chat, cols, rows);
+            return frame;
+        }
         let width = cols - TEXT_COL;
         let draft = &mut self.draft;
         chat.composer.width = width;
@@ -992,12 +1008,14 @@ impl Renderer {
         let column = TEXT_COL + chat.draft[draft[line]..chat.cursor].width();
         let old_lines = self.footer_lines;
         if resized
+            || self.running_agents != chat.running_agents
             || self.usage != chat.usage
             || self.estimate != chat.estimate
             || self.effort != chat.effort
             || self.status != chat.status
             || self.context_window != chat.context_window
         {
+            self.running_agents = chat.running_agents;
             self.footer_lines = footer(frame, chat, cols, rows);
             self.usage = chat.usage;
             self.estimate = chat.estimate;
@@ -1262,12 +1280,12 @@ mod tests {
         let height = renderer.viewport.height;
         chat.input(b"/");
         let frame = renderer.render(&mut chat, size);
-        assert!(frame.contains("› /provider"));
+        assert!(frame.contains("› /agents"));
         assert!(frame.contains("Manage providers and models"));
         let heading = format!(" ─ Commands {}{RESET}", "─".repeat(87));
-        assert!(frame.find(&heading).unwrap() < frame.find("› /provider").unwrap());
+        assert!(frame.find(&heading).unwrap() < frame.find("› /agents").unwrap());
         assert!(frame.contains(&format!("Tab{MUTED} complete")));
-        assert!(!frame.contains("↑↓"));
+        assert!(frame.contains("↑↓"));
         assert!(frame.contains(&format!("\x1b[{height};4H{BASE}")));
         assert!(!frame.contains("1/1"));
         assert!(!frame.contains(COMMAND));
@@ -1277,7 +1295,7 @@ mod tests {
         chat.input(b"\x1b[A");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains("\x1b[1;33m › /test8"));
-        assert!(frame.contains("\x1b[1m10/10"));
+        assert!(frame.contains("\x1b[1m11/11"));
         assert!(!frame.contains("/test2"));
         let footer = format!("\x1b[{height};4H{BASE}↑↓{MUTED} select");
         assert!(frame.contains(&footer));
@@ -1285,12 +1303,12 @@ mod tests {
         chat.input(b"\x1b[B");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains(&footer));
-        assert!(frame.contains("\x1b[1m1/10"));
-        assert!(frame.contains("› /provider"));
+        assert!(frame.contains("\x1b[1m1/11"));
+        assert!(frame.contains("› /agents"));
         let narrow = renderer.render(&mut chat, (30, 12));
         assert!(narrow.contains("─ Commands ─"));
         assert!(narrow.contains("↑↓ Tab Enter Esc"));
-        assert!(narrow.contains("\x1b[1m1/10"));
+        assert!(narrow.contains("\x1b[1m1/11"));
         renderer.render(&mut chat, size);
         chat.input(b"\x1b");
         assert!(chat.expire_escape());
@@ -1300,7 +1318,7 @@ mod tests {
         assert_eq!(renderer.viewport.height, height);
         for rows in 3..=20 {
             chat.input(b"\x03/");
-            assert!(renderer.render(&mut chat, (8, rows)).contains("› /pr…"));
+            assert!(renderer.render(&mut chat, (8, rows)).contains("› /ag…"));
         }
     }
 

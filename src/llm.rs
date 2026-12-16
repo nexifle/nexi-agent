@@ -61,6 +61,7 @@ impl FromStr for Api {
     }
 }
 
+#[derive(Clone)]
 pub struct Image(String);
 
 impl Image {
@@ -79,9 +80,20 @@ impl Image {
     }
 }
 
+#[derive(Clone)]
 pub enum Message {
-    User { text: String, images: Vec<Image> },
+    User {
+        text: String,
+        images: Vec<Image>,
+    },
     Assistant(String),
+    /// Completed protocol items between a user prompt and the final answer.
+    /// They can contain raw tool data and provider-specific call IDs.
+    Exchange {
+        endpoint: Url,
+        model: String,
+        items: Vec<Value>,
+    },
 }
 
 impl Api {
@@ -92,41 +104,35 @@ impl Api {
         }
     }
 
-    fn message(self, message: &Message) -> Value {
-        match message {
-            Message::Assistant(text) => json!({"role":"assistant", "content":text}),
-            Message::User { text, images } if images.is_empty() => {
-                json!({"role":"user","content":text})
-            }
-            Message::User { text, images } => {
-                let mut content = Vec::new();
-                if !text.is_empty() {
-                    content.push(match self {
-                        Self::ChatCompletions => json!({"type":"text","text":text}),
-                        Self::Responses => json!({"type":"input_text","text":text}),
-                    });
-                }
-                for Image(url) in images {
-                    content.push(match self {
-                        Self::ChatCompletions => {
-                            json!({"type":"image_url","image_url":{"url":url}})
-                        }
-                        Self::Responses => {
-                            json!({"type":"input_image","image_url":url,"detail":"auto"})
-                        }
-                    });
-                }
-                json!({"role":"user","content":content})
-            }
+    fn input_key(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "messages",
+            Self::Responses => "input",
         }
     }
 
-    fn request(self, model: &str, history: &[Message]) -> Value {
-        let messages: Vec<_> = history.iter().map(|m| self.message(m)).collect();
-        match self {
-            Self::ChatCompletions => json!({"model":model,"messages":messages}),
-            Self::Responses => json!({"model":model,"input":messages,"store":false}),
+    fn user_message(self, text: &str, images: &[Image]) -> Value {
+        if images.is_empty() {
+            return json!({"role":"user","content":text});
         }
+        let mut content = Vec::new();
+        if !text.is_empty() {
+            content.push(match self {
+                Self::ChatCompletions => json!({"type":"text","text":text}),
+                Self::Responses => json!({"type":"input_text","text":text}),
+            });
+        }
+        for Image(url) in images {
+            content.push(match self {
+                Self::ChatCompletions => {
+                    json!({"type":"image_url","image_url":{"url":url}})
+                }
+                Self::Responses => {
+                    json!({"type":"input_image","image_url":url,"detail":"auto"})
+                }
+            });
+        }
+        json!({"role":"user","content":content})
     }
 
     /// Applies the per-model thinking configuration to a request body.
@@ -363,6 +369,7 @@ fn set_path(body: &mut Value, path: &str, value: Value) {
     }
 }
 
+#[derive(Clone)]
 pub struct Llm {
     http: Client,
     endpoint: Url,
@@ -424,6 +431,51 @@ impl Llm {
         })
     }
 
+    pub fn input_text_bytes(&self, history: &[Message]) -> u64 {
+        history
+            .iter()
+            .map(|message| match message {
+                Message::User { text, .. } | Message::Assistant(text) => text.len() as u64,
+                Message::Exchange {
+                    endpoint,
+                    model,
+                    items,
+                } if endpoint == &self.endpoint && model == &self.model => items
+                    .iter()
+                    .flat_map(|item| [&item["content"], &item["output"], &item["arguments"]])
+                    .filter_map(Value::as_str)
+                    .map(|text| text.len() as u64)
+                    .sum(),
+                Message::Exchange { .. } => 0,
+            })
+            .sum()
+    }
+
+    fn request(&self, history: &[Message], tools: &Tools) -> Value {
+        let mut input = vec![self.api.user_message(&tools.initial_context(), &[])];
+        for message in history {
+            match message {
+                Message::User { text, images } => input.push(self.api.user_message(text, images)),
+                Message::Assistant(text) => input.push(json!({"role":"assistant","content":text})),
+                Message::Exchange {
+                    endpoint,
+                    model,
+                    items,
+                } => {
+                    if endpoint == &self.endpoint && model == &self.model {
+                        input.extend_from_slice(items);
+                    }
+                }
+            }
+        }
+        let mut body = json!({"model":self.model});
+        body[self.api.input_key()] = Value::Array(input);
+        if self.api == Api::Responses {
+            body["store"] = json!(false);
+        }
+        body
+    }
+
     #[cfg(test)]
     pub fn complete(&self, history: &[Message]) -> Result<Reply> {
         self.complete_with(history, |_, _| Ok(()))
@@ -436,12 +488,17 @@ impl Llm {
         emit: impl FnMut(&str, Usage) -> Result<()>,
     ) -> Result<Reply> {
         let dir = tempfile::tempdir()?;
-        self.turn(history, &Tools::new(dir.path())?, emit, |_| Ok(()))
+        self.turn(
+            &mut history.to_vec(),
+            &Tools::new(dir.path())?,
+            emit,
+            |_| Ok(()),
+        )
     }
 
     pub fn turn(
         &self,
-        history: &[Message],
+        history: &mut Vec<Message>,
         tools: &Tools,
         mut emit: impl FnMut(&str, Usage) -> Result<()>,
         mut progress: impl FnMut(Progress) -> Result<()>,
@@ -452,7 +509,7 @@ impl Llm {
             .as_ref()
             .and_then(|c| c.streaming)
             .unwrap_or(Tristate::Auto);
-        let mut body = self.api.request(&self.model, history);
+        let mut body = self.request(history, tools);
         self.api.thinking(&mut body, &self.settings);
         self.api.output_limit(&mut body, &self.settings);
         apply_advanced(&mut body, &self.settings);
@@ -465,7 +522,12 @@ impl Llm {
             body.as_object_mut().unwrap().remove("stream_options");
         }
         let caps = self.settings.capabilities.as_ref();
-        let prompt = tools.workspace_prompt();
+        let prompt = tools.instructions();
+        if caps.and_then(|c| c.prompt_caching) == Some(Tristate::Enabled)
+            && body.get("prompt_cache_key").is_none()
+        {
+            body["prompt_cache_key"] = json!("nexi-v1");
+        }
         let system = caps.and_then(|c| c.system_message) != Some(Tristate::Disabled);
         if system {
             match self.api {
@@ -498,9 +560,27 @@ impl Llm {
             .and_then(|a| a.max_retries)
             .unwrap_or(3);
         let mut usage = Usage::default();
+        let key = self.api.input_key();
+        // Everything appended after this point is a new protocol item. Commit
+        // only on success so failed requests and retries cannot corrupt history.
+        let start = body[key]
+            .as_array()
+            .context("Expected a message list")?
+            .len();
+        if let Some(member) = &tools.member
+            && let Some(mail) = member.mail(false)?
+        {
+            body[key]
+                .as_array_mut()
+                .context("Expected a message list")?
+                .push(json!({"role":"user","content":format!("Team updates\n{mail}")}));
+        }
         loop {
             let mut retries = 0;
             let (mut reply, calls) = loop {
+                if let Some(member) = &tools.member {
+                    member.check()?;
+                }
                 // Discard incomplete tool arguments before replaying the same request.
                 let mut calls = Calls::default();
                 let result = self.request_once(&mut body, mode, &mut calls, |text, counts| {
@@ -527,11 +607,39 @@ impl Llm {
                 }
             };
             usage = usage.plus(reply.usage);
-            if !calls.pending() {
+            let pending = calls.pending();
+            if pending {
+                calls.run(self.api, tools, &mut body, &reply.text, &mut progress)?;
+            }
+            // Deliver mail at complete protocol boundaries, never between a call
+            // and its output. Collect outstanding child results before returning.
+            if let Some(member) = &tools.member
+                && let Some(mail) = member.mail(!pending)?
+            {
+                let messages = body[key]
+                    .as_array_mut()
+                    .context("Expected a message list")?;
+                if !pending {
+                    // A draft written before the update cannot be the final answer.
+                    progress(Progress::Superseded)?;
+                }
+                messages.push(json!({"role":"user","content":format!("Team updates\n{mail}")}));
+            } else if !pending {
+                let items = body[key]
+                    .as_array_mut()
+                    .context("Expected a message list")?
+                    .split_off(start);
+                if !items.is_empty() {
+                    history.push(Message::Exchange {
+                        endpoint: self.endpoint.clone(),
+                        model: self.model.clone(),
+                        items,
+                    });
+                }
+                history.push(Message::Assistant(reply.text.clone()));
                 reply.usage = usage;
                 return Ok(reply);
             }
-            calls.run(self.api, tools, &mut body, &reply.text, &mut progress)?;
         }
     }
 
@@ -571,8 +679,23 @@ impl Llm {
                     after.as_deref(),
                 ));
             }
-            // Explicit streaming parameter rejections have a separate fallback.
+            // Compatible endpoints may reject optional protocol fields.
             let reason = format!("{} {message}", error["error"]["param"]).to_lowercase();
+            if matches!(status.as_u16(), 400 | 422)
+                && reason.contains("prompt_cache_key")
+                && !self
+                    .settings
+                    .advanced
+                    .as_ref()
+                    .is_some_and(|a| a.extra_params.contains_key("prompt_cache_key"))
+                && body
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("prompt_cache_key")
+                    .is_some()
+            {
+                continue;
+            }
             if matches!(status.as_u16(), 400 | 422) && body.get("stream").is_some() {
                 if reason.contains("stream_options")
                     && body
@@ -619,7 +742,7 @@ impl Llm {
                 None,
             ));
         }
-        calls.collect(self.api, &body)?;
+        calls.collect(self.api, &body);
         Ok(Reply {
             text: self.api.reply_text(&body, calls.pending())?,
             usage: Usage::parse(&body["usage"]),
@@ -644,7 +767,7 @@ impl Llm {
 
 /// Applies `advanced.temperature`, `advanced.top_p` and `advanced.extra_params`.
 /// Extra parameters are merged last so a model file can override the defaults it
-/// does not like; `messages`, `model` and `stream` belong to the protocol layer
+/// does not like. `messages`, `input`, `model` and `stream` belong to the protocol layer
 /// and are never overridden.
 fn apply_advanced(body: &mut Value, settings: &ModelSettings) {
     let Some(advanced) = settings.advanced.as_ref() else {
@@ -657,7 +780,7 @@ fn apply_advanced(body: &mut Value, settings: &ModelSettings) {
         body["top_p"] = narrow(top_p);
     }
     for (key, value) in &advanced.extra_params {
-        if matches!(key.as_str(), "messages" | "model" | "stream") {
+        if matches!(key.as_str(), "messages" | "input" | "model" | "stream") {
             continue;
         }
         if let Ok(value) = serde_json::to_value(value) {
@@ -768,11 +891,11 @@ mod tests {
             }),
         );
         assert_eq!(
-            body["messages"][2],
+            body["messages"][3],
             json!({"role":"assistant","content":"reply"})
         );
         assert_eq!(
-            body["messages"][3]["content"],
+            body["messages"][4]["content"],
             json!([
                 {"type":"text","text":"look"},
                 {"type":"image_url","image_url":{"url":"data:image/gif;base64,R0lGODlh"}},
@@ -795,11 +918,11 @@ mod tests {
         assert_eq!(body["store"], false);
         assert_eq!(body["reasoning"]["effort"], "medium");
         assert_eq!(
-            body["input"][1],
+            body["input"][2],
             json!({"role":"assistant","content":"reply"})
         );
         assert_eq!(
-            body["input"][2]["content"],
+            body["input"][3]["content"],
             json!([
                 {"type":"input_text","text":"look"},
                 {"type":"input_image","image_url":"data:image/gif;base64,R0lGODlh","detail":"auto"},
@@ -819,6 +942,55 @@ mod tests {
             headers: std::collections::BTreeMap::new(),
             settings: std::collections::BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn replay_is_scoped_to_the_original_endpoint_and_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let mut client = Llm::new(&bare_provider(), "test").unwrap();
+        let history = vec![
+            Message::User {
+                text: "Request".into(),
+                images: vec![],
+            },
+            Message::Exchange {
+                endpoint: client.endpoint.clone(),
+                model: client.model.clone(),
+                items: vec![json!({"role":"user","content":"Team updates\nPrivate note"})],
+            },
+            Message::Assistant("Summary".into()),
+        ];
+        let original = client.request(&history, &tools);
+        assert_eq!(
+            original["messages"][2]["content"],
+            "Team updates\nPrivate note"
+        );
+        client.model = "other".into();
+        let switched = client.request(&history, &tools);
+        assert_eq!(switched["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(switched["messages"][2]["content"], "Summary");
+        client.model = "test".into();
+        client.endpoint = Url::parse("https://example.org/v1/chat/completions").unwrap();
+        assert_eq!(
+            client.request(&history, &tools)["messages"],
+            switched["messages"]
+        );
+    }
+
+    #[test]
+    fn explicit_cache_settings_override_defaults_and_protect_responses_input() {
+        let settings: ModelSettings = serde_json::from_value(json!({
+            "capabilities":{"prompt_caching":"enabled"},
+            "advanced":{"extra_params":{
+                "prompt_cache_key":"custom","prompt_cache_retention":"in-memory","input":"replace"
+            }}
+        }))
+        .unwrap();
+        let body = body_with(settings, Api::Responses, "/v1/responses");
+        assert_eq!(body["prompt_cache_key"], "custom");
+        assert_eq!(body["prompt_cache_retention"], "in-memory");
+        assert_eq!(body["input"], json!([{"role":"user","content":"hi"}]));
     }
 
     #[test]
@@ -890,7 +1062,7 @@ mod tests {
             let reply = Llm::new(&provider, "test")
                 .unwrap()
                 .turn(
-                    &[],
+                    &mut vec![],
                     &tools,
                     |_, _| Ok(()),
                     |event| {
@@ -920,7 +1092,7 @@ mod tests {
         ))
         .unwrap();
         let (req, body) = receive();
-        assert_eq!(body["messages"][2]["role"], "tool");
+        assert_eq!(body["messages"][3]["role"], "tool");
         let delta = json!({"choices":[{"delta":{"content":"partial","tool_calls":[call]}}]});
         req.respond(Response::from_string(format!("data: {delta}\n\n")))
             .unwrap();
@@ -1310,6 +1482,18 @@ mod tests {
             first["content"].clone()
         };
         assert!(prompt.as_str().unwrap().contains("workspace root"));
+        let key = if path.ends_with("/responses") {
+            "input"
+        } else {
+            "messages"
+        };
+        let context = body[key].as_array_mut().unwrap().remove(0);
+        assert!(
+            context["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Nexi was launched in ")
+        );
         // Check the shared tool list before comparing model-specific fields.
         let definitions = body.as_object_mut().unwrap().remove("tools").unwrap();
         let names: Vec<_> = definitions

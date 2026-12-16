@@ -9,7 +9,8 @@ use std::{
 };
 
 pub struct Tools {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) member: Option<crate::team::Member>,
     tools: Vec<Box<dyn Tool>>,
 }
 
@@ -33,14 +34,37 @@ impl Tools {
             .build()?
             .boxed(),
         ];
-        Ok(Self { root, tools })
+        Ok(Self {
+            root,
+            tools,
+            member: None,
+        })
     }
 
-    pub(super) fn workspace_prompt(&self) -> String {
-        format!(
-            "Nexi was launched in {}. Use this directory as the workspace root for read, write, edit and exec. Relative paths resolve from this root. Absolute paths inside it are accepted. Avoid symlinks and parent components (..). Each exec starts here unless you specify cwd.",
+    // Only shared instructions belong in the system message or tool schemas.
+    pub(super) fn instructions(&self) -> String {
+        let mut text = String::from(
+            "Use the launch directory in the initial context as the workspace root for read, write, edit and exec. \
+             Relative paths resolve from this root. Absolute paths inside it are accepted. \
+             Avoid symlinks and parent components (..). Each exec starts here unless you specify cwd.",
+        );
+        if self.member.is_some() {
+            text.push('\n');
+            text.push_str(crate::team::INSTRUCTIONS);
+        }
+        text
+    }
+
+    pub(super) fn initial_context(&self) -> String {
+        let mut text = format!(
+            "Nexi was launched in {}.",
             serde_json::Value::from(self.root.to_string_lossy().as_ref())
-        )
+        );
+        if let Some(member) = &self.member {
+            text.push('\n');
+            text.push_str(&member.identity());
+        }
+        text
     }
 
     pub(super) fn specs(&self) -> impl Iterator<Item = &ToolSpec> {
@@ -48,11 +72,17 @@ impl Tools {
     }
 
     pub(super) fn call(&self, id: &str, name: &str, args: &str) -> ToolOutput {
-        let Some(tool) = self.tools.iter().find(|tool| tool.spec().name() == name) else {
-            return ToolOutput::error_text("Unknown tool");
-        };
         let Ok(input) = serde_json::from_str(args) else {
             return ToolOutput::error_text("Invalid JSON arguments");
+        };
+        let Some(tool) = self.tools.iter().find(|tool| tool.spec().name() == name) else {
+            return match &self.member {
+                Some(member) => member
+                    .call(name, &input)
+                    .map(ToolOutput::text)
+                    .unwrap_or_else(|err| ToolOutput::error_text(err.to_string())),
+                None => ToolOutput::error_text("Unknown tool"),
+            };
         };
         futures_executor::block_on(tool.call(&CallContext::with_call_id(id), input))
             .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()))

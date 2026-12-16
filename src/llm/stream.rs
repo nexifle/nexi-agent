@@ -93,7 +93,7 @@ pub(super) fn read_with_calls(
                     finished = true;
                 }
                 let part = &choice["delta"];
-                calls.chat_delta(part)?;
+                calls.chat_delta(part);
                 part["content"]
                     .as_str()
                     .or_else(|| part["refusal"].as_str())
@@ -108,7 +108,7 @@ pub(super) fn read_with_calls(
                 "response.completed" => {
                     let response = &chunk["response"];
                     if response["output"].is_array() {
-                        calls.collect(api, response)?;
+                        calls.collect(api, response);
                         reply.text = api.reply_text(response, calls.pending())?;
                     }
                     reply.usage.merge(usage);

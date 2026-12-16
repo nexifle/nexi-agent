@@ -10,6 +10,7 @@ mod llm;
 mod markdown;
 mod session;
 mod storage;
+mod team;
 mod usage;
 mod view;
 mod wizard;
@@ -238,6 +239,17 @@ fn main() -> anyhow::Result<()> {
             chat.effort = None;
             chat.context_window = None;
             previous_size = None;
+        }
+        chat.team = session.as_ref().map(|s| s.team.clone());
+        if let Some(team) = &chat.team {
+            if let Some(count) = team.running_count_if_changed() {
+                if chat.panel.is_some() || count != chat.running_agents {
+                    previous_size = None;
+                }
+                chat.running_agents = count;
+            }
+        } else {
+            chat.running_agents = 0;
         }
         // Poll unconditionally: besides prompt replies the worker reports a
         // failed client rebuild here, which must reach the chat as an error.
