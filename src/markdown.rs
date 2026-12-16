@@ -66,9 +66,9 @@ impl Document {
                 (ITALIC, "\x1b[3m"),
                 (STRIKE, "\x1b[9m"),
                 (UNDERLINE, "\x1b[4m"),
-                (ACCENT, "\x1b[38;2;218;177;137m"),
-                (INLINE, "\x1b[1;48;2;103;69;47;38;2;255;231;186m"),
-                (CODE, "\x1b[48;2;69;54;42;38;2;239;205;167m"),
+                (ACCENT, "\x1b[33m"),
+                (INLINE, "\x1b[1;32m"),
+                (CODE, "\x1b[32m"),
             ] {
                 if style & flag != 0 {
                     frame.push_str(ansi);
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(segments, ["abcdefghij", "k"]);
         let mut frame = String::new();
         doc.draw(&mut frame, "k", doc.text.rfind('k').unwrap(), "base");
-        assert!(frame.contains("\x1b[1;48;2;103;69;47;38;2;255;231;186mk\x1b[0mbase"));
+        assert!(frame.contains("\x1b[1;32mk\x1b[0mbase"));
     }
 
     #[test]

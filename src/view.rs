@@ -15,11 +15,9 @@ const COPY_GUTTER: usize = 3;
 fn copy_column(cols: usize) -> Option<usize> {
     (cols >= 16).then(|| cols - 2)
 }
-const BASE: &str = "\x1b[48;2;18;14;12;38;2;229;218;205m";
-const USER: &str = "\x1b[48;2;57;43;35;38;2;236;221;202m";
-const COMPOSER: &str = "\x1b[48;2;42;33;28;38;2;236;223;208m";
-const ACCENT: &str = "\x1b[38;2;209;174;141m";
-const MUTED: &str = "\x1b[38;2;169;148;131m";
+const BASE: &str = RESET;
+pub(crate) const ACCENT: &str = "\x1b[22;33m";
+pub(crate) const MUTED: &str = "\x1b[39;2m";
 const RESET: &str = "\x1b[0m";
 
 fn prompt(frame: &mut String, base: &str) {
@@ -138,6 +136,7 @@ fn compact(text: &str, limit: usize) -> String {
 
 #[derive(Default)]
 struct History {
+    surface: Option<String>,
     width: usize,
     padded: bool,
     // Largest unwrapped paragraph. Wider terminals can reuse the same offsets.
@@ -459,6 +458,7 @@ impl Viewport {
         frame: &mut String,
         links: &mut Vec<ImageLink>,
     ) {
+        let surface = history.surface.as_deref().unwrap_or(BASE);
         let Self {
             top, total, height, ..
         } = self;
@@ -509,9 +509,9 @@ impl Viewport {
                 let doc = history.documents.get(&id);
                 let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
                 if user {
-                    write!(frame, "{USER}\x1b[K").unwrap();
+                    write!(frame, "{surface}\x1b[K").unwrap();
                     if mark == '›' {
-                        prompt(frame, USER);
+                        prompt(frame, surface);
                     } else {
                         frame.push_str("   ");
                     }
@@ -520,7 +520,7 @@ impl Viewport {
                     linked_text(
                         frame,
                         links,
-                        (row, TEXT_COL, USER),
+                        (row, TEXT_COL, surface),
                         text,
                         offset,
                         chat.images(Some(id)),
@@ -528,11 +528,7 @@ impl Viewport {
                     );
                     frame.push_str(RESET);
                 } else {
-                    let color = if mark == '!' {
-                        "\x1b[38;2;219;150;129m"
-                    } else {
-                        ACCENT
-                    };
+                    let color = if mark == '!' { "\x1b[31m" } else { ACCENT };
                     write!(frame, " {color}{mark}{BASE} ").unwrap();
                     if let Some(doc) = doc {
                         doc.draw(frame, text, start, BASE)
@@ -543,10 +539,10 @@ impl Viewport {
                 if let Some(col) = copy_column(cols)
                     && history.copy_row(chat, id, start, row)
                 {
-                    let base = if user { USER } else { BASE };
+                    let base = if user { surface } else { BASE };
                     let (color, icon) = match self.feedback {
-                        Some((target, true)) if target == id => ("\x1b[38;2;175;200;154m", '✓'),
-                        Some((target, false)) if target == id => ("\x1b[38;2;219;150;129m", '×'),
+                        Some((target, true)) if target == id => ("\x1b[32m", '✓'),
+                        Some((target, false)) if target == id => ("\x1b[31m", '×'),
                         _ => (MUTED, '⧉'),
                     };
                     write!(frame, "\x1b[{col}G{base}{color}{icon}{RESET}").unwrap();
@@ -558,9 +554,9 @@ impl Viewport {
             }
             frame.push_str(BASE);
             frame.push_str(if bar.contains(&row) {
-                "\x1b[38;2;178;148;121m┃\x1b[0m"
+                "\x1b[33m┃\x1b[0m"
             } else {
-                "\x1b[38;2;81;64;53m│\x1b[0m"
+                "\x1b[2m│\x1b[0m"
             });
         }
     }
@@ -597,6 +593,21 @@ fn composer_limit(rows: usize) -> usize {
 }
 
 impl Renderer {
+    // Match Codex's user message and composer tint, preserving the terminal foreground.
+    pub fn set_background(&mut self, [r, g, b]: [u8; 3]) {
+        let light = 299 * r as u32 + 587 * g as u32 + 114 * b as u32 > 128_000;
+        let [r, g, b] = [r, g, b].map(|c| {
+            let c = u16::from(c);
+            if light {
+                c * 96 / 100
+            } else {
+                (c * 88 + 255 * 12) / 100
+            }
+        });
+        self.history.surface = Some(format!("\x1b[0;48;2;{r};{g};{b}m"));
+        self.size = (0, 0); // Repaint history if the reply came after the first frame.
+    }
+
     // Resolve clicks against the frame the user saw, before processing scroll.
     pub fn copy_target(&self, chat: &mut Chat) -> Option<usize> {
         let latest = std::mem::take(&mut chat.copy_latest);
@@ -734,6 +745,7 @@ impl Renderer {
             viewport.draw(previous, cols, &self.history, chat, frame, &mut self.links);
             self.viewport = viewport;
         }
+        let surface = self.history.surface.as_deref().unwrap_or(BASE);
         if layout_changed && pad > 0 {
             write!(frame, "\x1b[{};1H{BASE}\x1b[K{RESET}", visible + 1).unwrap();
         }
@@ -750,7 +762,7 @@ impl Renderer {
                     (divider, '↑', hidden.0),
                     (divider + height + 1, '↓', hidden.1),
                 ] {
-                    write!(frame, "\x1b[{row};1H{COMPOSER}\x1b[K").unwrap();
+                    write!(frame, "\x1b[{row};1H{surface}\x1b[K").unwrap();
                     if count > 0 {
                         let label = if cols >= 20 {
                             format!("{arrow} {count} baris")
@@ -797,7 +809,7 @@ impl Renderer {
                 .unwrap_or(0);
             let bar = thumb(top, total, height);
             for row in 0..height {
-                write!(frame, "\x1b[{};1H{COMPOSER}\x1b[K", divider + 1 + row).unwrap();
+                write!(frame, "\x1b[{};1H{surface}\x1b[K", divider + 1 + row).unwrap();
                 if let Some(text) = lines.get(row) {
                     frame.push_str(text);
                 }
@@ -811,9 +823,9 @@ impl Renderer {
         }
         for i in first..first + height {
             let end = draft.get(i + 1).copied().unwrap_or(chat.draft.len());
-            write!(frame, "\x1b[{};1H{COMPOSER}\x1b[K", divider + 1 + i - first).unwrap();
+            write!(frame, "\x1b[{};1H{surface}\x1b[K", divider + 1 + i - first).unwrap();
             if i == first {
-                prompt(frame, COMPOSER);
+                prompt(frame, surface);
             } else {
                 frame.push_str("   ");
             }
@@ -822,14 +834,14 @@ impl Renderer {
                 // shows a one-line hint instead of the plain placeholder.
                 let placeholder = placeholder(chat);
                 if width >= placeholder.width() + 2 {
-                    write!(frame, "\x1b[38;2;171;151;133m{placeholder}").unwrap();
+                    write!(frame, "\x1b[2m{placeholder}").unwrap();
                 }
             } else {
                 let text = chat.draft[draft[i]..end].trim_end_matches('\n');
                 linked_text(
                     frame,
                     &mut self.links,
-                    (divider + i - first, TEXT_COL, COMPOSER),
+                    (divider + i - first, TEXT_COL, surface),
                     text,
                     draft[i],
                     chat.images(None),
@@ -862,6 +874,29 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SURFACE: &str = "\x1b[0;48;2;30;30;30m";
+
+    #[test]
+    fn terminal_background_is_default_until_a_reply_repaints_both_surfaces() {
+        let mut chat = Chat::default();
+        chat.input(b"hello\r");
+        chat.messages.push(('●', "`answer`".into()));
+        let mut renderer = Renderer::default();
+        let size = (60, 20);
+        let plain = renderer.render(&mut chat, size);
+        assert!(!plain.contains("48;") && !plain.contains("38;2;"));
+        for (color, tint) in [
+            ([255; 3], "\x1b[0;48;2;244;244;244m"),
+            ([10, 20, 30], "\x1b[0;48;2;39;48;57m"),
+        ] {
+            renderer.set_background(color);
+            let frame = renderer.render(&mut chat, size);
+            assert_eq!(frame.matches(&format!("{ACCENT}›{tint} ")).count(), 2);
+            assert!(frame.contains(&format!("●{BASE} \x1b[1;32manswer")));
+            assert!(frame.contains(&format!("{BASE}\x1b[H\x1b[2J")));
+        }
+    }
 
     #[test]
     fn copy_targets_only_message_icons_and_shows_feedback() {
@@ -958,6 +993,7 @@ mod tests {
         let mut chat = Chat::default();
         chat.status = Some("test".into());
         let mut r = Renderer::default();
+        r.set_background([0; 3]);
         chat.input(b"**hello**");
         assert!(r.render(&mut chat, (60, 24)).contains("**hello**"));
         chat.input(b"\r");
@@ -965,7 +1001,7 @@ mod tests {
         chat.waiting = false;
         chat.messages.push(('●', "*jawaban*".into()));
         let frame = r.render(&mut chat, (60, 24));
-        assert!(frame.contains(&format!("\x1b[1mhello{RESET}{USER}")));
+        assert!(frame.contains(&format!("\x1b[1mhello{RESET}{SURFACE}")));
         assert!(frame.contains(&format!("\x1b[3mjawaban{RESET}{BASE}")));
         assert_eq!(chat.messages[1].1, "*jawaban*");
     }
@@ -989,6 +1025,7 @@ mod tests {
     fn image_hitboxes_follow_markdown_wrap_and_resize() {
         let mut chat = Chat::default();
         let mut r = Renderer::default();
+        r.set_background([0; 3]);
         let path = Path::new("/tmp/a #b.png");
         chat.input("**界** ".as_bytes());
         chat.attach_image(1, path.into());
@@ -999,13 +1036,13 @@ mod tests {
         );
         assert_eq!(r.links.len(), 1);
         assert_eq!(r.frame.matches("\x1b[4m").count(), 1);
-        assert!(r.frame.contains(&format!("{RESET}{COMPOSER} [#image 1]")));
+        assert!(r.frame.contains(&format!("{RESET}{SURFACE} [#image 1]")));
         assert_eq!(r.links[0].columns, 11..21);
         chat.input(b"\r");
         r.render(&mut chat, (60, 24));
         assert_eq!(r.links.len(), 1);
         assert_eq!(r.frame.matches("\x1b[4m").count(), 1);
-        assert!(r.frame.contains(&format!("{RESET}{USER} [#image 1]")));
+        assert!(r.frame.contains(&format!("{RESET}{SURFACE} [#image 1]")));
         assert_eq!(r.links[0].columns, 7..17);
         let row = r.links[0].row;
         assert_eq!(r.image_at(17, row), None);
@@ -1212,10 +1249,14 @@ mod tests {
         let mut chat = Chat::default();
         chat.input("abcde界d\r".as_bytes());
         let mut r = Renderer::default();
+        r.set_background([0; 3]);
         let frame = r.render(&mut chat, (10, 12));
-        assert_eq!(frame.matches(&format!("{USER}\x1b[K")).count(), 4);
-        assert!(frame.contains(&format!("\x1b[K {ACCENT}›{USER} abcde")));
-        assert!(frame.contains(&format!("\x1b[K {ACCENT}›{COMPOSER} ")));
+        let (history, composer) = frame.split_once("\x1b[9;1H").unwrap();
+        let fill = format!("{SURFACE}\x1b[K");
+        assert_eq!(history.matches(&fill).count(), 4);
+        assert_eq!(composer.matches(&fill).count(), 3);
+        assert!(frame.contains(&format!("\x1b[K {ACCENT}›{SURFACE} abcde")));
+        assert!(frame.contains(&format!("\x1b[K {ACCENT}›{SURFACE} ")));
         assert_eq!(r.history.line(&chat, 0), (' ', ""));
         assert_eq!(r.history.line(&chat, 2), (' ', "界d"));
         assert_eq!(r.history.line(&chat, 3), (' ', ""));
@@ -1272,9 +1313,10 @@ mod tests {
         chat.workdir = "/test/\x1b[2Jdir".into();
         chat.context_window = Some(2000);
         let mut r = Renderer::default();
+        r.set_background([0; 3]);
         chat.input(b"user\r");
         let frame = r.render(&mut chat, (100, 20));
-        assert!(frame.contains(USER) && frame.contains(COMPOSER));
+        assert!(frame.matches(SURFACE).count() >= 2);
         assert!(!frame.contains("cache") && !frame.contains("—"));
         chat.finish(Ok(crate::usage::Reply {
             text: "hello".into(),
@@ -1572,9 +1614,10 @@ mod tests {
         open_wizard(&mut chat);
         let mut r = Renderer::default();
         let frame = r.render(&mut chat, (40, 10)).to_owned();
+        assert!(frame.contains("\x1b[22;33m"));
         assert_eq!(chat.composer.area.len(), 6, "clamped to 6/10 of 10 rows");
         assert!(
-            frame.contains("\x1b[40G\x1b[38;2;169;148;131m┃"),
+            frame.contains("\x1b[40G\x1b[39;2m┃"),
             "overflowing wizard content still draws the composer scrollbar"
         );
     }

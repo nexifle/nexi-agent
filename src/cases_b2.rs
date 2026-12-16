@@ -1033,7 +1033,7 @@ fn b2_thinking_effort_mapping_rows_and_value_editor() {
         .find(|line| plain(line).contains("Unsupported"))
         .unwrap_or_else(|| panic!("Unsupported is not shown:\n{}", session.frame()));
     assert!(
-        line.contains("\x1b[38;2;"),
+        line.contains(crate::view::MUTED),
         "the Unsupported value must be styled muted: {line:?}"
     );
 

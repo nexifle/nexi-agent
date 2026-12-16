@@ -34,12 +34,9 @@ use provider::{ManageFlow, ModelFlow, ProviderFlow};
 use std::fmt;
 use std::path::PathBuf;
 
-/// Styling shared with `src/view.rs` (`ACCENT`, `MUTED`, `RESET`). Only the
-/// foreground colour is applied: the composer background is drawn by the
-/// renderer with `\x1b[K`, so wizard lines must stay background-free.
-const ACCENT: &str = "\x1b[38;2;209;174;141m";
-const MUTED: &str = "\x1b[38;2;169;148;131m";
-const RESET: &str = "\x1b[0m";
+use crate::view::{ACCENT, MUTED};
+// Restore foreground and intensity without clearing the composer's tint.
+const RESET: &str = "\x1b[22;39m";
 
 /// Raw `ESC` byte; used to resolve a lone escape press that arrived as its own
 /// read (no continuation can follow inside the same `input` call).

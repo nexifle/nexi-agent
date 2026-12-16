@@ -266,6 +266,22 @@ impl History {
     }
 }
 
+// OSC 11 returns one to four hex digits per component, terminated by BEL or ST.
+fn parse_background(reply: &[u8]) -> Option<[u8; 3]> {
+    let rgb = std::str::from_utf8(reply.strip_prefix(b"\x1b]11;rgb:")?).ok()?;
+    let mut components = rgb.split('/');
+    let mut color = [0; 3];
+    for channel in &mut color {
+        let value = components.next()?;
+        if !(1..=4).contains(&value.len()) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let max = (1 << (4 * value.len())) - 1;
+        *channel = (u32::from_str_radix(value, 16).ok()? * 255 / max) as u8;
+    }
+    components.next().is_none().then_some(color)
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub messages: Vec<(char, String)>,
@@ -298,6 +314,7 @@ pub struct Chat {
     pub stash: Option<String>,
     pub backspace_is_bs: bool,
     pending: Vec<u8>,
+    pub background: Option<[u8; 3]>,
     paste: Option<Vec<u8>>,
     attachments: Vec<Attachment>,
     undo: History,
@@ -743,6 +760,27 @@ impl Chat {
                     self.insert_paste(data);
                 }
                 continue;
+            }
+            // Keep terminal replies out of the draft, even across reads. A control
+            // key interrupts an incomplete reply and is handled normally below.
+            if self.pending == [27] && byte == b']' {
+                self.pending.push(byte);
+                continue;
+            }
+            if self.pending.starts_with(b"\x1b]") {
+                if byte == 7 || (byte == b'\\' && self.pending.ends_with(&[27])) {
+                    if byte != 7 {
+                        self.pending.pop();
+                    }
+                    self.background = parse_background(&self.pending).or(self.background);
+                    self.pending.clear();
+                    continue;
+                }
+                if (byte >= 32 || byte == 27) && self.pending.len() < 64 {
+                    self.pending.push(byte);
+                    continue;
+                }
+                self.pending.clear();
             }
             // Legacy terminals send Alt+Backspace as ESC followed by BS or DEL.
             if byte == b'v' && self.pending == [27] {
@@ -1217,6 +1255,24 @@ mod tests {
         chat.input(b"\x1b[1;5H\x1b[3~");
         assert!(chat.draft.is_empty());
     }
+    #[test]
+    fn background_replies_can_split_at_any_byte_without_editing_the_draft() {
+        for (reply, color) in [
+            ("\x1b]11;rgb:ffff/8080/0000\x1b\\", Some([255, 128, 0])),
+            ("\x1b]11;rgb:12/34/56\x07", Some([18, 52, 86])),
+            ("\x1b]11;rgb:0/fff/f\x07", Some([0, 255, 255])),
+            ("\x1b]11;rgb:xyz/00/00\x07", None),
+        ] {
+            let mut chat = Chat::default();
+            for byte in format!("a{reply}b").bytes() {
+                assert!(chat.input(&[byte]));
+            }
+            assert_eq!(chat.background, color);
+            assert_eq!(chat.draft, "ab");
+            assert!(chat.idle_input());
+        }
+    }
+
     #[test]
     fn extended_exit_keys() {
         for seq in [

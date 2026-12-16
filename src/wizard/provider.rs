@@ -2077,7 +2077,15 @@ fn list_lines(select: &Select, visible: usize, width: usize) -> Vec<String> {
         .collect()
 }
 
-/// Text of `input` with a block cursor at the caret.
+// Reserve the amber › for the selected result, even while filtering.
+fn search_line(query: &str, cursor: usize, placeholder: &str, width: usize) -> String {
+    if query.is_empty() {
+        muted_line(&format!("  / {placeholder}"), width)
+    } else {
+        fit(&format!("  / {}", caret(query, cursor)), width)
+    }
+}
+
 fn muted_line(text: &str, width: usize) -> String {
     super::muted(text, width)
 }
@@ -2338,12 +2346,12 @@ impl Wizard {
     /// Search row + filtered provider rows; a muted note when nothing matches.
     fn manage_body(&self, width: usize) -> Vec<String> {
         let query = self.manage.query.value();
-        let label = if query.is_empty() {
-            "Search providers…".to_owned()
-        } else {
-            caret(query, self.manage.query.cursor)
-        };
-        let mut body = vec![row_line(&input_view(label), width)];
+        let mut body = vec![search_line(
+            query,
+            self.manage.query.cursor,
+            "Search providers…",
+            width,
+        )];
         body.push(String::new());
         if self.manage.ids.is_empty() {
             body.push(muted_line("  No providers match", width));
@@ -2432,12 +2440,7 @@ impl Wizard {
             (&self.manage.fetch, add_footer(&self.manage.fetch))
         };
         let query = list.query();
-        let label = if query.is_empty() {
-            "Search models…".to_owned()
-        } else {
-            caret(query, query.len())
-        };
-        let mut body = vec![row_line(&input_view(label), width)];
+        let mut body = vec![search_line(query, query.len(), "Search models…", width)];
         if list.is_empty() {
             body.push(muted_line("  No models available", width));
         } else {
@@ -2876,12 +2879,7 @@ impl Wizard {
             return body;
         }
         let query = self.add.fetch_models.query();
-        let label = if query.is_empty() {
-            "Search models…".to_owned()
-        } else {
-            caret(query, query.len())
-        };
-        let mut body = vec![row_line(&input_view(label), width)];
+        let mut body = vec![search_line(query, query.len(), "Search models…", width)];
         if self.add.fetch_models.is_empty() {
             body.push(muted_line("  No models available", width));
         } else {
@@ -6995,7 +6993,7 @@ mod tests {
 
         assert_eq!(wizard.hints(), "space toggle    enter add    esc back");
         let frame = fetch_frame(&wizard);
-        assert!(frame.contains("› Search models…"), "{frame:?}");
+        assert!(frame.contains("/ Search models…"), "{frame:?}");
         assert!(frame.contains("› ○ openai/gpt-4.1"), "{frame:?}");
         assert!(frame.contains("○ local/small"), "{frame:?}");
         assert!(frame.contains("0 selected · 2 available"), "{frame:?}");
@@ -7905,7 +7903,9 @@ mod tests {
         open_manage(&mut wizard);
         assert_eq!(wizard.hints(), "↑↓ select    enter open    esc back");
         let lines = wizard.lines(80);
-        assert_eq!(plain(&lines[2]).trim_end(), "  › Search providers…");
+        assert_eq!(plain(&lines[2]).trim_end(), "  / Search providers…");
+        assert!(lines[2].starts_with(crate::view::MUTED));
+        assert!(lines[4].starts_with(crate::view::ACCENT));
         assert_eq!(plain(&lines[3]), "", "blank row after the search row");
         assert!(plain(&lines[4]).contains("Alpha"), "{:?}", plain(&lines[4]));
         assert!(plain(&lines[5]).contains("Mike"));
@@ -7959,6 +7959,9 @@ mod tests {
 
         feed(&mut wizard, b"al");
         assert_eq!(wizard.manage.ids.len(), 1);
+        let lines = wizard.lines(80);
+        assert_eq!(lines[2], "  / al█");
+        assert!(lines[4].starts_with(crate::view::ACCENT));
         assert_eq!(wizard.manage.list.selected, 0, "selection is clamped");
         let filtered = frame(&wizard, 80);
         assert!(filtered.contains("Alpha"), "{filtered:?}");

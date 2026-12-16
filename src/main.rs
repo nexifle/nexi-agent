@@ -36,6 +36,16 @@ impl Terminal {
         let terminal = Self(original);
         // Request distinct modified Enter keys via xterm modifyOtherKeys and Kitty.
         stdout().write_all(b"\x1b[?1049h\x1b[?2004h\x1b[>4;1m\x1b[>1u\x1b[?1006h\x1b[?1002h")?;
+        // Query only when we can render the returned RGB accurately. Never wait
+        // for a response or change the terminal's configured palette.
+        if matches!(
+            std::env::var("COLORTERM").as_deref(),
+            Ok("truecolor" | "24bit")
+        ) || std::env::var("TERM")
+            .is_ok_and(|term| term.ends_with("-direct") || term == "xterm-kitty")
+        {
+            stdout().write_all(b"\x1b]11;?\x1b\\")?;
+        }
         stdout().flush()?;
         Ok(terminal)
     }
@@ -259,6 +269,9 @@ fn main() -> anyhow::Result<()> {
         } else {
             if !read_input(&stdin(), &mut chat, &buffer[..count])? {
                 return Ok(());
+            }
+            if let Some(bg) = chat.background.take() {
+                renderer.set_background(bg);
             }
             if let Some(id) = renderer.copy_target(&mut chat) {
                 let handle = clipboard.get_or_insert_with(arboard::Clipboard::new);
