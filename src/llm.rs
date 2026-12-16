@@ -536,6 +536,9 @@ impl Llm {
         {
             body["parallel_tool_calls"] = json!(setting.resolve());
         }
+        // Auto leaves negotiation to the endpoint: a returned batch is enough
+        // evidence of support. Never relax a local opt-out on HTTP fallback.
+        let parallel = body["parallel_tool_calls"] != false;
         let limit = self
             .settings
             .advanced
@@ -604,8 +607,14 @@ impl Llm {
             let pending = calls.pending();
             if pending {
                 let mut round = json!({key: []});
-                let observations =
-                    calls.run(self.api, tools, &mut round, &reply.text, &mut progress)?;
+                let observations = calls.run(
+                    self.api,
+                    tools,
+                    &mut round,
+                    &reply.text,
+                    parallel,
+                    &mut progress,
+                )?;
                 archive(
                     std::mem::take(round[key].as_array_mut().unwrap()),
                     &observations,
@@ -679,17 +688,17 @@ impl Llm {
             // Compatible endpoints may reject optional protocol fields.
             let reason = format!("{} {message}", error["error"]["param"]).to_lowercase();
             if matches!(status.as_u16(), 400 | 422)
-                && reason.contains("prompt_cache_key")
-                && !self
-                    .settings
-                    .advanced
-                    .as_ref()
-                    .is_some_and(|a| a.extra_params.contains_key("prompt_cache_key"))
-                && body
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("prompt_cache_key")
-                    .is_some()
+                && ["prompt_cache_key", "parallel_tool_calls"]
+                    .into_iter()
+                    .any(|key| {
+                        reason.contains(key)
+                            && !self
+                                .settings
+                                .advanced
+                                .as_ref()
+                                .is_some_and(|a| a.extra_params.contains_key(key))
+                            && body.as_object_mut().unwrap().remove(key).is_some()
+                    })
             {
                 continue;
             }
@@ -1118,6 +1127,81 @@ mod tests {
             matches!(events.last(), Some(Progress::Retrying(message)) if message.starts_with("Retry 1/3"))
         );
         assert_eq!(std::fs::read(dir.path().join("runs")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn parallel_batches_keep_call_order_across_protocols_and_rejected_flags() {
+        for api in [Api::ChatCompletions, Api::Responses] {
+            for (mode, flag) in [
+                (None, None),
+                (Some("auto"), None),
+                (Some("enabled"), Some(true)),
+                (Some("disabled"), Some(false)),
+            ] {
+                let server = Server::http("127.0.0.1:0").unwrap();
+                let mut provider = bare_provider();
+                provider.api = api;
+                provider.base_url = format!("http://{}/v1", server.server_addr());
+                if let Some(mode) = mode {
+                    provider.settings.insert(
+                        "test".into(),
+                        serde_json::from_value(json!({
+                            "capabilities":{"parallel_tool_calls":mode}
+                        }))
+                        .unwrap(),
+                    );
+                }
+                let worker =
+                    std::thread::spawn(move || Llm::new(&provider, "test").unwrap().complete(&[]));
+                let receive = || {
+                    let mut req = server
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap()
+                        .unwrap();
+                    let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                    (req, body)
+                };
+                let (req, mut first) = receive();
+                assert_eq!(
+                    first.get("parallel_tool_calls").cloned(),
+                    flag.map(Value::from)
+                );
+                let req = if flag.is_some() {
+                    req.respond(Response::from_string(r#"{"error":{"param":"parallel_tool_calls","message":"Unsupported parameter"}}"#).with_status_code(422)).unwrap();
+                    first.as_object_mut().unwrap().remove("parallel_tool_calls");
+                    let (retry, body) = receive();
+                    assert_eq!(body, first);
+                    retry
+                } else {
+                    req
+                };
+                let calls = ["z", "a"].map(|id| {
+                    let args = json!({"path":id}).to_string();
+                    match api {
+                        Api::ChatCompletions => json!({"type":"function","id":id,"function":{"name":"read","arguments":args}}),
+                        Api::Responses => json!({"type":"function_call","call_id":id,"name":"read","arguments":args}),
+                    }
+                });
+                let batch = match api {
+                    Api::ChatCompletions => json!({"choices":[{"message":{"tool_calls":calls}}]}),
+                    Api::Responses => json!({"output":calls}),
+                };
+                req.respond(Response::from_string(batch.to_string()))
+                    .unwrap();
+                let (req, body) = receive();
+                assert!(body.get("parallel_tool_calls").is_none());
+                let items = body[api.input_key()].as_array().unwrap();
+                let id = if api == Api::ChatCompletions {
+                    "tool_call_id"
+                } else {
+                    "call_id"
+                };
+                assert_eq!(items[items.len() - 2][id], "z");
+                assert_eq!(items[items.len() - 1][id], "a");
+                req.respond(Response::from_string(json!({"choices":[{"message":{"content":"done"}}],"output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}).to_string())).unwrap();
+                assert_eq!(worker.join().unwrap().unwrap().text, "done");
+            }
+        }
     }
 
     #[test]

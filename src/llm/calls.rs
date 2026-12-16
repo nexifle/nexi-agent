@@ -29,6 +29,34 @@ pub(super) struct Calls {
     reasoning: String,
 }
 
+fn prepare_reads(
+    root: &std::path::Path,
+    calls: &[Call],
+) -> Vec<Option<super::tools::PreparedRead>> {
+    // Each workspace snapshot can hold up to 32 MiB. Any other tool is a barrier.
+    let count = calls
+        .iter()
+        .take(4)
+        .take_while(|call| call.name == "read")
+        .count();
+    if count < 2 {
+        return Vec::new();
+    }
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = calls[..count]
+            .iter()
+            .map(|call| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || Tools::prepare_read(root, &call.arguments))
+            })
+            .collect();
+        // Keep one slot per call. On spawn or worker failure, use the normal serial path.
+        jobs.into_iter()
+            .map(|job| job.ok().and_then(|j| j.join().ok().flatten()))
+            .collect()
+    })
+}
+
 impl Calls {
     pub fn chat_delta(&mut self, part: &Value) {
         if let Some(text) = part["reasoning_content"].as_str() {
@@ -75,6 +103,7 @@ impl Calls {
         tools: &Tools,
         body: &mut Value,
         text: &str,
+        parallel: bool,
         mut notify: impl FnMut(Progress) -> Result<()>,
     ) -> Result<Vec<context::Observation>> {
         let calls: Vec<Call> = match api {
@@ -135,7 +164,9 @@ impl Calls {
         }
         let mut images = Vec::new();
         let mut observations = Vec::new();
-        for call in calls {
+        let mut prepared = Vec::new().into_iter();
+        let mut batch_revision = 0;
+        for (index, call) in calls.iter().enumerate() {
             if let Some(member) = &tools.member {
                 member.check()?;
             }
@@ -158,16 +189,25 @@ impl Calls {
                         .unwrap_or_else(|| args[field].as_str().unwrap_or_default().to_owned()),
                 },
             })?;
-            let revision = tools.revision().load(std::sync::atomic::Ordering::SeqCst);
-            let (result, exit) =
-                tools.execute(&call.id, &call.name, &call.arguments, observations.len());
+            // Keep Started/Finished paired: the transcript marks the last
+            // started action as finished. Only snapshot I/O runs ahead.
+            if prepared.len() == 0 {
+                batch_revision = tools.revision().load(std::sync::atomic::Ordering::SeqCst);
+                if parallel {
+                    prepared = prepare_reads(&tools.root, &calls[index..]).into_iter();
+                }
+            }
+            let (result, exit) = match prepared.next().flatten() {
+                Some(source) => (tools.finish_read(&call.id, args.clone(), source), None),
+                None => tools.execute(&call.id, &call.name, &call.arguments, index),
+            };
             let mut observation = context::Observation::capture(
                 tools,
                 &call.name,
                 &args,
                 result.is_error(),
                 exit,
-                revision,
+                batch_revision,
             );
             observation.images = result.images().len();
             observations.push(observation);
@@ -329,6 +369,90 @@ mod tests {
     }
 
     #[test]
+    fn reads_run_ahead_only_within_a_bounded_batch() {
+        for parallel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let tools = Tools::new(dir.path()).unwrap();
+            let path = dir.path().join("file");
+            std::fs::write(&path, "before").unwrap();
+            let mut calls = Calls::default();
+            for i in 0..5 {
+                calls.finished_item(&json!({"type":"function_call","call_id":i.to_string(),
+                    "name":"read","arguments":r#"{"path":"file"}"#}));
+            }
+            let mut body = json!({"input":[]});
+            let mut events = Vec::new();
+            calls
+                .run(Api::Responses, &tools, &mut body, "", parallel, |event| {
+                    events.push(event);
+                    // Change the file between reporting the first and second calls.
+                    if events.len() == 2 {
+                        std::fs::write(&path, "after")?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(events.len(), 10);
+            for i in 0..5 {
+                assert!(matches!(events[2 * i], Progress::Started { .. }));
+                assert_eq!(events[2 * i + 1], Progress::Finished { error: None });
+                let result = &body["input"][5 + i];
+                assert_eq!(result["call_id"], i.to_string());
+                let expected = if i == 0 || (parallel && i < 4) {
+                    "before"
+                } else {
+                    "after"
+                };
+                assert!(result["output"].as_str().unwrap().contains(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn writes_separate_read_batches_and_parallel_revisions_support_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let mut calls = Calls::default();
+        for (id, name) in ["read", "read", "write", "read", "read"].iter().enumerate() {
+            let mut args = json!({"path":"file"});
+            if *name == "write" {
+                args["content"] = json!("created\n");
+            }
+            calls.finished_item(&json!({"type":"function_call","call_id":id.to_string(),
+                "name":name,"arguments":args.to_string()}));
+        }
+        let mut body = json!({"input":[]});
+        let mut errors = Vec::new();
+        let observations = calls
+            .run(Api::Responses, &tools, &mut body, "", true, |event| {
+                if let Progress::Finished { error } = event {
+                    errors.push(error);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            errors,
+            [Some("Not found"), Some("Not found"), None, None, None]
+        );
+        assert_eq!(observations.len(), 5);
+        let output = body["input"][9]["output"].as_str().unwrap();
+        let rev = output
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("Revision: ")
+            .unwrap();
+        let args = json!({"path":"file","rev":rev,"edits":[{"op":"replace","range":[1,1],"text":"edited"}]});
+        let (result, _) = tools.execute("edit-id", "edit", &args.to_string(), 0);
+        assert!(!result.is_error(), "{}", result.content());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("file")).unwrap(),
+            "edited\n"
+        );
+    }
+
+    #[test]
     fn duplicate_ids_reject_the_entire_batch() {
         let dir = tempfile::tempdir().unwrap();
         let tools = Tools::new(dir.path()).unwrap();
@@ -340,7 +464,7 @@ mod tests {
         let mut body = json!({"input":[]});
         assert!(
             calls
-                .run(Api::Responses, &tools, &mut body, "", |_| Ok(()))
+                .run(Api::Responses, &tools, &mut body, "", true, |_| Ok(()))
                 .is_err()
         );
         assert!(!dir.path().join("file").exists());

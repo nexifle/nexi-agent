@@ -72,6 +72,7 @@ pub struct Tools {
     pub(crate) root: PathBuf,
     pub(crate) member: Option<crate::team::Member>,
     tools: Vec<Box<dyn Tool>>,
+    session: EditSession,
     exec: ExecTool,
     guide: std::cell::OnceCell<String>,
     pub(crate) context: std::cell::RefCell<super::context::Engine>,
@@ -88,7 +89,7 @@ impl Tools {
                 .with_session(session.clone())
                 .boxed(),
             WriteTool::new(WriteConfig::new(), host.clone()).boxed(),
-            EditTool::new(host.clone(), session)?.boxed(),
+            EditTool::new(host.clone(), session.clone())?.boxed(),
         ];
         let exec = ExecToolBuilder::new(
             ShellSpec::new("/bin/sh", ShellKind::Posix)?,
@@ -100,6 +101,7 @@ impl Tools {
         Ok(Self {
             root,
             tools,
+            session,
             exec,
             guide: Default::default(),
             revision: Default::default(),
@@ -117,7 +119,7 @@ impl Tools {
             "## Capabilities\n",
             "- Input: user text (Markdown) and optional attached images (PNG, JPEG, GIF, WebP when supported by the active model).\n",
             "- Communication: Markdown rendered in the terminal, streamed incrementally by default (or sent as a single reply when streaming is disabled or unsupported).\n",
-            "- Tools: you can call the provided function tools for workspace files, shell commands, context recall/record, and subagents when available; calls run automatically in order, and raw tool output is hidden from the user.\n",
+            "- Tools: you can call the provided function tools for workspace files, shell commands, context recall/record, and subagents when available; calls run automatically and raw tool output is hidden from the user. Group independent reads in one response when supported; they may run concurrently. Other calls run in order.\n",
             "\n",
             "## Style and Communication\n",
             "- Be calm, direct, practical, and collaborative. Skip filler, flattery, and unnecessary jargon.\n",
@@ -170,6 +172,37 @@ impl Tools {
             .map_or(&self.revision, |member| member.revision())
     }
 
+    // ReadTool locks the shared EditSession *before* lookup. Move only the
+    // expensive host I/O outside that lock; register snapshots in call order.
+    pub(super) fn prepare_read(root: &Path, args: &str) -> Option<PreparedRead> {
+        let input: serde_json::Value = serde_json::from_str(args).ok()?;
+        let path = input["path"].as_str()?;
+        if path.is_empty() || path.trim() != path {
+            return None;
+        }
+        let node = futures_executor::block_on(Workspace(root.to_owned()).lookup(path));
+        Some(PreparedRead {
+            path: path.to_owned(),
+            node: Some(node).into(),
+        })
+    }
+
+    pub(super) fn finish_read(
+        &self,
+        id: &str,
+        input: serde_json::Value,
+        source: PreparedRead,
+    ) -> ToolOutput {
+        ReadTool::new(source, ReadConfig::new())
+            .and_then(|tool| {
+                futures_executor::block_on(
+                    tool.with_session(self.session.clone())
+                        .call(&CallContext::with_call_id(id), input),
+                )
+            })
+            .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()))
+    }
+
     pub(super) fn execute(
         &self,
         id: &str,
@@ -217,6 +250,25 @@ impl Tools {
         };
         futures_executor::block_on(tool.call(&CallContext::with_call_id(id), input))
             .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()))
+    }
+}
+
+pub(super) struct PreparedRead {
+    path: String,
+    node: std::sync::Mutex<Option<Result<ReadNode, SourceFailure>>>,
+}
+
+#[async_trait]
+impl ReadSource for PreparedRead {
+    async fn lookup(&self, path: &str) -> Result<ReadNode, SourceFailure> {
+        if path != self.path {
+            return Err(SourceFailure::new("Unexpected read path"));
+        }
+        self.node
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| SourceFailure::new("Snapshot already consumed"))?
     }
 }
 

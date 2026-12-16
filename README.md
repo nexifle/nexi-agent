@@ -105,7 +105,7 @@ Run `nexi` in the project directory with a model that supports function calls. E
 
 **Shell commands run with your account privileges.** The initial working directory must be inside the project, but commands can access files outside it and use the network. Use an isolated environment for untrusted work.
 
-Nexi runs calls in order and accepts up to 32 workspace tool calls per round. Team operations are separate from this count. It continues until the model answers or an error occurs. There is no round limit, so long tasks can incur additional provider charges. Press Ctrl+D to exit.
+When a model returns multiple tool calls, Nexi automatically runs up to four consecutive `read` calls concurrently per agent. No configuration is required. Other calls, including `exec`, run one at a time in the requested order and separate read batches. Results stay in request order. Nexi accepts up to 32 workspace tool calls per round. Team operations are separate from this count. It continues until the model answers or an error occurs. There is no round limit, so long tasks can incur additional provider charges. Press Ctrl+D to exit.
 
 The transcript keeps the model’s progress notes and groups consecutive actions. Each row shows a command or file path, with a status for running and failed actions. The final answer has its own copy button. Raw tool output stays out of the transcript.
 
