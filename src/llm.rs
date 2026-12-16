@@ -472,6 +472,7 @@ impl Llm {
         if result.is_err() {
             tools.context.borrow_mut().abort(start)?;
         }
+        tools.context.borrow_mut().persist(start)?;
         result
     }
 

@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-#[derive(Default, Debug, Clone, Copy, PartialEq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Usage {
     pub input: Option<u64>,
     pub output: Option<u64>,
@@ -65,7 +65,7 @@ impl Usage {
 
 /// Local fallback for providers without live token counts. Keep estimates
 /// separate so they never enter cache accounting or override reported usage.
-#[derive(Default, Debug, Clone, Copy, PartialEq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Estimate {
     pub input: Option<u64>,
     pub output: Option<u64>,

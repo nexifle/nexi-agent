@@ -9,7 +9,7 @@ use std::{
     thread,
 };
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Status {
     Running,
     Waiting,
@@ -25,6 +25,7 @@ pub struct AgentView {
     pub log: Vec<String>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Agent {
     name: String,
     parent: Option<usize>,
@@ -55,6 +56,8 @@ impl Agent {
 }
 
 struct State {
+    directory: Option<crate::storage::SessionDir>,
+    save: bool,
     agents: Vec<Agent>,
     client: Llm,
     closed: bool,
@@ -84,12 +87,78 @@ impl Team {
             changed: Condvar::new(),
             revision: Default::default(),
             state: Mutex::new(State {
+                directory: None,
+                save: false,
                 agents: vec![Agent::new("Main".into(), None)],
                 client,
                 closed: false,
                 dirty: true,
             }),
         }))
+    }
+    pub fn attach(&self, directory: &crate::storage::SessionDir, tools: &mut Tools) -> Result<()> {
+        let path = directory.path().join("agents.json");
+        let mut s = self.0.state.lock().unwrap();
+        s.directory = Some(directory.clone());
+        if path.try_exists()? {
+            let mut agents: Vec<Agent> = serde_json::from_reader(std::fs::File::open(path)?)?;
+            ensure!(
+                !agents.is_empty() && agents[0].parent.is_none(),
+                "Invalid session team"
+            );
+            for (id, agent) in agents.iter_mut().enumerate().skip(1) {
+                ensure!(agent.parent.is_some_and(|p| p < id), "Invalid agent parent");
+                if matches!(agent.status, Status::Running | Status::Waiting) {
+                    if !agent.draft.is_empty() {
+                        agent.log.push(std::mem::take(&mut agent.draft));
+                    }
+                    agent.log.push("Interrupted".into());
+                    agent.status = Status::Idle;
+                }
+            }
+            s.agents = agents;
+        }
+        let restore = |id: usize, tools: &mut Tools| -> Result<()> {
+            let revision = tools
+                .context
+                .get_mut()
+                .attach(&directory.path().join(format!("context-{id}.jsonl")))?;
+            self.0.revision.fetch_max(
+                revision.saturating_add(1),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            Ok(())
+        };
+        restore(0, tools)?;
+        for id in 1..s.agents.len() {
+            if s.agents[id].status != Status::Idle {
+                continue;
+            }
+            let mut tools = Tools::new(&self.0.root)?;
+            restore(id, &mut tools)?;
+            let member = Member {
+                team: self.clone(),
+                id,
+            };
+            thread::Builder::new()
+                .name(format!("agent-{id}"))
+                .spawn(move || member.work(tools))?;
+        }
+        Ok(())
+    }
+
+    pub fn save(&self, force: bool) -> Result<()> {
+        let mut s = self.0.state.lock().unwrap();
+        if (s.save || force)
+            && let Some(dir) = &s.directory
+        {
+            crate::storage::atomic_write(&dir.path().join("agents.json"), |out| {
+                serde_json::to_writer(out, &s.agents)?;
+                Ok(())
+            })?;
+            s.save = false;
+        }
+        Ok(())
     }
     pub fn root(&self) -> Member {
         Member {
@@ -165,6 +234,13 @@ impl Team {
         ensure!(!s.closed, "Session closed");
         ensure!(s.agents[parent].status != Status::Stopped, "Agent stopped");
         let id = s.agents.len();
+        let mut tools = Tools::new(&self.0.root)?;
+        if let Some(dir) = &s.directory {
+            tools
+                .context
+                .get_mut()
+                .attach(&dir.path().join(format!("context-{id}.jsonl")))?;
+        }
         let mut agent = Agent::new(name, Some(parent));
         agent.receive(format!("Task · {task}"));
         s.agents.push(agent);
@@ -174,7 +250,7 @@ impl Team {
         };
         if let Err(e) = thread::Builder::new()
             .name(format!("agent-{id}"))
-            .spawn(move || member.work())
+            .spawn(move || member.work(tools))
         {
             s.agents.pop();
             return Err(e.into());
@@ -182,6 +258,7 @@ impl Team {
         s.agents[parent]
             .log
             .push(format!("Assigned #{id} · {task}"));
+        s.save = true;
         s.dirty = true;
         Ok(id)
     }
@@ -202,6 +279,7 @@ impl Team {
         if let Some(id) = from {
             s.agents[id].log.push(format!("To #{to} · {text}"));
         }
+        s.save = true;
         s.dirty = true;
         self.0.changed.notify_all();
         Ok(())
@@ -225,6 +303,7 @@ impl Team {
         if let Some(p) = a.parent {
             s.agents[p].receive(format!("From #{id} · {line}"));
         }
+        s.save = true;
         s.dirty = true;
         self.0.changed.notify_all();
     }
@@ -262,18 +341,19 @@ impl Member {
         if !line.is_empty() {
             s.agents[self.id].log.push(line);
         }
+        s.save = true;
         s.dirty = true;
         Ok(())
     }
-    fn work(&self) {
-        if let Err(err) = self.run() {
+    fn work(&self, tools: Tools) {
+        if let Err(err) = self.run(tools) {
             self.team
                 .finish(self.id, Status::Failed, format!("Failed · {err:#}"));
         }
     }
-    fn run(&self) -> Result<()> {
+    fn run(&self, mut tools: Tools) -> Result<()> {
         let shared = &self.team.0;
-        let mut tools = Tools::new(&shared.root)?;
+
         tools.member = Some(self.clone());
         loop {
             let (client, text) = {
@@ -337,6 +417,7 @@ impl Member {
                 let changed = me.status != Status::Running;
                 me.status = Status::Running;
                 let lines = std::mem::take(&mut me.inbox);
+                s.save |= !lines.is_empty();
                 s.dirty |= changed;
                 return Ok((!lines.is_empty()).then(|| lines.join("\n")));
             }
@@ -421,6 +502,45 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
+    #[test]
+    fn resumed_child_reuses_its_id_history_and_tool_results_only_when_messaged() {
+        for chat in [true, false] {
+            let mut f = Fixture::new(chat);
+            let dir = crate::storage::SessionDir::create(
+                f._dir.path(),
+                chrono::Local::now().date_naive(),
+            )
+            .unwrap();
+            f.team
+                .attach(&dir, &mut Tools::new(f._dir.path()).unwrap())
+                .unwrap();
+            std::fs::write(f._dir.path().join("note"), "saved observation").unwrap();
+            f.team
+                .spawn(0, "Reader".into(), "first task".into())
+                .unwrap();
+            f.calls(f.receive("first task"), &[("read", json!({"path":"note"}))]);
+            f.answer(f.receive("saved observation"), "first answer");
+            assert!(f.wait().contains("first answer"));
+            f.team.save(false).unwrap();
+            let client = f.team.0.state.lock().unwrap().client.clone();
+            f.team.close();
+            f.team = Team::new(client, f._dir.path().into());
+            f.team
+                .attach(&dir, &mut Tools::new(f._dir.path()).unwrap())
+                .unwrap();
+            let agents = f.team.snapshot(1);
+            assert_eq!(agents[1].status, Status::Idle);
+            assert!(agents[1].log.last().unwrap().contains("first answer"));
+            f.team.send(None, 1, "follow up").unwrap();
+            let (req, body) = f.capture("follow up");
+            let text = body.to_string();
+            for expected in ["first task", "saved observation", "first answer"] {
+                assert!(text.contains(expected));
+            }
+            f.answer(req, "second answer");
+            assert!(f.wait().contains("second answer"));
+        }
+    }
     impl Drop for Fixture {
         fn drop(&mut self) {
             self.team.close();

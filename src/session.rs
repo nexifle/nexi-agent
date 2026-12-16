@@ -196,12 +196,17 @@ fn selection_values(provider: &Provider, model: &str) -> (Option<String>, Option
 }
 
 impl Session {
-    pub fn load() -> Result<Start> {
-        let mut args = env::args().skip(1);
+    pub fn load(directory: &mut crate::storage::SessionDir) -> Result<Start> {
+        let mut args = env::args().skip(1).peekable();
+        let mut resume = None;
         let mut model = None;
         let mut paths = Vec::new();
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--resume" | "resume" => {
+                    resume = Some(args.next_if(|s| !s.starts_with('-')).unwrap_or_default());
+                }
+                _ if arg.starts_with("--resume=") => resume = Some(arg[9..].to_owned()),
                 "--model" => {
                     model = Some(
                         args.next()
@@ -211,12 +216,15 @@ impl Session {
                 "--image" => paths.push(args.next().context("--image requires a file path")?),
                 "--help" | "-h" => {
                     println!(
-                        "nexi [--model provider/model] [--image FILE]...\nModels can read and change workspace files and run unrestricted shell commands automatically.\nConfig: $XDG_CONFIG_HOME/nexi-agent/config.toml (default: ~/.config/nexi-agent/config.toml)"
+                        "nexi [--resume [ID]] [--model provider/model] [--image FILE]...\nnexi resume [ID]\nResume the latest session in this directory or specify a unique ID prefix.\nModels can read and change workspace files and run unrestricted shell commands automatically.\nConfig: $XDG_CONFIG_HOME/nexi-agent/config.toml (default: ~/.config/nexi-agent/config.toml)"
                     );
                     std::process::exit(0);
                 }
                 _ => bail!("Unknown argument: {arg}"),
             }
+        }
+        if let Some(id) = resume {
+            *directory = directory.select(&id)?;
         }
         // One resolution for both the path and the content: a legacy file is
         // migrated once here, before anything else touches the disk.
@@ -234,7 +242,7 @@ impl Session {
             let bytes = fs::read(&path).with_context(|| path.clone())?;
             images.push(Image::from_bytes(&bytes).context(path)?);
         }
-        Self::start(config, path, model, images)
+        Self::start_in(config, path, model, images, Some(directory))
     }
 
     /// Pure startup: everything `Session::load` does after it has parsed the
@@ -245,6 +253,15 @@ impl Session {
         path: PathBuf,
         requested: Option<String>,
         images: Vec<Image>,
+    ) -> Result<Start> {
+        Self::start_in(config, path, requested, images, None)
+    }
+    pub(crate) fn start_in(
+        config: Config,
+        path: PathBuf,
+        requested: Option<String>,
+        images: Vec<Image>,
+        directory: Option<&crate::storage::SessionDir>,
     ) -> Result<Start> {
         let Some((provider, id)) = resolve_selection(&config, requested.as_deref())? else {
             // Local mode: identical to a first run, plus a one-time hint. The
@@ -265,6 +282,14 @@ impl Session {
                 if attachments == 1 { "image" } else { "images" }
             ));
         }
+        let mut tools = Tools::new(&env::current_dir()?)?;
+        let team = crate::team::Team::new(client.clone(), tools.root.clone());
+        if let Some(directory) = directory
+            && let Err(e) = team.attach(directory, &mut tools)
+        {
+            team.close();
+            return Err(e);
+        }
         let session = Self::spawn(
             Live {
                 status,
@@ -275,7 +300,8 @@ impl Session {
             path.clone(),
             requested.clone(),
             client,
-            Tools::new(&env::current_dir()?)?,
+            tools,
+            team,
             images,
         );
         Ok(Start {
@@ -304,6 +330,7 @@ impl Session {
         pinned: Option<String>,
         client: Llm,
         tools: Tools,
+        team: crate::team::Team,
         images: Vec<Image>,
     ) -> Self {
         let (commands, requests) = mpsc::channel::<Command>();
@@ -311,7 +338,7 @@ impl Session {
         // Keep network I/O and the full multimodal history off the UI thread.
         let worker_pinned = pinned.clone();
         let mut tools = tools;
-        let team = crate::team::Team::new(client.clone(), tools.root.clone());
+
         tools.member = Some(team.root());
         let workers = team.clone();
         thread::spawn(move || {

@@ -142,8 +142,8 @@ fn open_image(path: &std::path::Path) -> io::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
-    let directory = storage::SessionDir::open()?;
-    let start = session::Session::load()?;
+    let mut directory = storage::SessionDir::open()?;
+    let start = session::Session::load(&mut directory)?;
     // `--model` pins the session: a wizard save never switches it to local mode.
     let pinned = start.pinned.is_some();
     let mut session = start.session;
@@ -151,7 +151,7 @@ fn main() -> anyhow::Result<()> {
     let loaded_path = start.path;
     let terminal = Terminal::enter()?;
     let mut chat = Chat::default();
-    chat.directory = Some(directory);
+    chat.restore_chat(directory)?;
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
     chat.status = session.as_ref().map(|s| s.status());
     let cwd = std::env::current_dir()?;
@@ -207,11 +207,12 @@ fn main() -> anyhow::Result<()> {
                 // worker now so the very next prompt reaches the new endpoint.
                 None => {
                     if config.select(None).is_ok() {
-                        match session::Session::start(
+                        match session::Session::start_in(
                             config.clone(),
                             chat.config_path.clone(),
                             None,
                             Vec::new(),
+                            chat.directory.as_ref(),
                         ) {
                             Ok(start) => {
                                 if let Some(started) = start.session {
@@ -242,6 +243,7 @@ fn main() -> anyhow::Result<()> {
         }
         chat.team = session.as_ref().map(|s| s.team.clone());
         if let Some(team) = &chat.team {
+            team.save(false)?;
             if let Some(count) = team.running_count_if_changed() {
                 if chat.panel.is_some() || count != chat.running_agents {
                     previous_size = None;
@@ -266,7 +268,10 @@ fn main() -> anyhow::Result<()> {
                             chat.append_delta(&text);
                         }
                     }
-                    session::Event::Finished(reply) => chat.finish(reply),
+                    session::Event::Finished(reply) => {
+                        chat.finish(reply);
+                        chat.save_chat()?;
+                    }
                 }
                 previous_size = None;
             }
@@ -294,8 +299,49 @@ fn main() -> anyhow::Result<()> {
                 previous_size = None;
             }
         } else {
-            if !read_input(&stdin(), &mut chat, &buffer[..count])? {
+            let before = chat.messages.len();
+            let keep_running = read_input(&stdin(), &mut chat, &buffer[..count])?;
+            if chat.messages.len() != before || (!keep_running && chat.waiting) {
+                chat.save_chat()?;
+            }
+            if !keep_running {
+                if let Some(team) = &chat.team {
+                    team.save(chat.waiting || chat.running_agents > 0)?;
+                }
                 return Ok(());
+            }
+            if let Some(path) = chat.resume_path.take() {
+                let switch = || -> anyhow::Result<()> {
+                    if chat.directory.as_ref().is_some_and(|d| d.path() == path) {
+                        return Ok(());
+                    }
+                    if let Some(team) = &chat.team {
+                        team.save(chat.running_agents > 0)?;
+                    }
+                    let dir = storage::SessionDir::resume(path)?;
+                    let next = session::Session::start_in(
+                        chat.config.clone(),
+                        chat.config_path.clone(),
+                        start.pinned.clone(),
+                        Vec::new(),
+                        Some(&dir),
+                    )?;
+                    chat.restore_chat(dir)?;
+                    session = next.session;
+                    chat.status = session.as_ref().map(|s| s.status());
+                    chat.effort = session.as_ref().and_then(|s| s.effort());
+                    chat.context_window = session.as_ref().and_then(|s| s.context_window());
+                    renderer.reset_session();
+                    Ok(())
+                };
+                match switch() {
+                    Ok(()) => chat.picker = None,
+                    Err(e) => {
+                        if let Some(p) = &mut chat.picker {
+                            p.error = e.to_string()
+                        }
+                    }
+                }
             }
             if let Some(bg) = chat.background.take() {
                 renderer.set_background(bg);

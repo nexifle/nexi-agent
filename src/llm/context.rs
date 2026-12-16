@@ -311,7 +311,16 @@ struct Entry {
     optional_cost: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct SavedEvent {
+    message: Message,
+    observations: Vec<Observation>,
+    aborted: bool,
+    compact_before: bool,
+}
+
 pub(crate) struct Engine {
+    journal: Option<File>,
     file: File,
     entries: Vec<Entry>,
     scopes: HashMap<Scope, Index>,
@@ -325,6 +334,7 @@ pub(crate) struct Engine {
 impl Engine {
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
+            journal: None,
             file: tempfile::tempfile()?,
             entries: vec![],
             scopes: HashMap::new(),
@@ -336,11 +346,88 @@ impl Engine {
         })
     }
 
+    // Each line commits one complete turn. Preserve aborted IDs and compaction
+    // boundaries so recall references remain stable across process restarts.
+    pub(crate) fn attach(&mut self, path: &std::path::Path) -> Result<u64> {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = File::options()
+            .read(true)
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(path)?;
+        let mut reader = BufReader::new(&file);
+        let mut line = Vec::new();
+        let mut revision = 0;
+        let mut offset = 0;
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            if !line.ends_with(b"\n") {
+                file.set_len(offset)?;
+                break;
+            }
+            offset += line.len() as u64;
+            let turn: Vec<SavedEvent> = serde_json::from_slice(&line)?;
+            for event in turn {
+                for o in &event.observations {
+                    revision = revision.max(o.revision);
+                }
+                self.archive(
+                    &event.message,
+                    &event.observations,
+                    event.aborted,
+                    event.compact_before,
+                )?;
+            }
+        }
+        self.journal = Some(file);
+        Ok(revision)
+    }
+
+    pub(super) fn persist(&mut self, start: usize) -> Result<()> {
+        if self.journal.is_none() {
+            return Ok(());
+        }
+        let mut turn = Vec::new();
+        for i in start..self.len() {
+            let (message, observations) = self.read(i + 1)?;
+            let entry = &self.entries[i];
+            turn.push(SavedEvent {
+                message,
+                observations,
+                aborted: entry.aborted,
+                compact_before: entry.compact_before,
+            });
+        }
+        let mut line = serde_json::to_vec(&turn)?;
+        line.push(b'\n');
+        let file = self.journal.as_mut().unwrap();
+        let start = file.metadata()?.len();
+        if let Err(error) = file.write_all(&line) {
+            file.set_len(start)?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
 
     pub(super) fn ingest(&mut self, message: &Message, observations: &[Observation]) -> Result<Id> {
+        self.archive(message, observations, false, false)
+    }
+
+    fn archive(
+        &mut self,
+        message: &Message,
+        observations: &[Observation],
+        aborted: bool,
+        compact_before: bool,
+    ) -> Result<Id> {
         let bytes = serde_json::to_vec(&(message, observations))?;
         let offset = self.file.seek(SeekFrom::End(0))?;
         self.file
@@ -356,8 +443,8 @@ impl Engine {
             offset,
             size: bytes.len(),
             scope,
-            aborted: false,
-            compact_before: false,
+            aborted,
+            compact_before,
             contains_recall: observations.iter().any(|o| o.kind == "context_recall"),
             optional_cost: match message {
                 Message::User { .. } => 0,
@@ -368,7 +455,9 @@ impl Engine {
             },
         });
         let id = self.len();
-        self.reduce(id, message, observations);
+        if !aborted {
+            self.reduce(id, message, observations);
+        }
         Ok(id)
     }
 
@@ -800,6 +889,59 @@ fn budget(client: &Llm, body: &Value) -> Budget {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn journal_recovers_complete_turns_with_stable_ids_and_compaction_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context-0.jsonl");
+        let mut engine = Engine::new().unwrap();
+        engine.attach(&path).unwrap();
+        engine
+            .ingest(
+                &Message::User {
+                    text: "first".into(),
+                    images: vec![],
+                },
+                &[],
+            )
+            .unwrap();
+        engine
+            .ingest(&Message::Assistant("answer".into()), &[])
+            .unwrap();
+        engine.entries[1].compact_before = true;
+        engine.persist(0).unwrap();
+        engine
+            .ingest(
+                &Message::User {
+                    text: "failed".into(),
+                    images: vec![],
+                },
+                &[],
+            )
+            .unwrap();
+        engine.abort(2).unwrap();
+        engine.persist(2).unwrap();
+        drop(engine);
+        let bytes = std::fs::read(&path).unwrap();
+        File::options()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"[{")
+            .unwrap();
+        let mut restored = Engine::new().unwrap();
+        restored.attach(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(restored.task, "first");
+        assert_eq!(restored.recent, vec![2]);
+        assert!(!restored.visible(3));
+        assert_eq!(
+            restored
+                .ingest(&Message::Assistant("next".into()), &[])
+                .unwrap(),
+            4
+        );
+    }
+
     use super::*;
     use crate::{config::Provider, team::Team};
     use std::num::NonZeroU64;

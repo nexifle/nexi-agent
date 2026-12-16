@@ -15,7 +15,9 @@ pub enum Paste {
     Image { number: usize, path: PathBuf },
 }
 
+#[derive(Clone)]
 pub struct SessionDir {
+    _lock: std::sync::Arc<fs::File>,
     path: PathBuf,
     images: usize,
 }
@@ -29,13 +31,13 @@ impl SessionDir {
             .with_context(|| format!("Failed to open session at {}", root.display()))
     }
 
-    fn create(root: &Path, today: NaiveDate) -> Result<Self> {
+    pub(crate) fn create(root: &Path, today: NaiveDate) -> Result<Self> {
         let day = root.join(today.to_string());
         DirBuilder::new().recursive(true).mode(0o700).create(&day)?;
         cleanup(root, today);
         let path = day.join(Uuid::new_v4().to_string());
         DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self { path, images: 0 })
+        Self::resume(path)
     }
 
     pub fn paste(&mut self) -> Result<Paste> {
@@ -110,6 +112,128 @@ fn cleanup(root: &Path, today: NaiveDate) {
                 let _ = fs::remove_dir(dir.path());
             }
         }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Summary {
+    pub cwd: PathBuf,
+    pub updated: i64,
+    pub title: String,
+    pub messages: usize,
+    pub agents: usize,
+    pub model: Option<String>,
+    #[serde(skip)]
+    pub path: PathBuf,
+}
+
+impl Summary {
+    pub fn id(&self) -> &str {
+        self.path.file_name().unwrap().to_str().unwrap()
+    }
+}
+
+pub fn atomic_write(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&fs::File>) -> Result<()>,
+) -> Result<()> {
+    use std::io::Write;
+    let temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    let mut out = BufWriter::new(temp.as_file());
+    write(&mut out)?;
+    out.flush()?;
+    drop(out);
+    temp.persist(path)?;
+    Ok(())
+}
+
+impl SessionDir {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn list(&self) -> Result<Vec<Summary>> {
+        use std::io::{BufRead, BufReader};
+        let cwd = env::current_dir()?;
+        let mut list = Vec::new();
+        for day in fs::read_dir(self.path.parent().unwrap().parent().unwrap())?.flatten() {
+            if !day.file_type()?.is_dir()
+                || day
+                    .file_name()
+                    .to_string_lossy()
+                    .parse::<NaiveDate>()
+                    .is_err()
+            {
+                continue;
+            }
+            for dir in fs::read_dir(day.path())?.flatten() {
+                if !dir.file_type()?.is_dir()
+                    || !dir
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|s| s.len() == 36 && Uuid::parse_str(s).is_ok())
+                {
+                    continue;
+                }
+                let path = dir.path().join("chat.jsonl");
+                if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    continue;
+                }
+                let Ok(file) = fs::File::open(path) else {
+                    continue;
+                };
+                let Some(Ok(line)) = BufReader::new(file).lines().next() else {
+                    continue;
+                };
+                if let Ok(mut info) = serde_json::from_str::<Summary>(&line)
+                    && info.cwd == cwd
+                    && info.messages > 0
+                {
+                    info.path = dir.path();
+                    list.push(info);
+                }
+            }
+        }
+        list.sort_by_key(|s| std::cmp::Reverse(s.updated));
+        Ok(list)
+    }
+
+    pub fn select(&self, prefix: &str) -> Result<Self> {
+        let mut matches = self
+            .list()?
+            .into_iter()
+            .filter(|s| s.id().starts_with(prefix));
+        let info = matches
+            .next()
+            .context("No matching session in this working directory")?;
+        anyhow::ensure!(
+            prefix.is_empty() || matches.next().is_none(),
+            "Ambiguous session ID"
+        );
+        Self::resume(info.path)
+    }
+
+    pub fn resume(path: PathBuf) -> Result<Self> {
+        let lock = fs::File::open(&path)?;
+        lock.try_lock()
+            .context("Session is already open or cannot be locked")?;
+        let images = fs::read_dir(&path)?
+            .flatten()
+            .filter_map(|e| {
+                e.file_name()
+                    .to_str()?
+                    .strip_prefix("image-")?
+                    .strip_suffix(".png")?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .max()
+            .unwrap_or_default();
+        Ok(Self {
+            path,
+            images,
+            _lock: lock.into(),
+        })
     }
 }
 

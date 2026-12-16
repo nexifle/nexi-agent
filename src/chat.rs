@@ -1,5 +1,7 @@
 #[path = "chat/agents.rs"]
 pub mod agents;
+#[path = "chat/resume.rs"]
+pub mod resume;
 #[path = "chat/slash.rs"]
 mod slash;
 use crate::config::Config;
@@ -254,11 +256,13 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 
 // Only these ranges represent attachments. Typed text that looks like a
 // label stays literal, even when several attachments have identical labels.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Attachment {
     range: Range<usize>,
     body: Body,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Body {
     Text(String),
     Image(PathBuf),
@@ -331,20 +335,21 @@ fn parse_background(reply: &[u8]) -> Option<[u8; 3]> {
     components.next().is_none().then_some(color)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum ActionState {
     Running,
     Succeeded,
-    Failed(&'static str),
+    Failed(String),
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Action {
     pub name: String,
     pub target: String,
     pub state: ActionState,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Activity {
     pub actions: Vec<Action>,
     pub failures: usize,
@@ -360,6 +365,8 @@ impl Activity {
 
 #[derive(Default)]
 pub struct Chat {
+    pub picker: Option<resume::Picker>,
+    pub resume_path: Option<PathBuf>,
     pub panel: Option<agents::Panel>,
     pub team: Option<crate::team::Team>,
     pub running_agents: usize,
@@ -493,6 +500,10 @@ impl Chat {
             text = text.replace("\r\n", "\n").replace('\r', "\n");
         }
         text.retain(|c| matches!(c, '\n' | '\t') || !c.is_control());
+        if let Some(p) = &mut self.picker {
+            p.insert(&clean(&text));
+            return;
+        }
         if let Some(panel) = &mut self.panel {
             panel.insert(&clean(&text));
             return;
@@ -701,7 +712,8 @@ impl Chat {
                     .get_mut(&self.messages.len().saturating_sub(1))
                     && let Some(action) = group.actions.last_mut()
                 {
-                    action.state = error.map_or(ActionState::Succeeded, ActionState::Failed);
+                    action.state =
+                        error.map_or(ActionState::Succeeded, |e| ActionState::Failed(e.into()));
                     group.failures += usize::from(error.is_some());
                 }
             }
@@ -883,6 +895,10 @@ impl Chat {
     }
 
     pub fn expire_escape(&mut self) -> bool {
+        if self.pending == [27] && self.picker.take().is_some() {
+            self.pending.clear();
+            return true;
+        }
         if self.pending == [27] && self.panel.is_some() {
             self.pending.clear();
             self.panel_escape();
@@ -966,6 +982,7 @@ impl Chat {
                 {
                     self.pending.clear();
                     if control == 27 {
+                        self.picker = None;
                         self.panel_escape();
                         self.menu.dismissed = true;
                         continue;
@@ -974,7 +991,9 @@ impl Chat {
                 } else {
                     let seq = self.pending.as_slice();
                     if let Some(action) = command(seq) {
-                        if let Some(panel) = &mut self.panel {
+                        if let Some(p) = &mut self.picker {
+                            p.navigate(action);
+                        } else if let Some(panel) = &mut self.panel {
                             panel
                                 .navigate(action, self.team.as_ref().map_or(0, |team| team.count()))
                         } else {
@@ -992,6 +1011,13 @@ impl Chat {
                         b"\x1b[" | b"\x1bO" => continue,
                         b"\x1b[200~" => self.paste = Some(Vec::new()),
                         seq if seq.starts_with(b"\x1b[<") && matches!(byte, b'M' | b'm') => {
+                            if let Some(p) = &mut self.picker {
+                                if let Some(Scroll::Wheel { delta, .. }) = pointer(seq) {
+                                    p.navigate(Command::Vertical(delta));
+                                }
+                                self.pending.clear();
+                                continue;
+                            }
                             if self.panel.is_some() {
                                 self.panel_pointer(pointer(seq));
                                 self.pending.clear();
@@ -1023,6 +1049,12 @@ impl Chat {
                     self.pending.clear();
                     continue;
                 }
+            }
+            if byte != 27 && self.picker.is_some() {
+                if !self.resume_key(byte) {
+                    return false;
+                }
+                continue;
             }
             if byte != 27 && self.panel.is_some() {
                 if !self.panel_key(byte) {

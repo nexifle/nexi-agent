@@ -13,6 +13,11 @@ pub struct Registry(BTreeMap<String, Entry>);
 impl Default for Registry {
     fn default() -> Self {
         let mut commands = Self(BTreeMap::new());
+        commands.register(
+            "/resume",
+            "Search and resume sessions in this directory",
+            Chat::open_resume,
+        );
         commands.register("/agents", "Manage agents and follow their work", |chat| {
             chat.draft.clear();
             chat.cursor = 0;
@@ -143,7 +148,7 @@ mod tests {
         assert!(!chat.commands.register("/bad name", "", |_| {}));
         assert_eq!(
             chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
-            ["/agents", "/plan", "/provider"]
+            ["/agents", "/plan", "/provider", "/resume"]
         );
         chat.input(b"pl");
         assert_eq!(chat.suggestions().count(), 1);

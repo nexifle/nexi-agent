@@ -1,5 +1,7 @@
 #[path = "view/agents.rs"]
 mod agents;
+#[path = "view/resume.rs"]
+mod resume;
 use crate::chat::{Chat, Scroll, clean, draft_rows, prefix, wrap, wrap_words};
 use crate::markdown::{self, Document};
 use std::collections::BTreeMap;
@@ -246,7 +248,7 @@ fn draw_activity(frame: &mut String, group: &crate::chat::Activity, row: usize, 
     }
     let index = row - usize::from(tree);
     let action = &group.actions[index];
-    let (icon, color) = match action.state {
+    let (icon, color) = match &action.state {
         Running => ('…', ACCENT),
         Failed(_) => ('×', failed),
         Succeeded => ('✓', success),
@@ -268,9 +270,9 @@ fn draw_activity(frame: &mut String, group: &crate::chat::Activity, row: usize, 
         "wait_agent" => ("Waiting for", "Checked"),
         _ => ("Calling", "Called"),
     };
-    let (label, tint) = match action.state {
+    let (label, tint) = match &action.state {
         Running => (active, ACCENT),
-        Failed(reason) => (reason, failed),
+        Failed(reason) => (reason.as_str(), failed),
         Succeeded => (done, MUTED),
     };
     let target = if action.target.is_empty() {
@@ -930,6 +932,11 @@ fn composer_limit(rows: usize) -> usize {
 }
 
 impl Renderer {
+    pub fn reset_session(&mut self) {
+        let surface = self.history.surface.take();
+        *self = Self::default();
+        self.history.surface = surface;
+    }
     // Match Codex's user message and composer tint, preserving the terminal foreground.
     pub fn set_background(&mut self, [r, g, b]: [u8; 3]) {
         let light = 299 * r as u32 + 587 * g as u32 + 114 * b as u32 > 128_000;
@@ -992,6 +999,12 @@ impl Renderer {
             frame.push_str(RESET);
         }
         if cols < 8 || rows < 3 {
+            return frame;
+        }
+        if chat.picker.is_some() {
+            self.size = (0, 0);
+            self.links.clear();
+            resume::draw(frame, chat, cols, rows);
             return frame;
         }
         if chat.panel.is_some() {
@@ -1295,7 +1308,7 @@ mod tests {
         chat.input(b"\x1b[A");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains("\x1b[1;33m › /test8"));
-        assert!(frame.contains("\x1b[1m11/11"));
+        assert!(frame.contains("\x1b[1m12/12"));
         assert!(!frame.contains("/test2"));
         let footer = format!("\x1b[{height};4H{BASE}↑↓{MUTED} select");
         assert!(frame.contains(&footer));
@@ -1303,12 +1316,12 @@ mod tests {
         chat.input(b"\x1b[B");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains(&footer));
-        assert!(frame.contains("\x1b[1m1/11"));
+        assert!(frame.contains("\x1b[1m1/12"));
         assert!(frame.contains("› /agents"));
         let narrow = renderer.render(&mut chat, (30, 12));
         assert!(narrow.contains("─ Commands ─"));
         assert!(narrow.contains("↑↓ Tab Enter Esc"));
-        assert!(narrow.contains("\x1b[1m1/11"));
+        assert!(narrow.contains("\x1b[1m1/12"));
         renderer.render(&mut chat, size);
         chat.input(b"\x1b");
         assert!(chat.expire_escape());

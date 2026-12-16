@@ -6,7 +6,7 @@ Nexi Agent is a Rust coding CLI for ANSI-compatible Unix terminals. It renders t
 cargo run
 ```
 
-Without a configuration file, Nexi runs locally and displays messages for the current session only. Press Enter to send, Ctrl+D to quit, or Ctrl+C to clear the draft. Ctrl+C exits when the draft is empty.
+Without a configuration file, Nexi runs locally and saves messages without sending them to a model. Press Enter to send, Ctrl+D to quit, or Ctrl+C to clear the draft. Ctrl+C exits when the draft is empty.
 
 ## Markdown in chat
 
@@ -22,7 +22,17 @@ Attachments appear as `[#image 1]`, `[#image 2]`, and so on, numbered in paste o
 
 **Ctrl+click** an underlined image label in the draft or chat history to open its PNG in a desktop app. Manually typed labels cannot open files. Nexi provides OSC 8 links and handles Ctrl+click when the terminal forwards SGR mouse events. Some terminals use their own link shortcuts. You can also open the file directly from the session folder.
 
-Each launch, including local mode, creates `~/.nexi-agent/sessions/YYYY-MM-DD/<uuid>/` using the local date. Images are named `image-1.png`, `image-2.png`, and so on. At startup, Nexi removes only empty UUID directories dated at least seven calendar days ago. It keeps directories containing files. Chat history is not yet written to JSONL.
+Each launch, including local mode, creates `~/.nexi-agent/sessions/YYYY-MM-DD/<uuid>/` using the local date. Images are named `image-1.png`, `image-2.png`, and so on. At startup, Nexi removes only empty UUID directories dated at least seven calendar days ago. It keeps directories containing files.
+
+## Resume a conversation
+
+Run `nexi --resume` or `nexi resume` to continue the most recently updated conversation in the current working directory. Supply a session ID or a unique prefix with `nexi --resume ID` or `nexi resume ID`. Empty sessions are skipped. A session can only be open in one process at a time.
+
+In chat, type `/resume` to see sessions from this directory, newest first. Type to filter by opening prompt, model label or ID. You can also start with `/resume query`. Navigate with ↑/↓, Page Up/Down, Home/End or the mouse wheel. Press Enter to continue or Esc to go back. The picker shows the last update time, message and subagent counts, model and session ID.
+
+Nexi uses the current model configuration, including any `--model` override. It restores completed model turns and keeps local-only messages in the transcript. Open `/agents` to review subagent logs and send follow-ups. Interrupted workers wait for a new message. Resuming never reruns a tool automatically.
+
+The session directory contains `chat.jsonl` for the transcript and attachments, `agents.json` for team logs and mailboxes, and `context-<id>.jsonl` for each agent's model history. These private files are unencrypted and may contain sensitive prompts, images, provider responses and tool output. To delete a conversation, close it and remove its UUID directory.
 
 ## LLM configuration
 
@@ -76,7 +86,7 @@ Nexi keeps instructions and tool definitions stable across agents. The first con
 
 #### Automatic context compaction
 
-Main and every subagent use Reversible Context Projection before each inference, including tool follow-ups. Compaction makes no model requests. Each worker appends the original messages and complete tool rounds to a private temporary file. A round includes provider reasoning items returned with calls, the calls, their outputs and images. The archive retains what the tool returned, including any truncation that the tool already applied.
+Main and every subagent use Reversible Context Projection before each inference, including tool follow-ups. Compaction makes no model requests. Each worker indexes the original messages and complete tool rounds in a private temporary file and saves its context journal at the end of each turn. A round includes provider reasoning items returned with calls, the calls, their outputs and images. The archive retains what the tool returned, including any truncation that the tool already applied.
 
 Set these optional global keys at the top of `config.toml`, before the first provider table. They apply to every model, including overrides selected with `--model`, and to all agents.
 
@@ -92,7 +102,7 @@ model_post_turn_compact_threshold_percent = 80
 
 Nexi checks usage from the last provider request in the turn, falling back to local estimates. At the threshold it drops earlier optional events from the recent context, retaining the latest answer for continuity. Required events and archived evidence remain available. Tool follow-ups use the full token target. Omitting all three keys preserves the standard projection behavior, including the 16-event recent window.
 
-Event IDs start at `event:1` within each agent. An idle agent keeps its archive. Closing its worker removes the file, so recall does not survive a restart. Archive size grows with the conversation. Failed turns are excluded from future projections and recall. Completed commands and edits still take effect. Switching endpoints or models preserves user prompts and final replies. Tool rounds, team updates and their indexes stay scoped to their original endpoint and model.
+Event IDs start at `event:1` within each agent. An idle agent keeps its archive. Resuming a session rebuilds the recall index from the saved journal with the same event IDs. Archive size grows with the conversation. Failed turns are excluded from future projections and recall. Completed commands and edits still take effect. Switching endpoints or models preserves user prompts and final replies. Tool rounds, team updates and their indexes stay scoped to their original endpoint and model.
 
 - Nexi keeps the system instructions, user prompts, images and team updates verbatim. It treats every user message as potentially containing constraints. The latest prompt drives lookup of explicit event references and matching entity names.
 - Each round updates the entity and version indexes. Successful writes and edits advance a shared workspace revision. Common direct test and build commands such as `cargo test` and `npm run build` use the process exit status. Other shell commands conservatively advance the revision, even if they failed or only inspected files. A revision change marks older checks stale across the team. External edits and changes made inside a recognized test or build are not tracked.
@@ -120,7 +130,7 @@ Only the main model and its subagents can create subagents. Open **/agents** to 
 
 Each agent can use `spawn_agent`, `list_agents`, `send_message` and `wait_agent`. Main is #0. Agents can delegate recursively and send messages across branches. Messages arrive between provider requests. An agent can wait for updates from its active children and receives their results automatically. An idle subagent resumes with its own conversation history when messaged. Messages for an idle main agent are collected on its next turn.
 
-Agents share the project directory, workspace tools and account permissions. They have separate conversations and use the active model when starting a turn. Coordinate edits to shared files. Stopping an agent prevents further calls and leaves its children independent. An in-flight request or command may still finish. The team and activity logs live in memory for this session.
+Agents share the project directory, workspace tools and account permissions. They have separate conversations and use the active model when starting a turn. Coordinate edits to shared files. Stopping an agent prevents further calls and leaves its children independent. An in-flight request or command may still finish. Nexi saves the team and activity logs with the session.
 
 Nexi sets no limit on team size or delegation depth. Each subagent uses a worker thread and can incur provider charges. The chat footer counts the main agent's usage only. Machine resources and provider limits still apply.
 
