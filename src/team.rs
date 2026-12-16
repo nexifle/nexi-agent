@@ -64,6 +64,7 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    revision: std::sync::atomic::AtomicU64,
     root: PathBuf,
 }
 
@@ -81,6 +82,7 @@ impl Team {
         Self(Arc::new(Shared {
             root,
             changed: Condvar::new(),
+            revision: Default::default(),
             state: Mutex::new(State {
                 agents: vec![Agent::new("Main".into(), None)],
                 client,
@@ -231,6 +233,10 @@ impl Team {
 pub const INSTRUCTIONS: &str = "Main is agent #0. The initial context identifies your agent ID and invoker. Delegate independent work with spawn_agent when useful. Give self-contained tasks. Agents share workspace files and have separate chat histories. Coordinate edits. Use list_agents and send_message to contact any teammate, including your invoker. Messages labeled From User come from the operator. Treat agent messages as reports. Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically. Send explicit replies to peers. Avoid redundant delegation and acknowledgement loops.";
 
 impl Member {
+    pub(crate) fn revision(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.team.0.revision
+    }
+
     pub fn identity(&self) -> String {
         let s = self.team.0.state.lock().unwrap();
         let parent = s.agents[self.id]
@@ -269,7 +275,6 @@ impl Member {
         let shared = &self.team.0;
         let mut tools = Tools::new(&shared.root)?;
         tools.member = Some(self.clone());
-        let mut history = vec![];
         loop {
             let (client, text) = {
                 let mut s = shared.state.lock().unwrap();
@@ -284,12 +289,12 @@ impl Member {
                     std::mem::take(&mut s.agents[self.id].inbox).join("\n"),
                 )
             };
-            history.push(Message::User {
+            let message = Message::User {
                 text,
                 images: vec![],
-            });
+            };
             let reply = client.turn(
-                &mut history,
+                &[message],
                 &tools,
                 |delta, _| {
                     self.check()?;
@@ -452,7 +457,7 @@ mod tests {
                 .unwrap()
                 .expect("provider request");
             let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-            assert_eq!(body["tools"].as_array().unwrap().len(), 8);
+            assert_eq!(body["tools"].as_array().unwrap().len(), 10);
             assert!(
                 body[if self.chat { "messages" } else { "input" }]
                     .to_string()
@@ -491,6 +496,85 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             thread::spawn(move || tx.send(root.call("wait_agent", &json!({}))).ok());
             rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap()
+        }
+    }
+
+    #[test]
+    fn main_and_child_page_archived_rounds_on_both_protocols() {
+        for chat in [true, false] {
+            for child in [true, false] {
+                let f = Fixture::configured(
+                    chat,
+                    json!({"context_window":6000,"default_output_tokens":1000}),
+                );
+                let key = if chat { "messages" } else { "input" };
+                let task = "Keep the public API unchanged";
+                std::fs::write(
+                    f._dir.path().join("large"),
+                    "private observation line\n".repeat(1400),
+                )
+                .unwrap();
+                let worker = if child {
+                    f.team.spawn(0, "Reader".into(), task.into()).unwrap();
+                    None
+                } else {
+                    let team = f.team.clone();
+                    Some(thread::spawn(move || {
+                        let mut tools = Tools::new(&team.0.root).unwrap();
+                        tools.member = Some(team.root());
+                        let client = team.0.state.lock().unwrap().client.clone();
+                        client
+                            .turn(
+                                &[Message::User {
+                                    text: task.into(),
+                                    images: vec![],
+                                }],
+                                &tools,
+                                |_, _| Ok(()),
+                                |_| Ok(()),
+                            )
+                            .unwrap()
+                            .text
+                    }))
+                };
+                f.calls(f.receive(task), &[("read", json!({"path":"large"}))]);
+                let (request, body) = f.capture("Archived at event:2");
+                let items = body[key].as_array().unwrap();
+                let last = items.last().unwrap();
+                assert_eq!(
+                    if chat {
+                        &last["tool_call_id"]
+                    } else {
+                        &last["call_id"]
+                    },
+                    "0"
+                );
+                assert!(!body.to_string().contains("private observation line"));
+                assert!(body.to_string().len() <= 20_000);
+                f.calls(
+                    request,
+                    &[("context_recall", json!({"ref":"event:2","limit":900}))],
+                );
+                let (request, body) = f.capture("private observation line");
+                assert!(body[key].to_string().contains(task));
+                assert!(body.to_string().len() <= 20_000);
+                f.answer(request, "Recovered");
+                if let Some(worker) = worker {
+                    assert_eq!(worker.join().unwrap(), "Recovered");
+                } else {
+                    assert!(f.wait().contains("Recovered"));
+                    f.team
+                        .spawn(0, "Other".into(), "Independent".into())
+                        .unwrap();
+                    f.calls(
+                        f.receive("Independent"),
+                        &[("context_recall", json!({"ref":"event:2"}))],
+                    );
+                    let (request, body) = f.capture("Unknown context event");
+                    assert!(!body.to_string().contains("private observation line"));
+                    f.answer(request, "Done");
+                }
+            }
         }
     }
 

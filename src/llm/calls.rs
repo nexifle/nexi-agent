@@ -1,5 +1,5 @@
 //! Assemble a complete provider turn before allowing any side effects.
-use super::{Api, tools::Tools};
+use super::{Api, context, tools::Tools};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -76,7 +76,7 @@ impl Calls {
         body: &mut Value,
         text: &str,
         mut notify: impl FnMut(Progress) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Vec<context::Observation>> {
         let calls: Vec<Call> = match api {
             Api::ChatCompletions => self.chat.into_values().collect(),
             Api::Responses => self
@@ -134,12 +134,15 @@ impl Calls {
             notify(Progress::Commentary(text.to_owned()))?;
         }
         let mut images = Vec::new();
+        let mut observations = Vec::new();
         for call in calls {
             if let Some(member) = &tools.member {
                 member.check()?;
             }
             let field = match call.name.as_str() {
                 "exec" => "command",
+                "context_recall" => "ref",
+                "context_record" => "entity",
                 "spawn_agent" => "name",
                 "send_message" => "agent_id",
                 _ => "path",
@@ -155,7 +158,16 @@ impl Calls {
                         .unwrap_or_else(|| args[field].as_str().unwrap_or_default().to_owned()),
                 },
             })?;
-            let result = tools.call(&call.id, &call.name, &call.arguments);
+            let revision = tools.revision().load(std::sync::atomic::Ordering::SeqCst);
+            let (result, exit) = tools.execute(&call.id, &call.name, &call.arguments);
+            observations.push(context::Observation::capture(
+                tools,
+                &call.name,
+                &args,
+                result.is_error(),
+                exit,
+                revision,
+            ));
             notify(Progress::Finished {
                 error: result.is_error().then(|| match call.name.as_str() {
                     "read" => match result.content().split(':').next() {
@@ -199,7 +211,7 @@ impl Calls {
         if !images.is_empty() {
             messages.push(json!({"role":"user","content":images}))
         }
-        Ok(())
+        Ok(observations)
     }
 }
 
@@ -214,6 +226,7 @@ pub(super) fn definitions(api: Api, tools: &Tools, fallback: Option<&str>) -> Va
                     "parameters":spec.input_schema()
                 })
             })
+            .chain(context::definitions())
             .chain(tools.member.iter().flat_map(|_| crate::team::definitions()))
             .map(|mut function| {
                 if let Some(prompt) = fallback {
@@ -258,7 +271,7 @@ mod tests {
             let mut events = Vec::new();
             let reply = client
                 .turn(
-                    &mut vec![],
+                    &[],
                     &tools,
                     |_, _| Ok(()),
                     |event| {
@@ -364,16 +377,15 @@ mod tests {
                     }}
                 })).unwrap();
                 let client = Llm::new(&provider, "test").unwrap();
-                let worker = std::thread::spawn(move || {
-                    client.turn(&mut vec![], &tools, |_, _| Ok(()), |_| Ok(()))
-                });
+                let worker =
+                    std::thread::spawn(move || client.turn(&[], &tools, |_, _| Ok(()), |_| Ok(())));
                 let receive = || {
                     let mut req = server
                         .recv_timeout(Duration::from_secs(3))
                         .unwrap()
                         .unwrap();
                     let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-                    assert_eq!(body["tools"].as_array().unwrap().len(), 4);
+                    assert_eq!(body["tools"].as_array().unwrap().len(), 6);
                     let prompt = if chat {
                         &body["messages"][1]["content"]
                     } else {

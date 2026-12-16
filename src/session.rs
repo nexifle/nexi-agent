@@ -313,7 +313,6 @@ impl Session {
         tools.member = Some(team.root());
         let workers = team.clone();
         thread::spawn(move || {
-            let mut history = Vec::new();
             let mut images = images;
             let mut client = client;
             for command in requests {
@@ -357,23 +356,24 @@ impl Session {
                 let initial = images.len();
                 let mut attached = std::mem::take(&mut images);
                 attached.extend(pasted);
-                history.push(Message::User {
+                let message = Message::User {
                     text: prompt.text,
                     images: attached,
-                });
+                };
                 // Measure arrival on the network thread, before UI batching.
-                let input_bytes = client.input_text_bytes(&history);
+                let context = &tools.context;
                 let mut estimate = Estimate {
-                    input: (input_bytes > 0).then_some(input_bytes.div_ceil(4)),
+                    input: None,
                     ..Default::default()
                 };
                 let mut first = None;
                 let bytes = std::cell::Cell::new(0u64);
                 let completed = std::cell::Cell::new(0u64);
                 let result = client.turn(
-                    &mut history,
+                    std::slice::from_ref(&message),
                     &tools,
                     |delta, usage| {
+                        estimate.input = context.borrow().estimate;
                         if !delta.is_empty() {
                             let now = std::time::Instant::now();
                             estimate.elapsed = now.duration_since(*first.get_or_insert(now));
@@ -397,7 +397,7 @@ impl Session {
                     },
                 );
                 if result.is_err()
-                    && let Some(Message::User { images: retry, .. }) = history.pop()
+                    && let Message::User { images: retry, .. } = message
                 {
                     images = retry;
                     images.truncate(initial);
@@ -602,6 +602,8 @@ mod tests {
                         "write",
                         "edit",
                         "exec",
+                        "context_recall",
+                        "context_record",
                         "spawn_agent",
                         "list_agents",
                         "send_message",
@@ -658,11 +660,11 @@ mod tests {
             .settings
             .entry("m1".to_owned())
             .or_default()
-            .context_window = NonZeroU64::new(2_000);
+            .context_window = NonZeroU64::new(8_000);
         session.reconfigure(second).expect("the save applies");
         // The footer state is correct before any reply arrives.
         assert_eq!(session.status(), "(Acme) m1");
-        assert_eq!(session.context_window(), Some(2_000));
+        assert_eq!(session.context_window(), Some(8_000));
         assert_eq!(session.config().default_model, "acme/m1");
 
         session

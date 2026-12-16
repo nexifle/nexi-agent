@@ -47,7 +47,7 @@ cargo run -- --model openai/gpt-4.1-mini --image screen.png --image diagram.jpg
 
 Each `--image` attaches one local image to the first message. Choose a model that accepts images. Supported formats include PNG, JPEG, WebP, and non-animated GIF. Nexi detects the format from the file header. The provider validates the contents.
 
-Nexi resends session history, including images, with every request to the selected provider. This can increase token costs. Replies appear as the provider sends text. You can scroll, copy text, and edit your next draft while waiting. Press Enter after the reply finishes to send it. If the first request fails, images remain attached for the next attempt.
+Nexi automatically selects context before each request. User prompts and their images stay in the working context and can incur repeated input charges. Replies appear as the provider sends text. You can scroll, copy text, and edit your next draft while waiting. Press Enter after the reply finishes to send it. If the first request fails, images remain attached for the next attempt.
 
 ### Agent tools
 
@@ -59,8 +59,10 @@ Run `nexi` in the project directory with a model that supports function calls. E
 | `write` | Create parent directories and create or replace a whole file. |
 | `edit` | Apply a batch of line operations against a revision from `read`. Read again after a conflict. |
 | `exec` | Run a command with `/bin/sh` and return captured output. |
+| `context_recall` | Retrieve an original event or a page of it by reference or indexed entity. |
+| `context_record` | Record, replace or retire an agent decision or task status with explicit evidence dependencies. |
 
-**Calls run automatically and results go to the provider.** Use trusted projects and providers. Nexi sends the absolute launch directory in the initial context of each conversation. All four tools accept paths relative to this directory and absolute paths inside it. Each `exec` starts there unless given a different workspace `cwd`. File tools reject symlinks, parent components and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
+**Calls run automatically and results go to the provider.** Use trusted projects and providers. Nexi sends the absolute launch directory in the initial context of each conversation. The four workspace tools accept paths relative to this directory and absolute paths inside it. Each `exec` starts there unless given a different workspace `cwd`. File tools reject symlinks, parent components and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
 
 **Shell commands run with your account privileges.** The initial working directory must be inside the project, but commands can access files outside it and use the network. Use an isolated environment for untrusted work.
 
@@ -72,9 +74,20 @@ The transcript keeps the model’s progress notes and groups consecutive actions
 
 Nexi keeps instructions and tool definitions stable across agents. The first context message supplies the workspace path, agent ID and invoker. When system messages are disabled, the shared instructions go in the tool descriptions. New tasks and team updates follow the existing conversation.
 
-Each successful turn preserves the exact sequence of tool calls, results, tool images and team updates for later requests to the same endpoint and model. Switching endpoints or models carries over the original prompts and final replies. Failed turns leave history unchanged. Completed commands and file changes still take effect.
+#### Automatic context compaction
 
-The extra history consumes memory and context space. Providers may charge for repeated input. A stable prefix makes reuse possible, and the provider determines whether the prefix qualifies for caching. Check the cache percentage in the footer when the provider reports cached tokens.
+Main and every subagent use Reversible Context Projection before each inference, including tool follow-ups. Compaction makes no model requests. Each worker appends the original messages and complete tool rounds to a private temporary file. A round includes provider reasoning items returned with calls, the calls, their outputs and images. The archive retains what the tool returned, including any truncation that the tool already applied.
+
+Event IDs start at `event:1` within each agent. An idle agent keeps its archive. Closing its worker removes the file, so recall does not survive a restart. Archive size grows with the conversation. Failed turns are excluded from future projections and recall. Completed commands and edits still take effect. Switching endpoints or models preserves user prompts and final replies. Tool rounds, team updates and their indexes stay scoped to their original endpoint and model.
+
+- Nexi keeps the system instructions, user prompts, images and team updates verbatim. It treats every user message as potentially containing constraints. The latest prompt drives lookup of explicit event references and matching entity names.
+- Each round updates the entity and version indexes. Successful writes and edits advance a shared workspace revision. Common direct test and build commands such as `cargo test` and `npm run build` use the process exit status. Other shell commands conservatively advance the revision, even if they failed or only inspected files. A revision change marks older checks stale across the team. External edits and changes made inside a recognized test or build are not tracked.
+- The projector reserves required events and transitive decision dependencies, then considers up to 16 recent events, newest first. It emits selected rounds in original order. Under pressure it can replace a large observation with a page reference. Explicit evidence dependencies must fit in full. State checkpoints are created every 16 scoped rounds. Between checkpoints changed rows form a delta. Stale evidence, retired keys or budget pressure can force a fresh view. Provider cache reuse depends on the resulting prefix.
+- The estimated input limit is the smaller of `max_input_tokens` and `context_window` minus the requested output allowance. Missing window metadata defaults to 128,000 tokens. With no output limit, Nexi reserves one eighth of the window up to 4,096 tokens. The estimate includes the request envelope, instructions, tool definitions and images. If required context exceeds the estimate, Nexi returns `CONTEXT_OVERFLOW` before sending the request. Provider tokenizers and image pricing vary, so a provider can still reject a request.
+
+For example, the model can call `context_recall` with `{"ref":"event:42"}` or `{"entity":"engine.rs","type":"failed_test","version":"previous"}`. File-based test lookup covers workspace checks since the file was first observed. It does not prove file-specific test coverage. The default version is `latest`. Concatenate the returned `data` strings using `next_offset` as the next byte `offset` until it is null. Use a smaller `limit` for tight budgets. The default page size is 4,096 bytes, rounded up to a complete UTF-8 character.
+
+A `context_record` call such as `{"entity":"locking","value":"Use atomic replacement","dependencies":["event:42"]}` keeps linked evidence available. Reuse the key to replace the note or send `resolved: true` to retire it. Agent notes have no authority over user instructions. Nexi does not infer arbitrary semantic dependencies from prose.
 
 By default, Nexi relies on provider-managed caching. Set `capabilities.prompt_caching = "enabled"` to send the shared routing hint `prompt_cache_key = "nexi-v1"`. If the endpoint rejects this generated key with HTTP 400 or 422 and identifies the parameter, Nexi retries without it. The `auto` and `disabled` settings omit the generated hint. Providers can still cache automatically. Use `advanced.extra_params` to supply a custom key or provider-supported retention setting. Nexi preserves explicit parameters.
 
@@ -148,7 +161,8 @@ Saving in the wizard updates the current session. The footer immediately reflect
 
 - `src/main.rs`, `src/chat.rs`, and `src/view.rs` handle the terminal, composer, and chat display.
 - `src/config.rs` reads TOML and validates provider and model selections.
-- `src/session.rs` manages history and runs requests on a worker thread.
+- `src/session.rs` runs requests on a worker thread.
+- `src/llm/context.rs` archives events, indexes evidence and projects each request.
 - `src/llm.rs` handles HTTP, message formatting, and image conversion with `Image::from_bytes`.
 
 Run `cargo test` to test the TUI, configuration, and both protocols with a local HTTP server. No API key is required.
@@ -225,7 +239,7 @@ The footer shows `(Provider) Model`, thinking effort, and request statistics on 
 | `tok/s` | Average output tokens per second from the first to the latest text chunk. Hidden for streams shorter than 50 ms. |
 | `cache` | Percentage of input tokens served from the provider cache |
 
-A `~` marks estimates based on roughly four UTF-8 bytes per token. Input estimates include the text of the submitted history and exclude images and protocol overhead. Provider counts replace estimates as they arrive. Estimates remain marked if the provider omits usage.
+A `~` marks estimates based on roughly four UTF-8 bytes per token. Input estimates use the projected request including protocol overhead and reserve 1,024 tokens per image. Provider counts replace estimates as they arrive. Estimates remain marked if the provider omits usage.
 
 Nexi abbreviates large counts (for example, `125.4K` for 125,400 tokens) and hides the cache rate when it is zero. Statistics appear next to the model and thinking effort and wrap when space runs out. The footer hides below 28 columns or 8 rows.
 
@@ -247,7 +261,7 @@ Each model can define metadata and request options in `providers.<provider>.sett
 | `description` | Short note about the model, excluded from API requests. |
 | `enabled` | Set to `false` to hide the model. Defaults to enabled. |
 | `api` | Protocol override for this model, either `responses` or `chat-completions`. Defaults to the provider protocol. |
-| `context_window` | Total context capacity used by the footer’s `ctx` indicator. |
+| `context_window` | Total context capacity used for projection and the footer’s `ctx` indicator. |
 | `max_input_tokens`, `max_output_tokens` | Input and output limits. Neither may exceed `context_window`. |
 | `default_output_tokens` | Output limit sent on every request. Defaults to `auto` and must not exceed `max_output_tokens`. |
 | `reasoning_effort` | Legacy effort setting such as `medium`. Still supported. |

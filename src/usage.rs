@@ -63,7 +63,7 @@ impl Usage {
     }
 }
 
-/// Text-only fallback for providers without live token counts. Keep estimates
+/// Local fallback for providers without live token counts. Keep estimates
 /// separate so they never enter cache accounting or override reported usage.
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub struct Estimate {

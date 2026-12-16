@@ -1,5 +1,7 @@
 #[path = "llm/calls.rs"]
 mod calls;
+#[path = "llm/context.rs"]
+mod context;
 #[path = "llm/retry.rs"]
 mod retry;
 use calls::Calls;
@@ -61,7 +63,7 @@ impl FromStr for Api {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Image(String);
 
 impl Image {
@@ -80,7 +82,7 @@ impl Image {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum Message {
     User {
         text: String,
@@ -90,7 +92,7 @@ pub enum Message {
     /// Completed protocol items between a user prompt and the final answer.
     /// They can contain raw tool data and provider-specific call IDs.
     Exchange {
-        endpoint: Url,
+        endpoint: String,
         model: String,
         items: Vec<Value>,
     },
@@ -431,43 +433,8 @@ impl Llm {
         })
     }
 
-    pub fn input_text_bytes(&self, history: &[Message]) -> u64 {
-        history
-            .iter()
-            .map(|message| match message {
-                Message::User { text, .. } | Message::Assistant(text) => text.len() as u64,
-                Message::Exchange {
-                    endpoint,
-                    model,
-                    items,
-                } if endpoint == &self.endpoint && model == &self.model => items
-                    .iter()
-                    .flat_map(|item| [&item["content"], &item["output"], &item["arguments"]])
-                    .filter_map(Value::as_str)
-                    .map(|text| text.len() as u64)
-                    .sum(),
-                Message::Exchange { .. } => 0,
-            })
-            .sum()
-    }
-
-    fn request(&self, history: &[Message], tools: &Tools) -> Value {
-        let mut input = vec![self.api.user_message(&tools.initial_context(), &[])];
-        for message in history {
-            match message {
-                Message::User { text, images } => input.push(self.api.user_message(text, images)),
-                Message::Assistant(text) => input.push(json!({"role":"assistant","content":text})),
-                Message::Exchange {
-                    endpoint,
-                    model,
-                    items,
-                } => {
-                    if endpoint == &self.endpoint && model == &self.model {
-                        input.extend_from_slice(items);
-                    }
-                }
-            }
-        }
+    fn request(&self, tools: &Tools) -> Value {
+        let input = vec![self.api.user_message(&tools.initial_context(), &[])];
         let mut body = json!({"model":self.model});
         body[self.api.input_key()] = Value::Array(input);
         if self.api == Api::Responses {
@@ -488,28 +455,41 @@ impl Llm {
         emit: impl FnMut(&str, Usage) -> Result<()>,
     ) -> Result<Reply> {
         let dir = tempfile::tempdir()?;
-        self.turn(
-            &mut history.to_vec(),
-            &Tools::new(dir.path())?,
-            emit,
-            |_| Ok(()),
-        )
+        self.turn(history, &Tools::new(dir.path())?, emit, |_| Ok(()))
     }
 
     pub fn turn(
         &self,
-        history: &mut Vec<Message>,
+        incoming: &[Message],
         tools: &Tools,
         mut emit: impl FnMut(&str, Usage) -> Result<()>,
         mut progress: impl FnMut(Progress) -> Result<()>,
     ) -> Result<Reply> {
+        let start = tools.context.borrow().len();
+        let result = self.run_turn(incoming, tools, &mut emit, &mut progress);
+        if result.is_err() {
+            tools.context.borrow_mut().abort(start)?;
+        }
+        result
+    }
+
+    fn run_turn(
+        &self,
+        incoming: &[Message],
+        tools: &Tools,
+        mut emit: impl FnMut(&str, Usage) -> Result<()>,
+        mut progress: impl FnMut(Progress) -> Result<()>,
+    ) -> Result<Reply> {
+        for message in incoming {
+            tools.context.borrow_mut().ingest(message, &[])?;
+        }
         let mode = self
             .settings
             .capabilities
             .as_ref()
             .and_then(|c| c.streaming)
             .unwrap_or(Tristate::Auto);
-        let mut body = self.request(history, tools);
+        let mut body = self.request(tools);
         self.api.thinking(&mut body, &self.settings);
         self.api.output_limit(&mut body, &self.settings);
         apply_advanced(&mut body, &self.settings);
@@ -561,21 +541,34 @@ impl Llm {
             .unwrap_or(3);
         let mut usage = Usage::default();
         let key = self.api.input_key();
-        // Everything appended after this point is a new protocol item. Commit
-        // only on success so failed requests and retries cannot corrupt history.
-        let start = body[key]
+        let prefix = body[key]
             .as_array()
             .context("Expected a message list")?
             .len();
+        let archive = |items: Vec<Value>, observations: &[context::Observation]| {
+            tools.context.borrow_mut().ingest(
+                &Message::Exchange {
+                    endpoint: self.endpoint.to_string(),
+                    model: self.model.clone(),
+                    items,
+                },
+                observations,
+            )
+        };
+        let mail_event = |mail: String| {
+            archive(
+                vec![json!({"role":"user","content":format!("Team updates\n{mail}")})],
+                &[],
+            )
+        };
         if let Some(member) = &tools.member
             && let Some(mail) = member.mail(false)?
         {
-            body[key]
-                .as_array_mut()
-                .context("Expected a message list")?
-                .push(json!({"role":"user","content":format!("Team updates\n{mail}")}));
+            mail_event(mail)?;
         }
         loop {
+            body[key].as_array_mut().unwrap().truncate(prefix);
+            tools.context.borrow_mut().project(self, tools, &mut body)?;
             let mut retries = 0;
             let (mut reply, calls) = loop {
                 if let Some(member) = &tools.member {
@@ -609,34 +602,28 @@ impl Llm {
             usage = usage.plus(reply.usage);
             let pending = calls.pending();
             if pending {
-                calls.run(self.api, tools, &mut body, &reply.text, &mut progress)?;
+                let mut round = json!({key: []});
+                let observations =
+                    calls.run(self.api, tools, &mut round, &reply.text, &mut progress)?;
+                archive(
+                    std::mem::take(round[key].as_array_mut().unwrap()),
+                    &observations,
+                )?;
             }
             // Deliver mail at complete protocol boundaries, never between a call
             // and its output. Collect outstanding child results before returning.
             if let Some(member) = &tools.member
                 && let Some(mail) = member.mail(!pending)?
             {
-                let messages = body[key]
-                    .as_array_mut()
-                    .context("Expected a message list")?;
                 if !pending {
-                    // A draft written before the update cannot be the final answer.
                     progress(Progress::Superseded)?;
                 }
-                messages.push(json!({"role":"user","content":format!("Team updates\n{mail}")}));
+                mail_event(mail)?;
             } else if !pending {
-                let items = body[key]
-                    .as_array_mut()
-                    .context("Expected a message list")?
-                    .split_off(start);
-                if !items.is_empty() {
-                    history.push(Message::Exchange {
-                        endpoint: self.endpoint.clone(),
-                        model: self.model.clone(),
-                        items,
-                    });
-                }
-                history.push(Message::Assistant(reply.text.clone()));
+                tools
+                    .context
+                    .borrow_mut()
+                    .ingest(&Message::Assistant(reply.text.clone()), &[])?;
                 reply.usage = usage;
                 return Ok(reply);
             }
@@ -955,27 +942,36 @@ mod tests {
                 images: vec![],
             },
             Message::Exchange {
-                endpoint: client.endpoint.clone(),
+                endpoint: client.endpoint.to_string(),
                 model: client.model.clone(),
                 items: vec![json!({"role":"user","content":"Team updates\nPrivate note"})],
             },
             Message::Assistant("Summary".into()),
         ];
-        let original = client.request(&history, &tools);
+        for message in &history {
+            tools.context.borrow_mut().ingest(message, &[]).unwrap();
+        }
+        let projected = |client: &Llm| {
+            let mut body = client.request(&tools);
+            tools
+                .context
+                .borrow_mut()
+                .project(client, &tools, &mut body)
+                .unwrap();
+            body
+        };
+        let original = projected(&client);
         assert_eq!(
             original["messages"][2]["content"],
             "Team updates\nPrivate note"
         );
         client.model = "other".into();
-        let switched = client.request(&history, &tools);
+        let switched = projected(&client);
         assert_eq!(switched["messages"].as_array().unwrap().len(), 3);
         assert_eq!(switched["messages"][2]["content"], "Summary");
         client.model = "test".into();
         client.endpoint = Url::parse("https://example.org/v1/chat/completions").unwrap();
-        assert_eq!(
-            client.request(&history, &tools)["messages"],
-            switched["messages"]
-        );
+        assert_eq!(projected(&client)["messages"], switched["messages"]);
     }
 
     #[test]
@@ -1062,7 +1058,7 @@ mod tests {
             let reply = Llm::new(&provider, "test")
                 .unwrap()
                 .turn(
-                    &mut vec![],
+                    &[],
                     &tools,
                     |_, _| Ok(()),
                     |event| {
@@ -1510,7 +1506,17 @@ mod tests {
                 spec["name"].as_str().unwrap()
             })
             .collect();
-        assert_eq!(names, ["read", "write", "edit", "exec"]);
+        assert_eq!(
+            names,
+            [
+                "read",
+                "write",
+                "edit",
+                "exec",
+                "context_recall",
+                "context_record"
+            ]
+        );
         body
     }
 

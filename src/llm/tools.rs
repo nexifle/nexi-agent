@@ -12,6 +12,9 @@ pub struct Tools {
     pub(crate) root: PathBuf,
     pub(crate) member: Option<crate::team::Member>,
     tools: Vec<Box<dyn Tool>>,
+    exec: ExecTool,
+    pub(crate) context: std::cell::RefCell<super::context::Engine>,
+    revision: std::sync::atomic::AtomicU64,
 }
 
 impl Tools {
@@ -25,18 +28,20 @@ impl Tools {
                 .boxed(),
             WriteTool::new(WriteConfig::new(), host.clone()).boxed(),
             EditTool::new(host.clone(), session)?.boxed(),
-            ExecToolBuilder::new(
-                ShellSpec::new("/bin/sh", ShellKind::Posix)?,
-                Arc::new(host),
-                Arc::new(StdRunner),
-            )
-            .env(Arc::new(ShellEnv))
-            .build()?
-            .boxed(),
         ];
+        let exec = ExecToolBuilder::new(
+            ShellSpec::new("/bin/sh", ShellKind::Posix)?,
+            Arc::new(host),
+            Arc::new(StdRunner),
+        )
+        .env(Arc::new(ShellEnv))
+        .build()?;
         Ok(Self {
             root,
             tools,
+            exec,
+            revision: Default::default(),
+            context: super::context::Engine::new()?.into(),
             member: None,
         })
     }
@@ -68,13 +73,48 @@ impl Tools {
     }
 
     pub(super) fn specs(&self) -> impl Iterator<Item = &ToolSpec> {
-        self.tools.iter().map(|tool| tool.spec())
+        self.tools
+            .iter()
+            .map(|tool| tool.spec())
+            .chain([self.exec.spec()])
     }
 
-    pub(super) fn call(&self, id: &str, name: &str, args: &str) -> ToolOutput {
+    pub(super) fn revision(&self) -> &std::sync::atomic::AtomicU64 {
+        self.member
+            .as_ref()
+            .map_or(&self.revision, |member| member.revision())
+    }
+
+    pub(super) fn execute(&self, id: &str, name: &str, args: &str) -> (ToolOutput, Option<i32>) {
         let Ok(input) = serde_json::from_str(args) else {
-            return ToolOutput::error_text("Invalid JSON arguments");
+            return (ToolOutput::error_text("Invalid JSON arguments"), None);
         };
+        if name == "exec" {
+            return match futures_executor::block_on(
+                self.exec.execute(&CallContext::with_call_id(id), input),
+            ) {
+                Ok(result) => (result.to_output(), result.exit_code()),
+                Err(error) => (ToolOutput::error_text(error.to_string()), None),
+            };
+        }
+        if matches!(name, "context_recall" | "context_record") {
+            let result = self.context.borrow().query(name, &input);
+            return (
+                result
+                    .map(ToolOutput::text)
+                    .unwrap_or_else(|e| ToolOutput::error_text(e.to_string())),
+                None,
+            );
+        }
+        (self.workspace_call(id, name, input), None)
+    }
+
+    #[cfg(test)]
+    fn call(&self, id: &str, name: &str, args: &str) -> ToolOutput {
+        self.execute(id, name, args).0
+    }
+
+    fn workspace_call(&self, id: &str, name: &str, input: serde_json::Value) -> ToolOutput {
         let Some(tool) = self.tools.iter().find(|tool| tool.spec().name() == name) else {
             return match &self.member {
                 Some(member) => member
