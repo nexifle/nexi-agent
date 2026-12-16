@@ -38,6 +38,7 @@ struct Live {
 }
 
 pub enum Event {
+    Progress(crate::llm::Progress),
     Delta(String, Usage, Estimate),
     Finished(Result<Reply>),
 }
@@ -359,17 +360,26 @@ impl Session {
                 };
                 let mut first = None;
                 let mut bytes = 0u64;
-                let result = client.turn(&history, &tools, |delta, usage| {
-                    if !delta.is_empty() {
-                        let now = std::time::Instant::now();
-                        estimate.elapsed = now.duration_since(*first.get_or_insert(now));
-                        bytes += delta.len() as u64;
-                        estimate.output = Some(bytes.div_ceil(4));
-                    }
-                    responses
-                        .send(Event::Delta(delta.to_owned(), usage, estimate))
-                        .map_err(|_| anyhow::anyhow!("Session closed"))
-                });
+                let result = client.turn(
+                    &history,
+                    &tools,
+                    |delta, usage| {
+                        if !delta.is_empty() {
+                            let now = std::time::Instant::now();
+                            estimate.elapsed = now.duration_since(*first.get_or_insert(now));
+                            bytes += delta.len() as u64;
+                            estimate.output = Some(bytes.div_ceil(4));
+                        }
+                        responses
+                            .send(Event::Delta(delta.to_owned(), usage, estimate))
+                            .map_err(|_| anyhow::anyhow!("Session closed"))
+                    },
+                    |progress| {
+                        responses
+                            .send(Event::Progress(progress))
+                            .map_err(|_| anyhow::anyhow!("Session closed"))
+                    },
+                );
                 match &result {
                     Ok(reply) => history.push(Message::Assistant(reply.text.clone())),
                     Err(_) => {

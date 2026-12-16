@@ -1,6 +1,7 @@
 #[path = "llm/calls.rs"]
 mod calls;
 use calls::Calls;
+pub use calls::Progress;
 use tools::Tools;
 #[path = "llm/stream.rs"]
 mod stream;
@@ -438,7 +439,7 @@ impl Llm {
         emit: impl FnMut(&str, Usage) -> Result<()>,
     ) -> Result<Reply> {
         let dir = tempfile::tempdir()?;
-        self.turn(history, &Tools::new(dir.path())?, emit)
+        self.turn(history, &Tools::new(dir.path())?, emit, |_| Ok(()))
     }
 
     pub fn turn(
@@ -446,6 +447,7 @@ impl Llm {
         history: &[Message],
         tools: &Tools,
         mut emit: impl FnMut(&str, Usage) -> Result<()>,
+        mut progress: impl FnMut(Progress) -> Result<()>,
     ) -> Result<Reply> {
         let mode = self
             .settings
@@ -466,7 +468,23 @@ impl Llm {
             body.as_object_mut().unwrap().remove("stream_options");
         }
         let caps = self.settings.capabilities.as_ref();
-        body["tools"] = calls::definitions(self.api, tools);
+        let prompt = tools.workspace_prompt();
+        let system = caps.and_then(|c| c.system_message) != Some(Tristate::Disabled);
+        if system {
+            match self.api {
+                Api::ChatCompletions => body["messages"]
+                    .as_array_mut()
+                    .context("Expected messages")?
+                    .insert(0, json!({"role":"system","content":prompt})),
+                Api::Responses => {
+                    body["instructions"] = match body.get("instructions").and_then(Value::as_str) {
+                        Some(existing) => json!(format!("{existing}\n\n{prompt}")),
+                        None => json!(prompt),
+                    };
+                }
+            }
+        }
+        body["tools"] = calls::definitions(self.api, tools, (!system).then_some(prompt.as_str()));
         if body["tool_choice"] == "none" {
             body["tool_choice"] = json!("auto");
         }
@@ -477,7 +495,7 @@ impl Llm {
             body["parallel_tool_calls"] = json!(setting.resolve());
         }
         let mut usage = Usage::default();
-        for round in 0..=12 {
+        loop {
             let mut calls = Calls::default();
             let mut reply = self.request_once(&mut body, mode, &mut calls, |text, counts| {
                 emit(text, usage.plus(counts))
@@ -487,12 +505,8 @@ impl Llm {
                 reply.usage = usage;
                 return Ok(reply);
             }
-            ensure!(round < 12, "Tool round limit reached");
-            calls.run(self.api, tools, &mut body, &reply.text, |name| {
-                emit(&format!("\nRunning {name}…\n"), usage)
-            })?;
+            calls.run(self.api, tools, &mut body, &reply.text, &mut progress)?;
         }
-        unreachable!()
     }
 
     fn request_once(
@@ -700,11 +714,11 @@ mod tests {
             }),
         );
         assert_eq!(
-            body["messages"][1],
+            body["messages"][2],
             json!({"role":"assistant","content":"reply"})
         );
         assert_eq!(
-            body["messages"][2]["content"],
+            body["messages"][3]["content"],
             json!([
                 {"type":"text","text":"look"},
                 {"type":"image_url","image_url":{"url":"data:image/gif;base64,R0lGODlh"}},
@@ -1111,6 +1125,17 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(worker.join().unwrap().unwrap().text, "ok");
+        let prompt = if path.ends_with("/responses") {
+            body.as_object_mut()
+                .unwrap()
+                .remove("instructions")
+                .unwrap()
+        } else {
+            let first = body["messages"].as_array_mut().unwrap().remove(0);
+            assert_eq!(first["role"], "system");
+            first["content"].clone()
+        };
+        assert!(prompt.as_str().unwrap().contains("workspace root"));
         // Check the shared tool list before comparing model-specific fields.
         let definitions = body.as_object_mut().unwrap().remove("tools").unwrap();
         let names: Vec<_> = definitions

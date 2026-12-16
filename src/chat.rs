@@ -285,8 +285,36 @@ fn parse_background(reply: &[u8]) -> Option<[u8; 3]> {
     components.next().is_none().then_some(color)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ActionState {
+    Running,
+    Succeeded,
+    Failed(&'static str),
+}
+
+pub struct Action {
+    pub name: String,
+    pub target: String,
+    pub state: ActionState,
+}
+
+#[derive(Default)]
+pub struct Activity {
+    pub actions: Vec<Action>,
+    pub failures: usize,
+}
+
+impl Activity {
+    pub fn running(&self) -> bool {
+        self.actions
+            .last()
+            .is_some_and(|a| a.state == ActionState::Running)
+    }
+}
+
 #[derive(Default)]
 pub struct Chat {
+    pub activities: BTreeMap<usize, Activity>,
     pub messages: Vec<(char, String)>,
     message_attachments: BTreeMap<usize, Vec<Attachment>>,
     pub copy_latest: bool,
@@ -563,6 +591,53 @@ impl Chat {
         self.move_to_cell(&rows, target, col.saturating_sub(4));
         self.composer.manual = false;
         self.composer.preferred_column = None;
+    }
+
+    pub fn last_activity(&self) -> Option<(usize, &Activity)> {
+        let id = self.messages.len().checked_sub(1)?;
+        self.activities.get(&id).map(|group| (id, group))
+    }
+
+    pub fn progress(&mut self, event: crate::llm::Progress) {
+        use crate::llm::Progress;
+        match event {
+            Progress::Commentary(text) => {
+                // The completed round is authoritative even for buffered responses.
+                let text = clean(text.trim());
+                if let Some(id) = self.streaming.take() {
+                    self.messages[id].1 = text;
+                } else {
+                    self.messages.push(('●', text));
+                }
+            }
+            Progress::Started { name, target } => {
+                self.streaming = None;
+                if self.last_activity().is_none() {
+                    self.messages.push(('◆', String::new()));
+                }
+                let group = self.activities.entry(self.messages.len() - 1).or_default();
+                let mut lines = target.trim().lines();
+                let mut label = clean(lines.next().unwrap_or_default());
+                if lines.next().is_some() {
+                    label.push_str(" …");
+                }
+                group.actions.push(Action {
+                    name: clean(&name).replace('\n', " "),
+                    target: label,
+                    state: ActionState::Running,
+                });
+            }
+            Progress::Finished { error } => {
+                if let Some(group) = self
+                    .activities
+                    .get_mut(&self.messages.len().saturating_sub(1))
+                    && let Some(action) = group.actions.last_mut()
+                {
+                    action.state = error.map_or(ActionState::Succeeded, ActionState::Failed);
+                    group.failures += usize::from(error.is_some());
+                }
+            }
+        }
     }
 
     pub fn append_delta(&mut self, text: &str) {

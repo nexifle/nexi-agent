@@ -8,11 +8,15 @@ use std::{
     sync::Arc,
 };
 
-pub struct Tools(Vec<Box<dyn Tool>>);
+pub struct Tools {
+    root: PathBuf,
+    tools: Vec<Box<dyn Tool>>,
+}
 
 impl Tools {
     pub fn new(root: &Path) -> anyhow::Result<Self> {
-        let host = Workspace(root.canonicalize()?);
+        let root = root.canonicalize()?;
+        let host = Workspace(root.clone());
         let session = EditSession::new(EditConfig::default())?;
         let tools = vec![
             ReadTool::new(host.clone(), ReadConfig::new())?
@@ -29,15 +33,22 @@ impl Tools {
             .build()?
             .boxed(),
         ];
-        Ok(Self(tools))
+        Ok(Self { root, tools })
+    }
+
+    pub(super) fn workspace_prompt(&self) -> String {
+        format!(
+            "Nexi was launched in {}. Use this directory as the workspace root for read, write, edit and exec. Relative paths resolve from this root. Absolute paths inside it are accepted. Avoid symlinks and parent components (..). Each exec starts here unless you specify cwd.",
+            serde_json::Value::from(self.root.to_string_lossy().as_ref())
+        )
     }
 
     pub(super) fn specs(&self) -> impl Iterator<Item = &ToolSpec> {
-        self.0.iter().map(|tool| tool.spec())
+        self.tools.iter().map(|tool| tool.spec())
     }
 
     pub(super) fn call(&self, id: &str, name: &str, args: &str) -> ToolOutput {
-        let Some(tool) = self.0.iter().find(|tool| tool.spec().name() == name) else {
+        let Some(tool) = self.tools.iter().find(|tool| tool.spec().name() == name) else {
             return ToolOutput::error_text("Unknown tool");
         };
         let Ok(input) = serde_json::from_str(args) else {
@@ -55,7 +66,14 @@ impl Workspace {
     // Reject links in every path component, including dangling links on create.
     fn resolve(&self, path: &str) -> io::Result<PathBuf> {
         let mut file = self.0.clone();
-        for part in Path::new(path).components() {
+        let path = Path::new(path);
+        let relative = if path.is_absolute() {
+            path.strip_prefix(&self.0)
+                .map_err(|_| io::ErrorKind::PermissionDenied)?
+        } else {
+            path
+        };
+        for part in relative.components() {
             match part {
                 Component::CurDir => continue,
                 Component::Normal(name) => file.push(name),
@@ -240,7 +258,7 @@ impl ExecCwd for Workspace {
             });
         }
         Ok(CwdDecision::Reject {
-            message: "Use a relative workspace directory".into(),
+            message: "Use a directory inside the workspace".into(),
         })
     }
 }
@@ -263,7 +281,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tools = Tools::new(dir.path()).unwrap();
         let file = dir.path().join("sub/file");
-        let write = tools.call("1", "write", r#"{"path":"sub/file","content":"hello\n"}"#);
+        let absolute = dir.path().canonicalize().unwrap().join("sub/file");
+        let write = tools.call(
+            "1",
+            "write",
+            &json!({"path":absolute,"content":"hello\n"}).to_string(),
+        );
         assert!(!write.is_error(), "{}", write.content());
         let read = || {
             let output = tools.call("2", "read", r#"{"path":"sub/file"}"#);
@@ -278,7 +301,7 @@ mod tests {
                 .to_owned()
         };
         let edit = |rev: String| {
-            tools.call("3","edit",&json!({"path":"sub/file","rev":rev,"edits":[{"op":"replace","range":[1,1],"text":"changed"}]}).to_string())
+            tools.call("3","edit",&json!({"path":absolute,"rev":rev,"edits":[{"op":"replace","range":[1,1],"text":"changed"}]}).to_string())
         };
         let result = edit(read());
         assert!(!result.is_error(), "{}", result.content());
@@ -287,6 +310,27 @@ mod tests {
         fs::write(&file, "outside").unwrap();
         assert!(edit(stale).is_error());
         assert_eq!(fs::read_to_string(file).unwrap(), "outside");
+    }
+
+    #[test]
+    fn absolute_reads_stay_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let tools = Tools::new(&root).unwrap();
+        fs::write(root.join("README.md"), "project").unwrap();
+        let read = |path: PathBuf| tools.call("1", "read", &json!({"path":path}).to_string());
+        let output = read(root.join("README.md"));
+        assert!(!output.is_error(), "{}", output.content());
+        assert!(output.content().contains("project"));
+        let outside = root.with_extension("other");
+        assert!(
+            Workspace(root.clone())
+                .resolve(outside.to_str().unwrap())
+                .is_err()
+        );
+        assert!(read(root.join("../README.md")).is_error());
+        std::os::unix::fs::symlink("README.md", root.join("link")).unwrap();
+        assert!(read(root.join("link")).is_error());
     }
 
     #[test]
@@ -332,6 +376,15 @@ mod tests {
         assert!(!result.is_error(), "{}", result.content());
         assert!(result.content().contains("hello"));
         assert_eq!(fs::read(dir.path().join("file")).unwrap(), b"hello");
+        let sub = dir.path().canonicalize().unwrap().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let result = tools.call(
+            "3",
+            "exec",
+            &json!({"cwd":sub,"command":"printf nested > file"}).to_string(),
+        );
+        assert!(!result.is_error(), "{}", result.content());
+        assert_eq!(fs::read(sub.join("file")).unwrap(), b"nested");
         assert!(
             tools
                 .call("2", "exec", r#"{"command":"true","cwd":".."}"#)

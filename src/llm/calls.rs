@@ -5,6 +5,14 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
+/// Progress is local to the transcript. Never forward file contents or tool output.
+#[derive(Debug, PartialEq)]
+pub enum Progress {
+    Commentary(String),
+    Started { name: String, target: String },
+    Finished { error: Option<&'static str> },
+}
+
 #[derive(Default)]
 struct Call {
     id: String,
@@ -68,7 +76,7 @@ impl Calls {
         tools: &Tools,
         body: &mut Value,
         text: &str,
-        mut notify: impl FnMut(&str) -> Result<()>,
+        mut notify: impl FnMut(Progress) -> Result<()>,
     ) -> Result<()> {
         let calls: Vec<Call> = match api {
             Api::ChatCompletions => self.chat.into_values().collect(),
@@ -115,10 +123,41 @@ impl Calls {
             }
             Api::Responses => messages.extend(self.output),
         }
+        if !text.trim().is_empty() {
+            notify(Progress::Commentary(text.to_owned()))?;
+        }
         let mut images = Vec::new();
         for call in calls {
-            notify(&call.name)?;
+            let field = if call.name == "exec" {
+                "command"
+            } else {
+                "path"
+            };
+            let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+            notify(Progress::Started {
+                name: call.name.clone(),
+                target: args[field].as_str().unwrap_or_default().to_owned(),
+            })?;
             let result = tools.call(&call.id, &call.name, &call.arguments);
+            notify(Progress::Finished {
+                error: result.is_error().then(|| match call.name.as_str() {
+                    "read" => match result.content().split(':').next() {
+                        Some("AGT_READ_NOT_FOUND") => "Not found",
+                        Some("AGT_READ_OUTSIDE_WORKSPACE" | "AGT_READ_UNSAFE_PATH") => {
+                            "Path blocked"
+                        }
+                        Some("AGT_READ_IS_DIRECTORY") => "Is a directory",
+                        Some("AGT_READ_FORBIDDEN") => "Access denied",
+                        Some("AGT_READ_BINARY") => "Binary file",
+                        Some("AGT_READ_LIMIT_EXCEEDED") => "Read limit exceeded",
+                        _ => "Read failed",
+                    },
+                    "write" => "Write failed",
+                    "edit" => "Edit failed",
+                    "exec" => "Command failed",
+                    _ => "Failed",
+                }),
+            })?;
             let message = match api {
                 Api::ChatCompletions => {
                     json!({"role":"tool","tool_call_id":call.id,"content":result.content()})
@@ -147,7 +186,7 @@ impl Calls {
     }
 }
 
-pub(super) fn definitions(api: Api, tools: &Tools) -> Value {
+pub(super) fn definitions(api: Api, tools: &Tools, fallback: Option<&str>) -> Value {
     Value::Array(
         tools
             .specs()
@@ -157,6 +196,9 @@ pub(super) fn definitions(api: Api, tools: &Tools) -> Value {
                     "description":spec.description(),
                     "parameters":spec.input_schema()
                 });
+                if let Some(prompt) = fallback {
+                    function["description"] = json!(format!("{}\n{prompt}", spec.description()));
+                }
                 match api {
                     Api::ChatCompletions => json!({"type":"function","function":function}),
                     Api::Responses => {
@@ -178,6 +220,76 @@ mod tests {
     use tiny_http::{Response, Server};
 
     #[test]
+    fn continues_beyond_twelve_rounds_and_reports_real_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        std::fs::write(dir.path().join("note"), "data").unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api":"chat-completions","base_url":format!("http://{}/v1",server.server_addr()),
+            "models":["test"]
+        }))
+        .unwrap();
+        let client = Llm::new(&provider, "test").unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let reply = client
+                .turn(
+                    &[],
+                    &tools,
+                    |_, _| Ok(()),
+                    |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            (reply, events)
+        });
+        for round in 0..=14 {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            assert_eq!(body["messages"].as_array().unwrap().len(), 1 + round * 2);
+            let message = if round == 14 {
+                json!({"content":"Done"})
+            } else {
+                let path = if round == 0 { "missing" } else { "note" };
+                json!({"content":if round==0 {"Checking files"} else {""},
+                       "tool_calls":[{"id":format!("call-{round}"),"type":"function",
+                       "function":{"name":"read","arguments":json!({"path":path}).to_string()}}]})
+            };
+            req.respond(Response::from_string(
+                json!({"choices":[{"message":message}],
+                "usage":{"total_tokens":2}})
+                .to_string(),
+            ))
+            .unwrap();
+        }
+        let (reply, events) = worker.join().unwrap();
+        assert_eq!(reply.text, "Done");
+        assert_eq!(reply.usage.total, Some(30));
+        assert_eq!(events.len(), 29);
+        assert_eq!(events[0], Progress::Commentary("Checking files".into()));
+        assert_eq!(
+            events[1],
+            Progress::Started {
+                name: "read".into(),
+                target: "missing".into()
+            }
+        );
+        assert_eq!(
+            events[2],
+            Progress::Finished {
+                error: Some("Not found")
+            }
+        );
+        assert_eq!(events[28], Progress::Finished { error: None });
+    }
+
+    #[test]
     fn duplicate_ids_reject_the_entire_batch() {
         let dir = tempfile::tempdir().unwrap();
         let tools = Tools::new(dir.path()).unwrap();
@@ -193,6 +305,20 @@ mod tests {
                 .is_err()
         );
         assert!(!dir.path().join("file").exists());
+    }
+
+    #[test]
+    fn tool_descriptions_can_carry_the_workspace_for_both_apis() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let prompt = tools.workspace_prompt();
+        for api in [Api::ChatCompletions, Api::Responses] {
+            let specs = definitions(api, &tools, Some(&prompt));
+            for spec in specs.as_array().unwrap() {
+                let function = spec.get("function").unwrap_or(spec);
+                assert!(function["description"].as_str().unwrap().contains(&prompt));
+            }
+        }
     }
 
     #[test]
@@ -215,7 +341,8 @@ mod tests {
                     }}
                 })).unwrap();
                 let client = Llm::new(&provider, "test").unwrap();
-                let worker = std::thread::spawn(move || client.turn(&[], &tools, |_, _| Ok(())));
+                let worker =
+                    std::thread::spawn(move || client.turn(&[], &tools, |_, _| Ok(()), |_| Ok(())));
                 let receive = || {
                     let mut req = server
                         .recv_timeout(Duration::from_secs(3))
@@ -223,6 +350,17 @@ mod tests {
                         .unwrap();
                     let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
                     assert_eq!(body["tools"].as_array().unwrap().len(), 4);
+                    let prompt = if chat {
+                        &body["messages"][0]["content"]
+                    } else {
+                        &body["instructions"]
+                    };
+                    assert!(
+                        prompt
+                            .as_str()
+                            .unwrap()
+                            .contains(dir.path().canonicalize().unwrap().to_str().unwrap())
+                    );
                     assert_eq!(body["tool_choice"], "auto");
                     assert_eq!(body["stream"] == true, stream);
                     (req, body)
@@ -256,7 +394,7 @@ mod tests {
                 let (req, body) = receive();
                 assert_eq!(std::fs::read(dir.path().join("file")).unwrap(), b"hello");
                 let final_reply = if chat {
-                    assert_eq!(body["messages"][1]["tool_call_id"], "c1");
+                    assert_eq!(body["messages"][2]["tool_call_id"], "c1");
                     json!({"choices":[{"message":{"content":"done"}}],"usage":{"total_tokens":4}})
                 } else {
                     assert_eq!(body["input"][1]["call_id"], "c1");

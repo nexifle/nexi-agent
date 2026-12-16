@@ -246,6 +246,7 @@ fn main() -> anyhow::Result<()> {
             for _ in 0..512 {
                 let Some(event) = session.poll()? else { break };
                 match event {
+                    session::Event::Progress(progress) => chat.progress(progress),
                     session::Event::Delta(text, usage, estimate) => {
                         chat.usage = usage;
                         chat.estimate = estimate;

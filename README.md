@@ -60,11 +60,15 @@ Run `nexi` in the project directory with a model that supports function calls. E
 | `edit` | Apply a batch of line operations against a revision from `read`. Read again after a conflict. |
 | `exec` | Run a command with `/bin/sh` and return captured output. |
 
-**Calls run automatically and results go to the provider.** Use trusted projects and providers. File tools require relative paths in the launch directory and reject symlinks and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
+**Calls run automatically and results go to the provider.** Use trusted projects and providers. Nexi sends the absolute launch directory to the model in the system prompt, or in tool descriptions when system messages are disabled. All four tools accept paths relative to this directory and absolute paths inside it. Each `exec` starts there unless given a different workspace `cwd`. File tools reject symlinks, parent components and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
 
 **Shell commands run with your account privileges.** The initial working directory must be inside the project, but commands can access files outside it and use the network. Use an isolated environment for untrusted work.
 
-Nexi runs calls in order, up to 32 calls per round and 12 rounds per prompt. Only the final answer and original prompt carry over to later turns. If a request fails, completed file changes and commands still take effect.
+Nexi runs up to 32 calls in order per round. It continues until the model answers or an error occurs. There is no round limit, so long tasks can incur additional provider charges. Press Ctrl+D to exit.
+
+The transcript keeps the model’s progress notes and groups consecutive actions. Each row shows a command or file path, with a status for running and failed actions. The final answer has its own copy button. Raw tool output stays out of the transcript.
+
+Only the final answer and original prompt carry over to later turns. If a request fails, completed file changes and commands still take effect.
 
 ### Streaming responses
 

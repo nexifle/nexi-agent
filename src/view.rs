@@ -180,6 +180,144 @@ fn compact(text: &str, limit: usize) -> String {
     format!("…{}", &text[start..])
 }
 
+fn prefix(text: &str, width: usize) -> &str {
+    let mut used = 0;
+    for (i, cluster) in text.grapheme_indices(true) {
+        used += cluster.width();
+        if used > width {
+            return &text[..i];
+        }
+    }
+    text
+}
+
+// Preserve byte offsets for Markdown spans while keeping words together in replies.
+fn wrap_message(mark: char, text: &str, width: usize, mut start: impl FnMut(usize)) {
+    if mark != '●' || width < 12 || text.len() <= width {
+        return wrap(text, width, start);
+    }
+    let mut base = 0;
+    for paragraph in text.split('\n') {
+        start(base);
+        let mut rest = paragraph;
+        while rest.len() > width {
+            let fit = prefix(rest, width);
+            if fit.is_empty() || fit.len() == rest.len() {
+                break;
+            }
+            let split = fit
+                .rfind(' ')
+                .filter(|&i| !fit[..i].trim().is_empty())
+                .map_or(fit.len(), |i| i + 1);
+            rest = &rest[split..];
+            start(base + paragraph.len() - rest.len());
+        }
+        base += paragraph.len() + 1;
+    }
+}
+
+fn draw_activity(frame: &mut String, group: &crate::chat::Activity, row: usize, width: usize) {
+    use crate::chat::ActionState::*;
+    let count = group.actions.len();
+    let tree = count > 1;
+    let failed = "\x1b[31m";
+    let success = "\x1b[32m";
+    if tree && row == 0 {
+        let (icon, color) = if group.running() {
+            ("…", ACCENT)
+        } else if group.failures > 0 {
+            ("!", failed)
+        } else {
+            ("✓", success)
+        };
+        let mut title = format!("{count} actions");
+        let failure_note = if group.failures > 0 {
+            format!(" · {} failed", group.failures)
+        } else {
+            String::new()
+        };
+        if !group.running() {
+            let mut counts = [0usize; 4];
+            for action in &group.actions {
+                match action.name.as_str() {
+                    "read" => counts[0] += 1,
+                    "exec" => counts[1] += 1,
+                    "write" => counts[2] += 1,
+                    "edit" => counts[3] += 1,
+                    _ => {}
+                }
+            }
+            let summary = counts
+                .into_iter()
+                .zip(["read", "command", "write", "edit"])
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, label)| format!("{n} {label}{}", if n == 1 { "" } else { "s" }))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !summary.is_empty() && summary.width() + failure_note.width() <= width {
+                title = summary;
+            }
+        }
+        title.push_str(&failure_note);
+        write!(
+            frame,
+            " {color}{icon}{BASE} {MUTED}{}{RESET}",
+            prefix(&title, width)
+        )
+        .unwrap();
+        return;
+    }
+    let index = row - usize::from(tree);
+    let action = &group.actions[index];
+    let (icon, color) = match action.state {
+        Running => ('…', ACCENT),
+        Failed(_) => ('×', failed),
+        Succeeded => ('✓', success),
+    };
+    if tree {
+        let branch = if index + 1 == count { '└' } else { '├' };
+        write!(frame, " {MUTED}{branch}{BASE} ").unwrap();
+    } else {
+        write!(frame, " {color}{icon}{BASE} ").unwrap();
+    }
+    let (active, done) = match action.name.as_str() {
+        "read" => ("Reading", "Read"),
+        "exec" => ("Running", "Ran"),
+        "write" => ("Writing", "Wrote"),
+        "edit" => ("Editing", "Edited"),
+        _ => ("Calling", "Called"),
+    };
+    let (label, tint) = match action.state {
+        Running => (active, ACCENT),
+        Failed(reason) => (reason, failed),
+        Succeeded => (done, MUTED),
+    };
+    let target = if action.target.is_empty() {
+        &action.name
+    } else {
+        &action.target
+    };
+    let gap = if tree && width >= 24 {
+        8usize.saturating_sub(label.len()).max(1)
+    } else {
+        1
+    };
+    let remaining = width.saturating_sub(label.len() + gap);
+    write!(frame, "{tint}{}{RESET}", prefix(label, width)).unwrap();
+    if remaining > 0 {
+        frame.push_str(&" ".repeat(gap));
+        if target.width() <= remaining {
+            frame.push_str(target)
+        } else if action.name == "exec" {
+            frame.push_str(prefix(target, remaining - 1));
+            frame.push('…')
+        } else {
+            frame.push_str(&compact(target, remaining))
+        }
+    }
+    frame.push_str(RESET);
+}
+
 #[derive(Default)]
 struct History {
     surface: Option<String>,
@@ -237,14 +375,23 @@ impl History {
             self.indexed = 0;
             self.max_width = 0;
         }
-        // Only the in-progress assistant message can change after indexing.
-        // Rebuild its Markdown and wrapped offsets, preserving prior messages.
-        let stream = chat.streaming.map(|id| (id, chat.messages[id].1.len()));
+        // Only the current text or activity block changes in place.
+        let stream = chat
+            .streaming
+            .map(|id| (id, chat.messages[id].1.len()))
+            .or_else(|| {
+                chat.last_activity()
+                    .map(|(id, group)| (id, group.actions.len() * 2 + usize::from(group.running())))
+            });
         if self.stream != stream {
             if let Some((id, _)) = self.stream {
                 // Adjacent replies share a padding row. Rebuild it before
                 // indexing the second reply again.
-                let start = if padded && id > 0 && chat.messages[id - 1].0 == '●' {
+                let start = if padded
+                    && id > 0
+                    && chat.messages[id].0 == '●'
+                    && chat.messages[id - 1].0 == '●'
+                {
                     id - 1
                 } else {
                     id
@@ -259,6 +406,14 @@ impl History {
         self.width = width;
         self.padded = padded;
         for (id, (mark, text)) in chat.messages.iter().enumerate().skip(self.indexed) {
+            if let Some(group) = chat.activities.get(&id) {
+                // Activity rows are clipped at draw time. Their offsets are row indices.
+                if group.actions.len() > 1 {
+                    self.extra
+                        .extend((1..=group.actions.len()).map(|row| (id, row)));
+                }
+                continue;
+            }
             if (id >= self.parsed || self.documents.get(&id).is_some_and(|d| d.has_table))
                 && matches!(mark, '›' | '●')
             {
@@ -281,7 +436,7 @@ impl History {
                     self.extra.pop();
                 }
                 self.max_width = self.max_width.max(text.len());
-                wrap(text, width, |start| self.extra.push((id, start + 1)));
+                wrap_message(*mark, text, width, |start| self.extra.push((id, start + 1)));
                 self.extra.push((id, text.len() + 2));
                 continue;
             }
@@ -290,7 +445,7 @@ impl History {
                 continue;
             }
             self.max_width = self.max_width.max(text.len());
-            wrap(text, width, |start| {
+            wrap_message(*mark, text, width, |start| {
                 if start > 0 {
                     self.extra.push((id, start));
                 }
@@ -308,8 +463,13 @@ impl History {
         height: usize,
         draft_area: std::ops::Range<usize>,
     ) -> (usize, usize) {
-        let total =
-            self.indexed + self.extra.len() + usize::from(chat.waiting && chat.streaming.is_none());
+        let total = self.indexed
+            + self.extra.len()
+            + usize::from(
+                chat.waiting
+                    && chat.streaming.is_none()
+                    && !chat.last_activity().is_some_and(|(_, g)| g.running()),
+            );
         let max = total.saturating_sub(height);
         let mut top = self.top.unwrap_or(max).min(max);
         let composer = &mut chat.composer;
@@ -413,6 +573,9 @@ impl History {
         let Some((mark, text)) = chat.messages.get(id) else {
             return ('…', "");
         };
+        if *mark == '◆' {
+            return (*mark, "");
+        }
         let text = self
             .documents
             .get(&id)
@@ -582,7 +745,16 @@ impl Viewport {
                 let doc = history.documents.get(&id);
                 let offset = start.saturating_sub(usize::from(history.padded));
                 let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
-                if user {
+                if let Some(group) = chat.activities.get(&id) {
+                    draw_activity(frame, group, start, history.width);
+                } else if mark == '…' {
+                    write!(
+                        frame,
+                        " {ACCENT}◦{BASE} {MUTED}{}{RESET}",
+                        prefix("Thinking…", history.width)
+                    )
+                    .unwrap();
+                } else if user {
                     write!(frame, "{surface}\x1b[K").unwrap();
                     if mark == '›' {
                         prompt(frame, surface);
@@ -601,7 +773,12 @@ impl Viewport {
                     );
                     frame.push_str(RESET);
                 } else {
-                    let color = if mark == '!' { "\x1b[31m" } else { ACCENT };
+                    let commentary = chat.activities.contains_key(&(id + 1));
+                    let (mark, color) = match mark {
+                        '!' => ('!', "\x1b[31m"),
+                        '●' if commentary => ('◦', MUTED),
+                        _ => (mark, ACCENT),
+                    };
                     write!(frame, " {color}{mark}{BASE} ").unwrap();
                     if let Some(doc) = doc {
                         doc.draw(frame, text, offset, BASE)
@@ -1834,6 +2011,67 @@ mod tests {
         chat.input(b"new\r");
         r.render(&mut chat, (10, 5));
         assert_eq!(r.history.top, None);
+    }
+
+    #[test]
+    fn tool_progress_survives_streaming_resize_and_copy() {
+        use crate::llm::Progress::*;
+        let mut chat = Chat::default();
+        chat.status = Some("test".into());
+        chat.input(b"inspect\r");
+        let mut renderer = Renderer::default();
+        chat.append_delta("Checking");
+        renderer.render(&mut chat, (80, 24));
+        chat.progress(Commentary("Checking files".into()));
+        chat.progress(Started {
+            name: "read".into(),
+            target: "src/main.rs".into(),
+        });
+        let frame = renderer.render(&mut chat, (80, 24));
+        assert!(frame.contains("Reading") && !frame.contains("Thinking"));
+        assert_eq!(frame.matches("Checking files").count(), 1);
+        chat.progress(Finished { error: None });
+        assert!(renderer.render(&mut chat, (80, 24)).contains("Thinking"));
+        chat.progress(Started {
+            name: "exec".into(),
+            target: "git status\x1b[2J\nprivate".into(),
+        });
+        let frame = renderer.render(&mut chat, (80, 24));
+        assert!(frame.contains("Running") && frame.contains("git status"));
+        assert!(!frame.contains("private") && !frame.contains("\x1b[2J"));
+        chat.progress(Finished {
+            error: Some("Command failed"),
+        });
+        chat.append_delta("**Do");
+        renderer.render(&mut chat, (12, 8));
+        chat.finish(Ok(crate::usage::Reply {
+            text: "**Done**".into(),
+            usage: Default::default(),
+            effort: None,
+        }));
+        let frame = renderer.render(&mut chat, (80, 24));
+        assert!(frame.contains("1 read · 1 command · 1 failed"));
+        assert!(frame.contains("Command failed") && frame.contains("src/main.rs"));
+        assert_eq!(frame.matches("Done").count(), 1);
+        assert_eq!(chat.copy_text(3), "**Done**");
+        chat.copy_latest = true;
+        assert_eq!(renderer.copy_target(&mut chat), Some(3));
+        assert_eq!(chat.activities.len(), 1);
+        assert_eq!(chat.messages.len(), 4);
+    }
+
+    #[test]
+    fn replies_wrap_at_spaces_and_keep_grapheme_boundaries() {
+        let text = "Checking the wider layout\n界界界界界界界";
+        let mut offsets = vec![];
+        wrap_message('●', text, 14, |offset| offsets.push(offset));
+        offsets.push(text.len());
+        let rows: Vec<_> = offsets
+            .windows(2)
+            .map(|pair| text[pair[0]..pair[1]].trim_end())
+            .collect();
+        assert_eq!(rows, ["Checking the", "wider layout", "界界界界界界界"]);
+        assert_eq!(prefix("a🧑‍💻b", 2), "a");
     }
 
     #[test]
