@@ -51,21 +51,14 @@ Nexi resends session history, including images, with every request to the select
 
 ### Agent tools
 
-Start Nexi in the project directory with a configured model that supports function calls. Tools are off by default. Choose one mode for the session.
+Run `nexi` in the project directory with a model that supports function calls. Every model session automatically offers all four [rust-agent-tool](https://crates.io/crates/rust-agent-tool) tools, including after a model switch. This works with Chat Completions and Responses, including streaming. The model decides when to call a tool.
 
-```sh
-cargo run -- --tools files
-cargo run -- --tools all
-```
-
-Both modes use [rust-agent-tool](https://crates.io/crates/rust-agent-tool) with Chat Completions and Responses, including streaming. Setting `capabilities.tool_calling = "disabled"` disables tools for that model.
-
-| Tool | Mode | Behavior |
-| --- | --- | --- |
-| `read` | files, all | Read a file up to 32 MiB and return a revision for editable text. |
-| `write` | files, all | Create parent directories and create or replace a whole file. |
-| `edit` | files, all | Apply a batch of line operations against a revision from `read`. Read again after a conflict. |
-| `exec` | all | Run a command with `/bin/sh` and return captured output. |
+| Tool | Behavior |
+| --- | --- |
+| `read` | Read a file up to 32 MiB and return a revision for editable text. |
+| `write` | Create parent directories and create or replace a whole file. |
+| `edit` | Apply a batch of line operations against a revision from `read`. Read again after a conflict. |
+| `exec` | Run a command with `/bin/sh` and return captured output. |
 
 **Calls run automatically and results go to the provider.** Use trusted projects and providers. File tools require relative paths in the launch directory and reject symlinks and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
 
@@ -227,11 +220,11 @@ Each model can define metadata and request options in `providers.<provider>.sett
 | `reasoning_effort` | Legacy effort setting such as `medium`. Still supported. |
 | `input_modalities`, `output_modalities` | Lists of `text`, `image`, `audio`, `video`, or `file`. Unspecified by default. |
 | `thinking` | Reasoning settings described below. |
-| `capabilities` | Set `tool_calling`, `parallel_tool_calls`, `streaming`, `structured_output`, `system_message`, and `prompt_caching` individually to `auto`, `enabled`, or `disabled`. |
+| `capabilities` | Set `parallel_tool_calls`, `streaming`, `structured_output`, `system_message`, and `prompt_caching` individually to `auto`, `enabled`, or `disabled`. |
 | `pricing` | `input_per_million`, `output_per_million`, `cache_read_per_million`, and `cache_write_per_million` in USD per million tokens. Values must be finite and nonnegative. |
 | `advanced` | `temperature` (0.0–2.0), `top_p` (0.0–1.0), `max_retries`, `request_timeout_secs` (default 120 seconds), `headers`, `extra_params`, and `compatibility`. |
 
-Model-specific `advanced.headers` override matching provider headers. Nexi merges `advanced.extra_params` into the JSON request body. Custom values override defaults except for the protected fields `messages`, `model`, and `stream`. Chat Completions uses `max_tokens` for the output limit. Responses uses `max_output_tokens` even when `compatibility.max_tokens_field = "enabled"`, because Responses has no `max_tokens` field.
+Model-specific `advanced.headers` override matching provider headers. Nexi merges `advanced.extra_params` into the JSON request body. Custom values override defaults except for the protected fields `messages`, `model`, `stream`, and `tools`. Nexi treats `tool_choice = "none"` as `"auto"` and keeps `capabilities.tool_calling` as provider metadata only. Chat Completions uses `max_tokens` for the output limit. Responses uses `max_output_tokens` even when `compatibility.max_tokens_field = "enabled"`, because Responses has no `max_tokens` field.
 
 For reasoning models, describe the payload the provider accepts in the `thinking` table.
 

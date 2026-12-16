@@ -19,7 +19,6 @@ use std::{
 /// `Config` is what makes a wizard save take effect without restarting: the
 /// worker rebuilds its `Llm` in place and keeps the conversation history.
 enum Command {
-    Tools(Tools),
     /// A user prompt with its pasted image paths.
     Prompt(Prompt),
     /// A freshly saved configuration, boxed: `Config` is much larger than a
@@ -190,17 +189,9 @@ impl Session {
     pub fn load() -> Result<Start> {
         let mut args = env::args().skip(1);
         let mut model = None;
-        let mut tools = None;
         let mut paths = Vec::new();
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--tools" => {
-                    tools = Some(match args.next().as_deref() {
-                        Some("files") => false,
-                        Some("all") => true,
-                        _ => bail!("--tools requires files or all"),
-                    })
-                }
                 "--model" => {
                     model = Some(
                         args.next()
@@ -210,7 +201,7 @@ impl Session {
                 "--image" => paths.push(args.next().context("--image requires a file path")?),
                 "--help" | "-h" => {
                     println!(
-                        "nexi [--model provider/model] [--image FILE]... [--tools files|all]\nTools run automatically. files allows workspace reads and changes. all also allows unrestricted shell commands.\nConfig: $XDG_CONFIG_HOME/nexi-agent/config.toml (default: ~/.config/nexi-agent/config.toml)"
+                        "nexi [--model provider/model] [--image FILE]...\nModels can read and change workspace files and run unrestricted shell commands automatically.\nConfig: $XDG_CONFIG_HOME/nexi-agent/config.toml (default: ~/.config/nexi-agent/config.toml)"
                     );
                     std::process::exit(0);
                 }
@@ -222,7 +213,7 @@ impl Session {
         let (loaded, path) = Config::load_default()?;
         let Some(config) = loaded else {
             ensure!(
-                model.is_none() && paths.is_empty() && tools.is_none(),
+                model.is_none() && paths.is_empty(),
                 "Create {} first",
                 path.display()
             );
@@ -233,18 +224,7 @@ impl Session {
             let bytes = fs::read(&path).with_context(|| path.clone())?;
             images.push(Image::from_bytes(&bytes).context(path)?);
         }
-        let start = Self::start(config, path, model, images)?;
-        if let Some(shell) = tools {
-            let session = start
-                .session
-                .as_ref()
-                .context("Select a model before enabling tools")?;
-            session
-                .commands
-                .send(Command::Tools(Tools::new(&env::current_dir()?, shell)?))
-                .map_err(|_| anyhow::anyhow!("Session closed"))?;
-        }
-        Ok(start)
+        Self::start(config, path, model, images)
     }
 
     /// Pure startup: everything `Session::load` does after it has parsed the
@@ -285,6 +265,7 @@ impl Session {
             path.clone(),
             requested.clone(),
             client,
+            Tools::new(&env::current_dir()?)?,
             images,
         );
         Ok(Start {
@@ -312,6 +293,7 @@ impl Session {
         path: PathBuf,
         pinned: Option<String>,
         client: Llm,
+        tools: Tools,
         images: Vec<Image>,
     ) -> Self {
         let (commands, requests) = mpsc::channel::<Command>();
@@ -320,7 +302,6 @@ impl Session {
         let worker_pinned = pinned.clone();
         thread::spawn(move || {
             let mut history = Vec::new();
-            let mut tools = None;
             let mut images = images;
             let mut client = client;
             for command in requests {
@@ -337,10 +318,6 @@ impl Session {
                                 }
                             }
                         }
-                        continue;
-                    }
-                    Command::Tools(set) => {
-                        tools = Some(set);
                         continue;
                     }
                     Command::Prompt(prompt) => prompt,
@@ -382,7 +359,7 @@ impl Session {
                 };
                 let mut first = None;
                 let mut bytes = 0u64;
-                let result = client.turn(&history, tools.as_ref(), |delta, usage| {
+                let result = client.turn(&history, &tools, |delta, usage| {
                     if !delta.is_empty() {
                         let now = std::time::Instant::now();
                         estimate.elapsed = now.duration_since(*first.get_or_insert(now));
@@ -585,7 +562,16 @@ mod tests {
             .expect("mock server has an IP address");
         let (seen, requests) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            if let Ok(request) = server.recv() {
+            if let Ok(mut request) = server.recv() {
+                let payload: serde_json::Value =
+                    serde_json::from_reader(request.as_reader()).unwrap();
+                let names: Vec<_> = payload["tools"]
+                    .as_array()
+                    .expect("tools advertised after reconfiguration")
+                    .iter()
+                    .map(|item| item["function"]["name"].as_str().unwrap())
+                    .collect();
+                assert_eq!(names, ["read", "write", "edit", "exec"]);
                 let _ = seen.send(request.url().to_owned());
                 let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
                 let header: tiny_http::Header = "Content-Type: application/json"

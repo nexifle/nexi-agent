@@ -11,28 +11,24 @@ use std::{
 pub struct Tools(Vec<Box<dyn Tool>>);
 
 impl Tools {
-    pub fn new(root: &Path, shell: bool) -> anyhow::Result<Self> {
+    pub fn new(root: &Path) -> anyhow::Result<Self> {
         let host = Workspace(root.canonicalize()?);
         let session = EditSession::new(EditConfig::default())?;
-        let mut tools = vec![
+        let tools = vec![
             ReadTool::new(host.clone(), ReadConfig::new())?
                 .with_session(session.clone())
                 .boxed(),
             WriteTool::new(WriteConfig::new(), host.clone()).boxed(),
             EditTool::new(host.clone(), session)?.boxed(),
+            ExecToolBuilder::new(
+                ShellSpec::new("/bin/sh", ShellKind::Posix)?,
+                Arc::new(host),
+                Arc::new(StdRunner),
+            )
+            .env(Arc::new(ShellEnv))
+            .build()?
+            .boxed(),
         ];
-        if shell {
-            tools.push(
-                ExecToolBuilder::new(
-                    ShellSpec::new("/bin/sh", ShellKind::Posix)?,
-                    Arc::new(host),
-                    Arc::new(StdRunner),
-                )
-                .env(Arc::new(ShellEnv))
-                .build()?
-                .boxed(),
-            );
-        }
         Ok(Self(tools))
     }
 
@@ -42,7 +38,7 @@ impl Tools {
 
     pub(super) fn call(&self, id: &str, name: &str, args: &str) -> ToolOutput {
         let Some(tool) = self.0.iter().find(|tool| tool.spec().name() == name) else {
-            return ToolOutput::error_text("Unknown or disabled tool");
+            return ToolOutput::error_text("Unknown tool");
         };
         let Ok(input) = serde_json::from_str(args) else {
             return ToolOutput::error_text("Invalid JSON arguments");
@@ -265,7 +261,7 @@ mod tests {
     #[test]
     fn shared_revisions_and_external_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let tools = Tools::new(dir.path(), false).unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
         let file = dir.path().join("sub/file");
         let write = tools.call("1", "write", r#"{"path":"sub/file","content":"hello\n"}"#);
         assert!(!write.is_error(), "{}", write.content());
@@ -294,11 +290,11 @@ mod tests {
     }
 
     #[test]
-    fn paths_and_disabled_shell() {
+    fn unsafe_paths_and_invalid_calls() {
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(other.path(), dir.path().join("link")).unwrap();
-        let tools = Tools::new(dir.path(), false).unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
         for path in ["../escape", "link/file", "/absolute"] {
             assert!(
                 tools
@@ -316,14 +312,18 @@ mod tests {
             );
         }
         assert!(!other.path().join("file").exists());
-        assert!(tools.call("3", "exec", r#"{"command":"true"}"#).is_error());
+        assert!(
+            tools
+                .call("3", "unknown", r#"{"command":"true"}"#)
+                .is_error()
+        );
         assert!(tools.call("4", "read", "{").is_error());
     }
 
     #[test]
     fn shell_runs_inside_workspace() {
         let dir = tempfile::tempdir().unwrap();
-        let tools = Tools::new(dir.path(), true).unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
         let result = tools.call(
             "1",
             "exec",

@@ -35,7 +35,6 @@ output_modalities = ["text"]
 
 # Model features: "auto" (provider decides), "enabled" or "disabled".
 [providers.openai.settings."gpt-4.1-mini".capabilities]
-tool_calling = "enabled"
 parallel_tool_calls = "auto"
 streaming = "auto"
 structured_output = "enabled"

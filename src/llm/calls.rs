@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn duplicate_ids_reject_the_entire_batch() {
         let dir = tempfile::tempdir().unwrap();
-        let tools = Tools::new(dir.path(), false).unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
         let mut calls = Calls::default();
         let item = json!({"type":"function_call","call_id":"same","name":"write",
             "arguments":r#"{"path":"file","content":"hello"}"#});
@@ -200,7 +200,7 @@ mod tests {
         for chat in [true, false] {
             for stream in [true, false] {
                 let dir = tempfile::tempdir().unwrap();
-                let tools = Tools::new(dir.path(), true).unwrap();
+                let tools = Tools::new(dir.path()).unwrap();
                 let server = Server::http("127.0.0.1:0").unwrap();
                 let api = if chat {
                     "chat-completions"
@@ -209,11 +209,13 @@ mod tests {
                 };
                 let provider:Provider=serde_json::from_value(json!({
                     "api":api,"base_url":format!("http://{}/v1",server.server_addr()),"models":["test"],
-                    "settings":{"test":{"capabilities":{"streaming":if stream{"enabled"}else{"disabled"}}}}
+                    "settings":{"test":{
+                        "capabilities":{"tool_calling":"disabled","streaming":if stream{"enabled"}else{"disabled"}},
+                        "advanced":{"extra_params":{"tool_choice":"none"}}
+                    }}
                 })).unwrap();
                 let client = Llm::new(&provider, "test").unwrap();
-                let worker =
-                    std::thread::spawn(move || client.turn(&[], Some(&tools), |_, _| Ok(())));
+                let worker = std::thread::spawn(move || client.turn(&[], &tools, |_, _| Ok(())));
                 let receive = || {
                     let mut req = server
                         .recv_timeout(Duration::from_secs(3))
@@ -221,6 +223,7 @@ mod tests {
                         .unwrap();
                     let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
                     assert_eq!(body["tools"].as_array().unwrap().len(), 4);
+                    assert_eq!(body["tool_choice"], "auto");
                     assert_eq!(body["stream"] == true, stream);
                     (req, body)
                 };

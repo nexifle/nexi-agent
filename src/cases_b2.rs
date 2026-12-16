@@ -1198,7 +1198,6 @@ fn b2_modalities_selection_stores_the_list() {
 fn capability_states(settings: &ModelSettings) -> Vec<Option<Tristate>> {
     let capabilities = settings.capabilities.clone().unwrap_or_default();
     vec![
-        capabilities.tool_calling,
         capabilities.parallel_tool_calls,
         capabilities.streaming,
         capabilities.structured_output,
@@ -1208,12 +1207,12 @@ fn capability_states(settings: &ModelSettings) -> Vec<Option<Tristate>> {
 }
 
 #[test]
-fn b2_capabilities_six_tristate_rows() {
+fn b2_capabilities_five_tristate_rows() {
     let mut session = Session::new();
     session.page("Capabilities");
     session.assert_crumb(&under(MODEL, " / Capabilities"));
 
-    // Six rows, all showing Auto while unset.
+    // Five rows, all showing Auto while unset.
     let frame = session.frame();
     let auto_rows = session
         .wizard
@@ -1223,10 +1222,10 @@ fn b2_capabilities_six_tristate_rows() {
         .filter(|line| line.trim_end().ends_with("Auto"))
         .count();
     assert_eq!(
-        auto_rows, 6,
-        "capabilities has six tristate rows, all Auto while unset:\n{frame}"
+        auto_rows, 5,
+        "capabilities has five tristate rows, all Auto while unset:\n{frame}"
     );
-    assert_eq!(capability_states(&session.settings()), vec![None; 6]);
+    assert_eq!(capability_states(&session.settings()), vec![None; 5]);
 
     // Enter cycles each row Auto -> Enabled -> Disabled -> Auto.
     session.feed(HOME);
@@ -1275,17 +1274,17 @@ fn b2_capabilities_cycle_writes_enabled_disabled_auto() {
         session.raw()
     );
 
-    // Every one of the six rows cycles with Enter.
+    // Every one of the five rows cycles with Enter.
     session.feed(HOME);
-    for _ in 0..6 {
+    for _ in 0..5 {
         session.feed(ENTER);
         session.feed(DOWN);
     }
     let states = capability_states(&session.settings());
     assert_eq!(
         states,
-        vec![Some(Tristate::Enabled); 6],
-        "all six capability rows cycle: {states:?}"
+        vec![Some(Tristate::Enabled); 5],
+        "all five capability rows cycle: {states:?}"
     );
 }
 

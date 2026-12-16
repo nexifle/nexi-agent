@@ -437,13 +437,14 @@ impl Llm {
         history: &[Message],
         emit: impl FnMut(&str, Usage) -> Result<()>,
     ) -> Result<Reply> {
-        self.turn(history, None, emit)
+        let dir = tempfile::tempdir()?;
+        self.turn(history, &Tools::new(dir.path())?, emit)
     }
 
     pub fn turn(
         &self,
         history: &[Message],
-        tools: Option<&Tools>,
+        tools: &Tools,
         mut emit: impl FnMut(&str, Usage) -> Result<()>,
     ) -> Result<Reply> {
         let mode = self
@@ -465,15 +466,15 @@ impl Llm {
             body.as_object_mut().unwrap().remove("stream_options");
         }
         let caps = self.settings.capabilities.as_ref();
-        let tools = tools.filter(|_| caps.and_then(|c| c.tool_calling) != Some(Tristate::Disabled));
-        if let Some(tools) = tools {
-            body["tools"] = calls::definitions(self.api, tools);
-            if let Some(setting) = caps
-                .and_then(|c| c.parallel_tool_calls)
-                .filter(|s| *s != Tristate::Auto)
-            {
-                body["parallel_tool_calls"] = json!(setting.resolve());
-            }
+        body["tools"] = calls::definitions(self.api, tools);
+        if body["tool_choice"] == "none" {
+            body["tool_choice"] = json!("auto");
+        }
+        if let Some(setting) = caps
+            .and_then(|c| c.parallel_tool_calls)
+            .filter(|s| *s != Tristate::Auto)
+        {
+            body["parallel_tool_calls"] = json!(setting.resolve());
         }
         let mut usage = Usage::default();
         for round in 0..=12 {
@@ -487,7 +488,6 @@ impl Llm {
                 return Ok(reply);
             }
             ensure!(round < 12, "Tool round limit reached");
-            let tools = tools.context("The provider requested tools while tools are disabled")?;
             calls.run(self.api, tools, &mut body, &reply.text, |name| {
                 emit(&format!("\nRunning {name}…\n"), usage)
             })?;
@@ -1100,7 +1100,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(req.url(), path);
-        let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+        let mut body: Value = serde_json::from_reader(req.as_reader()).unwrap();
         req.respond(Response::from_string(
             json!({
                 "choices":[{"message":{"content":"ok"}}],
@@ -1111,6 +1111,23 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(worker.join().unwrap().unwrap().text, "ok");
+        // Check the shared tool list before comparing model-specific fields.
+        let definitions = body.as_object_mut().unwrap().remove("tools").unwrap();
+        let names: Vec<_> = definitions
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                assert_eq!(item["type"], "function");
+                let spec = if path.ends_with("/responses") {
+                    item
+                } else {
+                    &item["function"]
+                };
+                spec["name"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(names, ["read", "write", "edit", "exec"]);
         body
     }
 

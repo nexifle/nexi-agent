@@ -3337,11 +3337,10 @@ impl Wizard {
                     .capabilities
                     .unwrap_or_default();
                 let current = match row {
-                    0 => capabilities.tool_calling,
-                    1 => capabilities.parallel_tool_calls,
-                    2 => capabilities.streaming,
-                    3 => capabilities.structured_output,
-                    4 => capabilities.system_message,
+                    0 => capabilities.parallel_tool_calls,
+                    1 => capabilities.streaming,
+                    2 => capabilities.structured_output,
+                    3 => capabilities.system_message,
                     _ => capabilities.prompt_caching,
                 };
                 let next = cycle_tristate(current);
@@ -3350,11 +3349,10 @@ impl Wizard {
                         .capabilities
                         .get_or_insert_with(Capabilities::default);
                     match row {
-                        0 => capabilities.tool_calling = next,
-                        1 => capabilities.parallel_tool_calls = next,
-                        2 => capabilities.streaming = next,
-                        3 => capabilities.structured_output = next,
-                        4 => capabilities.system_message = next,
+                        0 => capabilities.parallel_tool_calls = next,
+                        1 => capabilities.streaming = next,
+                        2 => capabilities.structured_output = next,
+                        3 => capabilities.system_message = next,
                         _ => capabilities.prompt_caching = next,
                     }
                 });
@@ -5730,7 +5728,6 @@ impl ModelFlow {
         let capabilities = settings.capabilities.clone().unwrap_or_default();
         let previous = self.capabilities.selected;
         self.capabilities = SettingsList::new(vec![
-            SettingsRow::new("Tool calling", tristate_label(capabilities.tool_calling)),
             SettingsRow::new(
                 "Parallel tool calls",
                 tristate_label(capabilities.parallel_tool_calls),
@@ -5750,7 +5747,7 @@ impl ModelFlow {
             ),
         ]);
         let visible = render_all(self.capabilities.len());
-        self.capabilities.click(previous.min(5), visible);
+        self.capabilities.click(previous.min(4), visible);
 
         let pricing = settings.pricing.clone().unwrap_or_default();
         let previous = self.pricing.selected;
