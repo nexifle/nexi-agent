@@ -39,6 +39,50 @@ pub fn wrap(text: &str, width: usize, mut start: impl FnMut(usize)) {
     }
 }
 
+pub fn prefix(text: &str, width: usize) -> &str {
+    let mut used = 0;
+    for (i, cluster) in text.grapheme_indices(true) {
+        used += cluster.width();
+        if used > width {
+            return &text[..i];
+        }
+    }
+    text
+}
+
+// Preserve byte offsets for Markdown spans while keeping words together in replies.
+pub fn wrap_words(text: &str, width: usize, mut start: impl FnMut(usize)) {
+    if text.len() <= width || width < 4 {
+        return wrap(text, width, start);
+    }
+    let mut base = 0;
+    for paragraph in text.split('\n') {
+        start(base);
+        let mut rest = paragraph;
+        while rest.len() > width {
+            let fit = prefix(rest, width);
+            if fit.is_empty() || fit.len() == rest.len() {
+                break;
+            }
+            // Keep the separator with a word that exactly fills the row.
+            // Renderers omit trailing spaces at a wrap without shifting spans.
+            let split = if rest[fit.len()..].starts_with(' ') && !fit.trim().is_empty() {
+                fit.len() + 1
+            } else {
+                fit.rfind(' ')
+                    .filter(|&i| !fit[..i].trim().is_empty())
+                    .map_or(fit.len(), |i| i + 1)
+            };
+            rest = &rest[split..];
+            if rest.is_empty() {
+                break;
+            }
+            start(base + paragraph.len() - rest.len());
+        }
+        base += paragraph.len() + 1;
+    }
+}
+
 pub fn draft_rows(text: &str, width: usize, rows: &mut Vec<usize>) {
     rows.clear();
     wrap(text, width, |i| rows.push(i));

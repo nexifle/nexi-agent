@@ -1,4 +1,4 @@
-use crate::chat::{Chat, Scroll, clean, draft_rows, wrap};
+use crate::chat::{Chat, Scroll, clean, draft_rows, prefix, wrap, wrap_words};
 use crate::markdown::{self, Document};
 use std::collections::BTreeMap;
 use std::{
@@ -180,39 +180,11 @@ fn compact(text: &str, limit: usize) -> String {
     format!("…{}", &text[start..])
 }
 
-fn prefix(text: &str, width: usize) -> &str {
-    let mut used = 0;
-    for (i, cluster) in text.grapheme_indices(true) {
-        used += cluster.width();
-        if used > width {
-            return &text[..i];
-        }
-    }
-    text
-}
-
-// Preserve byte offsets for Markdown spans while keeping words together in replies.
-fn wrap_message(mark: char, text: &str, width: usize, mut start: impl FnMut(usize)) {
-    if mark != '●' || width < 12 || text.len() <= width {
-        return wrap(text, width, start);
-    }
-    let mut base = 0;
-    for paragraph in text.split('\n') {
-        start(base);
-        let mut rest = paragraph;
-        while rest.len() > width {
-            let fit = prefix(rest, width);
-            if fit.is_empty() || fit.len() == rest.len() {
-                break;
-            }
-            let split = fit
-                .rfind(' ')
-                .filter(|&i| !fit[..i].trim().is_empty())
-                .map_or(fit.len(), |i| i + 1);
-            rest = &rest[split..];
-            start(base + paragraph.len() - rest.len());
-        }
-        base += paragraph.len() + 1;
+fn wrap_message(mark: char, text: &str, width: usize, start: impl FnMut(usize)) {
+    if matches!(mark, '›' | '●' | '!') && width >= 12 {
+        wrap_words(text, width, start);
+    } else {
+        wrap(text, width, start);
     }
 }
 
@@ -425,31 +397,31 @@ impl History {
                     self.documents.remove(&id);
                 }
             }
-            let text = self
-                .documents
-                .get(&id)
-                .map_or(text.as_str(), |d| d.text.as_str());
-            if padded && has_padding(*mark) {
-                // The next bubble's implicit first row replaces the trailing
-                // padding of the previous one, even across incremental updates.
-                if id > 0 && chat.messages[id - 1].0 == *mark {
-                    self.extra.pop();
-                }
-                self.max_width = self.max_width.max(text.len());
-                wrap_message(*mark, text, width, |start| self.extra.push((id, start + 1)));
-                self.extra.push((id, text.len() + 2));
+            let doc = self.documents.get_mut(&id);
+            let visible = doc.as_ref().map_or(text.as_str(), |d| d.text.as_str());
+            self.max_width = self.max_width.max(visible.len());
+            let pad = padded && has_padding(*mark);
+            if !pad && visible.len() <= width && visible.is_ascii() && !visible.contains('\n') {
                 continue;
             }
-            if text.len() <= width && text.is_ascii() && !text.contains('\n') {
-                self.max_width = self.max_width.max(text.len());
-                continue;
+            // Adjacent bubbles of the same role share their padding row.
+            if pad && id > 0 && chat.messages[id - 1].0 == *mark {
+                self.extra.pop();
             }
-            self.max_width = self.max_width.max(text.len());
-            wrap_message(*mark, text, width, |start| {
-                if start > 0 {
-                    self.extra.push((id, start));
+            let len = visible.len();
+            let line = |start| {
+                if pad || start > 0 {
+                    self.extra.push((id, start + usize::from(pad)));
                 }
-            });
+            };
+            if let Some(doc) = doc {
+                doc.wrap(width, line);
+            } else {
+                wrap_message(*mark, text, width, line);
+            }
+            if pad {
+                self.extra.push((id, len + 2));
+            }
         }
         self.indexed = chat.messages.len();
         self.parsed = self.indexed;
@@ -743,9 +715,14 @@ impl Viewport {
                 }
                 let index = top + row - blank;
                 let (mark, text) = history.line(chat, index);
+                let text = text.trim_end_matches(' ');
                 let (id, start) = history.start(index);
                 let doc = history.documents.get(&id);
                 let offset = start.saturating_sub(usize::from(history.padded));
+                let indent = doc
+                    .and_then(|d| d.indents.get(&offset))
+                    .copied()
+                    .unwrap_or(0);
                 let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
                 if let Some(group) = chat.activities.get(&id) {
                     draw_activity(frame, group, start, history.width);
@@ -764,10 +741,11 @@ impl Viewport {
                         frame.push_str("   ");
                     }
 
+                    frame.extend(std::iter::repeat_n(' ', indent));
                     linked_text(
                         frame,
                         links,
-                        (row, TEXT_COL, surface),
+                        (row, TEXT_COL + indent, surface),
                         text,
                         offset,
                         chat.images(Some(id)),
@@ -782,6 +760,7 @@ impl Viewport {
                         _ => (mark, ACCENT),
                     };
                     write!(frame, " {color}{mark}{BASE} ").unwrap();
+                    frame.extend(std::iter::repeat_n(' ', indent));
                     if let Some(doc) = doc {
                         doc.draw(frame, text, offset, BASE)
                     } else {
@@ -1490,6 +1469,42 @@ mod tests {
         r.render(&mut chat, (60, 24));
         assert!(r.image_at(4, row).is_none());
         assert_eq!(r.image_at(4, row + 1), Some(Path::new("/tmp/image.png")));
+    }
+
+    #[test]
+    fn list_continuations_align_for_both_roles_and_preserve_copy_text() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        let source = "- **alpha** beta gamma delta epsilon zeta";
+        for mark in ['›', '●'] {
+            chat.messages.push((mark, source.into()));
+        }
+        for cols in [24, 100, 24] {
+            renderer.render(&mut chat, (cols, 24));
+            for id in 0..2 {
+                let doc = &renderer.history.documents[&id];
+                assert_eq!(doc.indents.is_empty(), cols == 100);
+                assert!(doc.indents.values().all(|&n| n == 2));
+                assert_eq!(chat.copy_text(id), source);
+            }
+        }
+    }
+
+    #[test]
+    fn list_image_hitbox_includes_the_hanging_indent() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.input(b"- see this image ");
+        chat.attach_image(1, "/tmp/list.png".into());
+        chat.input(b"\r");
+        r.render(&mut chat, (26, 24));
+        assert_eq!(r.links[0].columns.start, TEXT_COL + 2);
+        let row = r.links[0].row;
+        assert_eq!(r.image_at(TEXT_COL, row), None);
+        assert_eq!(
+            r.image_at(TEXT_COL + 2, row),
+            Some(Path::new("/tmp/list.png"))
+        );
     }
 
     #[test]
