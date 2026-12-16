@@ -366,6 +366,7 @@ impl Activity {
 }
 
 pub enum SessionAction {
+    Compact,
     New,
     Resume(PathBuf),
     Exit,

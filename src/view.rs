@@ -1313,6 +1313,7 @@ mod tests {
         chat.input(b"/");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains("› /agents"));
+        assert!(frame.contains("Compact the main agent's context now"));
         assert!(frame.contains("Adjust thinking effort for the active model"));
         assert!(frame.contains("Choose and remember a model"));
         let heading = format!(" ─ Commands {}{RESET}", "─".repeat(87));
@@ -1335,7 +1336,8 @@ mod tests {
         chat.input(b"\x1b[A");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains("\x1b[1;33m › /test8"));
-        assert!(frame.contains("\x1b[1m17/17"));
+        let total = chat.suggestions().count();
+        assert!(frame.contains(&format!("\x1b[1m{total}/{total}")));
         assert!(!frame.contains("/test2"));
         let footer = format!("\x1b[{height};4H{BASE}↑↓{MUTED} select");
         assert!(frame.contains(&footer));
@@ -1343,12 +1345,12 @@ mod tests {
         chat.input(b"\x1b[B");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains(&footer));
-        assert!(frame.contains("\x1b[1m1/17"));
+        assert!(frame.contains(&format!("\x1b[1m1/{total}")));
         assert!(frame.contains("› /agents"));
         let narrow = renderer.render(&mut chat, (30, 12));
         assert!(narrow.contains("─ Commands ─"));
         assert!(narrow.contains("↑↓ Tab Enter Esc"));
-        assert!(narrow.contains("\x1b[1m1/17"));
+        assert!(narrow.contains(&format!("\x1b[1m1/{total}")));
         renderer.render(&mut chat, size);
         chat.input(b"\x1b");
         assert!(chat.expire_escape());

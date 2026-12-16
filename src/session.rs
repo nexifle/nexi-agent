@@ -16,6 +16,7 @@ use std::{
 
 /// One message to the worker thread.
 enum Command {
+    Compact(Sender<Result<bool>>),
     Prompt(Prompt),
     /// Replace only the client, preserving history, tools and pending images.
     Client(Box<Llm>),
@@ -341,6 +342,10 @@ impl Session {
             let mut client = client;
             for command in requests {
                 let prompt = match command {
+                    Command::Compact(reply) => {
+                        let _ = reply.send(tools.context.get_mut().compact());
+                        continue;
+                    }
                     Command::Client(next) => {
                         client = *next;
                         workers.configure(client.clone());
@@ -482,6 +487,15 @@ impl Session {
             config,
         };
         Ok(())
+    }
+
+    // Only requested while idle. Wait for the journal append before reporting success.
+    pub fn compact(&self) -> Result<bool> {
+        let (tx, rx) = mpsc::channel();
+        self.commands
+            .send(Command::Compact(tx))
+            .context("Session closed")?;
+        rx.recv().context("Session closed")?
     }
 
     pub fn send(&self, prompt: Prompt) -> Result<()> {

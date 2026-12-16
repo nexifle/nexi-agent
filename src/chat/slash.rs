@@ -25,6 +25,12 @@ impl Default for Registry {
             "Start a new session (alias for /new)",
             Chat::new_session,
         );
+        commands.register("/compact", "Compact the main agent's context now", |chat| {
+            chat.draft.clear();
+            chat.cursor = 0;
+            chat.attachments.clear();
+            chat.session_action = Some(SessionAction::Compact);
+        });
         commands.register("/exit", "Exit Nexi", |chat| {
             chat.session_action = Some(SessionAction::Exit);
         });
@@ -184,6 +190,25 @@ mod tests {
     }
 
     #[test]
+    fn compact_is_local_and_only_runs_between_turns() {
+        for enter in ["\r", "\x1b[13u", "\x1b[27;1;13~"] {
+            let mut chat = Chat {
+                waiting: true,
+                status: Some("model".into()),
+                ..Default::default()
+            };
+            chat.input(b"/com\t");
+            chat.input(enter.as_bytes());
+            assert_eq!(chat.draft, "/compact");
+            assert!(chat.session_action.is_none());
+            chat.waiting = false;
+            chat.input(enter.as_bytes());
+            assert!(matches!(chat.session_action, Some(SessionAction::Compact)));
+            assert!(chat.draft.is_empty() && chat.submission.is_none() && !chat.waiting);
+        }
+    }
+
+    #[test]
     fn runtime_registration_drives_filter_completion_and_dispatch() {
         let mut chat = Chat::default();
         chat.input(b"  /");
@@ -197,6 +222,7 @@ mod tests {
             [
                 "/agents",
                 "/clear",
+                "/compact",
                 "/effort",
                 "/exit",
                 "/models",

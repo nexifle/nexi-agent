@@ -107,7 +107,9 @@ The transcript keeps the model’s progress notes and groups consecutive actions
 
 Nexi keeps instructions and tool definitions stable across agents. The first context message supplies the workspace path, agent ID and invoker. When system messages are disabled, the shared instructions go in the tool descriptions. New tasks and team updates follow the existing conversation.
 
-#### Automatic context compaction
+#### Context compaction
+
+Run `/compact` between turns to compact the main agent's context immediately, even without automatic thresholds. Nexi keeps the latest answer and required context, including your prompts. Older optional details leave the next request but remain available through `context_recall`. The chat transcript stays intact and the compaction boundary survives `/resume`.
 
 Main and every subagent use Reversible Context Projection before each inference, including tool follow-ups. Compaction makes no model requests. Each worker indexes the original messages and complete tool rounds in a private temporary file and saves its context journal at the end of each turn. A round includes provider reasoning items returned with calls, the calls, their outputs and images. The archive retains what the tool returned, including any truncation that the tool already applied.
 

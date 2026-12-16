@@ -388,18 +388,37 @@ fn main() -> anyhow::Result<()> {
             }
             if let Some(action) = chat.session_action.take() {
                 let switch = || -> anyhow::Result<()> {
-                    if let SessionAction::Resume(path) = &action
-                        && chat.directory.as_ref().is_some_and(|d| d.path() == path)
-                    {
-                        return Ok(());
-                    }
+                    let path = match action {
+                        SessionAction::Compact => {
+                            let message = match session.as_ref().map(session::Session::compact) {
+                                None => ('!', "No active model context to compact.".into()),
+                                Some(Ok(false)) => ('·', "Nothing to compact.".into()),
+                                Some(Ok(true)) => {
+                                    ('·', "Context compacted. Chat history preserved.".into())
+                                }
+                                Some(Err(e)) => {
+                                    ('!', chat::clean(&format!("Could not compact context: {e}")))
+                                }
+                            };
+                            chat.messages.push(message);
+                            chat.scroll.push(chat::Scroll::Bottom);
+                            return Ok(());
+                        }
+                        SessionAction::New => None,
+                        SessionAction::Resume(path) => {
+                            if chat.directory.as_ref().is_some_and(|d| d.path() == path) {
+                                return Ok(());
+                            }
+                            Some(path)
+                        }
+                        SessionAction::Exit => unreachable!("Exit is handled by the input loop"),
+                    };
                     if let Some(team) = &chat.team {
                         team.save(chat.waiting || chat.running_agents > 0)?;
                     }
-                    let dir = match action {
-                        SessionAction::New => storage::SessionDir::open()?,
-                        SessionAction::Resume(path) => storage::SessionDir::resume(path)?,
-                        SessionAction::Exit => unreachable!("Exit is handled by the input loop"),
+                    let dir = match path {
+                        None => storage::SessionDir::open()?,
+                        Some(path) => storage::SessionDir::resume(path)?,
                     };
                     let next = session::Session::start_in(
                         chat.config.clone(),

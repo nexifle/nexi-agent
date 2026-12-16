@@ -15,6 +15,8 @@ use std::{
 
 type Id = usize;
 type Scope = (String, String);
+// Standalone journal record: a manual boundary does not consume an event ID.
+const COMPACT: &[u8] = b"{\"compact\":true}\n";
 const RECENT: usize = 16;
 const PAGE: usize = 4096;
 
@@ -346,7 +348,7 @@ impl Engine {
         })
     }
 
-    // Each line commits one complete turn. Preserve aborted IDs and compaction
+    // Each line commits a turn or a manual compaction boundary. Preserve aborted IDs and compaction
     // boundaries so recall references remain stable across process restarts.
     pub(crate) fn attach(&mut self, path: &std::path::Path) -> Result<u64> {
         use std::io::{BufRead, BufReader};
@@ -369,6 +371,10 @@ impl Engine {
                 break;
             }
             offset += line.len() as u64;
+            if line == COMPACT {
+                self.compact_recent();
+                continue;
+            }
             let turn: Vec<SavedEvent> = serde_json::from_slice(&line)?;
             for event in turn {
                 for o in &event.observations {
@@ -386,9 +392,9 @@ impl Engine {
     }
 
     pub(super) fn persist(&mut self, start: usize) -> Result<()> {
-        let Some(path) = &self.journal else {
+        if self.journal.is_none() {
             return Ok(());
-        };
+        }
         let mut turn = Vec::new();
         for i in start..self.len() {
             let (message, observations) = self.read(i + 1)?;
@@ -402,6 +408,13 @@ impl Engine {
         }
         let mut line = serde_json::to_vec(&turn)?;
         line.push(b'\n');
+        self.append_record(&line)
+    }
+
+    fn append_record(&self, line: &[u8]) -> Result<()> {
+        let Some(path) = &self.journal else {
+            return Ok(());
+        };
         use std::os::unix::fs::OpenOptionsExt;
         let mut file = File::options()
             .append(true)
@@ -409,7 +422,7 @@ impl Engine {
             .mode(0o600)
             .open(path)?;
         let start = file.metadata()?.len();
-        if let Err(error) = file.write_all(&line) {
+        if let Err(error) = file.write_all(line) {
             file.set_len(start)?;
             return Err(error.into());
         }
@@ -646,6 +659,24 @@ impl Engine {
         })
     }
 
+    pub(crate) fn compact(&mut self) -> Result<bool> {
+        if self.recent.len() < 2 {
+            return Ok(false);
+        }
+        self.append_record(COMPACT)?;
+        self.compact_recent();
+        Ok(true)
+    }
+
+    fn compact_recent(&mut self) {
+        // A failed turn may have reserved IDs after the last valid reply.
+        if let Some(&id) = self.recent.back() {
+            self.entries[id - 1].compact_before = true;
+            self.recent.clear();
+            self.recent.push_back(id);
+        }
+    }
+
     // Apply a boundary to the optional tail only. Keep the round that
     // triggered it, and replay the boundary if a later turn is rolled back.
     pub(super) fn after_response(
@@ -673,10 +704,7 @@ impl Engine {
         };
         let threshold = budget(client, body).threshold;
         if u128::from(tokens) * 100 >= u128::from(threshold) * u128::from(percent) {
-            let id = self.len();
-            self.entries[id - 1].compact_before = true;
-            self.recent.clear();
-            self.recent.push_back(id);
+            self.compact_recent();
         }
     }
 
@@ -1054,6 +1082,63 @@ mod tests {
                 .to_string()
                 .contains("returned evidence")
         );
+    }
+
+    #[test]
+    fn failed_manual_compaction_keeps_recent_context() {
+        let (_client, _tools, dir) = fixture();
+        let path = dir.path().join("context-0.jsonl");
+        let mut engine = Engine::new().unwrap();
+        engine.attach(&path).unwrap();
+        engine.ingest(&user("question"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("answer".into()), &[])
+            .unwrap();
+        engine.persist(0).unwrap();
+        // A directory at the journal path prevents appending even as root.
+        std::fs::rename(&path, dir.path().join("backup")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(engine.compact().is_err());
+        assert_eq!(engine.recent, vec![1, 2]);
+        assert!(!engine.entries[1].compact_before);
+    }
+
+    #[test]
+    fn manual_compaction_survives_resume_and_ignores_aborted_tail() {
+        let (client, tools, dir) = fixture();
+        let path = dir.path().join("context-0.jsonl");
+        let mut engine = Engine::new().unwrap();
+        engine.attach(&path).unwrap();
+        assert!(!engine.compact().unwrap() && !path.exists());
+        engine.ingest(&user("constraint"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("earlier detail".into()), &[])
+            .unwrap();
+        engine.ingest(&user("second request"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("latest answer".into()), &[])
+            .unwrap();
+        engine.persist(0).unwrap();
+        engine.ingest(&user("failed turn"), &[]).unwrap();
+        engine.abort(4).unwrap();
+        engine.persist(4).unwrap();
+        assert!(engine.compact().unwrap());
+        assert_eq!(engine.recent, vec![4]);
+        assert!(!engine.compact().unwrap());
+        let mut restored = tools.context.borrow_mut();
+        restored.attach(&path).unwrap();
+        assert_eq!(restored.recent, vec![4]);
+        assert_eq!(restored.ingest(&user("follow up"), &[]).unwrap(), 6);
+        assert!(
+            restored
+                .query("context_recall", &json!({"ref":"event:2"}))
+                .unwrap()
+                .contains("earlier detail")
+        );
+        drop(restored);
+        let projected = frame(&client, &tools).to_string();
+        assert!(projected.contains("constraint") && projected.contains("latest answer"));
+        assert!(!projected.contains("earlier detail"));
     }
 
     #[test]
