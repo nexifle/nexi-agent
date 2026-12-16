@@ -30,9 +30,48 @@ impl Usage {
         }
     }
 
+    /// Providers send cumulative snapshots, sometimes with only one counter.
+    pub fn merge(&mut self, next: Self) {
+        self.input = next.input.or(self.input);
+        self.output = next.output.or(self.output);
+        self.cached = next.cached.or(self.cached);
+        self.total = next
+            .total
+            .or_else(|| self.input?.checked_add(self.output?))
+            .or(self.total);
+    }
+
     pub fn cache_rate(self) -> Option<f64> {
         let (cached, input) = (self.cached?, self.input?);
         (input > 0 && cached <= input).then(|| 100.0 * cached as f64 / input as f64)
+    }
+}
+
+/// Text-only fallback for providers without live token counts. Keep estimates
+/// separate so they never enter cache accounting or override reported usage.
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub struct Estimate {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub elapsed: std::time::Duration,
+}
+
+impl Estimate {
+    pub fn counts(self, actual: Usage) -> Usage {
+        let input = actual.input.or(self.input);
+        let output = actual.output.or(self.output);
+        let total = actual.total.or_else(|| input?.checked_add(output?));
+        Usage {
+            input,
+            output,
+            total,
+            cached: actual.cached,
+        }
+    }
+
+    pub fn rate(self, output: u64) -> Option<f64> {
+        // A single chunk or a buffered burst cannot give a reliable speed.
+        (self.elapsed.as_millis() >= 50).then(|| output as f64 / self.elapsed.as_secs_f64())
     }
 }
 

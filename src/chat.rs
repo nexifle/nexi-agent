@@ -297,7 +297,9 @@ pub struct Chat {
     pub context_window: Option<u64>,
     pub workdir: String,
     pub usage: Usage,
+    pub estimate: crate::usage::Estimate,
     pub waiting: bool,
+    pub streaming: Option<usize>,
     pub submission: Option<Prompt>,
     pub directory: Option<SessionDir>,
     pub draft: String,
@@ -563,12 +565,29 @@ impl Chat {
         self.composer.preferred_column = None;
     }
 
+    pub fn append_delta(&mut self, text: &str) {
+        let id = *self.streaming.get_or_insert_with(|| {
+            self.messages.push(('●', String::new()));
+            self.messages.len() - 1
+        });
+        self.messages[id].1.push_str(&clean(text));
+    }
+
     pub fn finish(&mut self, result: anyhow::Result<Reply>) {
         self.waiting = false;
+        let partial = self.streaming.take();
         let (mark, text) = match result {
             Ok(reply) => {
+                if partial.is_none() {
+                    // A non-streaming reply has no timing or estimates of its own.
+                    self.estimate = Default::default();
+                }
                 self.usage = reply.usage;
                 self.effort = reply.effort;
+                if let Some(id) = partial {
+                    self.messages[id].1 = clean(&reply.text);
+                    return;
+                }
                 ('●', reply.text)
             }
             Err(error) => ('!', error.to_string()),
@@ -674,6 +693,7 @@ impl Chat {
             self.scroll.push(Scroll::Bottom);
             if self.status.is_some() {
                 self.submission = Some(self.prompt());
+                // Keep the last snapshot visible until the next delta or reply.
                 self.waiting = true;
             }
             if !self.attachments.is_empty() {

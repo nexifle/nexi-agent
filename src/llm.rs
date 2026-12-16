@@ -1,3 +1,6 @@
+#[path = "llm/stream.rs"]
+mod stream;
+use crate::config::Tristate;
 use crate::config::validate_base_url;
 use crate::config::{Budget, Effort, EffortValue, ModelSettings, Provider, RequestFormat};
 use crate::usage::{Reply, Usage};
@@ -11,6 +14,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader};
 use std::{env, fmt, str::FromStr, time::Duration};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -408,28 +412,83 @@ impl Llm {
         })
     }
 
+    #[cfg(test)]
     pub fn complete(&self, history: &[Message]) -> Result<Reply> {
-        let mut request = self
-            .http
-            .post(self.endpoint.clone())
-            .headers(self.headers.clone());
-        if let Some(key) = &self.key {
-            request = request.bearer_auth(key);
-        }
+        self.complete_with(history, |_, _| Ok(()))
+    }
+
+    pub fn complete_with(
+        &self,
+        history: &[Message],
+        emit: impl FnMut(&str, Usage) -> Result<()>,
+    ) -> Result<Reply> {
+        let mode = self
+            .settings
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.streaming)
+            .unwrap_or(Tristate::Auto);
         let mut body = self.api.request(&self.model, history);
         self.api.thinking(&mut body, &self.settings);
         self.api.output_limit(&mut body, &self.settings);
         apply_advanced(&mut body, &self.settings);
-        let response = request.json(&body).send()?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.json::<Value>().unwrap_or_default();
-            let message = body["error"]["message"]
+        if mode.resolve() {
+            body["stream"] = json!(true);
+            if self.api == Api::ChatCompletions && body.get("stream_options").is_none() {
+                body["stream_options"] = json!({"include_usage":true});
+            }
+        } else {
+            body.as_object_mut().unwrap().remove("stream_options");
+        }
+        let response = loop {
+            let response = self.post(&body)?;
+            let status = response.status();
+            if status.is_success() {
+                break response;
+            }
+            let error = response.json::<Value>().unwrap_or_default();
+            let message = error["error"]["message"]
                 .as_str()
                 .unwrap_or("Request failed");
+            // Only retry explicit parameter rejections, never a partially read answer.
+            let reason = format!("{} {message}", error["error"]["param"]).to_lowercase();
+            if matches!(status.as_u16(), 400 | 422) && body.get("stream").is_some() {
+                if reason.contains("stream_options")
+                    && body
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("stream_options")
+                        .is_some()
+                {
+                    continue;
+                }
+                let rejects_stream = reason
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|word| matches!(word, "stream" | "streaming"));
+                if mode == Tristate::Auto && rejects_stream {
+                    let params = body.as_object_mut().unwrap();
+                    params.remove("stream");
+                    params.remove("stream_options");
+                    continue;
+                }
+            }
             bail!("HTTP {status}: {message}");
+        };
+        // Some compatible endpoints ignore stream=true or omit Content-Type.
+        let mut reader = BufReader::new(response);
+        while let Some(byte) = reader.fill_buf()?.first() {
+            if !byte.is_ascii_whitespace() {
+                break;
+            }
+            reader.consume(1);
         }
-        let body: Value = response.json()?;
+        if body.get("stream").is_some() && !matches!(reader.fill_buf()?.first(), Some(b'{' | b'['))
+        {
+            let mut reply = stream::read(reader, self.api, emit)?;
+            reply.effort = reply.effort.or_else(|| self.effort.clone());
+            return Ok(reply);
+        }
+        let body: Value = serde_json::from_reader(reader)?;
         Ok(Reply {
             text: self.api.reply(&body)?,
             usage: Usage::parse(&body["usage"]),
@@ -438,6 +497,17 @@ impl Llm {
                 .map(str::to_owned)
                 .or_else(|| self.effort.clone()),
         })
+    }
+
+    fn post(&self, body: &Value) -> Result<reqwest::blocking::Response> {
+        let mut request = self
+            .http
+            .post(self.endpoint.clone())
+            .headers(self.headers.clone());
+        if let Some(key) = &self.key {
+            request = request.bearer_auth(key);
+        }
+        Ok(request.json(body).send()?)
     }
 }
 
@@ -618,6 +688,89 @@ mod tests {
             headers: std::collections::BTreeMap::new(),
             settings: std::collections::BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn auto_retries_only_rejected_stream_parameters_and_accepts_regular_json() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = bare_provider();
+        provider.base_url = format!("http://{}/v1", server.server_addr());
+        let worker = std::thread::spawn(move || Llm::new(&provider, "test").unwrap().complete(&[]));
+        for (stream, options, status, response) in [
+            (
+                true,
+                true,
+                400,
+                r#"{"error":{"message":"Unknown parameter","param":"stream_options"}}"#,
+            ),
+            (
+                true,
+                false,
+                422,
+                r#"{"error":{"message":"Streaming is unsupported"}}"#,
+            ),
+            (
+                false,
+                false,
+                200,
+                r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+            ),
+        ] {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            assert_eq!(body["stream"].as_bool(), stream.then_some(true));
+            assert_eq!(
+                body["stream_options"]["include_usage"].as_bool(),
+                options.then_some(true)
+            );
+            req.respond(Response::from_string(response).with_status_code(status))
+                .unwrap();
+        }
+        assert_eq!(worker.join().unwrap().unwrap().text, "ok");
+    }
+
+    #[test]
+    fn emits_text_before_http_completion_and_reads_trailing_usage() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::mpsc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut provider = bare_provider();
+        provider.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (send, recv) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            Llm::new(&provider, "test")
+                .unwrap()
+                .complete_with(&[], |text, _| {
+                    send.send(text.to_owned()).unwrap();
+                    Ok(())
+                })
+        });
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut len = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_lowercase().strip_prefix("content-length: ") {
+                len = value.parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; len]).unwrap();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n").unwrap();
+        assert_eq!(recv.recv_timeout(Duration::from_secs(3)).unwrap(), "first");
+        socket.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\" second\"}}]}\n\ndata: {\"usage\":{\"total_tokens\":9}}\n\ndata: [DONE]\n\n").unwrap();
+        drop(socket);
+        let reply = worker.join().unwrap().unwrap();
+        assert_eq!(reply.text, "first second");
+        assert_eq!(reply.usage.total, Some(9));
     }
 
     /// Sends one real `complete()` request at a loopback `tiny_http` server and
@@ -922,7 +1075,7 @@ mod tests {
 
     // B1-L01
     #[test]
-    fn legacy_reasoning_effort_keeps_the_exact_previous_body() {
+    fn legacy_reasoning_effort_uses_the_default_streaming_body() {
         let plain = body_with(
             ModelSettings::default(),
             Api::ChatCompletions,
@@ -930,7 +1083,7 @@ mod tests {
         );
         assert_eq!(
             plain,
-            json!({"model":"test","messages":[{"role":"user","content":"hi"}]})
+            json!({"model":"test","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}})
         );
 
         let chat = body_with(
@@ -946,6 +1099,7 @@ mod tests {
             json!({
                 "model":"test",
                 "messages":[{"role":"user","content":"hi"}],
+                "stream":true, "stream_options":{"include_usage":true},
                 "reasoning_effort":"medium"
             })
         );
@@ -963,7 +1117,7 @@ mod tests {
             json!({
                 "model":"test",
                 "input":[{"role":"user","content":"hi"}],
-                "store":false,
+                "store":false, "stream":true,
                 "reasoning":{"effort":"medium"}
             })
         );
@@ -1161,7 +1315,7 @@ mod tests {
                             "messages".to_string(),
                             toml::Value::String("overwritten".into()),
                         ),
-                        ("stream".to_string(), toml::Value::Boolean(true)),
+                        ("stream".to_string(), toml::Value::Boolean(false)),
                         ("temperature".to_string(), toml::Value::Float(0.5)),
                         ("seed".to_string(), toml::Value::Integer(7)),
                     ]),
@@ -1174,7 +1328,7 @@ mod tests {
         );
         assert_eq!(body["model"], json!("test"));
         assert_eq!(body["messages"], json!([{"role":"user","content":"hi"}]));
-        assert!(body.get("stream").is_none(), "{body}");
+        assert_eq!(body["stream"], true);
         // A later extra param wins over the first-class advanced value.
         assert_eq!(body["temperature"], json!(0.5));
         assert_eq!(body["top_p"], json!(0.95));
@@ -1194,7 +1348,7 @@ mod tests {
         );
         assert_eq!(
             body,
-            json!({"model":"test","messages":[{"role":"user","content":"hi"}]})
+            json!({"model":"test","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}})
         );
         assert!(body.get("store").is_none(), "{body}");
     }
@@ -1257,7 +1411,7 @@ mod tests {
         );
         assert_eq!(
             body,
-            json!({"model":"test","messages":[{"role":"user","content":"hi"}]})
+            json!({"model":"test","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}})
         );
 
         let tuned = body_with(

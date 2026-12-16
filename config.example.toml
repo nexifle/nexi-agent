@@ -37,7 +37,7 @@ output_modalities = ["text"]
 [providers.openai.settings."gpt-4.1-mini".capabilities]
 tool_calling = "enabled"
 parallel_tool_calls = "auto"
-streaming = "disabled"
+streaming = "auto"
 structured_output = "enabled"
 system_message = "enabled"
 prompt_caching = "auto"

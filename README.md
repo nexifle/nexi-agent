@@ -47,7 +47,13 @@ cargo run -- --model openai/gpt-4.1-mini --image screen.png --image diagram.jpg
 
 Each `--image` attaches one local image to the first message. Choose a model that accepts images. Supported formats include PNG, JPEG, WebP, and non-animated GIF. Nexi detects the format from the file header. The provider validates the contents.
 
-Nexi resends session history, including images, with every request to the selected provider. This can increase token costs. Replies appear when requests finish. You can draft your next message while waiting. If the first request fails, images remain attached for the next attempt.
+Nexi resends session history, including images, with every request to the selected provider. This can increase token costs. Replies appear as the provider sends text. You can scroll, copy text, and edit your next draft while waiting. Press Enter after the reply finishes to send it. If the first request fails, images remain attached for the next attempt.
+
+### Streaming responses
+
+Chat Completions and Responses both support server-sent events. Nexi updates a single Markdown message and its token counts as text arrives. If a stream fails, the partial text stays visible with an error. Nexi excludes that failed turn from subsequent requests.
+
+Set `streaming` in the model’s `capabilities` table. The default `auto` requests streaming and falls back to a regular request if the provider explicitly rejects the streaming parameter. Use `enabled` to request streaming without that fallback or `disabled` to request a single response. Nexi also accepts providers that return a complete JSON reply to a streaming request.
 
 ## Adding a provider
 
@@ -159,14 +165,17 @@ Hold Shift to select text with the mouse if your terminal supports it.
 
 ## Session status
 
-The footer shows `(Provider) Model`, thinking effort, and usage from the last successful request on the left. Nexi uses configured display names when available. Otherwise it shows the provider key and the final segment of the model ID. The working directory stays on the right, with `~` for the home directory. `local` means there is no LLM connection. `default` means the provider controls the effort and has not reported its value.
+The footer shows `(Provider) Model`, thinking effort, and request statistics on the left. The last statistics stay visible until the next request provides new data. Nexi uses configured display names when available. Otherwise it shows the provider key and the final segment of the model ID. The working directory stays on the right, with `~` for the home directory. `local` means there is no LLM connection. `default` means the provider controls the effort and has not reported its value.
 
 | Indicator | Meaning |
 | --- | --- |
 | `ctx` | Estimated context usage as a percentage of model capacity, shown when capacity is known |
 | `↑` / `↓` | Input and output tokens |
 | `tokens` | Total tokens for one request, including resubmitted history |
+| `tok/s` | Average output tokens per second from the first to the latest text chunk. Hidden for streams shorter than 50 ms. |
 | `cache` | Percentage of input tokens served from the provider cache |
+
+A `~` marks estimates based on roughly four UTF-8 bytes per token. Input estimates include the text of the submitted history and exclude images and protocol overhead. Provider counts replace estimates as they arrive. Estimates remain marked if the provider omits usage.
 
 Nexi abbreviates large counts (for example, `125.4K` for 125,400 tokens) and hides the cache rate when it is zero. Statistics appear next to the model and thinking effort and wrap when space runs out. The footer hides below 28 columns or 8 rows.
 

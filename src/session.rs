@@ -1,6 +1,6 @@
 use crate::chat::Prompt;
 use crate::config::Provider;
-use crate::usage::Reply;
+use crate::usage::{Estimate, Reply, Usage};
 use crate::{
     config::Config,
     llm::{Image, Llm, Message},
@@ -37,9 +37,14 @@ struct Live {
     config: Config,
 }
 
+pub enum Event {
+    Delta(String, Usage, Estimate),
+    Finished(Result<Reply>),
+}
+
 pub struct Session {
     commands: Sender<Command>,
-    replies: Receiver<Result<Reply>>,
+    replies: Receiver<Event>,
     /// Interior mutability keeps [`Session::reconfigure`] a `&self` method, so
     /// the host can reconfigure while it holds the session.
     live: RefCell<Live>,
@@ -306,7 +311,7 @@ impl Session {
                         match build_client(&config, worker_pinned.as_deref()) {
                             Ok(next) => client = next,
                             Err(error) => {
-                                if responses.send(Err(error)).is_err() {
+                                if responses.send(Event::Finished(Err(error))).is_err() {
                                     break;
                                 }
                             }
@@ -326,7 +331,7 @@ impl Session {
                 let pasted = match pasted {
                     Ok(pasted) => pasted,
                     Err(error) => {
-                        if responses.send(Err(error)).is_err() {
+                        if responses.send(Event::Finished(Err(error))).is_err() {
                             break;
                         }
                         continue;
@@ -339,7 +344,30 @@ impl Session {
                     text: prompt.text,
                     images: attached,
                 });
-                let result = client.complete(&history);
+                // Measure arrival on the network thread, before UI batching.
+                let input_bytes = history
+                    .iter()
+                    .map(|message| match message {
+                        Message::User { text, .. } | Message::Assistant(text) => text.len() as u64,
+                    })
+                    .sum::<u64>();
+                let mut estimate = Estimate {
+                    input: (input_bytes > 0).then_some(input_bytes.div_ceil(4)),
+                    ..Default::default()
+                };
+                let mut first = None;
+                let mut bytes = 0u64;
+                let result = client.complete_with(&history, |delta, usage| {
+                    if !delta.is_empty() {
+                        let now = std::time::Instant::now();
+                        estimate.elapsed = now.duration_since(*first.get_or_insert(now));
+                        bytes += delta.len() as u64;
+                        estimate.output = Some(bytes.div_ceil(4));
+                    }
+                    responses
+                        .send(Event::Delta(delta.to_owned(), usage, estimate))
+                        .map_err(|_| anyhow::anyhow!("Session closed"))
+                });
                 match &result {
                     Ok(reply) => history.push(Message::Assistant(reply.text.clone())),
                     Err(_) => {
@@ -349,7 +377,7 @@ impl Session {
                         }
                     }
                 }
-                if responses.send(result).is_err() {
+                if responses.send(Event::Finished(result)).is_err() {
                     break;
                 }
             }
@@ -433,7 +461,7 @@ impl Session {
             .context("Lost connection to the LLM")
     }
 
-    pub fn poll(&self) -> Result<Option<Result<Reply>>> {
+    pub fn poll(&self) -> Result<Option<Event>> {
         match self.replies.try_recv() {
             Ok(reply) => Ok(Some(reply)),
             Err(TryRecvError::Empty) => Ok(None),
@@ -598,7 +626,7 @@ mod tests {
             .expect("the prompt is queued");
         let mut reply = None;
         for _ in 0..200 {
-            if let Some(result) = session.poll().expect("polling works") {
+            if let Some(Event::Finished(result)) = session.poll().expect("polling works") {
                 reply = Some(result);
                 break;
             }

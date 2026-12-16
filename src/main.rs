@@ -106,7 +106,7 @@ fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> 
     Ok(true)
 }
 
-// While the wizard has background work in flight the loop must not block on
+// While a response or wizard task is in flight the loop must not block on
 // stdin: wait briefly, then return to the top so `chat.tick()` can drain the
 // async reply and repaint. `None` means "nothing readable yet".
 fn wait_input(input: &impl std::os::fd::AsFd, buffer: &mut [u8]) -> io::Result<Option<usize>> {
@@ -241,11 +241,22 @@ fn main() -> anyhow::Result<()> {
         }
         // Poll unconditionally: besides prompt replies the worker reports a
         // failed client rebuild here, which must reach the chat as an error.
-        if let Some(session) = &session
-            && let Some(reply) = session.poll()?
-        {
-            chat.finish(reply);
-            previous_size = None;
+        if let Some(session) = &session {
+            // Batch queued deltas into one frame while keeping input responsive.
+            for _ in 0..512 {
+                let Some(event) = session.poll()? else { break };
+                match event {
+                    session::Event::Delta(text, usage, estimate) => {
+                        chat.usage = usage;
+                        chat.estimate = estimate;
+                        if !text.is_empty() {
+                            chat.append_delta(&text);
+                        }
+                    }
+                    session::Event::Finished(reply) => chat.finish(reply),
+                }
+                previous_size = None;
+            }
         }
         if feedback_until.is_some_and(|end| std::time::Instant::now() >= end) {
             feedback_until = None;
@@ -260,13 +271,8 @@ fn main() -> anyhow::Result<()> {
             stdout().flush()?;
             previous_size = Some(dimensions);
         }
-        let count = if chat.wizard.as_ref().is_some_and(|wizard| wizard.busy()) {
-            match wait_input(&stdin(), &mut buffer[..])? {
-                Some(count) => count,
-                // Nothing to read yet: loop so `chat.tick()` repaints the
-                // async result without waiting for the next keystroke.
-                None => continue,
-            }
+        let count = if chat.waiting || chat.wizard.as_ref().is_some_and(|wizard| wizard.busy()) {
+            wait_input(&stdin(), &mut buffer[..])?.unwrap_or_default()
         } else {
             rustix::io::read(stdin(), &mut buffer[..])?
         };

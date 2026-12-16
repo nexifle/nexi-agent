@@ -1139,6 +1139,10 @@ fn b1_output_limit_per_protocol() {
 #[test]
 fn b1_extra_params_merge_but_never_override_protocol_keys() {
     let settings = ModelSettings {
+        capabilities: Some(Capabilities {
+            streaming: Some(Tristate::Disabled),
+            ..Default::default()
+        }),
         advanced: Some(Advanced {
             temperature: Some(0.3),
             extra_params: BTreeMap::from([

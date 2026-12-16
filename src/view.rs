@@ -60,7 +60,14 @@ pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) 
         return 0;
     }
     let width = cols - 4;
-    let usage = chat.usage;
+    let usage = chat.estimate.counts(chat.usage);
+    let marked = |value: String, actual: Option<u64>| {
+        if actual.is_some() {
+            value
+        } else {
+            format!("~{value}")
+        }
+    };
     let model = compact(chat.status.as_deref().unwrap_or("local"), width);
     let mut used = model.width();
     let mut lines = vec![format!("{ACCENT}{model}{MUTED}")];
@@ -92,17 +99,17 @@ pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) 
         field(sep, &format!("thinking {}", compact(effort, 12)), "", "");
     }
     if let (Some(n), Some(window)) = (usage.total, chat.context_window) {
-        let percent = decimal(100.0 * n as f64 / window as f64);
+        let percent = marked(decimal(100.0 * n as f64 / window as f64), chat.usage.total);
         field(sep, "ctx ", &compact(&percent, width - 5), "%");
     }
     if let Some(n) = usage.input {
-        field(sep, "↑ ", &tokens(n), "");
+        field(sep, "↑ ", &marked(tokens(n), chat.usage.input), "");
     }
     if let Some(n) = usage.output {
         field(
             if usage.input.is_some() { "  " } else { sep },
             "↓ ",
-            &tokens(n),
+            &marked(tokens(n), chat.usage.output),
             "",
         );
     }
@@ -110,11 +117,14 @@ pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) 
         field(
             sep,
             "",
-            &tokens(n),
+            &marked(tokens(n), chat.usage.total),
             if n == 1 { " token" } else { " tokens" },
         );
     }
-    if let Some(rate) = usage.cache_rate().filter(|rate| *rate > 0.0) {
+    if let Some(rate) = usage.output.and_then(|n| chat.estimate.rate(n)) {
+        field(sep, "", &marked(decimal(rate), chat.usage.output), " tok/s");
+    }
+    if let Some(rate) = chat.usage.cache_rate().filter(|rate| *rate > 0.0) {
         let percent = if rate < 0.05 {
             "<0.1".to_owned()
         } else {
@@ -178,6 +188,7 @@ struct History {
     // Largest unwrapped paragraph. Wider terminals can reuse the same offsets.
     max_width: usize,
     indexed: usize,
+    stream: Option<(usize, usize)>,
     parsed: usize,
     documents: BTreeMap<usize, Document>,
     // Each message already implies one line. Only continuations need offsets.
@@ -225,6 +236,25 @@ impl History {
             self.extra.clear();
             self.indexed = 0;
             self.max_width = 0;
+        }
+        // Only the in-progress assistant message can change after indexing.
+        // Rebuild its Markdown and wrapped offsets, preserving prior messages.
+        let stream = chat.streaming.map(|id| (id, chat.messages[id].1.len()));
+        if self.stream != stream {
+            if let Some((id, _)) = self.stream {
+                // Adjacent replies share a padding row. Rebuild it before
+                // indexing the second reply again.
+                let start = if padded && id > 0 && chat.messages[id - 1].0 == '●' {
+                    id - 1
+                } else {
+                    id
+                };
+                self.indexed = self.indexed.min(start);
+                self.parsed = self.parsed.min(id);
+                self.extra
+                    .truncate(self.extra.partition_point(|&(msg, _)| msg < start));
+            }
+            self.stream = stream;
         }
         self.width = width;
         self.padded = padded;
@@ -278,7 +308,8 @@ impl History {
         height: usize,
         draft_area: std::ops::Range<usize>,
     ) -> (usize, usize) {
-        let total = self.indexed + self.extra.len() + usize::from(chat.waiting);
+        let total =
+            self.indexed + self.extra.len() + usize::from(chat.waiting && chat.streaming.is_none());
         let max = total.saturating_sub(height);
         let mut top = self.top.unwrap_or(max).min(max);
         let composer = &mut chat.composer;
@@ -485,6 +516,7 @@ struct Viewport {
     total: usize,
     height: usize,
     waiting: bool,
+    stream: Option<(usize, usize)>,
     feedback: Option<(usize, bool)>,
 }
 
@@ -510,6 +542,7 @@ impl Viewport {
         let shift = previous.height == height
             && previous.total == total
             && previous.waiting == self.waiting
+            && previous.stream == self.stream
             && previous.feedback == self.feedback
             && delta != 0
             && delta.unsigned_abs() < height;
@@ -612,6 +645,7 @@ pub struct Renderer {
     viewport: Viewport,
     pub feedback: Option<(usize, bool)>,
     usage: crate::usage::Usage,
+    estimate: crate::usage::Estimate,
     footer_lines: usize,
     menu_height: usize,
     hidden: (usize, usize),
@@ -801,12 +835,14 @@ impl Renderer {
         let old_lines = self.footer_lines;
         if resized
             || self.usage != chat.usage
+            || self.estimate != chat.estimate
             || self.effort != chat.effort
             || self.status != chat.status
             || self.context_window != chat.context_window
         {
             self.footer_lines = footer(frame, chat, cols, rows);
             self.usage = chat.usage;
+            self.estimate = chat.estimate;
             self.effort.clone_from(&chat.effort);
             self.status.clone_from(&chat.status);
             self.context_window = chat.context_window;
@@ -878,6 +914,7 @@ impl Renderer {
             total,
             height: visible,
             waiting: chat.waiting,
+            stream: self.history.stream,
             feedback: self.feedback,
         };
         // Draft rows are always redrawn. History links move with retained scroll rows.
@@ -1568,6 +1605,54 @@ mod tests {
     }
 
     #[test]
+    fn live_footer_keeps_last_snapshot_until_new_data_arrives() {
+        let mut chat = Chat::default();
+        chat.status = Some("model".into());
+        chat.context_window = Some(1000);
+        chat.input(b"hi\r");
+        chat.append_delta("Hi!");
+        chat.estimate = crate::usage::Estimate {
+            input: Some(2),
+            output: Some(5),
+            elapsed: std::time::Duration::from_millis(500),
+        };
+
+        let render = |chat: &mut Chat| {
+            Renderer::default()
+                .render(chat, (140, 20))
+                .replace(BASE, "")
+                .replace(MUTED, "")
+        };
+        assert!(render(&mut chat).contains("ctx ~0.7% · ↑ ~2  ↓ ~5 · ~7 tokens · ~10 tok/s"));
+        chat.usage.input = Some(31);
+        assert!(render(&mut chat).contains("↑ 31  ↓ ~5 · ~36 tokens · ~10 tok/s"));
+        chat.finish(Ok(crate::usage::Reply {
+            text: "Hi!".into(),
+            usage: crate::usage::Usage {
+                input: Some(31),
+                output: Some(4),
+                total: Some(35),
+                cached: None,
+            },
+            effort: None,
+        }));
+        assert!(render(&mut chat).contains("ctx 3.5% · ↑ 31  ↓ 4 · 35 tokens · 8 tok/s"));
+        chat.input(b"again\r");
+        assert!(render(&mut chat).contains("ctx 3.5% · ↑ 31  ↓ 4 · 35 tokens · 8 tok/s"));
+        chat.finish(Ok(crate::usage::Reply {
+            text: "Done".into(),
+            usage: crate::usage::Usage {
+                input: Some(42),
+                ..Default::default()
+            },
+            effort: None,
+        }));
+        let fresh = render(&mut chat);
+        assert!(fresh.contains("↑ 42"));
+        assert!(!fresh.contains("tokens") && !fresh.contains("tok/s"));
+    }
+
+    #[test]
     fn footer_wraps_whole_fields_and_preserves_reported_zeroes() {
         let mut chat = Chat::default();
         chat.status = Some("(Cloud) model".into());
@@ -1749,6 +1834,50 @@ mod tests {
         chat.input(b"new\r");
         r.render(&mut chat, (10, 5));
         assert_eq!(r.history.top, None);
+    }
+
+    #[test]
+    fn streaming_updates_one_message_through_wrap_resize_and_final_markdown() {
+        let mut chat = Chat::default();
+        chat.status = Some("test".into());
+        let mut renderer = Renderer::default();
+        chat.input(b"hello\r");
+        renderer.render(&mut chat, (60, 20));
+        chat.append_delta("**Hel");
+        assert!(renderer.render(&mut chat, (60, 20)).contains("Hel"));
+        chat.input(b"next\r");
+        assert_eq!(chat.draft, "next");
+        chat.append_delta("lo** 🌎");
+        let frame = renderer.render(&mut chat, (60, 20));
+        assert!(frame.contains("\x1b[1mHello"));
+        assert!(frame.contains("🌎"));
+        chat.append_delta("\nmore text that wraps");
+        renderer.render(&mut chat, (10, 8));
+        chat.finish(Ok(crate::usage::Reply {
+            text: "**Hello** 🌎\nmore text that wraps".into(),
+            usage: Default::default(),
+            effort: None,
+        }));
+        let frame = renderer.render(&mut chat, (60, 20));
+        assert_eq!(frame.matches("Hello").count(), 1);
+        assert_eq!(chat.messages.len(), 2);
+        assert_eq!(chat.copy_text(1), "**Hello** 🌎\nmore text that wraps");
+        assert!(!chat.waiting);
+        assert_eq!(chat.draft, "next");
+    }
+
+    #[test]
+    fn interrupted_stream_preserves_safe_partial_text_and_allows_a_new_prompt() {
+        let mut chat = Chat::default();
+        chat.status = Some("test".into());
+        chat.input(b"hello\r");
+        chat.append_delta("partial\x1b[2J");
+        chat.finish(Err(anyhow::anyhow!("Disconnected")));
+        assert_eq!(chat.messages[1].1, "partial[2J");
+        assert_eq!(chat.messages[2].0, '!');
+        chat.input(b"retry\r");
+        assert!(chat.waiting);
+        assert_eq!(chat.submission.unwrap().text, "retry");
     }
 
     #[test]
