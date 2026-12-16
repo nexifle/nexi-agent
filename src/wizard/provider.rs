@@ -126,9 +126,6 @@ const BULLETS: &str = "••••••••••••";
 /// Rows visible on the reasoning effort multi-select.
 const EFFORT_VISIBLE: usize = 7;
 
-/// Rows visible on the header and parameter editors.
-const KEY_ROW_VISIBLE: usize = 9;
-
 /// Index of the first action row of the model detail list (after the five
 /// value rows).
 const MODEL_DETAIL_ACTION: usize = 5;
@@ -968,15 +965,9 @@ fn fetch_rows(
         return Vec::new();
     }
     let visible = visible.min(len);
-    let mut start = list.top.min(len - visible);
-    if list.selected < start {
-        start = list.selected;
-    }
-    if list.selected >= start + visible {
-        start = list.selected + 1 - visible;
-    }
-    let start = start.min(len - visible);
-    let mut out = Vec::with_capacity(visible.min(list.len()));
+    let start = list.view_start(visible);
+    let selected = list.selected.min(len - 1);
+    let mut out = Vec::with_capacity(visible);
     for (offset, row) in rows[start..(start + visible).min(len)].iter().enumerate() {
         // A registered row keeps its metadata and gains the marker, so an
         // `Added` model still shows its context in the manage fetch list.
@@ -993,7 +984,7 @@ fn fetch_rows(
         };
         out.push(row_line(
             &RowView {
-                marker: start + offset == list.selected,
+                marker: start + offset == selected,
                 checkbox: Some(row.checked),
                 label: row.label.clone(),
                 note,
@@ -1947,13 +1938,11 @@ fn settings_lines(
     width: usize,
     inline: Option<(usize, String)>,
 ) -> Vec<String> {
-    let start = list.scroll_top();
-    list.view(visible)
+    list.view_indexed(visible)
         .into_iter()
-        .enumerate()
-        .map(|(offset, mut view)| {
+        .map(|(index, mut view)| {
             if let Some((row, text)) = &inline
-                && start + offset == *row
+                && index == *row
             {
                 view.note = text.clone();
             }
@@ -1999,7 +1988,7 @@ fn settings_nav(list: &mut SettingsList, key: Key, visible: usize) -> bool {
         Key::PageUp => list.page(-1, visible),
         Key::PageDown => list.page(1, visible),
         Key::Home => list.home(),
-        Key::End => list.end(),
+        Key::End => list.end(visible),
         _ => return false,
     }
     true
@@ -2013,24 +2002,10 @@ fn select_nav(list: &mut Select, key: Key, visible: usize) -> bool {
         Key::PageUp => list.page(-1, visible),
         Key::PageDown => list.page(1, visible),
         Key::Home => list.home(),
-        Key::End => list.end(),
+        Key::End => list.end(visible),
         _ => return false,
     }
     true
-}
-
-/// Index of the row a click landed on in the `Models` submenu: the body starts
-/// at terminal row 3 and a blank line separates the actions from the models.
-fn menu_click(row: usize, actions: usize, len: usize) -> Option<usize> {
-    let body = row.checked_sub(LIST_TOP - 2)?;
-    let mut index = body;
-    if len > actions && body > actions {
-        index = body - 1;
-    }
-    if body == actions {
-        return None;
-    }
-    (index < len).then_some(index)
 }
 
 /// Index of the list row a click landed on for a page whose first body row is
@@ -2039,21 +2014,48 @@ fn simple_click(top: usize, row: usize, len: usize) -> Option<usize> {
     row.checked_sub(top).filter(|index| *index < len)
 }
 
-/// Model detail click mapping: title + blank precede the rows, and a blank line
-/// separates the value rows from the commands.
-fn detail_click(row: usize, start: usize, len: usize) -> Option<usize> {
-    let body = row.checked_sub(3)?;
-    let blank = MODEL_DETAIL_ACTION.saturating_sub(start);
-    let index = if MODEL_DETAIL_ACTION < start {
-        start + body
-    } else if body == blank {
-        return None;
-    } else if body < blank {
+/// Index of the row a click landed on in a scrolled list whose first visible
+/// row sits at 1-based terminal row `top` with no blank separators.
+fn scrolled_click(
+    top: usize,
+    row: usize,
+    start: usize,
+    visible: usize,
+    len: usize,
+) -> Option<usize> {
+    let offset = row.checked_sub(top)?;
+    let end = (start + visible).min(len);
+    let index = start + offset;
+    (index < end).then_some(index)
+}
+
+/// Index of the row a click landed on in a scrolled list whose body starts at
+/// 1-based terminal row `top` and inserts one blank separator line before
+/// `separator` whenever rows appear on both sides of it in the viewport.
+fn separated_click(
+    top: usize,
+    row: usize,
+    start: usize,
+    visible: usize,
+    len: usize,
+    separator: usize,
+) -> Option<usize> {
+    let body = row.checked_sub(top)?;
+    let end = (start + visible).min(len);
+    let has_blank = start < separator && separator < end;
+    let index = if !has_blank {
         start + body
     } else {
-        start + body - 1
+        let blank = separator - start;
+        if body == blank {
+            return None;
+        } else if body < blank {
+            start + body
+        } else {
+            start + body - 1
+        }
     };
-    (index < len).then_some(index)
+    (index < end).then_some(index)
 }
 
 /// One list row drawn with the shared margin + accent marker treatment.
@@ -2348,16 +2350,9 @@ impl Wizard {
     /// Settings rows plus the command rows, with a blank line before the
     /// commands (as in the sample frame).
     fn detail_body(&self, width: usize) -> Vec<String> {
-        let start = self.manage.detail.scroll_top();
         let mut body = Vec::with_capacity(DETAIL_VISIBLE + 1);
-        for (offset, view) in self
-            .manage
-            .detail
-            .view(DETAIL_VISIBLE)
-            .into_iter()
-            .enumerate()
-        {
-            if start + offset == DETAIL_FIRST_ACTION {
+        for (index, view) in self.manage.detail.view_indexed(DETAIL_VISIBLE) {
+            if index == DETAIL_FIRST_ACTION && !body.is_empty() {
                 body.push(String::new());
             }
             body.push(row_line(&view, width));
@@ -2372,16 +2367,9 @@ impl Wizard {
         if len == 0 {
             return vec![muted_line("  No models configured", width)];
         }
-        let start = self.manage.submenu.scroll_top();
         let mut body = Vec::with_capacity(MODEL_VISIBLE + 1);
-        for (offset, view) in self
-            .manage
-            .submenu
-            .view(MODEL_VISIBLE)
-            .into_iter()
-            .enumerate()
-        {
-            if start + offset == MODEL_ACTIONS {
+        for (index, view) in self.manage.submenu.view_indexed(MODEL_VISIBLE) {
+            if index == MODEL_ACTIONS && !body.is_empty() {
                 body.push(String::new());
             }
             body.push(row_line(&view, width));
@@ -2546,18 +2534,10 @@ impl Wizard {
     fn headers_body(&self, width: usize) -> Vec<String> {
         // The last row is the add action, not a header.
         let headers = self.manage.headers.len().saturating_sub(1);
-        let start = self.manage.headers.scroll_top();
         let mut body = Vec::new();
-        for (offset, mut view) in self
-            .manage
-            .headers
-            .view(HEADER_VISIBLE)
-            .into_iter()
-            .enumerate()
-        {
-            let index = start + offset;
+        for (index, mut view) in self.manage.headers.view_indexed(HEADER_VISIBLE) {
             // A blank line separates the headers from the add action.
-            if index == headers && headers > 0 {
+            if index == headers && !body.is_empty() {
                 body.push(String::new());
             }
             if index < headers {
@@ -2663,18 +2643,14 @@ impl Wizard {
         }
         match self.current() {
             Page::ModelDetail { .. } => {
-                let start = self.model.detail.scroll_top();
                 let inline = self.inline(self.model.detail.selected);
                 let mut body = Vec::new();
-                for (offset, mut view) in self
+                for (index, mut view) in self
                     .model
                     .detail
-                    .view(render_all(self.model.detail.len()))
-                    .into_iter()
-                    .enumerate()
+                    .view_indexed(render_all(self.model.detail.len()))
                 {
-                    let index = start + offset;
-                    if index == MODEL_DETAIL_ACTION {
+                    if index == MODEL_DETAIL_ACTION && !body.is_empty() {
                         body.push(String::new());
                     }
                     if let Some((row, text)) = &inline
@@ -2744,22 +2720,20 @@ impl Wizard {
             .thinking
             .unwrap_or_default();
         let efforts = supported_efforts(&thinking);
-        let start = self.model.mapping.scroll_top();
         let inline = self.inline(self.model.mapping.selected);
         self.model
             .mapping
-            .view(render_all(self.model.mapping.len()))
+            .view_indexed(render_all(self.model.mapping.len()))
             .into_iter()
-            .enumerate()
-            .map(|(offset, mut view)| {
+            .map(|(index, mut view)| {
                 if let Some((row, text)) = &inline
-                    && start + offset == *row
+                    && index == *row
                 {
                     view.note = text.clone();
                     return row_line(&view, width);
                 }
                 let muted = efforts
-                    .get(start + offset)
+                    .get(index)
                     .is_some_and(|effort| effort_value_is_unsupported(&thinking, *effort));
                 row_line_note(&view, width, muted)
             })
@@ -2794,12 +2768,10 @@ impl Wizard {
 
     /// Header/parameter rows plus the add action, with the inline editor.
     fn key_rows_body(&self, rows: &Select, width: usize) -> Vec<String> {
-        let start = rows.scroll_top();
         let last = rows.len().saturating_sub(1);
         let mut body = Vec::new();
-        for (offset, mut view) in rows.view(render_all(rows.len())).into_iter().enumerate() {
-            let index = start + offset;
-            if index == last && last > 0 {
+        for (index, mut view) in rows.view_indexed(render_all(rows.len())) {
+            if index == last && !body.is_empty() {
                 body.push(String::new());
             }
             if self.model.editing && index == rows.selected {
@@ -3084,7 +3056,8 @@ impl Wizard {
     }
 
     fn handle_model_detail(&mut self, key: Key, id: &str, model: &str) -> bool {
-        if settings_nav(&mut self.model.detail, key, MODEL_VISIBLE) {
+        let visible = render_all(self.model.detail.len());
+        if settings_nav(&mut self.model.detail, key, visible) {
             return true;
         }
         match key {
@@ -3100,10 +3073,12 @@ impl Wizard {
                 self.open_model_row(&row, id, model);
             }
             Key::Click { row, .. } => {
-                let start = self.model.detail.scroll_top();
+                let start = self.model.detail.view_start(visible);
                 let len = self.model.detail.len();
-                if let Some(index) = detail_click(row, start, len) {
-                    self.model.detail.click(index, MODEL_VISIBLE);
+                if let Some(index) =
+                    separated_click(3, row, start, visible, len, MODEL_DETAIL_ACTION)
+                {
+                    self.model.detail.click(index, visible);
                 }
             }
             Key::Esc | Key::CtrlC => {
@@ -3210,7 +3185,8 @@ impl Wizard {
     }
 
     fn handle_model_limits(&mut self, key: Key, id: &str, model: &str) -> bool {
-        if settings_nav(&mut self.model.limits, key, MODEL_VISIBLE) {
+        let visible = render_all(self.model.limits.len());
+        if settings_nav(&mut self.model.limits, key, visible) {
             return true;
         }
         match key {
@@ -3227,7 +3203,7 @@ impl Wizard {
             Key::Click { row, .. } => {
                 let len = self.model.limits.len();
                 if let Some(index) = simple_click(3, row, len) {
-                    self.model.limits.click(index, MODEL_VISIBLE);
+                    self.model.limits.click(index, visible);
                 }
             }
             Key::Esc | Key::CtrlC => {
@@ -3240,7 +3216,8 @@ impl Wizard {
     }
 
     fn handle_model_thinking(&mut self, key: Key, id: &str, model: &str) -> bool {
-        if settings_nav(&mut self.model.thinking, key, MODEL_VISIBLE) {
+        let visible = render_all(self.model.thinking.len());
+        if settings_nav(&mut self.model.thinking, key, visible) {
             return true;
         }
         match key {
@@ -3294,7 +3271,7 @@ impl Wizard {
             Key::Click { row, .. } => {
                 let len = self.model.thinking.len();
                 if let Some(index) = simple_click(3, row, len) {
-                    self.model.thinking.click(index, MODEL_VISIBLE);
+                    self.model.thinking.click(index, visible);
                 }
             }
             Key::Esc | Key::CtrlC => {
@@ -3386,7 +3363,8 @@ impl Wizard {
     }
 
     fn handle_model_capabilities(&mut self, key: Key, id: &str, model: &str) -> bool {
-        if settings_nav(&mut self.model.capabilities, key, MODEL_VISIBLE) {
+        let visible = render_all(self.model.capabilities.len());
+        if settings_nav(&mut self.model.capabilities, key, visible) {
             return true;
         }
         match key {
@@ -3422,7 +3400,7 @@ impl Wizard {
             Key::Click { row, .. } => {
                 let len = self.model.capabilities.len();
                 if let Some(index) = simple_click(3, row, len) {
-                    self.model.capabilities.click(index, MODEL_VISIBLE);
+                    self.model.capabilities.click(index, visible);
                 }
             }
             Key::Esc | Key::CtrlC => {
@@ -3435,7 +3413,8 @@ impl Wizard {
     }
 
     fn handle_model_mapping(&mut self, key: Key, id: &str, model: &str) -> bool {
-        if settings_nav(&mut self.model.mapping, key, MODEL_VISIBLE) {
+        let visible = render_all(self.model.mapping.len());
+        if settings_nav(&mut self.model.mapping, key, visible) {
             return true;
         }
         match key {
@@ -3459,7 +3438,7 @@ impl Wizard {
             Key::Click { row, .. } => {
                 let len = self.model.mapping.len();
                 if let Some(index) = simple_click(3, row, len) {
-                    self.model.mapping.click(index, MODEL_VISIBLE);
+                    self.model.mapping.click(index, visible);
                 }
             }
             Key::Esc | Key::CtrlC => {
@@ -3472,7 +3451,8 @@ impl Wizard {
     }
 
     fn handle_model_pricing(&mut self, key: Key, id: &str, model: &str) -> bool {
-        if settings_nav(&mut self.model.pricing, key, MODEL_VISIBLE) {
+        let visible = render_all(self.model.pricing.len());
+        if settings_nav(&mut self.model.pricing, key, visible) {
             return true;
         }
         match key {
@@ -3493,7 +3473,7 @@ impl Wizard {
             Key::Click { row, .. } => {
                 let len = self.model.pricing.len();
                 if let Some(index) = simple_click(5, row, len) {
-                    self.model.pricing.click(index, MODEL_VISIBLE);
+                    self.model.pricing.click(index, visible);
                 }
             }
             Key::Esc | Key::CtrlC => {
@@ -3506,7 +3486,8 @@ impl Wizard {
     }
 
     fn handle_model_advanced(&mut self, key: Key, id: &str, model: &str) -> bool {
-        if settings_nav(&mut self.model.advanced, key, MODEL_VISIBLE) {
+        let visible = render_all(self.model.advanced.len());
+        if settings_nav(&mut self.model.advanced, key, visible) {
             return true;
         }
         match key {
@@ -3540,7 +3521,7 @@ impl Wizard {
             Key::Click { row, .. } => {
                 let len = self.model.advanced.len();
                 if let Some(index) = simple_click(3, row, len) {
-                    self.model.advanced.click(index, MODEL_VISIBLE);
+                    self.model.advanced.click(index, visible);
                 }
             }
             Key::Esc | Key::CtrlC => {
@@ -3553,7 +3534,8 @@ impl Wizard {
     }
 
     fn handle_model_compatibility(&mut self, key: Key, id: &str, model: &str) -> bool {
-        if settings_nav(&mut self.model.compatibility, key, MODEL_VISIBLE) {
+        let visible = render_all(self.model.compatibility.len());
+        if settings_nav(&mut self.model.compatibility, key, visible) {
             return true;
         }
         match key {
@@ -3594,8 +3576,14 @@ impl Wizard {
     /// Header / extra-parameter editor: `enter edit`, `del remove`, add action.
     fn handle_model_keys(&mut self, key: Key, rows: KeyRows, id: &str, model: &str) -> bool {
         let navigated = match rows {
-            KeyRows::Headers => select_nav(&mut self.model.headers, key, KEY_ROW_VISIBLE),
-            KeyRows::Params => select_nav(&mut self.model.params, key, KEY_ROW_VISIBLE),
+            KeyRows::Headers => {
+                let visible = render_all(self.model.headers.len());
+                select_nav(&mut self.model.headers, key, visible)
+            }
+            KeyRows::Params => {
+                let visible = render_all(self.model.params.len());
+                select_nav(&mut self.model.params, key, visible)
+            }
         };
         if navigated {
             return true;
@@ -3844,7 +3832,7 @@ impl Wizard {
             Key::PageUp => self.manage.list.page(-1, MANAGE_VISIBLE),
             Key::PageDown => self.manage.list.page(1, MANAGE_VISIBLE),
             Key::Home => self.manage.list.home(),
-            Key::End => self.manage.list.end(),
+            Key::End => self.manage.list.end(MANAGE_VISIBLE),
             Key::Enter => {
                 let Some(id) = self.manage.ids.get(self.manage.list.selected).cloned() else {
                     return true;
@@ -3857,12 +3845,11 @@ impl Wizard {
             Key::Click { row, .. } => {
                 // Title (1), blank (2), search row (3) and blank (4) precede
                 // the provider rows, which start at block row 5.
-                if row >= 5 {
-                    let start = self.manage.list.scroll_top();
-                    let index = start + row - 5;
-                    if index < self.manage.list.len() {
-                        self.manage.list.click(index, MANAGE_VISIBLE);
-                    }
+                let start = self.manage.list.view_start(MANAGE_VISIBLE);
+                if let Some(index) =
+                    scrolled_click(5, row, start, MANAGE_VISIBLE, self.manage.list.len())
+                {
+                    self.manage.list.click(index, MANAGE_VISIBLE);
                 }
             }
             Key::CtrlC => {
@@ -3891,25 +3878,20 @@ impl Wizard {
             Key::PageUp => self.manage.detail.page(-1, DETAIL_VISIBLE),
             Key::PageDown => self.manage.detail.page(1, DETAIL_VISIBLE),
             Key::Home => self.manage.detail.home(),
-            Key::End => self.manage.detail.end(),
+            Key::End => self.manage.detail.end(DETAIL_VISIBLE),
             Key::Enter => self.open_detail_row(id),
             // Title + blank precede the settings rows; the blank line before
             // the commands is not clickable.
             Key::Click { row, .. } => {
-                if let Some(body) = row.checked_sub(3) {
-                    let start = self.manage.detail.scroll_top();
-                    // The blank row that separates the commands shifts every
-                    // command row by one once it is inside the viewport.
-                    let blank = DETAIL_FIRST_ACTION.saturating_sub(start);
-                    let index = if DETAIL_FIRST_ACTION < start {
-                        start + body
-                    } else if body == blank {
-                        return true;
-                    } else if body < blank {
-                        start + body
-                    } else {
-                        start + body - 1
-                    };
+                let start = self.manage.detail.view_start(DETAIL_VISIBLE);
+                if let Some(index) = separated_click(
+                    3,
+                    row,
+                    start,
+                    DETAIL_VISIBLE,
+                    self.manage.detail.len(),
+                    DETAIL_FIRST_ACTION,
+                ) {
                     self.manage.detail.click(index, DETAIL_VISIBLE);
                 }
             }
@@ -4030,7 +4012,7 @@ impl Wizard {
             Key::Up | Key::MouseWheelUp => self.manage.protocol.up(PROTOCOLS.len()),
             Key::Down | Key::MouseWheelDown => self.manage.protocol.down(PROTOCOLS.len()),
             Key::Home => self.manage.protocol.home(),
-            Key::End => self.manage.protocol.end(),
+            Key::End => self.manage.protocol.end(PROTOCOLS.len()),
             Key::Enter => {
                 let (_, spec) = PROTOCOLS[self.manage.protocol.selected.min(PROTOCOLS.len() - 1)];
                 let api = Api::from_str(spec).unwrap_or(Api::ChatCompletions);
@@ -4100,7 +4082,7 @@ impl Wizard {
             Key::PageUp => self.manage.delete_list.page(-1, VISIBLE),
             Key::PageDown => self.manage.delete_list.page(1, VISIBLE),
             Key::Home => self.manage.delete_list.home(),
-            Key::End => self.manage.delete_list.end(),
+            Key::End => self.manage.delete_list.end(VISIBLE),
             Key::Enter => {
                 let Some(id) = self
                     .manage
@@ -4115,12 +4097,15 @@ impl Wizard {
                 self.push(Page::DeleteConfirm { id });
             }
             Key::Click { row, .. } => {
-                if let Some(body) = row.checked_sub(DELETE_TOP) {
-                    let start = self.manage.delete_list.scroll_top();
-                    let index = start + body;
-                    if index < self.manage.delete_ids.len() {
-                        self.manage.delete_list.click(index, VISIBLE);
-                    }
+                let start = self.manage.delete_list.view_start(VISIBLE);
+                if let Some(index) = scrolled_click(
+                    DELETE_TOP,
+                    row,
+                    start,
+                    VISIBLE,
+                    self.manage.delete_ids.len(),
+                ) {
+                    self.manage.delete_list.click(index, VISIBLE);
                 }
             }
             Key::Esc | Key::CtrlC => {
@@ -4201,7 +4186,7 @@ impl Wizard {
             Key::Up | Key::MouseWheelUp => self.manage.auth.up(3),
             Key::Down | Key::MouseWheelDown => self.manage.auth.down(3),
             Key::Home => self.manage.auth.home(),
-            Key::End => self.manage.auth.end(),
+            Key::End => self.manage.auth.end(3),
             Key::Enter => {
                 let Some(action) = self.manage.auth.selected_row().map(|row| row.label.clone())
                 else {
@@ -4334,7 +4319,7 @@ impl Wizard {
             Key::PageUp => self.manage.headers.page(-1, HEADER_VISIBLE),
             Key::PageDown => self.manage.headers.page(1, HEADER_VISIBLE),
             Key::Home => self.manage.headers.home(),
-            Key::End => self.manage.headers.end(),
+            Key::End => self.manage.headers.end(HEADER_VISIBLE),
             Key::Enter => {
                 let selected = self.manage.headers.selected;
                 let (index, name) = match names.get(selected) {
@@ -4363,18 +4348,16 @@ impl Wizard {
                 }
             }
             Key::Click { row, .. } => {
-                if let Some(body) = row.checked_sub(3) {
-                    let start = self.manage.headers.scroll_top();
-                    // The blank line before the add action takes one row.
-                    let blank = names.len().checked_sub(start);
-                    let index = match blank {
-                        Some(blank) if body == blank => return true,
-                        Some(_) if body > names.len() - start => start + body - 1,
-                        _ => start + body,
-                    };
-                    if index < self.manage.headers.len() {
-                        self.manage.headers.click(index, HEADER_VISIBLE);
-                    }
+                let start = self.manage.headers.view_start(HEADER_VISIBLE);
+                if let Some(index) = separated_click(
+                    3,
+                    row,
+                    start,
+                    HEADER_VISIBLE,
+                    self.manage.headers.len(),
+                    names.len(),
+                ) {
+                    self.manage.headers.click(index, HEADER_VISIBLE);
                 }
             }
             Key::Esc | Key::CtrlC => {
@@ -4552,7 +4535,15 @@ impl Wizard {
                 }
             }
             Key::Click { row, .. } => {
-                if let Some(index) = menu_click(row, MODEL_ACTIONS, self.manage.submenu.len()) {
+                let start = self.manage.submenu.view_start(MODEL_VISIBLE);
+                if let Some(index) = separated_click(
+                    3,
+                    row,
+                    start,
+                    MODEL_VISIBLE,
+                    self.manage.submenu.len(),
+                    MODEL_ACTIONS,
+                ) {
                     self.manage.submenu.click(index, MODEL_VISIBLE);
                 }
             }
@@ -4588,7 +4579,10 @@ impl Wizard {
                 self.rebuild_model_pages();
             }
             Key::Click { row, .. } => {
-                if let Some(index) = simple_click(LIST_TOP, row, self.manage.view.len()) {
+                let start = self.manage.view.view_start(MODEL_VISIBLE);
+                if let Some(index) =
+                    scrolled_click(3, row, start, MODEL_VISIBLE, self.manage.view.len())
+                {
                     self.manage.view.click(index, MODEL_VISIBLE);
                 }
             }
@@ -4642,7 +4636,9 @@ impl Wizard {
                 self.pop();
             }
             Key::Click { row, .. } => {
-                if let Some(index) = simple_click(SUCCESS_TOP, row, self.manage.fetch.len()) {
+                let len = self.manage.fetch.visible_indices().len();
+                let start = self.manage.fetch.view_start(VISIBLE);
+                if let Some(index) = scrolled_click(SUCCESS_TOP, row, start, VISIBLE, len) {
                     self.manage.fetch.click(index);
                 }
             }
@@ -4677,7 +4673,9 @@ impl Wizard {
                 self.pop();
             }
             Key::Click { row, .. } => {
-                if let Some(index) = simple_click(SUCCESS_TOP, row, self.manage.refresh.len()) {
+                let len = self.manage.refresh.visible_indices().len();
+                let start = self.manage.refresh.view_start(VISIBLE);
+                if let Some(index) = scrolled_click(SUCCESS_TOP, row, start, VISIBLE, len) {
                     self.manage.refresh.click(index);
                 }
             }
@@ -4926,7 +4924,8 @@ impl Wizard {
                 self.push(Page::ModelRemoveConfirm(id.to_owned()));
             }
             Key::Click { row, .. } => {
-                if let Some(index) = simple_click(LIST_TOP, row, self.manage.remove.len()) {
+                let len = self.manage.remove.visible_indices().len();
+                if let Some(index) = simple_click(3, row, len) {
                     self.manage.remove.click(index);
                 }
             }
@@ -5011,7 +5010,7 @@ impl Wizard {
             Key::Up | Key::MouseWheelUp => self.add.protocol.up(2),
             Key::Down | Key::MouseWheelDown => self.add.protocol.down(2),
             Key::Home => self.add.protocol.home(),
-            Key::End => self.add.protocol.end(),
+            Key::End => self.add.protocol.end(2),
             Key::Enter => {
                 if self.add.protocol.selected > 0 {
                     self.add.dirty = true;
@@ -5088,7 +5087,7 @@ impl Wizard {
             Key::Up | Key::MouseWheelUp => self.add.auth.up(3),
             Key::Down | Key::MouseWheelDown => self.add.auth.down(3),
             Key::Home => self.add.auth.home(),
-            Key::End => self.add.auth.end(),
+            Key::End => self.add.auth.end(3),
             Key::Enter => {
                 let choice = match self.add.auth.selected {
                     0 => AuthChoice::Key,
@@ -5162,7 +5161,7 @@ impl Wizard {
             Key::PageUp => self.add.models.page(-1, VISIBLE),
             Key::PageDown => self.add.models.page(1, VISIBLE),
             Key::Home => self.add.models.home(),
-            Key::End => self.add.models.end(),
+            Key::End => self.add.models.end(VISIBLE),
             Key::Enter => match self.add.models.selected {
                 0 => self.open_fetch(),
                 1 => self.push(Page::AddModelsManual),
@@ -5179,9 +5178,9 @@ impl Wizard {
                 }
             }
             Key::Click { row, .. } => {
-                if let Some(index) = row
-                    .checked_sub(LIST_TOP)
-                    .filter(|index| *index < self.add.models.len())
+                let start = self.add.models.view_start(VISIBLE);
+                if let Some(index) =
+                    scrolled_click(LIST_TOP, row, start, VISIBLE, self.add.models.len())
                 {
                     self.add.models.click(index, VISIBLE);
                 }
@@ -5225,7 +5224,7 @@ impl Wizard {
             Key::Up | Key::MouseWheelUp => self.add.review.up(3),
             Key::Down | Key::MouseWheelDown => self.add.review.down(3),
             Key::Home => self.add.review.home(),
-            Key::End => self.add.review.end(),
+            Key::End => self.add.review.end(3),
             Key::Enter => match self.add.review.selected {
                 0 => return self.save_provider(),
                 1 => self.pop_to(&Page::AddName),
@@ -5281,7 +5280,7 @@ impl Wizard {
             Key::PageUp => self.add.fetch_actions.page(-1, actions),
             Key::PageDown => self.add.fetch_actions.page(1, actions),
             Key::Home => self.add.fetch_actions.home(),
-            Key::End => self.add.fetch_actions.end(),
+            Key::End => self.add.fetch_actions.end(actions),
             Key::Enter => self.fetch_action(),
             Key::Click { row, .. } => {
                 if let Some(index) = row
@@ -5369,11 +5368,9 @@ impl Wizard {
                 self.push(Page::AddReview);
             }
             Key::Click { row, .. } => {
-                let visible = self.add.fetch_models.view(VISIBLE).len();
-                if let Some(index) = row
-                    .checked_sub(SUCCESS_TOP)
-                    .filter(|index| *index < visible)
-                {
+                let len = self.add.fetch_models.visible_indices().len();
+                let start = self.add.fetch_models.view_start(VISIBLE);
+                if let Some(index) = scrolled_click(SUCCESS_TOP, row, start, VISIBLE, len) {
                     self.add.fetch_models.click(index);
                 }
             }
@@ -5688,8 +5685,9 @@ impl ModelFlow {
             SettingsRow::action("Duplicate model"),
             SettingsRow::action("Delete model"),
         ]);
+        let visible = render_all(self.detail.len());
         self.detail
-            .click(previous.min(self.detail.len() - 1), MODEL_VISIBLE);
+            .click(previous.min(self.detail.len() - 1), visible);
 
         let previous = self.limits.selected;
         self.limits = SettingsList::new(vec![
@@ -5710,7 +5708,8 @@ impl ModelFlow {
                 tokens_label(settings.default_output_tokens, "Auto"),
             ),
         ]);
-        self.limits.click(previous.min(3), MODEL_VISIBLE);
+        let visible = render_all(self.limits.len());
+        self.limits.click(previous.min(3), visible);
 
         let supported = supported_efforts(&thinking);
         let previous = self.thinking.selected;
@@ -5728,8 +5727,9 @@ impl ModelFlow {
             SettingsRow::new("Request format", format_label(thinking.format.as_ref())),
             SettingsRow::new("Thinking budget", budget_label(thinking.budget)),
         ]);
+        let visible = render_all(self.thinking.len());
         self.thinking
-            .click(previous.min(self.thinking.len() - 1), MODEL_VISIBLE);
+            .click(previous.min(self.thinking.len() - 1), visible);
 
         // An unset `efforts` list offers all seven rows unchecked: checking a
         // row is what makes the list explicit.
@@ -5755,8 +5755,9 @@ impl ModelFlow {
                 .collect(),
         );
         if !self.mapping.is_empty() {
+            let visible = render_all(self.mapping.len());
             self.mapping
-                .click(previous.min(self.mapping.len() - 1), MODEL_VISIBLE);
+                .click(previous.min(self.mapping.len() - 1), visible);
         }
 
         self.modalities = ModalityPicker::from_modalities(
@@ -5786,7 +5787,8 @@ impl ModelFlow {
                 tristate_label(capabilities.prompt_caching),
             ),
         ]);
-        self.capabilities.click(previous.min(5), MODEL_VISIBLE);
+        let visible = render_all(self.capabilities.len());
+        self.capabilities.click(previous.min(5), visible);
 
         let pricing = settings.pricing.clone().unwrap_or_default();
         let previous = self.pricing.selected;
@@ -5796,7 +5798,8 @@ impl ModelFlow {
             SettingsRow::new("Cache read", price_label(pricing.cache_read_per_million)),
             SettingsRow::new("Cache write", price_label(pricing.cache_write_per_million)),
         ]);
-        self.pricing.click(previous.min(3), MODEL_VISIBLE);
+        let visible = render_all(self.pricing.len());
+        self.pricing.click(previous.min(3), visible);
 
         let previous = self.advanced.selected;
         self.advanced = SettingsList::new(vec![
@@ -5821,8 +5824,9 @@ impl ModelFlow {
             ),
             SettingsRow::action("Compatibility"),
         ]);
+        let visible = render_all(self.advanced.len());
         self.advanced
-            .click(previous.min(self.advanced.len() - 1), MODEL_VISIBLE);
+            .click(previous.min(self.advanced.len() - 1), visible);
 
         let previous = self.headers.selected;
         let mut rows: Vec<Row> = advanced
@@ -5832,8 +5836,9 @@ impl ModelFlow {
             .collect();
         rows.push(Row::new("+ Add header"));
         self.headers = Select::new(rows);
+        let visible = render_all(self.headers.len());
         self.headers
-            .click(previous.min(self.headers.len() - 1), KEY_ROW_VISIBLE);
+            .click(previous.min(self.headers.len() - 1), visible);
 
         let previous = self.params.selected;
         let mut rows: Vec<Row> = advanced
@@ -5843,8 +5848,9 @@ impl ModelFlow {
             .collect();
         rows.push(Row::new("+ Add parameter"));
         self.params = Select::new(rows);
+        let visible = render_all(self.params.len());
         self.params
-            .click(previous.min(self.params.len() - 1), KEY_ROW_VISIBLE);
+            .click(previous.min(self.params.len() - 1), visible);
 
         let compatibility = advanced.compatibility.clone().unwrap_or_default();
         let previous = self.compatibility.selected;
@@ -5859,7 +5865,8 @@ impl ModelFlow {
                 tristate_label(compatibility.omit_empty_system),
             ),
         ]);
-        self.compatibility.click(previous.min(2), MODEL_VISIBLE);
+        let visible = render_all(self.compatibility.len());
+        self.compatibility.click(previous.min(2), visible);
     }
 }
 
@@ -8763,5 +8770,395 @@ mod tests {
                 .map(|row| row.label.as_str()),
             Some("Delete provider")
         );
+    }
+
+    #[test]
+    fn model_detail_separator_stays_between_description_and_token_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(&dir);
+        let config = seeded_config(
+            &path,
+            vec![("riksa", seeded("Riksa", &["deepseek-v4.1-flash"], None, 0))],
+        );
+        let mut wizard = Wizard::new(config, path);
+        wizard.set_rows(40);
+        open_detail(&mut wizard, 0);
+        enter_detail_row(&mut wizard, 5); // Models
+        feed(&mut wizard, b"\r"); // View models
+        feed(&mut wizard, b"\r"); // deepseek-v4.1-flash
+        assert_eq!(
+            wizard.breadcrumb(),
+            "Providers / Riksa / deepseek-v4.1-flash"
+        );
+
+        let assert_layout = |wizard: &Wizard, label: &str| {
+            let lines: Vec<String> = wizard
+                .lines(80)
+                .into_iter()
+                .map(|line| plain(&line).trim_end().to_owned())
+                .collect();
+            let desc = lines
+                .iter()
+                .position(|line| line.contains("Description"))
+                .unwrap_or_else(|| panic!("{label}: missing Description in {lines:#?}"));
+            let limits = lines
+                .iter()
+                .position(|line| line.contains("Token limits"))
+                .unwrap_or_else(|| panic!("{label}: missing Token limits in {lines:#?}"));
+            let display = lines
+                .iter()
+                .position(|line| line.contains("Display name"))
+                .unwrap_or_else(|| panic!("{label}: missing Display name in {lines:#?}"));
+            assert_eq!(
+                display,
+                2,
+                "{label}: Display name must stay below breadcrumb + 1 blank:\n{}",
+                lines.join("\n")
+            );
+            assert_eq!(
+                limits,
+                desc + 2,
+                "{label}: blank separator must stay between Description and Token limits:\n{}",
+                lines.join("\n")
+            );
+            assert_eq!(
+                lines[desc + 1],
+                "",
+                "{label}: row between Description and Token limits must be blank:\n{}",
+                lines.join("\n")
+            );
+        };
+
+        // Stepping down across all 14 rows (both CSI and SS3 arrow sequences),
+        // including Capabilities (8) through Delete model (13).
+        for step in 0..14 {
+            assert_layout(&wizard, &format!("down step {step}"));
+            let seq: &[u8] = if step % 2 == 0 { b"\x1b[B" } else { b"\x1bOB" };
+            feed(&mut wizard, seq);
+        }
+        // End, PageUp, PageDown, Up and Home also preserve the separator.
+        for (name, seq) in [
+            ("End", &b"\x1b[F"[..]),
+            ("Up after End", b"\x1b[A"),
+            ("SS3 Up", b"\x1bOA"),
+            ("PageUp", b"\x1b[5~"),
+            ("PageDown", b"\x1b[6~"),
+            ("Home", b"\x1b[H"),
+        ] {
+            feed(&mut wizard, seq);
+            assert_layout(&wizard, name);
+        }
+
+        // Inline edit on Description after visiting the bottom of the list must
+        // draw the caret on the Description row, never shifted upward.
+        feed(&mut wizard, b"\x1b[F"); // Delete model (row 13)
+        for _ in 0..9 {
+            feed(&mut wizard, b"\x1b[A"); // back to Description (row 4)
+        }
+        assert_eq!(
+            wizard
+                .model
+                .detail
+                .selected_row()
+                .map(|row| row.label.as_str()),
+            Some("Description")
+        );
+        feed(&mut wizard, b"\r");
+        let edit_lines: Vec<String> = wizard
+            .lines(80)
+            .into_iter()
+            .map(|line| plain(&line))
+            .collect();
+        let caret_row = edit_lines
+            .iter()
+            .position(|line| line.contains('█'))
+            .expect("inline edit caret visible");
+        assert!(
+            edit_lines[caret_row].contains("Description"),
+            "caret must appear on Description, got:\n{}",
+            edit_lines.join("\n")
+        );
+        feed(&mut wizard, b"\x1b"); // cancel edit
+
+        // Clicks after navigating to Capabilities / Delete model hit the exact
+        // displayed row (blank separator at row 8 is ignored).
+        feed(&mut wizard, b"\x1b[F"); // Delete model
+        feed(&mut wizard, b"\x1b[<0;3;3M"); // Display name
+        assert_eq!(wizard.model.detail.selected, 0);
+        feed(&mut wizard, b"\x1b[<0;3;8M"); // blank separator
+        assert_eq!(wizard.model.detail.selected, 0);
+        feed(&mut wizard, b"\x1b[<0;3;9M"); // Token limits
+        assert_eq!(wizard.model.detail.selected, 5);
+        feed(&mut wizard, b"\x1b[<0;3;17M"); // Delete model
+        assert_eq!(wizard.model.detail.selected, 13);
+
+        // On a short terminal, `Wizard::window` scrolls while keeping the
+        // separator strictly between Description and Token limits whenever
+        // both are inside the window.
+        wizard.set_rows(20);
+        feed(&mut wizard, b"\x1b[H");
+        for step in 0..14 {
+            let lines: Vec<String> = wizard
+                .lines(80)
+                .into_iter()
+                .map(|line| plain(&line).trim_end().to_owned())
+                .collect();
+            assert!(
+                lines.iter().any(|line| line.contains('›')),
+                "short terminal step {step}: focused row visible"
+            );
+            if let (Some(desc), Some(limits)) = (
+                lines.iter().position(|line| line.contains("Description")),
+                lines.iter().position(|line| line.contains("Token limits")),
+            ) {
+                assert_eq!(limits, desc + 2, "short terminal step {step}: separator");
+                assert_eq!(lines[desc + 1], "");
+            }
+            feed(&mut wizard, b"\x1b[B");
+        }
+    }
+
+    #[test]
+    fn model_headers_and_params_keep_separator_and_inline_edit_beyond_nine_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(&dir);
+        let mut provider = seeded("Riksa", &["m1"], None, 0);
+        let mut headers = std::collections::BTreeMap::new();
+        let mut extra_params = std::collections::BTreeMap::new();
+        for index in 0..12 {
+            headers.insert(format!("X-Head-{index:02}"), format!("val-{index:02}"));
+            extra_params.insert(format!("param_{index:02}"), toml::Value::Integer(index));
+        }
+        provider.settings.insert(
+            "m1".to_owned(),
+            crate::config::ModelSettings {
+                advanced: Some(Advanced {
+                    headers,
+                    extra_params,
+                    ..Advanced::default()
+                }),
+                ..crate::config::ModelSettings::default()
+            },
+        );
+        let config = seeded_config(&path, vec![("riksa", provider)]);
+        let mut wizard = Wizard::new(config, path);
+        wizard.set_rows(40);
+        open_detail(&mut wizard, 0);
+        enter_detail_row(&mut wizard, 5); // Models
+        feed(&mut wizard, b"\r"); // View models
+        feed(&mut wizard, b"\r"); // m1
+        enter_detail_row(&mut wizard, 10); // Advanced
+
+        for (row_index, last_label, first_key) in [
+            (4usize, "+ Add header", "X-Head-00"),
+            (5usize, "+ Add parameter", "param_00"),
+        ] {
+            enter_detail_row(&mut wizard, row_index);
+            for step in 0..13 {
+                let lines: Vec<String> = wizard
+                    .lines(80)
+                    .into_iter()
+                    .map(|line| plain(&line).trim_end().to_owned())
+                    .collect();
+                let first = lines
+                    .iter()
+                    .position(|line| line.contains(first_key))
+                    .unwrap_or_else(|| panic!("{last_label} step {step}: missing {first_key}"));
+                let add = lines
+                    .iter()
+                    .position(|line| line.contains(last_label))
+                    .unwrap_or_else(|| panic!("{last_label} step {step}: missing {last_label}"));
+                assert_eq!(first, 2, "{last_label} step {step}: no stray leading blank");
+                assert_eq!(
+                    add,
+                    first + 13,
+                    "{last_label} step {step}: blank separator stays before {last_label}:\n{}",
+                    lines.join("\n")
+                );
+                assert_eq!(lines[add - 1], "");
+                feed(&mut wizard, b"\x1b[B");
+            }
+
+            // Inline edit on the last row (`+ Add ...`) after `End` must render
+            // the caret on that last row (after the blank separator).
+            feed(&mut wizard, b"\x1b[F");
+            feed(&mut wizard, b"\r");
+            let edit_lines: Vec<String> = wizard
+                .lines(80)
+                .into_iter()
+                .map(|line| plain(&line).trim_end().to_owned())
+                .collect();
+            let caret_row = edit_lines
+                .iter()
+                .position(|line| line.contains('█'))
+                .expect("inline edit caret visible");
+            assert_eq!(
+                caret_row,
+                2 + 13,
+                "{last_label}: caret must stay on the add row below the blank:\n{}",
+                edit_lines.join("\n")
+            );
+            assert_eq!(edit_lines[caret_row - 1], "");
+            feed(&mut wizard, b"\x1b"); // cancel edit
+            feed(&mut wizard, b"\x1b"); // back to Advanced
+        }
+    }
+
+    #[test]
+    fn scrolled_wizard_lists_keep_separators_and_clicks_aligned_after_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(&dir);
+        let model_names: Vec<String> = (0..10).map(|index| format!("m{index:02}")).collect();
+        let model_refs: Vec<&str> = model_names.iter().map(String::as_str).collect();
+        let mut providers = Vec::new();
+        let mut primary = seeded("P00", &model_refs, None, 12);
+        primary.headers.clear();
+        for index in 0..12 {
+            primary
+                .headers
+                .insert(format!("X-H-{index:02}"), format!("v-{index:02}"));
+        }
+        providers.push(("p00", primary));
+        let extra_keys: Vec<String> = (1..12).map(|index| format!("p{index:02}")).collect();
+        let extra_names: Vec<String> = (1..12).map(|index| format!("P{index:02}")).collect();
+        let mut config = seeded_config(&path, providers);
+        for (key, name) in extra_keys.iter().zip(extra_names.iter()) {
+            config
+                .providers
+                .insert(key.clone(), seeded(name, &["m0"], None, 0));
+        }
+
+        // 1. `Models` submenu: `End`, scrolling past actions, and scrolled clicks.
+        let mut wizard = Wizard::new(config.clone(), path.clone());
+        open_detail(&mut wizard, 0);
+        enter_detail_row(&mut wizard, 5); // Models submenu (5 actions + 10 models)
+        for step in 0..15 {
+            let lines: Vec<String> = wizard
+                .lines(80)
+                .into_iter()
+                .map(|line| plain(&line).trim_end().to_owned())
+                .collect();
+            assert_ne!(
+                lines[2],
+                "",
+                "submenu step {step}: never draw a leading blank above the first visible row:\n{}",
+                lines.join("\n")
+            );
+            if let (Some(refresh), Some(first_model)) = (
+                lines
+                    .iter()
+                    .position(|line| line.contains("Refresh metadata")),
+                lines.iter().position(|line| line.contains("m00")),
+            ) {
+                assert_eq!(
+                    first_model,
+                    refresh + 2,
+                    "submenu step {step}: separator must stay between Refresh metadata and m00:\n{}",
+                    lines.join("\n")
+                );
+                assert_eq!(lines[refresh + 1], "");
+            }
+            feed(&mut wizard, b"\x1b[B");
+        }
+        // `End` updates scroll offset so separator is not misplaced and clicking
+        // the first visible row selects row `start` (`m02`), not row 0.
+        feed(&mut wizard, b"\x1b[H");
+        feed(&mut wizard, b"\x1b[F");
+        assert_eq!(wizard.manage.submenu.selected, 14);
+        assert_eq!(wizard.manage.submenu.scroll_top(), 7);
+        feed(&mut wizard, b"\x1b[<0;3;3M");
+        assert_eq!(wizard.manage.submenu.selected, 7); // m02
+        // Scroll to start = 3 (actions 3..5, blank, models 5..11) and verify click.
+        feed(&mut wizard, b"\x1b[H");
+        for _ in 0..10 {
+            feed(&mut wizard, b"\x1b[B"); // selected = 10, start = 3
+        }
+        assert_eq!(wizard.manage.submenu.view_start(MODEL_VISIBLE), 3);
+        feed(&mut wizard, b"\x1b[<0;3;5M"); // blank row between Refresh metadata and m00
+        assert_eq!(wizard.manage.submenu.selected, 10);
+        feed(&mut wizard, b"\x1b[<0;3;6M"); // m00 (index 5)
+        assert_eq!(wizard.manage.submenu.selected, 5);
+
+        // 2. `View models`: scrolled click after `End` selects the visible row.
+        feed(&mut wizard, b"\x1b[H");
+        feed(&mut wizard, b"\r"); // View models (10 models)
+        feed(&mut wizard, b"\x1b[F");
+        assert_eq!(wizard.manage.view.selected, 9);
+        assert_eq!(wizard.manage.view.scroll_top(), 2);
+        feed(&mut wizard, b"\x1b[<0;3;3M"); // first visible row is m02 (index 2)
+        assert_eq!(wizard.manage.view.selected, 2);
+
+        // 3. Provider `DetailHeaders` (12 headers + "+ Add header"): `End` keeps
+        // the blank line right before `+ Add header` and clicks stay aligned.
+        let mut wizard = Wizard::new(config.clone(), path.clone());
+        open_detail(&mut wizard, 0);
+        enter_detail_row(&mut wizard, 4); // Headers
+        feed(&mut wizard, b"\x1b[F"); // + Add header (index 12)
+        assert_eq!(wizard.manage.headers.selected, 12);
+        assert_eq!(wizard.manage.headers.scroll_top(), 4);
+        let lines: Vec<String> = wizard
+            .lines(80)
+            .into_iter()
+            .map(|line| plain(&line).trim_end().to_owned())
+            .collect();
+        let add_row = lines
+            .iter()
+            .position(|line| line.contains("+ Add header"))
+            .expect("+ Add header visible after End");
+        let last_header = lines
+            .iter()
+            .position(|line| line.contains("X-H-11"))
+            .expect("X-H-11 visible after End");
+        assert_eq!(
+            add_row,
+            last_header + 2,
+            "blank separator must stay directly before + Add header:\n{}",
+            lines.join("\n")
+        );
+        assert_eq!(lines[add_row - 1], "");
+        // Clicking the blank row (1-based row `add_row`) keeps selection on + Add header.
+        feed(&mut wizard, format!("\x1b[<0;3;{add_row}M").as_bytes());
+        assert_eq!(wizard.manage.headers.selected, 12);
+        // Clicking the first visible header row (row 3) selects index 4 (`X-H-04`).
+        feed(&mut wizard, b"\x1b[<0;3;3M");
+        assert_eq!(wizard.manage.headers.selected, 4);
+
+        // 4. `Manage` provider list & `DeletePick`: `End` updates scroll offset
+        // so clicking the first visible row hits `start`, not 0.
+        let mut wizard = Wizard::new(config.clone(), path.clone());
+        open_manage(&mut wizard);
+        feed(&mut wizard, b"\x1b[F");
+        assert_eq!(wizard.manage.list.selected, 11);
+        assert_eq!(wizard.manage.list.scroll_top(), 4);
+        feed(&mut wizard, b"\x1b[<0;3;5M"); // first visible provider row = index 4
+        assert_eq!(wizard.manage.list.selected, 4);
+
+        let mut wizard = Wizard::new(config, path);
+        feed(&mut wizard, b"\x1b[B\x1b[B\r"); // Delete provider
+        feed(&mut wizard, b"\x1b[F");
+        assert_eq!(wizard.manage.delete_list.selected, 11);
+        assert_eq!(wizard.manage.delete_list.scroll_top(), 4);
+        feed(&mut wizard, b"\x1b[<0;3;3M"); // first visible provider row = index 4
+        assert_eq!(wizard.manage.delete_list.selected, 4);
+
+        // 5. `AddFetch` scrolled click selects the visible scrolled row, not 0.
+        let payload = format!(
+            "{{\"data\":[{}]}}",
+            (0..12)
+                .map(|index| format!("{{\"id\":\"model-{index:02}\"}}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mock = mock(vec![(200, payload)]);
+        let mut wizard = start(Path::new("/tmp/config.toml"));
+        reach_fetch(&mut wizard, &mock.url);
+        wait(&mut wizard, |wizard| {
+            matches!(wizard.add.fetch_state, FetchState::Ready)
+        });
+        feed(&mut wizard, b"\x1b[F"); // model-11; view_start(8) == 4
+        assert_eq!(wizard.add.fetch_models.selected, 11);
+        assert_eq!(wizard.add.fetch_models.view_start(VISIBLE), 4);
+        feed(&mut wizard, b"\x1b[<0;3;4M"); // first visible model row = index 4
+        assert_eq!(wizard.add.fetch_models.selected, 4);
     }
 }

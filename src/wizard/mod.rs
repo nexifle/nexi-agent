@@ -258,6 +258,26 @@ impl Wizard {
         self.rows.saturating_mul(3) / 5
     }
 
+    /// First content line shown by [`Self::lines`] when a page is taller than
+    /// the terminal's window budget.
+    pub fn window_start(&self, width: usize) -> usize {
+        let content = self.content(width);
+        self.window_offset(&content)
+    }
+
+    fn window_offset(&self, content: &[String]) -> usize {
+        let limit = self.window_limit();
+        if content.len() <= limit {
+            return 0;
+        }
+        let focus = content.iter().rposition(|line| line.contains('›'));
+        let start = match focus {
+            Some(focus) if focus >= limit => focus + 1 - limit,
+            _ => 0,
+        };
+        start.min(content.len() - limit)
+    }
+
     /// Clamp the full frame to `window_limit`, scrolling so the focused row is
     /// always inside the window. The focused row is the one carrying the `›`
     /// marker; when a page has several (a search row above a selected item),
@@ -267,12 +287,7 @@ impl Wizard {
         if content.len() <= limit {
             return content;
         }
-        let focus = content.iter().rposition(|line| line.contains('›'));
-        let start = match focus {
-            Some(focus) if focus >= limit => focus + 1 - limit,
-            _ => 0,
-        };
-        let start = start.min(content.len() - limit);
+        let start = self.window_offset(&content);
         content.into_iter().skip(start).take(limit).collect()
     }
 
@@ -525,7 +540,7 @@ impl Wizard {
             Key::Up | Key::MouseWheelUp => self.root.up(VISIBLE),
             Key::Down | Key::MouseWheelDown => self.root.down(VISIBLE),
             Key::Home => self.root.home(),
-            Key::End => self.root.end(),
+            Key::End => self.root.end(VISIBLE),
             Key::PageUp => self.root.page(-1, VISIBLE),
             Key::PageDown => self.root.page(1, VISIBLE),
             Key::Enter => {

@@ -499,8 +499,17 @@ impl Select {
         self.rows.get(self.selected)
     }
 
+    #[cfg(test)]
     pub fn scroll_top(&self) -> usize {
         self.top
+    }
+
+    /// Effective first row index rendered by [`Self::view`] for `visible` rows.
+    pub fn view_start(&self, visible: usize) -> usize {
+        if visible == 0 {
+            return 0;
+        }
+        window(self.top, self.selected, self.rows.len(), visible)
     }
 
     pub fn up(&mut self, visible: usize) {
@@ -542,11 +551,12 @@ impl Select {
         self.top = 0;
     }
 
-    pub fn end(&mut self) {
+    pub fn end(&mut self, visible: usize) {
         if self.rows.is_empty() {
             return;
         }
         self.selected = self.rows.len() - 1;
+        reveal(self.selected, &mut self.top, self.rows.len(), visible);
     }
 
     /// Select the row a click landed on (absolute index into `rows`).
@@ -558,23 +568,34 @@ impl Select {
         reveal(self.selected, &mut self.top, self.rows.len(), visible);
     }
 
-    pub fn view(&self, visible: usize) -> Vec<RowView> {
+    /// Visible rows paired with their absolute index in [`Self::rows`].
+    pub fn view_indexed(&self, visible: usize) -> Vec<(usize, RowView)> {
         if visible == 0 {
             return Vec::new();
         }
         let len = self.rows.len();
-        let start = window(self.top, self.selected, len, visible);
+        let start = self.view_start(visible);
         let end = (start + visible).min(len);
         (start..end)
             .map(|index| {
                 let row = &self.rows[index];
-                RowView {
-                    marker: index == self.selected,
-                    checkbox: row.checked,
-                    label: row.label.clone(),
-                    note: row.note.clone(),
-                }
+                (
+                    index,
+                    RowView {
+                        marker: index == self.selected,
+                        checkbox: row.checked,
+                        label: row.label.clone(),
+                        note: row.note.clone(),
+                    },
+                )
             })
+            .collect()
+    }
+
+    pub fn view(&self, visible: usize) -> Vec<RowView> {
+        self.view_indexed(visible)
+            .into_iter()
+            .map(|(_, row)| row)
             .collect()
     }
 }
@@ -792,8 +813,22 @@ impl MultiSelect {
         )
     }
 
+    /// Effective first filtered row index rendered for `visible` rows.
+    pub fn view_start(&self, visible: usize) -> usize {
+        if visible == 0 {
+            return 0;
+        }
+        let len = self.visible_indices().len();
+        if len == 0 {
+            return 0;
+        }
+        let selected = self.selected.min(len - 1);
+        window(self.top.min(selected), selected, len, visible)
+    }
+
     /// Rows of the current viewport. Also normalises the scroll offset so the
     /// selection stays on screen for the given height.
+    #[cfg(test)]
     pub fn view(&mut self, visible: usize) -> Vec<RowView> {
         if visible == 0 {
             return Vec::new();
@@ -1106,8 +1141,17 @@ impl SettingsList {
         self.rows.get(self.selected)
     }
 
+    #[cfg(test)]
     pub fn scroll_top(&self) -> usize {
         self.top
+    }
+
+    /// Effective first row index rendered by [`Self::view`] for `visible` rows.
+    pub fn view_start(&self, visible: usize) -> usize {
+        if visible == 0 {
+            return 0;
+        }
+        window(self.top, self.selected, self.rows.len(), visible)
     }
 
     pub fn up(&mut self, visible: usize) {
@@ -1149,11 +1193,12 @@ impl SettingsList {
         self.top = 0;
     }
 
-    pub fn end(&mut self) {
+    pub fn end(&mut self, visible: usize) {
         if self.rows.is_empty() {
             return;
         }
         self.selected = self.rows.len() - 1;
+        reveal(self.selected, &mut self.top, self.rows.len(), visible);
     }
 
     pub fn click(&mut self, row: usize, visible: usize) {
@@ -1164,27 +1209,39 @@ impl SettingsList {
         reveal(self.selected, &mut self.top, self.rows.len(), visible);
     }
 
-    pub fn view(&self, visible: usize) -> Vec<RowView> {
+    /// Visible rows paired with their absolute index in [`Self::rows`].
+    pub fn view_indexed(&self, visible: usize) -> Vec<(usize, RowView)> {
         if visible == 0 {
             return Vec::new();
         }
         let len = self.rows.len();
-        let start = window(self.top, self.selected, len, visible);
+        let start = self.view_start(visible);
         let end = (start + visible).min(len);
         (start..end)
             .map(|index| {
                 let row = &self.rows[index];
-                RowView {
-                    marker: index == self.selected,
-                    checkbox: None,
-                    label: row.label.clone(),
-                    note: if row.action {
-                        String::new()
-                    } else {
-                        row.value.clone()
+                (
+                    index,
+                    RowView {
+                        marker: index == self.selected,
+                        checkbox: None,
+                        label: row.label.clone(),
+                        note: if row.action {
+                            String::new()
+                        } else {
+                            row.value.clone()
+                        },
                     },
-                }
+                )
             })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn view(&self, visible: usize) -> Vec<RowView> {
+        self.view_indexed(visible)
+            .into_iter()
+            .map(|(_, row)| row)
             .collect()
     }
 }
@@ -1428,8 +1485,11 @@ mod tests {
         select.page(-1, 2);
         assert_eq!(select.selected, 2);
 
-        select.end();
+        select.end(2);
         assert_eq!(select.selected, 4);
+        assert_eq!(select.scroll_top(), 3);
+        assert_eq!(select.view_start(2), 3);
+        assert_eq!(select.view_start(5), 0);
         assert_eq!(
             select.selected_row().map(|row| row.label.as_str()),
             Some("row4")
@@ -1644,7 +1704,9 @@ mod tests {
         list.page(1, 2);
         assert_eq!(list.selected, 2);
         list.home();
-        list.end();
+        list.end(3);
+        assert_eq!(list.scroll_top(), 0);
+        assert_eq!(list.view_start(2), 1);
 
         let view = list.view(3);
         assert_eq!(view.len(), 3);
@@ -1697,5 +1759,69 @@ mod tests {
         assert_eq!(pad("label", "", 3), "la…");
         assert_eq!(fit("abc", 0), "");
         assert_eq!(pad("abc", "def", 0), "");
+    }
+
+    #[test]
+    fn view_indexed_and_view_start_stay_in_sync_across_visible_sizes_and_end() {
+        let mut select = Select::new(rows(12));
+        for _ in 0..9 {
+            select.down(8);
+        }
+        assert_eq!(select.selected, 9);
+        assert_eq!(select.scroll_top(), 2);
+        // Rendering all rows starts at 0 even when `top` was advanced for a
+        // smaller visible window.
+        assert_eq!(select.view_start(12), 0);
+        let all = select.view_indexed(12);
+        assert_eq!(all.len(), 12);
+        assert_eq!(all[0].0, 0);
+        assert_eq!(all[9].0, 9);
+        assert!(all[9].1.marker);
+
+        // `end(visible)` updates `top` so subsequent `up` does not jump.
+        select.home();
+        select.end(4);
+        assert_eq!(select.scroll_top(), 8);
+        assert_eq!(select.view_start(4), 8);
+        let window = select.view_indexed(4);
+        assert_eq!(
+            window.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            vec![8, 9, 10, 11]
+        );
+        select.up(4);
+        assert_eq!(select.selected, 10);
+        assert_eq!(select.scroll_top(), 8);
+
+        // Same invariant holds for `SettingsList`.
+        let mut list = SettingsList::new(
+            (0..14)
+                .map(|index| SettingsRow::new(format!("Row {index}"), format!("Val {index}")))
+                .collect(),
+        );
+        for _ in 0..10 {
+            list.down(8);
+        }
+        assert_eq!(list.view_start(14), 0);
+        let all = list.view_indexed(14);
+        assert_eq!(all[0].0, 0);
+        assert_eq!(all[10].0, 10);
+        assert!(all[10].1.marker);
+        list.home();
+        list.end(8);
+        assert_eq!(list.scroll_top(), 6);
+        assert_eq!(list.view_start(8), 6);
+
+        // `MultiSelect::view_start` tracks filtered selection bounds.
+        let mut multi = MultiSelect::new(
+            (0..12)
+                .map(|index| MultiRow::new(format!("model-{index:02}")))
+                .collect(),
+        );
+        multi.end();
+        assert_eq!(multi.view_start(8), 4);
+        multi.set_query("model-1");
+        assert_eq!(multi.visible_indices().len(), 2);
+        multi.end();
+        assert_eq!(multi.view_start(8), 0);
     }
 }

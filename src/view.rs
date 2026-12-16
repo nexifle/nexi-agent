@@ -790,7 +790,12 @@ impl Renderer {
                 .map(|w| w.content_height())
                 .unwrap_or(lines.len())
                 .max(lines.len());
-            let bar = thumb(0, total, height);
+            let top = chat
+                .wizard
+                .as_ref()
+                .map(|w| w.window_start(width))
+                .unwrap_or(0);
+            let bar = thumb(top, total, height);
             for row in 0..height {
                 write!(frame, "\x1b[{};1H{COMPOSER}\x1b[K", divider + 1 + row).unwrap();
                 if let Some(text) = lines.get(row) {
@@ -1599,11 +1604,17 @@ mod tests {
         let frame = r.render(&mut chat, (60, 10)).to_owned();
         assert_eq!(chat.composer.area.len(), 6, "clamped to rows*3/5");
         assert!(frame.contains("› Save provider"), "selected row visible");
+        let start_before = chat.wizard.as_ref().unwrap().window_start(60);
         chat.input(b"\x1b[B\x1b[B");
         let frame = r.render(&mut chat, (60, 10)).to_owned();
         assert!(
             frame.contains("› Discard"),
             "scrolling follows the selection: {frame:?}"
+        );
+        let start_after = chat.wizard.as_ref().unwrap().window_start(60);
+        assert!(
+            start_after > start_before,
+            "window scroll offset advances with selection ({start_before} -> {start_after})"
         );
 
         // On a tall terminal the whole review page is rendered again.
