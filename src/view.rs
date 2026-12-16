@@ -397,30 +397,10 @@ impl History {
             });
         if self.stream != stream {
             if let Some((id, _)) = self.stream {
-                // Adjacent replies share a padding row. Rebuild it before
-                // indexing the second reply again.
-                let start = if padded
-                    && id > 0
-                    && chat.messages[id].0 == '●'
-                    && chat.messages[id - 1].0 == '●'
-                {
-                    id - 1
-                } else {
-                    id
-                };
-                // Re-indexing decides duplicates by message id, so a
-                // padded activity block must rewind to its own id too and
-                // drop its old extra rows; otherwise its sentinel rows
-                // would be pushed twice.
-                let rewind = if padded && chat.activities.contains_key(&id) {
-                    id
-                } else {
-                    start
-                };
-                self.indexed = self.indexed.min(rewind);
-                self.parsed = self.parsed.min(rewind);
+                self.indexed = self.indexed.min(id);
+                self.parsed = self.parsed.min(id);
                 self.extra
-                    .truncate(self.extra.partition_point(|&(msg, _)| msg < rewind));
+                    .truncate(self.extra.partition_point(|&(msg, _)| msg < id));
             }
             self.stream = stream;
         }
@@ -461,25 +441,31 @@ impl History {
                     self.documents.remove(&id);
                 }
             }
-            let doc = self.documents.get_mut(&id);
-            let visible = doc.as_ref().map_or(text.as_str(), |d| d.text.as_str());
+            let doc = self.documents.get(&id);
+            let visible = doc.map_or(text.as_str(), |d| d.text.as_str());
             self.max_width = self.max_width.max(visible.len());
             let pad = padded && has_padding(*mark);
             if !pad && visible.len() <= width && visible.is_ascii() && !visible.contains('\n') {
                 continue;
             }
-            // Adjacent bubbles of the same role share their padding row.
-            // A bubble following an activity block shares the activity's
-            // trailing blank row the same way: the block already closes
-            // with a base-background blank, so the bubble's leading
-            // padding would otherwise double it (two blank rows) instead
-            // of the single spacer every other transition gets. Pop the
-            // activity sentinel; the bubble's own rows take its place.
-            if pad
-                && id > 0
-                && (chat.messages[id - 1].0 == *mark || chat.activities.contains_key(&(id - 1)))
-            {
-                self.extra.pop();
+            // Share the preceding separator only once. Re-indexing a streamed
+            // reply keeps earlier rows, so the separator may already be gone.
+            if pad && id > 0 {
+                let prev = id - 1;
+                let (role, source) = &chat.messages[prev];
+                let separator = if *role == *mark {
+                    let len = self
+                        .documents
+                        .get(&prev)
+                        .map_or(source.len(), |d| d.text.len());
+                    len + 2
+                } else {
+                    // Only activity blocks use this sentinel.
+                    usize::MAX
+                };
+                if self.extra.last() == Some(&(prev, separator)) {
+                    self.extra.pop();
+                }
             }
             let len = visible.len();
             let line = |start| {
@@ -487,7 +473,7 @@ impl History {
                     self.extra.push((id, start + usize::from(pad)));
                 }
             };
-            if let Some(doc) = doc {
+            if let Some(doc) = self.documents.get_mut(&id) {
                 doc.wrap(width, line);
             } else {
                 wrap_message(*mark, text, width, line);
@@ -3041,5 +3027,44 @@ mod tests {
                 (' ', ""),
             ]
         );
+    }
+
+    #[test]
+    fn repeated_streaming_deltas_after_activity_match_fresh_history() {
+        use crate::llm::Progress::*;
+        let size = (24, 12);
+        let mut chat = Chat::default();
+        chat.status = Some("test".into());
+        chat.input(b"inspect\r");
+        let mut renderer = Renderer::default();
+        renderer.render(&mut chat, size);
+        chat.progress(Started {
+            name: "exec".into(),
+            target: "first command".into(),
+        });
+        chat.progress(Finished { error: None });
+        chat.progress(Started {
+            name: "read".into(),
+            target: "second file".into(),
+        });
+        chat.progress(Finished { error: None });
+        renderer.render(&mut chat, size);
+
+        let mut check = |chat: &mut Chat| {
+            renderer.render(chat, size);
+            let mut fresh = Renderer::default();
+            fresh.render(chat, size);
+            assert_eq!(renderer.history.extra, fresh.history.extra);
+        };
+        for delta in ["a", "b", "c", "d"] {
+            chat.append_delta(delta);
+            check(&mut chat);
+        }
+        chat.progress(Commentary("abcd".into()));
+        check(&mut chat);
+        for delta in ["Next", " reply"] {
+            chat.append_delta(delta);
+            check(&mut chat);
+        }
     }
 }
