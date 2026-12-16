@@ -138,7 +138,7 @@ fn root_render_shows_sample_strings_and_one_marker() {
         "exactly one selection marker in frame {text:?}"
     );
 
-    // Provider count stays closely paired next to the label in two columns,
+    // Provider count stays closely paired next to the label,
     // even on wide terminals.
     let lines = wizard.lines(80);
     let manage = lines
@@ -147,7 +147,7 @@ fn root_render_shows_sample_strings_and_one_marker() {
         .expect("manage row is rendered");
     let manage = plain(manage);
     assert_eq!(
-        manage, "    Manage provider    3",
+        manage, "    Manage provider (3)",
         "manage row carries the provider count close to the label: {manage:?}"
     );
     assert_eq!(
@@ -619,14 +619,14 @@ fn root_without_providers_only_offers_add() {
 }
 
 #[test]
-fn root_with_providers_shows_count_in_compact_column() {
+fn root_with_providers_shows_inline_count() {
     let wizard = wizard(3);
     let labels = labels(&wizard);
     assert_eq!(labels.len(), 3);
     assert!(labels[0].ends_with("Add provider"));
     let manage = &labels[1];
     assert_eq!(
-        manage, "    Manage provider    3",
+        manage, "    Manage provider (3)",
         "unexpected manage row: {manage:?}"
     );
     assert_eq!(
@@ -635,6 +635,22 @@ fn root_with_providers_shows_count_in_compact_column() {
         "wide terminal keeps the count paired with the label"
     );
     assert!(labels[2].ends_with("Delete provider"));
+}
+
+#[test]
+fn selection_highlights_actions_but_keeps_counts_muted() {
+    let mut wizard = wizard(3);
+    feed(&mut wizard, b"\x1b[B");
+    assert_eq!(
+        wizard.lines(80)[3],
+        format!("{ACCENT}  › Manage provider{RESET} {MUTED}(3){RESET}")
+    );
+    assert_eq!(wizard.lines(80)[4], "    Delete provider");
+    feed(&mut wizard, b"\x1b[B");
+    assert_eq!(
+        wizard.lines(80)[4],
+        format!("{DANGER}  › Delete provider{RESET}")
+    );
 }
 
 #[test]
@@ -707,5 +723,5 @@ fn lines_are_deterministic_styled_and_background_free() {
         assert!(components::width_of(&plain(line)) <= 80);
     }
     assert!(first[0].contains("Providers"));
-    assert!(first[0].starts_with(ACCENT) && first[0].ends_with(RESET));
+    assert!(first[0].starts_with(TITLE) && first[0].ends_with(RESET));
 }

@@ -18,8 +18,7 @@
 
 use super::components::{
     COLUMN_GAP, Confirm, MAX_LABEL_COLUMN, MultiRow, MultiSelect, Row, RowView, SecretInput,
-    Select, SettingsList, SettingsRow, TextInput, fit, pad_column, pad_column_parts, pair_column,
-    width_of,
+    Select, SettingsList, SettingsRow, TextInput, fit, pair_column, width_of,
 };
 use super::{Key, Page, Wizard, row_line, row_line_aligned};
 use crate::config::{
@@ -1445,8 +1444,8 @@ impl ManageFlow {
             SettingsRow::new("Protocol", protocol_value(provider.api)),
             SettingsRow::new("Base URL", provider.base_url.clone()),
             SettingsRow::new("Authentication", auth_value(provider)),
-            SettingsRow::new("Headers", provider.headers.len().to_string()),
-            SettingsRow::new("Models", provider.models.len().to_string()),
+            SettingsRow::new("Headers", format!("({})", provider.headers.len())),
+            SettingsRow::new("Models", format!("({})", provider.models.len())),
             SettingsRow::action("Test connection"),
             SettingsRow::action("Duplicate provider"),
             SettingsRow::action("Delete provider"),
@@ -1497,7 +1496,7 @@ impl ManageFlow {
             .map(|provider| provider.models.clone())
             .unwrap_or_default();
         let mut rows = vec![
-            Row::new("View models").with_note(models.len().to_string()),
+            Row::new("View models").with_note(format!("({})", models.len())),
             Row::new("Fetch available models"),
             Row::new("Add model manually"),
             Row::new("Remove models"),
@@ -1955,40 +1954,6 @@ fn settings_lines(
         .collect()
 }
 
-/// One list row whose value column may be muted (an unsupported mapping).
-///
-/// The row is assembled from display widths, never by splitting the rendered
-/// line: at a narrow terminal the note is truncated or dropped and the head is
-/// fitted into what is left, so no width (1 cell and up), note length or
-/// multi-byte content can panic or overflow the requested width.
-fn row_line_note(view: &RowView, width: usize, column: usize, muted: bool) -> String {
-    if !muted || view.note.is_empty() || width <= 2 {
-        return row_line_aligned(view, width, column);
-    }
-    let inner = width - 2;
-    let (head, gap, tail) = pad_column_parts(&view.head(), &view.note, column, inner);
-    if tail.is_empty() {
-        return row_line_aligned(view, width, column);
-    }
-    if view.marker && !head.is_empty() {
-        format!(
-            "{}  {head}{}{}{}{tail}{}",
-            super::ACCENT,
-            super::RESET,
-            " ".repeat(gap),
-            super::MUTED,
-            super::RESET
-        )
-    } else {
-        format!(
-            "  {head}{}{}{tail}{}",
-            " ".repeat(gap),
-            super::MUTED,
-            super::RESET
-        )
-    }
-}
-
 /// Shared navigation of a [`SettingsList`] page.
 fn settings_nav(list: &mut SettingsList, key: Key, visible: usize) -> bool {
     match key {
@@ -2113,10 +2078,14 @@ fn secret_caret(secret: &SecretInput) -> String {
 /// One read-only info row of the authentication sub-page: label on the left,
 /// value aligned on the shared column.
 fn info_row(label: &str, value: &str, column: usize, width: usize) -> String {
-    let inner = width.saturating_sub(4);
-    fit(
-        &format!("    {}", pad_column(label, value, column, inner)),
+    row_line_aligned(
+        &RowView {
+            label: label.to_owned(),
+            note: value.to_owned(),
+            ..RowView::default()
+        },
         width,
+        column + 2,
     )
 }
 
@@ -2596,7 +2565,6 @@ impl Wizard {
     }
 
     fn review_body(&self, width: usize) -> Vec<String> {
-        let inner = width.saturating_sub(2);
         let name = self.add.name.value().trim();
         let name = if name.is_empty() { "Untitled" } else { name };
         let base_url = self.add.base_url.value().trim();
@@ -2624,20 +2592,11 @@ impl Wizard {
             fit(&format!("  {name}"), width),
             fit(&format!("  {}", protocol_label(self.add.api())), width),
             fit(&format!("  {base_url}"), width),
-            fit(
-                &format!("  {}", pad_column(auth_label, &auth_note, column, inner)),
-                width,
-            ),
-            fit(
-                &format!(
-                    "  {}",
-                    pad_column(
-                        "Models",
-                        &self.add.model_ids.len().to_string(),
-                        column,
-                        inner
-                    )
-                ),
+            info_row(auth_label, &auth_note, column, width),
+            info_row(
+                "Models",
+                &format!("({})", self.add.model_ids.len()),
+                column,
                 width,
             ),
             String::new(),
@@ -2703,7 +2662,12 @@ impl Wizard {
             Page::ModelEfforts { .. } => {
                 fetch_rows(&self.model.efforts, EFFORT_VISIBLE, width, "selected")
             }
-            Page::ModelMapping { .. } => self.mapping_body(width),
+            Page::ModelMapping { .. } => settings_lines(
+                &self.model.mapping,
+                render_all(self.model.mapping.len()),
+                width,
+                self.inline(self.model.mapping.selected),
+            ),
             Page::ModelModalities { .. } => self.modality_body(width),
             Page::ModelCapabilities { .. } => settings_lines(
                 &self.model.capabilities,
@@ -2734,37 +2698,6 @@ impl Wizard {
             Page::ModelDelete { .. } => self.delete_model_body(width),
             _ => Vec::new(),
         }
-    }
-
-    /// Effort mapping: the `Unsupported` value column is muted.
-    fn mapping_body(&self, width: usize) -> Vec<String> {
-        let Some((id, model)) = self.model_key() else {
-            return Vec::new();
-        };
-        let thinking = self
-            .model_settings_of(&id, &model)
-            .thinking
-            .unwrap_or_default();
-        let efforts = supported_efforts(&thinking);
-        let column = self.model.mapping.value_column();
-        let inline = self.inline(self.model.mapping.selected);
-        self.model
-            .mapping
-            .view_indexed(render_all(self.model.mapping.len()))
-            .into_iter()
-            .map(|(index, mut view)| {
-                if let Some((row, text)) = &inline
-                    && index == *row
-                {
-                    view.note = text.clone();
-                    return row_line_aligned(&view, width, column);
-                }
-                let muted = efforts
-                    .get(index)
-                    .is_some_and(|effort| effort_value_is_unsupported(&thinking, *effort));
-                row_line_note(&view, width, column, muted)
-            })
-            .collect()
     }
 
     /// Two labelled sections of checkboxes in one page.
@@ -5751,7 +5684,7 @@ impl ModelFlow {
                     .map(|effort| effort.label().to_owned())
                     .unwrap_or_else(|| "Auto".to_owned()),
             ),
-            SettingsRow::new("Supported efforts", supported.len().to_string()),
+            SettingsRow::new("Supported efforts", format!("({})", supported.len())),
             SettingsRow::action("Effort mapping"),
             SettingsRow::new("Request format", format_label(thinking.format.as_ref())),
             SettingsRow::new("Thinking budget", budget_label(thinking.budget)),
@@ -5846,10 +5779,10 @@ impl ModelFlow {
                         .map(|value| format!("{value}s")),
                 ),
             ),
-            SettingsRow::new("Custom headers", advanced.headers.len().to_string()),
+            SettingsRow::new("Custom headers", format!("({})", advanced.headers.len())),
             SettingsRow::new(
                 "Extra request parameters",
-                advanced.extra_params.len().to_string(),
+                format!("({})", advanced.extra_params.len()),
             ),
             SettingsRow::action("Compatibility"),
         ]);
@@ -5990,13 +5923,6 @@ fn effort_value_label(thinking: &Thinking, effort: Effort) -> String {
         .get(&effort)
         .map(EffortValue::label)
         .unwrap_or_else(|| "Unsupported".to_owned())
-}
-
-fn effort_value_is_unsupported(thinking: &Thinking, effort: Effort) -> bool {
-    matches!(
-        thinking.mapping.get(&effort),
-        None | Some(EffortValue::Unsupported)
-    )
 }
 
 fn modality_label(modality: Modality) -> &'static str {
@@ -7791,19 +7717,19 @@ mod tests {
             ("", ""),
             ("e\u{301}e\u{301}", "Unsupported"),
         ] {
-            for muted in [false, true] {
+            for marker in [false, true] {
                 for width in 1..=40 {
                     let view = RowView {
-                        marker: true,
+                        marker,
                         checkbox: Some(true),
                         label: label.to_owned(),
                         note: note.to_owned(),
                     };
-                    let line = row_line_note(&view, width, 12, muted);
+                    let line = row_line_aligned(&view, width, 12);
                     let readable = plain(&line);
                     assert!(
                         crate::wizard::components::width_of(&readable) <= width,
-                        "{label:?}/{note:?} muted={muted} width={width} -> {readable:?}"
+                        "{label:?}/{note:?} marker={marker} width={width} -> {readable:?}"
                     );
                     assert!(!readable.contains('\n'), "{readable:?}");
                 }
@@ -8009,6 +7935,10 @@ mod tests {
         assert!(text.contains("https://example.com/v1"), "{text:?}");
         assert!(text.contains("API key"), "{text:?}");
         let lines = wizard.lines(80);
+        use crate::wizard::{ACCENT, MUTED, RESET};
+        assert!(lines[2].starts_with(&format!("{ACCENT}  › Name{RESET}")));
+        assert!(lines[2].ends_with(&format!("{MUTED}OpenRouter{RESET}")));
+        assert!(lines[5].ends_with(&format!("{MUTED}API key{RESET}")));
         let name_row = plain(&lines[2]);
         let auth_row = plain(&lines[5]);
         assert!(name_row.trim_end().ends_with("OpenRouter"), "{name_row:?}");
@@ -9278,8 +9208,8 @@ mod tests {
             (3, "Chat Completions"),
             (4, "https://example.com/v1"),
             (5, "API key"),
-            (6, "0"),
-            (7, "1"),
+            (6, "(0)"),
+            (7, "(1)"),
         ] {
             assert_eq!(
                 col_of(&lines[row_idx], needle),

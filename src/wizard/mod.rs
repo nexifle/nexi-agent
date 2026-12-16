@@ -29,7 +29,7 @@ pub(crate) use provider::{
 };
 
 use crate::config::Config;
-use components::{KeyParser, Row, RowView, Select, fit, pad_column};
+use components::{KeyParser, Row, RowView, Select, fit, pad_column, pad_column_parts};
 use provider::{ManageFlow, ModelFlow, ProviderFlow};
 use std::fmt;
 use std::path::PathBuf;
@@ -164,7 +164,7 @@ impl Action {
     fn label(self, providers: usize) -> Row {
         match self {
             Action::Add => Row::new("Add provider"),
-            Action::Manage => Row::new("Manage provider").with_note(providers.to_string()),
+            Action::Manage => Row::new("Manage provider").with_note(format!("({providers})")),
             Action::Delete => Row::new("Delete provider"),
         }
     }
@@ -311,7 +311,7 @@ impl Wizard {
                 _ => (String::new(), Vec::new()),
             }
         };
-        lines.push(accent(&title, width));
+        lines.push(styled(&title, width, TITLE));
         lines.push(String::new());
         lines.extend(body);
         if let Some(status) = self.status() {
@@ -592,11 +592,10 @@ impl Wizard {
     // -- rendering --------------------------------------------------------
 
     fn root_lines(&self, width: usize) -> Vec<String> {
-        let column = self.root.value_column();
         self.root
             .view(VISIBLE)
             .iter()
-            .map(|view| row_line_aligned(view, width, column))
+            .map(|view| render_row(view, width, None))
             .collect()
     }
 }
@@ -610,41 +609,64 @@ impl fmt::Debug for Wizard {
     }
 }
 
-fn accent(text: &str, width: usize) -> String {
+const TITLE: &str = "\x1b[1;33m";
+const DANGER: &str = "\x1b[31m";
+
+fn styled(text: &str, width: usize, style: &str) -> String {
     let text = fit(text, width);
     if text.is_empty() {
         String::new()
     } else {
-        format!("{ACCENT}{text}{RESET}")
+        format!("{style}{text}{RESET}")
     }
 }
 
 fn muted(text: &str, width: usize) -> String {
-    let text = fit(text, width);
-    if text.is_empty() {
-        String::new()
-    } else {
-        format!("{MUTED}{text}{RESET}")
-    }
+    styled(text, width, MUTED)
 }
 
-/// One list row: two-space margin, selected row in the accent colour (which
-/// also colours its `›` marker) and reset at the end.
 pub(crate) fn row_line(view: &RowView, width: usize) -> String {
     row_line_aligned(view, width, 0)
 }
 
-/// One list row whose note/value column is left-aligned at `column`.
 pub(crate) fn row_line_aligned(view: &RowView, width: usize, column: usize) -> String {
+    render_row(view, width, Some(column))
+}
+
+// Size the plain text first so ANSI escapes never affect truncation or alignment.
+// The root menu keeps its count inline. Other pages share a value column.
+fn render_row(view: &RowView, width: usize, column: Option<usize>) -> String {
     if width <= 2 {
-        return view.line_aligned(width, column);
+        return view.line_aligned(width, column.unwrap_or_default());
     }
-    let line = format!("  {}", view.line_aligned(width - 2, column));
-    if view.marker {
-        accent(&line, width)
+    let (head, gap, value) = pad_column_parts(
+        &view.head(),
+        &view.note,
+        column.unwrap_or_default(),
+        width - 2,
+    );
+    let mut line = if view.marker && !head.is_empty() {
+        let style = match view.label.as_str() {
+            "Delete provider"
+            | "Delete model"
+            | "Delete models"
+            | "Remove models"
+            | "Remove authentication"
+            | "Discard" => DANGER,
+            _ => ACCENT,
+        };
+        format!("{style}  {head}{RESET}")
     } else {
-        line
+        format!("  {head}")
+    };
+    if !value.is_empty() {
+        let gap = if column.is_some() { gap } else { gap.min(1) };
+        line.push_str(&" ".repeat(gap));
+        line.push_str(MUTED);
+        line.push_str(&value);
+        line.push_str(RESET);
     }
+    line
 }
 
 #[cfg(test)]

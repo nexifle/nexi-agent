@@ -975,7 +975,7 @@ fn b2_thinking_supported_efforts_multi_select() {
     session.page("Thinking");
     let row = session.row("Supported efforts");
     assert!(
-        row.trim_end().ends_with('2'),
+        row.trim_end().ends_with("(2)"),
         "the value column shows the count: {row:?}"
     );
 
