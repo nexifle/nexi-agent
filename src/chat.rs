@@ -286,6 +286,10 @@ pub struct Chat {
     pub composer: Composer,
     /// Live configuration; replaced when the wizard saves a new one.
     pub config: Config,
+    /// Configuration the wizard saved and the host has not picked up yet.
+    /// `main` drains it with [`Chat::take_config_change`] and hands it to the
+    /// live session, which is what makes a save apply without a restart.
+    saved_config: Option<Config>,
     /// Where `config` is loaded from and saved to.
     pub config_path: PathBuf,
     /// The `/provider` wizard while it owns the composer.
@@ -692,10 +696,17 @@ impl Chat {
         };
         let mut redraw = wizard.poll();
         if let Some(config) = wizard.take_saved() {
+            self.saved_config = Some(config.clone());
             self.config = config;
             redraw = true;
         }
         redraw
+    }
+
+    /// Take the configuration the wizard saved, exactly once. `main` uses it to
+    /// reconfigure the running session instead of requiring a restart.
+    pub fn take_config_change(&mut self) -> Option<Config> {
+        self.saved_config.take()
     }
 
     pub fn expire_escape(&mut self) {
@@ -715,6 +726,7 @@ impl Chat {
             // drain the saved config here: `tick` runs before the read and
             // would never see it, and the new config must apply immediately.
             if let Some(config) = wizard.take_saved() {
+                self.saved_config = Some(config.clone());
                 self.config = config;
             }
             self.draft = self.stash.take().unwrap_or_default();

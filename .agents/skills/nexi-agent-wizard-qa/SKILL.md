@@ -1,6 +1,6 @@
 ---
 name: nexi-agent-wizard-qa
-description: End-to-end QA of the nexi-agent /provider wizard in this repo: scratch HOME, mock OpenAI-compatible server with request-body capture, real pty key sequences for the add and manage pages, and assertions on the written config.toml (mode 0600, no .tmp, new schema fields) plus reload. Use before reporting a wizard/config behaviour QA_passed, or when reproducing a wizard save, fetch, or request-wiring bug.
+description: End-to-end QA of the nexi-agent /provider wizard in this repo: scratch HOME, mock OpenAI-compatible server with request-body capture, real pty key sequences for the add, manage, model-management and model-detail pages, live reload across two mock servers, and assertions on the written config.toml (mode 0600, no .tmp, new schema fields) plus reload. Use before reporting a wizard/config behaviour QA_passed, or when reproducing a wizard save, fetch, model fetch/add/remove/refresh, or request-wiring bug.
 ---
 
 # nexi-agent wizard QA
@@ -72,7 +72,29 @@ echo "mock on $BASE"
 
 `rm -f "$QA/mock/port"` matters: the readiness loop must not read the port of
 an earlier run, or the app will be pointed at a dead port and the smoke fails
-with `error sending request for url (...)`.
+with `error sending request for url (...)`. Clear `requests.log`/`bodies.jsonl`
+too when a directory is reused, or the request counts of two runs add up.
+
+Two flags make the `/models` side scriptable, both without touching the default
+payload:
+
+- `--models FILE` replaces the model list (OpenRouter fields and garbage items
+  included), so metadata parsing and `Added` marking can be asserted.
+  Shape it on what the parser really accepts: an object without a string `id`
+  is skipped, but a bare JSON **string** element is taken as a model id (the
+  documented `["id", …]` form), so a garbage string renders as a model row.
+  Use an object (`{"garbage": true}`) when the point is "unparseable entry".
+- `--models-status 500` makes `GET /v1/models` fail, which is the only way to
+  reach the model-fetch failure page (B3 manage flow). Either
+  `Fetch available models` or `Refresh metadata` on a seeded provider lands on
+  `Unable to fetch models` + `500 Internal Server Error` and must render all
+  five actions in this order: `Retry`, `Edit API key`, `Edit base URL`,
+  `Add manually`, `Back`. Walk `Down` four times and check the `›` marker sits
+  on each row in turn; `Enter` on row 3 opens `Providers / {provider} / Base URL`
+  prefilled with the configured URL, and `Esc` there returns to the fetch page,
+  a second `Esc` (or `Enter` on `Back`) to `Providers / {provider} / Models`
+  with the config sha unchanged. An empty action list makes the page a dead end
+  where only `Retry` is reachable: that is a blocking finding.
 
 Expected: `mock on http://127.0.0.1:<n>/v1`, with `<n>` matching `PORT=<n>` in
 the server's stdout.
@@ -538,11 +560,392 @@ $D send Down Down; $D submit; $D frame "$QA/frame-delete-confirm.txt"
 # `› Cancel` is selected here
 ```
 
-## Step 10: cleanup
+## Step 10: model management and live reload (B3)
+
+Five management panes, two mock servers and one live reload. Nothing here
+restarts the CLI: every save is supposed to reach the running session.
+
+The pane map (row indexes are fixed, so drive them by index):
+
+```
+Providers / {provider}                        row 5 = Models
+Providers / {provider} / Models               0 View models (N)      1 Fetch available models
+                                              2 Add model manually   3 Remove models
+                                              4 Refresh metadata     then one row per model
+Providers / {provider} / Models / View models
+Providers / {provider} / Models / Fetch
+Providers / {provider} / Models / Add manually
+Providers / {provider} / Models / Remove
+Providers / {provider} / Models / Refresh
+Delete model(s)?                              Cancel (default) / Delete models
+```
+
+Row notes are display name (or id), then `1M`/`200K`/`2,048`, then `IMG` for
+an image input modality, then `Added` for an already-registered fetch row. An
+unset field is **omitted**, never `-`.
+
+### 10a: fixtures and a B3 config
+
+```sh
+D="$SKILL_DIR/scripts/wizard-drive.sh"
+QA=$(mktemp -d "${TMPDIR:-/tmp}/nexi-b3.XXXXXX")
+export NEXI_QA_HOME="$QA/home" NEXI_QA_DIR="$QA/out"
+export NEXI_QA_SOCKET="nexi-b3-$$"
+export NEXI_QA_KEY="${NEXI_QA_KEY:-sk-qa-scratch-fixture}"
+mkdir -p "$NEXI_QA_HOME/.config/nexi-agent" "$NEXI_QA_DIR" "$QA/mockA" "$QA/mockB"
+cat >"$QA/models-fetch.json" <<'EOF'
+[
+  {"id": "mock-model-1", "object": "model"},
+  {"id": "new-a", "object": "model", "context_length": 32000},
+  {"id": "new-b", "object": "model", "context_length": 64000}
+]
+EOF
+cat >"$QA/models-refresh.json" <<'EOF'
+[
+  {"id": "two-hundred", "context_length": 5000,
+   "pricing": {"prompt": "0.000001", "completion": "0.000002"}},
+  {"id": "bare-model", "context_length": 65536,
+   "pricing": {"prompt": "0.000003", "completion": "0.000015"},
+   "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}}
+]
+EOF
+cat >"$QA/models-openrouter.json" <<'EOF'
+[
+  {"id": "or-model", "context_length": 1000000,
+   "pricing": {"prompt": "0.000002", "completion": "0.000004", "input_cache_read": "0.0000005"},
+   "architecture": {"input_modalities": ["text", "image", "file"], "output_modalities": ["text"]},
+   "supported_parameters": ["tools", "tool_choice", "reasoning"]},
+  {"garbage": true},
+  "not-an-object",
+  {"id": "or-top", "top_provider": {"context_length": 128000}, "max_context_length": 128000}
+]
+EOF
+rm -f "$QA/mockA/port"
+python3 "$SKILL_DIR/scripts/mock_openai.py" --log-dir "$QA/mockA" --models "$QA/models-fetch.json" &
+MOCK_A_PID=$!
+for _ in $(seq 50); do [ -s "$QA/mockA/port" ] && break; sleep 0.1; done
+PORT_A=$(cat "$QA/mockA/port"); BASE_A="http://127.0.0.1:$PORT_A/v1"
+CONFIG="$NEXI_QA_HOME/.config/nexi-agent/config.toml"
+cat >"$CONFIG" <<EOF
+default_model = "qa-b3/million"
+
+[providers.qa-b3]
+name = "QA B3 Provider"
+api = "chat-completions"
+base_url = "$BASE_A"
+api_key_env = "NEXI_QA_KEY"
+models = ["million", "two-hundred", "img-model", "bare-model", "mock-model-1"]
+
+[providers.qa-b3.settings.million]
+display_name = "Million Model"
+context_window = 1000000
+
+[providers.qa-b3.settings.two-hundred]
+context_window = 200000
+
+[providers.qa-b3.settings.img-model]
+context_window = 2048
+input_modalities = ["text", "image"]
+EOF
+chmod 600 "$CONFIG"
+echo "QA=$QA PORT_A=$PORT_A"
+```
+
+Three models exercise the note columns: `million` (display name + `1M`),
+`two-hundred` (`200K`, text only so **no** `IMG`), `img-model` (`2,048 · IMG`).
+`bare-model` and `mock-model-1` carry no settings at all, so their note is
+empty — that is the "no `-` placeholder" assertion.
+
+### 10b: the submenu and the read-only list
+
+```sh
+$D start; $D wait "›" 15
+$D type "/provider"; $D submit; $D wait "Providers" 10
+$D send Down; $D submit; $D wait "Providers / Manage" 10
+$D submit; $D wait "Test connection" 10
+$D send Down Down Down Down Down; $D submit; $D wait "Refresh metadata" 10
+$D frame "$QA/frame-models-submenu.txt"
+$D send Home; $D submit; $D wait "View models" 10
+$D frame "$QA/frame-view-models.txt"
+$D send Escape
+```
+
+Submenu (actions, a blank line, then every registered model with its default
+marker):
+
+```
+  Providers / QA B3 Provider / Models
+
+  › View models                                                                                5
+    Fetch available models
+    Add model manually
+    Remove models
+    Refresh metadata
+
+    ◉ Million Model                                                                 million · 1M
+    ○ two-hundred                                                                           200K
+    ○ img-model                                                                      2,048 · IMG
+
+  ↑↓ select    enter open    esc back
+```
+
+`End` on the submenu scrolls to the bare rows; `bare-model` must print with no
+note at all. The list behind `View models` repeats them and ends with
+`5 models`.
+
+### 10c: fetch success, `Added` marking and the counters
+
+```sh
+$D send Down; $D submit; $D wait "Search models" 20
+$D frame "$QA/frame-fetch.txt"
+$D send Space; $D frame "$QA/frame-fetch-added.txt"
+$D send Down Space Down Space; $D frame "$QA/frame-fetch-selected.txt"
+$D submit; $D wait "Added 2 models" 10
+grep -n '^models' "$CONFIG"
+```
+
+Expected: `mock-model-1` is marked `Added` and `Space` on it leaves
+`0 selected · 2 new · 1 existing` unchanged; after selecting `new-a`/`new-b`
+the footer reads `2 selected · 2 new · 1 existing`; `enter` lands back on the
+submenu with `Added 2 models` and
+`models = [… "mock-model-1", "new-a", "new-b"]`. The response metadata
+(`context_length`) must land in the settings table:
+
+```toml
+[providers.qa-b3.settings.new-a]
+context_window = 32000
+
+[providers.qa-b3.settings.new-b]
+context_window = 64000
+```
+
+### 10d: `Add model manually` validation
+
+```sh
+$D send Down; $D submit; $D wait "Add manually" 10
+$D submit; $D frame "$QA/frame-manual-empty.txt"
+$D type "million"; $D submit; $D frame "$QA/frame-manual-duplicate.txt"
+$D send C-c; $D type "gamma,delta epsilon"; $D submit; $D wait "Added 3 models" 10
+grep -n '^models' "$CONFIG"
+```
+
+Expected statuses, all English: `Enter at least one model id`,
+`million is already registered`, then `Added 3 models`. Both separators split,
+so `gamma,delta epsilon` is **three** ids (`gamma`, `delta`, `epsilon`); an
+assertion that expects two is wrong, not the app.
+
+### 10e: `Remove models`, default `Cancel`, default-model repair
+
+```sh
+$D send Down; $D submit; $D wait "0 selected" 10
+$D send Space; $D submit; $D wait "Delete model(s)?" 10
+$D frame "$QA/frame-remove-confirm.txt"
+sha256sum "$CONFIG" >"$QA/sha-cancel.txt"
+$D submit                      # Enter on the default `Cancel`
+sha256sum -c "$QA/sha-cancel.txt"
+$D submit; $D wait "Delete model(s)?" 10; $D send Down; $D submit; $D wait "Deleted" 10
+grep -n '^default_model' "$CONFIG"
+```
+
+Expected: the confirmation page lists the ids and shows `› Cancel` before
+`Delete models`; `enter` there returns with the sha unchanged. The real
+removal prints `Deleted 1 models` and repairs the selection, because the
+deleted id was the active model:
+
+```toml
+default_model = "qa-b3/two-hundred"
+```
+
+### 10f: `Refresh metadata` fills only what the user left unset
+
+Restart the mock on the same port with the refresh payload:
+
+```sh
+kill "$MOCK_A_PID"; sleep 1
+python3 "$SKILL_DIR/scripts/mock_openai.py" --log-dir "$QA/mockA" --port "$PORT_A" \
+  --models "$QA/models-refresh.json" &
+MOCK_A_PID=$!
+sleep 1
+```
+
+```sh
+$D send Down; $D submit; $D wait "with new metadata" 20
+$D frame "$QA/frame-refresh.txt"
+$D send Space Down Space; $D submit; $D wait "Updated 2 models" 10
+sed -n '/settings.two-hundred/,/^$/p' "$CONFIG"
+$D submit; $D wait "No models available" 20
+$D submit; $D wait "No metadata changes" 10
+$D frame "$QA/frame-refresh-second.txt"
+```
+
+The empty list still needs an `enter` to publish the status: the page opens on
+`No models available`, and the second `enter` is what prints
+`No metadata changes`. Waiting for that text after a single `enter` hangs.
+
+The server reports `context_length: 5000` for `two-hundred`, whose
+`context_window` is `200000`. Only the pricing may land:
+
+```toml
+[providers.qa-b3.settings.two-hundred]
+context_window = 200000
+
+[providers.qa-b3.settings.two-hundred.pricing]
+input_per_million = 1.0
+output_per_million = 2.0
+```
+
+A refreshed model whose every reported field is already set is not even
+listed (`No models available`, `0 with new metadata`), and the second run
+answers `No metadata changes` — a listed model that reappears unchanged is a
+bug in the unset-only rule.
+### 10g: OpenRouter payload and garbage entries
+
+```sh
+kill "$MOCK_A_PID"; sleep 1
+python3 "$SKILL_DIR/scripts/mock_openai.py" --log-dir "$QA/mockA" --port "$PORT_A" \
+  --models "$QA/models-openrouter.json" &
+MOCK_A_PID=$!
+sleep 1
+$D send Escape; $D send Up Up Up; $D submit; $D wait "Search models" 20
+$D frame "$QA/frame-openrouter.txt"
+$D send Space; $D submit; $D wait "Added 1 models" 10
+sed -n '/settings.or-model/,/^$/p' "$CONFIG"
+```
+
+`{"garbage": true}` is skipped, the bare string renders as an id, and the
+fetch still succeeds. Metadata must land converted:
+
+```toml
+[providers.qa-b3.settings.or-model]
+context_window = 1000000
+input_modalities = ["text", "image", "file"]
+output_modalities = ["text"]
+
+[providers.qa-b3.settings.or-model.thinking]
+support = "auto"
+
+[providers.qa-b3.settings.or-model.capabilities]
+tool_calling = "enabled"
+
+[providers.qa-b3.settings.or-model.pricing]
+input_per_million = 2.0
+output_per_million = 4.0
+cache_read_per_million = 0.5
+```
+
+That single snippet proves per-token → per-million (`0.000002` → `2.0`,
+`0.0000005` → `0.5`), `architecture.*` → modalities and
+`supported_parameters` → `tool_calling` / `thinking.support = "auto"`.
+`or-top` (context only through `top_provider` / `max_context_length`) must
+show `128K` in the fetch row.
+
+### 10h: the model-fetch failure page
+
+```sh
+kill "$MOCK_A_PID"; sleep 1
+python3 "$SKILL_DIR/scripts/mock_openai.py" --log-dir "$QA/mockA" --port "$PORT_A" --models-status 500 &
+MOCK_A_PID=$!
+sleep 1
+sha256sum "$CONFIG" >"$QA/sha-fail.txt"
+$D submit; $D wait "Unable to fetch models" 20
+$D frame "$QA/frame-fetch-failed.txt"
+for i in 1 2 3 4; do $D send Down; $D frame "$QA/frame-fetch-failed-$i.txt"; done
+grep -o '› [A-Za-z ]*' "$QA"/frame-fetch-failed*.txt
+$D submit                      # Enter on `Back`
+sha256sum -c "$QA/sha-fail.txt"
+```
+
+Expected marker order, one per frame: `Retry`, `Edit API key`, `Edit base
+URL`, `Add manually`, `Back`; then the submenu is back and the config sha is
+unchanged.
+
+### 10i: live reload across two mocks
+
+Server A goes back to a working payload, B starts beside it:
+
+```sh
+kill "$MOCK_A_PID"; sleep 1
+python3 "$SKILL_DIR/scripts/mock_openai.py" --log-dir "$QA/mockA" --models "$QA/models-fetch.json" &
+MOCK_A_PID=$!
+python3 "$SKILL_DIR/scripts/mock_openai.py" --log-dir "$QA/mockB" --models "$QA/models-fetch.json" &
+MOCK_B_PID=$!
+for _ in $(seq 50); do [ -s "$QA/mockB/port" ] && break; sleep 0.1; done
+PORT_B=$(cat "$QA/mockB/port"); BASE_B="http://127.0.0.1:$PORT_B/v1"
+rm -f "$QA/mockA/requests.log" "$QA/mockA/bodies.jsonl"
+echo "BASE_B=$BASE_B"
+```
+
+Switch the active model (footer must move **before** any request):
+
+```sh
+$D send Escape                  # refresh page -> submenu (`Refresh metadata` row)
+$D send Home; $D send Down Down Down Down Down
+$D submit; $D wait "Refresh metadata" 10
+$D send Home; $D submit; $D wait "View models" 10
+$D send End; $D submit; $D wait "Model ID" 10
+$D send Down Down Down Down Down Down Down Down Down Down Down; $D submit
+$D frame "$QA/frame-default-switched.txt"
+grep -n '^default_model' "$CONFIG"
+```
+
+`Escape` from the submenu lands on the provider detail; `Home` + five `Down`
+is the deterministic way back to `Models` whatever row the detail cursor was
+left on. Do **not** count on the detail cursor already sitting on `Models`.
+
+The frame proves `Set as default` corrected the footer while the wizard was
+still open: `qa-b3/or-model · thinking default` instead of
+`qa-b3/two-hundred`.
+
+Repoint the provider, close the wizard, and send exactly one prompt:
+
+```sh
+$D send Escape Escape Escape; $D send Up Up Up
+$D submit; $D wait "Base URL" 10
+$D send C-c; $D type "$BASE_B"; $D submit; $D wait "Base URL saved" 10
+grep -n '^base_url' "$CONFIG"
+$D send Escape Escape Escape
+$D frame "$QA/frame-wizard-closed.txt"
+$D send C-c; $D type "which mock am i talking to"; $D submit; $D wait "MOCK_REPLY_OK" 20
+cat "$QA/mockB/bodies.jsonl"
+cat "$QA/mockA/requests.log" 2>/dev/null || echo "NO_MOCKA_REQUESTS"
+```
+
+Expected: `base_url` on disk is `$BASE_B`; the single prompt appears in
+`$QA/mockB/bodies.jsonl` with `"model":"or-model"`, and A logs
+`NO_MOCKA_REQUESTS`. A hit on **both** servers, or a hit on A with an empty B,
+means the worker kept the old client.
+
+A refused switch must be loud and harmless:
+
+```sh
+$D type "/provider"; $D submit; $D wait "Providers" 10
+$D send Down; $D submit; $D wait "Providers / Manage" 10; $D submit; $D wait "Test connection" 10
+$D send Down Down Down Down Down; $D submit; $D wait "Refresh metadata" 10
+$D send Home; $D submit; $D wait "View models" 10; $D send Down; $D submit; $D wait "Model ID" 10
+$D send Down Down Down; $D submit
+$D frame "$QA/frame-model-disabled.txt"
+$D send Down Down Down Down Down Down Down Down; $D submit
+$D frame "$QA/frame-switch-refused.txt"
+$D send Escape Escape Escape Escape Escape Escape
+rm -f "$QA/mockB/bodies.jsonl"
+$D send C-c; $D type "second prompt after refusal"; $D submit; $D wait "MOCK_REPLY_OK" 20
+cat "$QA/mockB/bodies.jsonl"
+```
+
+Expected: `Enabled` flips to `Disabled` and `enabled = false` is written; the
+`Set as default` save pushes a chat error
+`! Model img-model is disabled: enable it in the model detail page first` while
+the footer keeps `qa-b3/or-model`; the next prompt still lands on B with
+`"model":"or-model"`. The config `default_model` now points at the disabled
+model: the file and the running client intentionally disagree after a
+refused switch, so do not "repair" the file, re-enable the model instead.
+
+## Step 11: cleanup
 
 ```sh
 $D stop
-kill "$MOCK_PID" 2>/dev/null || true
+kill "$MOCK_PID" "$MOCK_A_PID" "$MOCK_B_PID" 2>/dev/null || true
+ss -ltn 2>/dev/null | grep -E '127\.0\.0\.1:(${PORT}|${PORT_A}|${PORT_B})$' || echo "no mock listeners"
 tmux -L "$NEXI_QA_SOCKET" ls 2>/dev/null || echo "no stray sessions"
 git status --short                    # no new files in the repo
 rm -rf "$QA"
@@ -567,7 +970,9 @@ do **not** prove a real emulator; say so instead of implying coverage.
 
 | symptom | cause | fix |
 | --- | --- | --- |
+| `OSError: [Errno 98] Address already in use` on a mock restart | the old server outlived `kill` (a failed restart overwrote its pid variable) | `ss -ltnp \| grep ':<port>'`, kill that pid, start again |
 | fetch page stuck on `Fetching…` | mock not listening, or wrong base URL | `cat "$QA/mock/requests.log"`, `cat "$QA/mock/port"` |
+| model fetch always fails with `500 Internal Server Error` | the mock was started with `--models-status 500` | restart it without the flag |
 | `5/6` page shows `Add manually` list | fetch failed | check `authorization:` line and the base URL trailing `/v1` |
 | Enter appears to do nothing | paste coalescing | always `submit`, never `send Enter` after `type` |
 | `timeout waiting for ...` | wrong page reached | `$D frame` and compare with the frames above |

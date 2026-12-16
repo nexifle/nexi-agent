@@ -64,7 +64,25 @@ Gunakan `--model local/model-a` atau ubah `default_model` di bagian atas TOML. N
 
 ## Wizard `/provider`
 
-Ketik `/provider` di composer untuk membuka wizard. Pilih `Tambah provider` untuk mengisi protokol, nama, base URL, lalu autentikasi dan model. Pilih `Kelola provider` untuk membuka daftar provider, mengubah pengaturan, menguji koneksi, menduplikasi, atau menghapusnya; `Hapus provider` membuka konfirmasi dengan pilihan awal `Cancel`. Konfigurasi baru ditulis ke TOML hanya saat Anda memilih `Save provider`, dan langsung berlaku tanpa memulai ulang CLI. Pengaturan detail per model belum tersedia pada milestone ini.
+Ketik `/provider` di composer untuk membuka wizard. Pilih `Add provider` untuk mengisi protokol, nama, base URL, lalu autentikasi dan model. Pilih `Manage provider` untuk membuka daftar provider, mengubah pengaturan, menguji koneksi, menduplikasi, atau menghapusnya; `Delete provider` membuka konfirmasi dengan pilihan awal `Cancel`. Konfigurasi baru ditulis ke TOML hanya saat Anda memilih `Save provider`, dan langsung berlaku tanpa memulai ulang CLI. Semua label di dalam wizard berbahasa Inggris.
+
+### Model dan metadata
+
+Baris `Models` pada detail provider membuka submenu yang memuat lima aksi lalu daftar model terdaftar:
+
+| Aksi | Perilaku |
+| --- | --- |
+| `View models` | Daftar model hanya-baca; baris menampilkan nama tampilan (atau ID), konteks terformat (`1M`, `200K`, `2,048`) bila diketahui, dan `IMG` bila `input_modalities` memuat `image`. Kolom yang tidak diketahui dilewati, bukan diganti tanda `-`. Model aktif membawa penanda terpilih. Footer berisi jumlah model. |
+| `Fetch available models` | Mengambil `GET {base_url}/models` di latar belakang, lalu multi-select dengan pencarian. Model yang sudah terdaftar ditandai `Added` dan tidak bisa dipilih lagi. Footer berbunyi `{dipilih} selected · {baru} new · {terdaftar} existing`. `enter` menambahkan ID baru beserta metadata dari respons. Halaman gagal menyediakan `Retry`, `Edit API key`, `Edit base URL`, `Add manually`, dan `Back`. |
+| `Add model manually` | ID dipisah koma atau spasi. Masukan kosong, ID duplikat, dan ID yang sudah terdaftar ditolak dengan pesan status; tidak ada yang ditulis saat ditolak. |
+| `Remove models` | Multi-select model terdaftar, lalu konfirmasi `Delete model(s)?` dengan pilihan awal `Cancel`. Setelah dihapus, `default_model` diperbaiki dengan aturan yang sama seperti penghapusan provider. |
+| `Refresh metadata` | Multi-select model terdaftar yang respons servernya kini membawa metadata. `enter` mengisi **hanya** kolom yang masih kosong: `context_window`, `max_input_tokens`, `max_output_tokens`, `input_modalities`, `output_modalities`, dan `pricing`. Nilai yang sudah Anda isi tidak pernah ditimpa, dan status berbunyi `Updated N models` atau `No metadata changes`. |
+
+Pembacaan `/models` menerima bentuk OpenAI `{"data":[{"id": …}]}` dan kolom tambahan OpenRouter: `context_length`, `top_provider.context_length`, `max_context_length`, `pricing.prompt`/`pricing.completion` (USD per token, dikalikan 1e6 untuk harga per satu juta token), `architecture.input_modalities`/`output_modalities`, serta `supported_parameters` (`tools` menjadi `capabilities.tool_calling`, `reasoning` menjadi `thinking.support = "auto"`). Kolom yang tidak ada dibiarkan kosong, dan entri yang tidak terbaca dilewati tanpa menggagalkan pengambilan daftar.
+
+### Perubahan konfigurasi langsung berlaku
+
+Setiap penyimpanan dari wizard diterapkan ke sesi yang sedang berjalan. Status model, effort, dan `context_window` di footer diperbarui seketika tanpa menunggu balasan, sedangkan klien HTTP dibangun ulang di thread pekerja sehingga riwayat percakapan tetap utuh. Model yang tidak aktif (`enabled = false`) dan konfigurasi yang gagal validasi ditolak dengan pesan, bukan gagal diam-diam. Bila klien baru tidak bisa dibangun, kesalahannya muncul sebagai pesan error di chat sementara klien lama tetap dipakai, sehingga percobaan kirim dapat diulang. Mengaktifkan model lain melalui `Set as default`, penghapusan model, atau penyimpanan yang mengubah `default_model` berlaku pada permintaan berikutnya.
 
 ## Pengembangan
 

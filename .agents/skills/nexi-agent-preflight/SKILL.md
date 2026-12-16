@@ -48,6 +48,12 @@ the repo.
 git grep -nE 'sk-[A-Za-z0-9_-]{20,}' -- ':!Cargo.lock' || echo "NO_API_KEYS"
 git grep -nE 'Bearer [A-Za-z0-9._-]{20,}' -- ':!Cargo.lock' || echo "NO_BEARER_TOKENS"
 git diff | grep -E '^\+.*(sk-[A-Za-z0-9_-]{20,}|Bearer [A-Za-z0-9._-]{20,})' || echo "DIFF_CLEAN"
+# `git grep` and `git diff` only see tracked content: a new, not-yet-added
+# file (e.g. the test designer's src/cases_<behaviour>.rs) is invisible to
+# both. Scan the untracked set explicitly.
+git ls-files --others --exclude-standard -z \
+  | xargs -0 -r grep -nE 'sk-[A-Za-z0-9_-]{20,}|Bearer [A-Za-z0-9._-]{20,}' \
+  || echo "UNTRACKED_CLEAN"
 grep -nE '^[[:space:]]*api_key[[:space:]]*=' config.example.toml README.md \
   || echo "NO_INLINE_KEYS_IN_DOCS"
 ```
@@ -58,8 +64,12 @@ Expected:
 NO_API_KEYS
 NO_BEARER_TOKENS
 DIFF_CLEAN
+UNTRACKED_CLEAN
 NO_INLINE_KEYS_IN_DOCS
 ```
+
+Do not skip `UNTRACKED_CLEAN` when `git status --short` shows `??` lines: the
+behaviour's own new test file is exactly the file the other two greps miss.
 
 The `{20,}` bound is deliberate: the suite stores short synthetic fixtures
 (`sk-test-123`, `sk-test-env-456`, `sk-inline`) to assert masking and header
@@ -167,7 +177,7 @@ step exists so a broken example is noticed even when the gate was skipped.
 | # | check | pass condition |
 | --- | --- | --- |
 | 1 | tree anchored | HEAD + `git status --short` recorded, only expected files |
-| 2 | secret hygiene | no literal key in tracked files or the diff |
+| 2 | secret hygiene | no literal key in tracked files, the diff, or untracked files (`UNTRACKED_CLEAN`) |
 | 3 | crate really recompiled | `Compiling nexi` in step 2 output |
 | 4 | `cargo fmt -- --check` | exit 0, no output |
 | 5 | `cargo clippy ... -D warnings` | exit 0 |

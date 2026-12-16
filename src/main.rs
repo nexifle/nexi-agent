@@ -2,6 +2,8 @@
 mod cases_b1;
 #[cfg(test)]
 mod cases_b2;
+#[cfg(test)]
+mod cases_b3;
 mod chat;
 mod config;
 mod llm;
@@ -140,17 +142,17 @@ fn main() -> anyhow::Result<()> {
     let mut chat = Chat::default();
     chat.directory = Some(directory);
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
-    chat.status = session.as_ref().map(|s| s.status.clone());
+    chat.status = session.as_ref().map(|s| s.status());
     chat.workdir = std::env::current_dir()?.display().to_string();
     // First run (no config yet): the wizard still knows where to save.
     chat.config_path = loaded_path
         .clone()
         .unwrap_or_else(|| config::Config::path().unwrap_or_default());
     if let Some(session) = &session {
-        chat.config = session.config.clone();
+        chat.config = session.config();
         chat.config_path = session.path.clone();
-        chat.effort = session.effort.clone();
-        chat.context_window = session.context_window;
+        chat.effort = session.effort();
+        chat.context_window = session.context_window();
     } else if let Some(config) = loaded_config {
         chat.config = config;
     }
@@ -166,6 +168,51 @@ fn main() -> anyhow::Result<()> {
         if chat.tick() {
             previous_size = None;
         }
+        // A wizard save applies to the running session without a restart: the
+        // worker rebuilds its client, and the footer is corrected immediately.
+        if let Some(config) = chat.take_config_change() {
+            previous_size = None;
+            match &session {
+                Some(active) => match active.reconfigure(config.clone()) {
+                    Ok(()) => {
+                        chat.status = Some(active.status());
+                        chat.effort = active.effort();
+                        chat.context_window = active.context_window();
+                    }
+                    // The old client keeps working: show why the save did not
+                    // take effect instead of failing silently.
+                    Err(error) => {
+                        chat.messages.push(('!', error.to_string()));
+                        chat.scroll.push(chat::Scroll::Bottom);
+                    }
+                },
+                // First valid configuration while in local mode: start the
+                // worker now so the very next prompt reaches the new endpoint.
+                None => {
+                    if config.select(None).is_ok() {
+                        match session::Session::start(
+                            config.clone(),
+                            chat.config_path.clone(),
+                            None,
+                            Vec::new(),
+                        ) {
+                            Ok(start) => {
+                                if let Some(started) = start.session {
+                                    chat.status = Some(started.status());
+                                    chat.effort = started.effort();
+                                    chat.context_window = started.context_window();
+                                    session = Some(started);
+                                }
+                            }
+                            Err(error) => {
+                                chat.messages.push(('!', error.to_string()));
+                                chat.scroll.push(chat::Scroll::Bottom);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // A wizard save can delete the provider/model the session points at.
         // Drop the client and continue in local mode instead of keeping a
         // session that can no longer build a request.
@@ -176,8 +223,9 @@ fn main() -> anyhow::Result<()> {
             chat.context_window = None;
             previous_size = None;
         }
+        // Poll unconditionally: besides prompt replies the worker reports a
+        // failed client rebuild here, which must reach the chat as an error.
         if let Some(session) = &session
-            && chat.waiting
             && let Some(reply) = session.poll()?
         {
             chat.finish(reply);

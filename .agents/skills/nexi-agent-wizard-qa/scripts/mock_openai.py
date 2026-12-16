@@ -9,11 +9,13 @@ contract can be asserted from a file:
     POST /v1/chat/completions  -> chat.completion with usage
     POST /v1/responses         -> Responses-shaped output
 
-usage: mock_openai.py --log-dir DIR [--port N] [--models FILE]
+usage: mock_openai.py --log-dir DIR [--port N] [--models FILE] [--models-status CODE]
 
-  --log-dir   directory for port, requests.log and bodies.jsonl (created if needed)
-  --port      0 picks a free port; the real one is written to DIR/port
-  --models    JSON file holding a list of model objects for GET /models
+  --log-dir        directory for port, requests.log and bodies.jsonl (created if needed)
+  --port           0 picks a free port; the real one is written to DIR/port
+  --models         JSON file holding a list of model objects for GET /models
+  --models-status  HTTP status for GET /models (default 200); use 500 to exercise
+                   the model-management failure page
 
 Prints `PORT=<n>` on stdout once it is listening. Authorization headers are
 masked in the logs: the token is never written to disk.
@@ -30,7 +32,7 @@ DEFAULT_MODELS = [
     {"id": "mock-model-2", "object": "model", "context_length": 4096},
 ]
 
-STATE = {"log_dir": ".", "models": DEFAULT_MODELS}
+STATE = {"log_dir": ".", "models": DEFAULT_MODELS, "models_status": 200}
 
 
 def log_request(handler, body: bytes) -> None:
@@ -76,6 +78,11 @@ class Handler(BaseHTTPRequestHandler):
         log_request(self, b"")
         path = self.path.split("?", 1)[0].rstrip("/")
         if path.endswith("/models"):
+            status = STATE["models_status"]
+            if status != 200:
+                return self._send(
+                    {"error": {"message": f"mock models failure {status}"}}, status
+                )
             return self._send({"object": "list", "data": STATE["models"]})
         return self._send({"error": {"message": "not found"}}, 404)
 
@@ -128,10 +135,12 @@ def main() -> int:
     parser.add_argument("--log-dir", required=True)
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--models")
+    parser.add_argument("--models-status", type=int, default=200)
     args = parser.parse_args()
 
     os.makedirs(args.log_dir, exist_ok=True)
     STATE["log_dir"] = args.log_dir
+    STATE["models_status"] = args.models_status
     if args.models:
         with open(args.models, encoding="utf-8") as handle:
             STATE["models"] = json.load(handle)

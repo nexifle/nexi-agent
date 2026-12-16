@@ -19,6 +19,14 @@ mod components;
 mod provider;
 
 pub use components::Key;
+// The `/models` parser and the "fill only unset fields" merge are pure, so the
+// acceptance tests drive them without a terminal. They stay crate visible: the
+// CLI is the only consumer.
+#[allow(unused_imports, reason = "re-exported for the parser and merge tests")]
+pub(crate) use provider::{
+    ModelEntry, ModelMetadata, apply as apply_metadata, parse_metadata, parse_models,
+    refresh_status,
+};
 
 use crate::config::Config;
 use components::{KeyParser, Row, RowView, Select, fit, pad};
@@ -78,9 +86,25 @@ pub enum Page {
     DeletePick,
     /// Delete confirmation, defaulting to `Cancel`; payload is the map key.
     DeleteConfirm { id: String },
-    /// Read-only model list; payload is the provider map key. `Enter` on a row
-    /// opens its model detail page.
+    /// Model management submenu; payload is the provider map key. Rows are
+    /// `View models`, `Fetch available models`, `Add model manually`,
+    /// `Remove models`, `Refresh metadata` followed by the registered models
+    /// themselves, so a model is always one `Enter` away.
     Models(String),
+    /// Read-only model list behind `View models`; payload is the provider key.
+    ViewModels(String),
+    /// `Fetch available models` for an existing provider: async loading,
+    /// success (multi-select) and failure share this page.
+    ModelFetch(String),
+    /// Comma/space separated model ids; payload is the provider key.
+    ModelManual(String),
+    /// Multi-select of the registered models; payload is the provider key.
+    ModelRemove(String),
+    /// `Delete model(s)?` confirmation, defaulting to `Cancel`.
+    ModelRemoveConfirm(String),
+    /// Multi-select of registered models whose server metadata is newer than
+    /// the unset fields of their settings; payload is the provider key.
+    ModelRefresh(String),
     /// Model detail settings list; payload is `(provider key, model id)`.
     ModelDetail { id: String, model: String },
     /// Token limits of a model.
@@ -255,25 +279,26 @@ impl Wizard {
     /// Unclamped frame: breadcrumb, body, status and hints.
     fn content(&self, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
-        let (title, body) =
-            if let Some(frame) = provider::frame(self.current(), &self.add, &self.config) {
-                let mut title = format!("  {}", frame.crumb);
-                if let Some(step) = frame.step {
-                    title = pad(&title, step, width);
-                }
-                let mut body = Vec::new();
-                if let Some(label) = frame.label {
-                    body.push(muted(&format!("  {label}"), width));
-                    body.push(String::new());
-                }
-                body.extend(self.add_body(width));
-                (title, body)
-            } else {
-                match self.current() {
-                    Page::Root => ("  Providers".to_owned(), self.root_lines(width)),
-                    _ => (String::new(), Vec::new()),
-                }
-            };
+        let (title, body) = if let Some(frame) =
+            provider::frame(self.current(), &self.add, &self.manage, &self.config)
+        {
+            let mut title = format!("  {}", frame.crumb);
+            if let Some(step) = frame.step {
+                title = pad(&title, step, width);
+            }
+            let mut body = Vec::new();
+            if let Some(label) = frame.label {
+                body.push(muted(&format!("  {label}"), width));
+                body.push(String::new());
+            }
+            body.extend(self.add_body(width));
+            (title, body)
+        } else {
+            match self.current() {
+                Page::Root => ("  Providers".to_owned(), self.root_lines(width)),
+                _ => (String::new(), Vec::new()),
+            }
+        };
         lines.push(accent(&title, width));
         lines.push(String::new());
         lines.extend(body);
@@ -299,7 +324,8 @@ impl Wizard {
 
     /// Breadcrumb of the current page, e.g. `Providers / Add`.
     pub fn breadcrumb(&self) -> String {
-        if let Some(frame) = provider::frame(self.current(), &self.add, &self.config) {
+        if let Some(frame) = provider::frame(self.current(), &self.add, &self.manage, &self.config)
+        {
             return frame.crumb;
         }
         match self.current() {
@@ -310,7 +336,8 @@ impl Wizard {
 
     /// Contextual key hints for the current page (plain text).
     pub fn hints(&self) -> String {
-        if let Some(frame) = provider::frame(self.current(), &self.add, &self.config) {
+        if let Some(frame) = provider::frame(self.current(), &self.add, &self.manage, &self.config)
+        {
             return frame.hints.to_owned();
         }
         match self.current() {
@@ -339,6 +366,9 @@ impl Wizard {
         }
         if let Some(status) = self.manage.poll_test() {
             self.set_status(Some(status));
+            redraw = true;
+        }
+        if self.manage.poll_fetch(&self.config) {
             redraw = true;
         }
         redraw
@@ -465,7 +495,13 @@ impl Wizard {
             | Page::DetailHeaders(_)
             | Page::DetailHeaderName { .. }
             | Page::DetailHeaderValue { .. }
-            | Page::Models(_) => self.handle_manage(key),
+            | Page::Models(_)
+            | Page::ViewModels(_)
+            | Page::ModelFetch(_)
+            | Page::ModelManual(_)
+            | Page::ModelRemove(_)
+            | Page::ModelRemoveConfirm(_)
+            | Page::ModelRefresh(_) => self.handle_manage(key),
             Page::ModelDetail { .. }
             | Page::ModelLimits { .. }
             | Page::ModelThinking { .. }

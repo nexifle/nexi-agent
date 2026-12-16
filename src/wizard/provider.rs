@@ -71,6 +71,24 @@ const DETAIL_VISIBLE: usize = 9;
 /// Model rows visible on the read-only `View models` page.
 const MODEL_VISIBLE: usize = 8;
 
+/// Action rows of the `Models` submenu, before the registered models.
+const MODEL_ACTIONS: usize = 5;
+
+/// Actions of the manage model-fetch failure page, in display order.
+///
+/// Built in one place and installed by `ManageFlow::default` and on every
+/// request, so the page can never render without its five rows (a `Default`
+/// impl that left the list empty made the failure page a dead end).
+fn model_fetch_actions() -> Select {
+    Select::new(vec![
+        Row::new("Retry"),
+        Row::new("Edit API key"),
+        Row::new("Edit base URL"),
+        Row::new("Add manually"),
+        Row::new("Back"),
+    ])
+}
+
 /// Row of the detail list that carries the first command.
 const DETAIL_FIRST_ACTION: usize = 6;
 
@@ -176,8 +194,13 @@ pub(crate) struct Frame {
 ///
 /// The model-fetch page picks its hints from the async state, hence the flow
 /// argument. The manage pages need the config for the provider display names.
-pub(crate) fn frame(page: &Page, flow: &ProviderFlow, config: &Config) -> Option<Frame> {
-    if let Some(frame) = manage_frame(page, config) {
+pub(crate) fn frame(
+    page: &Page,
+    flow: &ProviderFlow,
+    manage: &ManageFlow,
+    config: &Config,
+) -> Option<Frame> {
+    if let Some(frame) = manage_frame(page, manage, config) {
         return Some(frame);
     }
     if *page == Page::AddFetch {
@@ -238,7 +261,7 @@ pub(crate) fn frame(page: &Page, flow: &ProviderFlow, config: &Config) -> Option
 }
 
 /// Breadcrumb/title/hints of the `Manage provider` family.
-fn manage_frame(page: &Page, config: &Config) -> Option<Frame> {
+fn manage_frame(page: &Page, manage: &ManageFlow, config: &Config) -> Option<Frame> {
     let (crumb, label, hints) = match page {
         Page::Manage => (
             "Providers / Manage".to_owned(),
@@ -316,9 +339,41 @@ fn manage_frame(page: &Page, config: &Config) -> Option<Frame> {
             },
         ),
         Page::Models(id) => (
-            format!("Providers / {} / View models", detail_name(config, id)),
-            Some("View models"),
+            format!("Providers / {} / Models", detail_name(config, id)),
+            None,
             "↑↓ select    enter open    esc back",
+        ),
+        Page::ViewModels(id) => (
+            format!(
+                "Providers / {} / Models / View models",
+                detail_name(config, id)
+            ),
+            None,
+            "↑↓ select    enter open    esc back",
+        ),
+        Page::ModelFetch(id) => (
+            format!("Providers / {} / Models / Fetch", detail_name(config, id)),
+            None,
+            fetch_hints(&manage.fetch_state, false),
+        ),
+        Page::ModelManual(id) => (
+            format!(
+                "Providers / {} / Models / Add manually",
+                detail_name(config, id)
+            ),
+            Some("Add models manually"),
+            "enter add    esc back",
+        ),
+        Page::ModelRemove(id) => (
+            format!("Providers / {} / Models / Remove", detail_name(config, id)),
+            None,
+            "↑↓ select    space toggle    enter continue    esc back",
+        ),
+        Page::ModelRemoveConfirm(_) => ("Delete model(s)?".to_owned(), None, CONFIRM_HINTS),
+        Page::ModelRefresh(id) => (
+            format!("Providers / {} / Models / Refresh", detail_name(config, id)),
+            None,
+            fetch_hints(&manage.fetch_state, true),
         ),
         Page::ModelDetail { id, model } => (model_crumb(config, id, model, ""), None, MODEL_HINTS),
         Page::ModelLimits { id, model } => (
@@ -441,12 +496,218 @@ impl FetchState {
     }
 }
 
+/// Hints of the manage fetch/refresh page for the current async state.
+fn fetch_hints(state: &FetchState, refresh: bool) -> &'static str {
+    match state {
+        FetchState::Loading => "esc cancel",
+        FetchState::Ready if refresh => "space toggle    enter apply    esc back",
+        FetchState::Ready => "space toggle    enter add    esc back",
+        FetchState::Failed(_) => "↑↓ select    enter confirm    esc back",
+    }
+}
+
 /// One model advertised by `GET {base_url}/models`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ModelEntry {
-    id: String,
-    /// `context_length` / `context_window`, when the server reports one.
-    context: Option<u64>,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ModelEntry {
+    pub(crate) id: String,
+    /// Everything the server told us about it; missing fields stay `None`.
+    pub(crate) meta: ModelMetadata,
+}
+
+/// Model metadata recovered from a `/models` response.
+///
+/// Every field is optional: a server that only returns ids leaves all of them
+/// `None`, and nothing is ever inferred. `apply_unset` is the single place that
+/// copies a value into [`ModelSettings`], and it deliberately only fills fields
+/// the user has not set (see [`ModelMetadata::apply_unset`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ModelMetadata {
+    pub(crate) context_window: Option<u64>,
+    pub(crate) max_input_tokens: Option<u64>,
+    pub(crate) max_output_tokens: Option<u64>,
+    pub(crate) input_modalities: Option<Vec<Modality>>,
+    pub(crate) output_modalities: Option<Vec<Modality>>,
+    pub(crate) pricing: Option<Pricing>,
+    /// `supported_parameters` contains `tools`.
+    pub(crate) tool_calling: Option<bool>,
+    /// `supported_parameters` contains `reasoning`.
+    pub(crate) reasoning: bool,
+}
+
+impl ModelMetadata {
+    /// Whether the response carried anything at all.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.context_window.is_none()
+            && self.max_input_tokens.is_none()
+            && self.max_output_tokens.is_none()
+            && self.input_modalities.is_none()
+            && self.output_modalities.is_none()
+            && self.pricing.is_none()
+            && self.tool_calling.is_none()
+            && !self.reasoning
+    }
+
+    /// Short human labels of the fields this metadata would **actually** fill,
+    /// i.e. the ones the settings still leave unset. A field the user already
+    /// set is never listed, because it will never be overwritten.
+    fn labels(&self, settings: &ModelSettings) -> Vec<&'static str> {
+        let mut labels = Vec::new();
+        if self.context_window.is_some() && settings.context_window.is_none() {
+            labels.push("context");
+        }
+        if self.max_input_tokens.is_some() && settings.max_input_tokens.is_none() {
+            labels.push("max input");
+        }
+        if self.max_output_tokens.is_some() && settings.max_output_tokens.is_none() {
+            labels.push("max output");
+        }
+        if self.input_modalities.is_some() && settings.input_modalities.is_none() {
+            labels.push("input modalities");
+        }
+        if self.output_modalities.is_some() && settings.output_modalities.is_none() {
+            labels.push("output modalities");
+        }
+        if self.pricing.is_some() && settings.pricing.is_none() {
+            labels.push("pricing");
+        }
+        labels
+    }
+
+    /// Fill a settings clone with whatever this metadata offers **and** the
+    /// user has not set yet.
+    ///
+    /// The rule, shared by `Fetch available models` and `Refresh metadata`:
+    /// only `None` fields are written. A value that is already present is user
+    /// intent (or an earlier refresh) and is never overwritten, so refreshing
+    /// can never lose an edit made in the model detail pages.
+    pub(crate) fn apply_unset(&self, settings: &mut ModelSettings) -> bool {
+        let mut changed = false;
+        let mut set = |slot: &mut Option<NonZeroU64>, value: Option<u64>| {
+            if let (Some(value), None) = (value, slot.as_ref()) {
+                let value = NonZeroU64::new(value);
+                if value.is_some() {
+                    *slot = value;
+                    changed = true;
+                }
+            }
+        };
+        set(&mut settings.context_window, self.context_window);
+        set(&mut settings.max_input_tokens, self.max_input_tokens);
+        set(&mut settings.max_output_tokens, self.max_output_tokens);
+        if settings.input_modalities.is_none()
+            && let Some(modalities) = &self.input_modalities
+        {
+            settings.input_modalities = Some(modalities.clone());
+            changed = true;
+        }
+        if settings.output_modalities.is_none()
+            && let Some(modalities) = &self.output_modalities
+        {
+            settings.output_modalities = Some(modalities.clone());
+            changed = true;
+        }
+        if settings.pricing.is_none()
+            && let Some(pricing) = &self.pricing
+        {
+            settings.pricing = Some(pricing.clone());
+            changed = true;
+        }
+        if let Some(tool_calling) = self.tool_calling {
+            let capabilities = settings
+                .capabilities
+                .get_or_insert_with(Capabilities::default);
+            if capabilities.tool_calling.is_none() {
+                capabilities.tool_calling = Some(if tool_calling {
+                    Tristate::Enabled
+                } else {
+                    Tristate::Disabled
+                });
+                changed = true;
+            }
+        }
+        if self.reasoning {
+            let thinking = settings.thinking.get_or_insert_with(Thinking::default);
+            if thinking.support.is_none() {
+                // `Auto` keeps the decision with the request builder instead of
+                // claiming a format we do not know.
+                thinking.support = Some(Tristate::Auto);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+/// Fill the still-unset fields of `settings` from `meta`.
+///
+/// The rule `Refresh metadata` is built on, exposed as a pure function so it can
+/// be tested without a terminal: a field the user already set is never
+/// overwritten, and a metadata value that would not change anything is not
+/// counted. Returns whether anything changed.
+pub(crate) fn apply(settings: &mut ModelSettings, meta: &ModelMetadata) -> bool {
+    meta.apply_unset(settings)
+}
+
+/// Status of a refresh run: `Updated N models`, or `No metadata changes`.
+pub(crate) fn refresh_status(updated: usize) -> String {
+    if updated == 0 {
+        "No metadata changes".to_owned()
+    } else {
+        format!("Updated {updated} models")
+    }
+}
+
+/// Read an unsigned integer from a JSON number or a numeric string.
+fn as_u64(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+}
+
+/// Read a finite, non-negative float from a JSON number or numeric string.
+fn as_f64(value: &Value) -> Option<f64> {
+    let value = value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))?;
+    value.is_finite().then_some(value)
+}
+
+/// Lowercase configuration spelling of a modality.
+fn modality_name(modality: Modality) -> &'static str {
+    match modality {
+        Modality::Text => "text",
+        Modality::Image => "image",
+        Modality::Audio => "audio",
+        Modality::Video => "video",
+        Modality::File => "file",
+    }
+}
+
+/// USD per token → USD per million, rounded back to the 6 decimals a price can
+/// carry so `0.000003` becomes exactly `3.0` and not `3.0000000000000004`.
+fn per_million(value: f64) -> f64 {
+    let per_million = value * 1e6;
+    (per_million * 1e6).round() / 1e6
+}
+
+/// First modality matching `name` (case-insensitive), when it is one we know.
+fn modality(name: &str) -> Option<Modality> {
+    let name = name.trim().to_lowercase();
+    INPUT_MODALITIES
+        .into_iter()
+        .find(|candidate| modality_name(*candidate) == name)
+}
+
+/// Modality list of `architecture.input_modalities` / `output_modalities`.
+/// Unknown names are dropped; an empty result means "not reported".
+fn modalities(value: &Value) -> Option<Vec<Modality>> {
+    let list: Vec<Modality> = value
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(modality)
+        .collect();
+    (!list.is_empty()).then_some(list)
 }
 
 /// What the worker thread sends back. It carries the generation of the request
@@ -554,8 +815,8 @@ fn custom_headers(
 }
 
 /// Accept `{"data":[…]}` (OpenAI), `{"models":[…]}` (Ollama) and a bare
-/// `["id", …]`. Entries without a string `id` are ignored.
-fn parse_models(value: &Value) -> Vec<ModelEntry> {
+/// `["id", …]`. Entries without a string `id` are skipped, never fatal.
+pub(crate) fn parse_models(value: &Value) -> Vec<ModelEntry> {
     let entries = value
         .get("data")
         .and_then(Value::as_array)
@@ -569,7 +830,7 @@ fn parse_models(value: &Value) -> Vec<ModelEntry> {
         match entry {
             Value::String(id) if !id.is_empty() => models.push(ModelEntry {
                 id: id.clone(),
-                context: None,
+                meta: ModelMetadata::default(),
             }),
             Value::Object(map) => {
                 let Some(id) = map.get("id").and_then(Value::as_str) else {
@@ -578,13 +839,9 @@ fn parse_models(value: &Value) -> Vec<ModelEntry> {
                 if id.is_empty() {
                     continue;
                 }
-                let context = map
-                    .get("context_length")
-                    .and_then(Value::as_u64)
-                    .or_else(|| map.get("context_window").and_then(Value::as_u64));
                 models.push(ModelEntry {
                     id: id.to_owned(),
-                    context,
+                    meta: parse_metadata(map),
                 });
             }
             _ => {}
@@ -593,15 +850,102 @@ fn parse_models(value: &Value) -> Vec<ModelEntry> {
     models
 }
 
-/// Context size for the right-hand column: `1M`, `200K`, `128K`.
+/// Metadata of one `/models` entry.
+///
+/// OpenAI only returns ids. OpenRouter additionally reports
+/// `context_length`, `top_provider`, `pricing` (USD **per token**) and
+/// `architecture`; every field is optional and an unreadable one is ignored
+/// so a single odd entry can never fail the whole fetch.
+pub(crate) fn parse_metadata(map: &serde_json::Map<String, Value>) -> ModelMetadata {
+    let top = map.get("top_provider");
+    let context_window = map
+        .get("context_length")
+        .and_then(as_u64)
+        .or_else(|| {
+            top.and_then(|top| top.get("context_length"))
+                .and_then(as_u64)
+        })
+        .or_else(|| map.get("max_context_length").and_then(as_u64))
+        .or_else(|| map.get("context_window").and_then(as_u64));
+    let max_output_tokens = map
+        .get("max_output_tokens")
+        .and_then(as_u64)
+        .or_else(|| map.get("max_completion_tokens").and_then(as_u64))
+        .or_else(|| {
+            top.and_then(|top| top.get("max_completion_tokens"))
+                .and_then(as_u64)
+        });
+    let max_input_tokens = map.get("max_input_tokens").and_then(as_u64);
+    let architecture = map.get("architecture");
+    let input_modalities = architecture
+        .and_then(|architecture| architecture.get("input_modalities"))
+        .and_then(modalities);
+    let output_modalities = architecture
+        .and_then(|architecture| architecture.get("output_modalities"))
+        .and_then(modalities);
+    // OpenRouter quotes USD per token, so a per-million figure is ×1e6.
+    let pricing = map
+        .get("pricing")
+        .map(|pricing| Pricing {
+            input_per_million: pricing.get("prompt").and_then(as_f64).map(per_million),
+            output_per_million: pricing.get("completion").and_then(as_f64).map(per_million),
+            cache_read_per_million: pricing
+                .get("input_cache_read")
+                .and_then(as_f64)
+                .map(per_million),
+            cache_write_per_million: pricing
+                .get("input_cache_write")
+                .and_then(as_f64)
+                .map(per_million),
+        })
+        .filter(|pricing| {
+            pricing.input_per_million.is_some()
+                || pricing.output_per_million.is_some()
+                || pricing.cache_read_per_million.is_some()
+                || pricing.cache_write_per_million.is_some()
+        });
+    let supported: Vec<&str> = map
+        .get("supported_parameters")
+        .and_then(Value::as_array)
+        .map(|values| values.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    ModelMetadata {
+        context_window,
+        max_input_tokens,
+        max_output_tokens,
+        input_modalities,
+        output_modalities,
+        pricing,
+        tool_calling: (!supported.is_empty()).then(|| supported.contains(&"tools")),
+        reasoning: supported.contains(&"reasoning"),
+    }
+}
+
+/// Context size for a row column: `1M`, `200K`, `128K`, `2,048`.
+///
+/// Whole millions and whole thousands use the short form, anything else keeps
+/// the exact number with thousands separators.
 fn format_context(context: u64) -> String {
     if context >= 1_000_000 {
         format!("{}M", context / 1_000_000)
-    } else if context >= 1_000 {
+    } else if context >= 1_000 && context.is_multiple_of(1_000) {
         format!("{}K", context / 1_000)
     } else {
-        context.to_string()
+        thousands(context)
     }
+}
+
+/// `2048` → `2,048`.
+fn thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// Spinner glyph for a given tick. Deterministic by construction.
@@ -612,7 +956,12 @@ fn spinner(tick: u64) -> &'static str {
 /// Read-only viewport of a [`MultiSelect`] (`components::MultiSelect::view`
 /// needs `&mut`, but `Wizard::lines` is `&self`). Mirrors its windowing and
 /// the `registered` note formatting.
-fn fetch_rows(list: &MultiSelect, visible: usize, width: usize) -> Vec<String> {
+fn fetch_rows(
+    list: &MultiSelect,
+    visible: usize,
+    width: usize,
+    registered_note: &str,
+) -> Vec<String> {
     let rows = list.visible_rows();
     let len = rows.len();
     if len == 0 || visible == 0 {
@@ -629,11 +978,15 @@ fn fetch_rows(list: &MultiSelect, visible: usize, width: usize) -> Vec<String> {
     let start = start.min(len - visible);
     let mut out = Vec::with_capacity(visible.min(list.len()));
     for (offset, row) in rows[start..(start + visible).min(len)].iter().enumerate() {
+        // A registered row keeps its metadata and gains the marker, so an
+        // `Added` model still shows its context in the manage fetch list.
         let note = if row.registered {
             if row.note.is_empty() {
-                "registered".to_owned()
+                registered_note.to_owned()
+            } else if row.note.ends_with(registered_note) {
+                row.note.clone()
             } else {
-                format!("{} · registered", row.note)
+                format!("{} · {registered_note}", row.note)
             }
         } else {
             row.note.clone()
@@ -892,7 +1245,7 @@ impl ProviderFlow {
                 // A fresh result starts unselected; membership of the current
                 // draft is shown through the `registered` note instead.
                 let mut row = MultiRow::new(model.id.clone()).with_checked(false);
-                if let Some(context) = model.context {
+                if let Some(context) = model.meta.context_window {
                     row = row.with_note(format_context(context));
                 }
                 if self.model_ids.contains(&model.id) {
@@ -931,7 +1284,7 @@ impl ProviderFlow {
 /// cursor, detail settings cursor, the text field of a pending edit and the
 /// protocol/model lists. Survives `push`/`pop`, which is what restores the
 /// parent selection after `Esc`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ManageFlow {
     /// Search input of the provider list.
     query: TextInput,
@@ -957,14 +1310,95 @@ pub(crate) struct ManageFlow {
     delete_list: Select,
     /// Provider map keys matching `delete_list.rows`.
     delete_ids: Vec<String>,
-    /// Read-only model rows of the `View models` page.
-    models: Select,
+    /// Rows of the `Models` submenu: five actions, then the registered models.
+    submenu: Select,
+    /// Registered model ids parallel to the model rows of `submenu`.
+    submenu_models: Vec<String>,
+    /// Read-only rows of the `View models` page.
+    view: Select,
+    /// Registered model ids parallel to `view.rows`.
+    view_models: Vec<String>,
+    /// Result rows of the manage model fetch (`Fetch available models`).
+    fetch: MultiSelect,
+    /// Entries behind `fetch.rows`, parallel, so a selection can be merged with
+    /// the metadata the server reported.
+    fetch_entries: Vec<ModelEntry>,
+    /// Async state of the manage model fetch.
+    fetch_state: FetchState,
+    /// Actions of the fetch failure page, in display order.
+    fetch_actions: Select,
+    /// In-flight manage model fetch.
+    fetch_job: Option<FetchJob>,
+    /// Bumped on every request, so stale replies are ignored.
+    fetch_generation: u64,
+    /// Provider key of the last started fetch.
+    fetch_provider: Option<String>,
+    /// `true` while the same job feeds `Refresh metadata` instead of the add
+    /// list; both pages share the request path and the job slot.
+    fetch_refresh: bool,
+    /// Manual model id entry of `Add model manually`.
+    manual: TextInput,
+    /// Registered models on `Remove models`.
+    remove: MultiSelect,
+    /// Registered model ids parallel to `remove.rows`.
+    remove_models: Vec<String>,
+    /// Ids picked for deletion, kept for the confirmation page.
+    pending_remove: Vec<String>,
+    /// Two-action model delete confirmation (index 0 is `Cancel`).
+    remove_confirm: Confirm,
+    /// Registered models whose server metadata would fill a still-unset field.
+    refresh: MultiSelect,
+    /// Metadata behind `refresh.rows`, parallel.
+    refresh_meta: Vec<ModelMetadata>,
     /// In-flight `Test connection` request.
     test_job: Option<TestJob>,
     /// Set when the worker could not be spawned; drained by `poll_test`.
     test_error: Option<String>,
     /// Bumped on every test, so stale replies are ignored.
     test_generation: u64,
+}
+
+/// Every page list starts empty except the fetch failure actions: that page is
+/// reachable straight from a failed request, so its rows must already exist.
+impl Default for ManageFlow {
+    fn default() -> Self {
+        Self {
+            query: TextInput::default(),
+            list: Select::default(),
+            ids: Vec::new(),
+            detail: SettingsList::default(),
+            edit: TextInput::default(),
+            key: SecretInput::default(),
+            protocol: Select::default(),
+            auth: Select::default(),
+            headers: Select::default(),
+            confirm: Confirm::default(),
+            delete_list: Select::default(),
+            delete_ids: Vec::new(),
+            submenu: Select::default(),
+            submenu_models: Vec::new(),
+            view: Select::default(),
+            view_models: Vec::new(),
+            fetch: MultiSelect::default(),
+            fetch_entries: Vec::new(),
+            fetch_state: FetchState::default(),
+            fetch_actions: model_fetch_actions(),
+            fetch_job: None,
+            fetch_generation: 0,
+            fetch_provider: None,
+            fetch_refresh: false,
+            manual: TextInput::default(),
+            remove: MultiSelect::default(),
+            remove_models: Vec::new(),
+            pending_remove: Vec::new(),
+            remove_confirm: Confirm::default(),
+            refresh: MultiSelect::default(),
+            refresh_meta: Vec::new(),
+            test_job: None,
+            test_error: None,
+            test_generation: 0,
+        }
+    }
 }
 
 impl ManageFlow {
@@ -1029,12 +1463,11 @@ impl ManageFlow {
         );
     }
 
-    /// Fill the read-only model list of `id`.
-    fn rebuild_models(&mut self, config: &Config, id: &str) {
-        let default = config
-            .default_model
-            .split_once('/')
-            .and_then(|(provider, model)| (provider == id).then_some(model.to_owned()));
+    /// Fill the read-only `View models` list: display name (or id), the
+    /// formatted context when known, `IMG` when the model accepts images and
+    /// the checked marker of the active model. Unknown columns are omitted,
+    /// never replaced by a placeholder.
+    fn rebuild_view(&mut self, config: &Config, id: &str) {
         let rows = config
             .providers
             .get(id)
@@ -1043,14 +1476,104 @@ impl ManageFlow {
                     .models
                     .iter()
                     .map(|model| {
+                        let mut row = Row::new(display(config, id, model))
+                            .with_note(model_note(config, id, model));
                         // The model `default_model` points at is the active one.
-                        Row::new(model.clone())
-                            .with_checked(default.as_deref() == Some(model.as_str()))
+                        row = row.with_checked(is_default(config, id, model));
+                        row
                     })
                     .collect()
             })
             .unwrap_or_default();
-        self.models = Select::new(rows);
+        self.view_models = config
+            .providers
+            .get(id)
+            .map(|provider| provider.models.clone())
+            .unwrap_or_default();
+        self.view = Select::new(rows);
+    }
+
+    /// Fill the `Models` submenu: the five model-management actions followed by
+    /// one row per registered model, so a model stays one `Enter` away.
+    fn rebuild_submenu(&mut self, config: &Config, id: &str) {
+        let previous = self.submenu.selected;
+        let models: Vec<String> = config
+            .providers
+            .get(id)
+            .map(|provider| provider.models.clone())
+            .unwrap_or_default();
+        let mut rows = vec![
+            Row::new("View models").with_note(models.len().to_string()),
+            Row::new("Fetch available models"),
+            Row::new("Add model manually"),
+            Row::new("Remove models"),
+            Row::new("Refresh metadata"),
+        ];
+        for model in &models {
+            let mut row =
+                Row::new(display(config, id, model)).with_note(model_note(config, id, model));
+            row = row.with_checked(is_default(config, id, model));
+            rows.push(row);
+        }
+        self.submenu_models = models;
+        let len = rows.len();
+        self.submenu = Select::new(rows);
+        if len > 0 {
+            self.submenu.click(previous.min(len - 1), MODEL_VISIBLE);
+        }
+    }
+
+    /// Fill the `Remove models` multi-select with the registered models.
+    fn rebuild_remove(&mut self, config: &Config, id: &str) {
+        let models: Vec<String> = config
+            .providers
+            .get(id)
+            .map(|provider| provider.models.clone())
+            .unwrap_or_default();
+        self.remove = MultiSelect::new(
+            models
+                .iter()
+                .map(|model| {
+                    MultiRow::new(display(config, id, model))
+                        .with_note(model_note(config, id, model))
+                })
+                .collect(),
+        );
+        self.remove_models = models;
+    }
+
+    /// Replace the fetch list with a fresh result. Models already registered
+    /// for `id` are marked `Added` and can never be selected.
+    fn set_fetch_models(&mut self, models: Vec<ModelEntry>, config: &Config) {
+        let registered: Vec<String> = self
+            .fetch_provider
+            .as_ref()
+            .and_then(|id| config.providers.get(id))
+            .map(|provider| provider.models.clone())
+            .unwrap_or_default();
+        let rows = models
+            .iter()
+            .map(|model| {
+                let mut row = MultiRow::new(model.id.clone()).with_checked(false);
+                let mut note = model
+                    .meta
+                    .context_window
+                    .map(format_context)
+                    .unwrap_or_default();
+                if registered.contains(&model.id) {
+                    row = row.mark_registered();
+                    note = if note.is_empty() {
+                        "Added".to_owned()
+                    } else {
+                        format!("{note} · Added")
+                    };
+                }
+                row.with_note(note)
+            })
+            .collect();
+        self.fetch = MultiSelect::new(rows);
+        self.fetch_entries = models;
+        self.fetch_state = FetchState::Ready;
     }
 
     /// Rebuild the `Headers` rows of `id`, keeping the cursor on the same
@@ -1111,7 +1634,128 @@ impl ManageFlow {
 
     /// Whether the `Test connection` worker is still running.
     pub(crate) fn busy(&self) -> bool {
-        self.test_job.is_some()
+        self.test_job.is_some() || self.fetch_job.is_some()
+    }
+
+    /// Start a `GET {base_url}/models` request for `provider` (an existing
+    /// provider, so the stored credentials and headers are used). `refresh`
+    /// selects which page consumes the result.
+    fn start_fetch(&mut self, config: &Config, id: &str, refresh: bool) {
+        self.fetch_generation = self.fetch_generation.wrapping_add(1);
+        let generation = self.fetch_generation;
+        self.fetch_job = None;
+        self.fetch_state = FetchState::Loading;
+        // Re-arm the failure page for this request: same five rows, cursor on
+        // `Retry`, whatever state a previous failure left behind.
+        self.fetch_actions = model_fetch_actions();
+        self.fetch_provider = Some(id.to_owned());
+        self.fetch_refresh = refresh;
+        self.fetch = MultiSelect::new(Vec::new());
+        self.fetch_entries.clear();
+        self.refresh = MultiSelect::new(Vec::new());
+        self.refresh_meta.clear();
+        let Some(provider) = config.providers.get(id) else {
+            self.fetch_state = FetchState::Failed("The provider no longer exists".to_owned());
+            return;
+        };
+        let request = FetchRequest {
+            base_url: provider.base_url.clone(),
+            key: resolve_key(provider),
+            headers: provider.headers.clone(),
+            timeout: FETCH_TIMEOUT,
+        };
+        match spawn_models_worker(request, generation) {
+            Ok(rx) => self.fetch_job = Some(FetchJob { generation, rx }),
+            Err(error) => {
+                self.fetch_state =
+                    FetchState::Failed(format!("Unable to start the worker: {error}"))
+            }
+        }
+    }
+
+    /// Abandon an in-flight model fetch: the generation bump makes any late
+    /// reply stale and dropping the receiver makes the send fail quietly.
+    fn cancel_fetch(&mut self) {
+        self.fetch_generation = self.fetch_generation.wrapping_add(1);
+        self.fetch_job = None;
+        self.fetch_state = FetchState::Loading;
+    }
+
+    /// Drain the manage model fetch. Returns `true` when the frame changed.
+    /// The caller passes the live config so `Added` marks and the refresh list
+    /// are computed against what is actually registered.
+    pub(crate) fn poll_fetch(&mut self, config: &Config) -> bool {
+        let Some(job) = &self.fetch_job else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(reply) => {
+                if reply.generation != job.generation {
+                    return false;
+                }
+                self.fetch_job = None;
+                match reply.result {
+                    Ok(models) => {
+                        if self.fetch_refresh {
+                            self.set_refresh_models(models, config);
+                        } else {
+                            self.set_fetch_models(models, config);
+                        }
+                    }
+                    Err(error) => self.fetch_state = FetchState::Failed(error),
+                }
+                true
+            }
+            Err(TryRecvError::Empty) => self.fetch_state.is_loading(),
+            Err(TryRecvError::Disconnected) => {
+                self.fetch_job = None;
+                if self.fetch_state.is_loading() {
+                    self.fetch_state =
+                        FetchState::Failed("The fetch worker stopped unexpectedly".to_owned());
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    /// Build the `Refresh metadata` list: registered models whose server entry
+    /// still carries a field the settings leave unset.
+    fn set_refresh_models(&mut self, models: Vec<ModelEntry>, config: &Config) {
+        let Some(id) = self.fetch_provider.clone() else {
+            return;
+        };
+        let mut rows = Vec::new();
+        let mut meta = Vec::new();
+        for entry in models {
+            // A registered model without a settings entry is still a candidate:
+            // every field is unset, so every reported field can be filled.
+            let settings = config
+                .model_settings(&id, &entry.id)
+                .cloned()
+                .unwrap_or_default();
+            if !config
+                .providers
+                .get(&id)
+                .is_some_and(|provider| provider.models.contains(&entry.id))
+            {
+                continue;
+            }
+            if entry.meta.is_empty() {
+                continue;
+            }
+            // Only offer a model when applying the metadata would change it.
+            let mut probe = settings.clone();
+            if !apply(&mut probe, &entry.meta) {
+                continue;
+            }
+            let note = entry.meta.labels(&settings).join(" · ");
+            rows.push(MultiRow::new(entry.id.clone()).with_note(note));
+            meta.push(entry.meta);
+        }
+        self.refresh = MultiSelect::new(rows);
+        self.refresh_meta = meta;
+        self.fetch_state = FetchState::Ready;
     }
 
     /// Abandon an in-flight connection test: the generation bump makes any
@@ -1168,6 +1812,60 @@ impl ManageFlow {
             }
         }
     }
+}
+
+/// Label of a model row: the display name when it has one, else the id.
+fn display(config: &Config, id: &str, model: &str) -> String {
+    config.model_label(id, model)
+}
+
+/// Whether `default_model` points at this model.
+fn is_default(config: &Config, id: &str, model: &str) -> bool {
+    config
+        .default_model
+        .split_once('/')
+        .is_some_and(|(provider, active)| provider == id && active == model)
+}
+
+/// Right-hand note of a model row: the id when a display name hides it, then
+/// the formatted context, then `IMG` for an image-capable model. Unknown
+/// columns are omitted entirely instead of being shown as a placeholder.
+fn model_note(config: &Config, id: &str, model: &str) -> String {
+    let settings = config.model_settings(id, model);
+    let mut parts = Vec::new();
+    if display(config, id, model) != model {
+        parts.push(model.to_owned());
+    }
+    if let Some(context) = settings.and_then(|settings| settings.context_window) {
+        parts.push(format_context(context.get()));
+    }
+    if settings
+        .and_then(|settings| settings.input_modalities.as_ref())
+        .is_some_and(|modalities| modalities.contains(&Modality::Image))
+    {
+        parts.push("IMG".to_owned());
+    }
+    parts.join(" · ")
+}
+
+/// Toggle the focused row of a manage multi-select, skipping models that are
+/// already registered: `Added` rows can never be selected for adding again.
+fn toggle_unless_added(list: &mut MultiSelect) {
+    if let Some(index) = list.visible_indices().get(list.selected).copied()
+        && let Some(row) = list.rows.get_mut(index)
+        && !row.registered
+    {
+        row.checked = !row.checked;
+    }
+}
+
+/// Footer of the manage fetch page:
+/// `{selected} selected · {new} new · {existing} existing`.
+fn add_footer(list: &MultiSelect) -> String {
+    let selected = list.selected_count();
+    let existing = list.rows.iter().filter(|row| row.registered).count();
+    let new = list.rows.len().saturating_sub(existing);
+    format!("{selected} selected · {new} new · {existing} existing")
 }
 
 /// Display name of the provider `id`, falling back to the key when the
@@ -1319,6 +2017,20 @@ fn select_nav(list: &mut Select, key: Key, visible: usize) -> bool {
         _ => return false,
     }
     true
+}
+
+/// Index of the row a click landed on in the `Models` submenu: the body starts
+/// at terminal row 3 and a blank line separates the actions from the models.
+fn menu_click(row: usize, actions: usize, len: usize) -> Option<usize> {
+    let body = row.checked_sub(LIST_TOP - 2)?;
+    let mut index = body;
+    if len > actions && body > actions {
+        index = body - 1;
+    }
+    if body == actions {
+        return None;
+    }
+    (index < len).then_some(index)
 }
 
 /// Index of the list row a click landed on for a page whose first body row is
@@ -1540,7 +2252,13 @@ impl Wizard {
                 }
             }
             Page::DeleteConfirm { .. } => self.delete_body(width),
-            Page::Models(_) => self.models_body(width),
+            Page::Models(_) => self.submenu_body(width),
+            Page::ViewModels(_) => self.view_body(width),
+            Page::ModelFetch(_) => self.manage_fetch_body(width, false),
+            Page::ModelRefresh(_) => self.manage_fetch_body(width, true),
+            Page::ModelManual(_) => self.manual_body(width),
+            Page::ModelRemove(_) => self.remove_body(width),
+            Page::ModelRemoveConfirm(_) => self.remove_confirm_body(width),
             Page::ModelDetail { .. }
             | Page::ModelLimits { .. }
             | Page::ModelThinking { .. }
@@ -1647,12 +2365,164 @@ impl Wizard {
         body
     }
 
-    /// Configured model ids; `Enter` opens the model detail page.
-    fn models_body(&self, width: usize) -> Vec<String> {
-        if self.manage.models.is_empty() {
+    /// `Models` submenu: five action rows, a blank line, then the registered
+    /// models so a model stays one `Enter` away.
+    fn submenu_body(&self, width: usize) -> Vec<String> {
+        let len = self.manage.submenu.len();
+        if len == 0 {
             return vec![muted_line("  No models configured", width)];
         }
-        list_lines(&self.manage.models, MODEL_VISIBLE, width)
+        let start = self.manage.submenu.scroll_top();
+        let mut body = Vec::with_capacity(MODEL_VISIBLE + 1);
+        for (offset, view) in self
+            .manage
+            .submenu
+            .view(MODEL_VISIBLE)
+            .into_iter()
+            .enumerate()
+        {
+            if start + offset == MODEL_ACTIONS {
+                body.push(String::new());
+            }
+            body.push(row_line(&view, width));
+        }
+        body
+    }
+
+    /// Read-only model list behind `View models`, with the `N models` footer.
+    fn view_body(&self, width: usize) -> Vec<String> {
+        if self.manage.view.is_empty() {
+            return vec![muted_line("  No models configured", width)];
+        }
+        let mut body = list_lines(&self.manage.view, MODEL_VISIBLE, width);
+        body.push(String::new());
+        body.push(muted_line(
+            &format!("  {} models", self.manage.view.len()),
+            width,
+        ));
+        body
+    }
+
+    /// Shared body of `Fetch available models` and `Refresh metadata`: the
+    /// spinner, the failure actions and the searchable multi-select.
+    fn manage_fetch_body(&self, width: usize, refresh: bool) -> Vec<String> {
+        if self.manage.fetch_state.is_loading() {
+            return vec![fit(
+                &format!("  {} Fetching available models…", spinner(self.tick)),
+                width,
+            )];
+        }
+        if let Some(error) = self.manage.fetch_state.error() {
+            let mut body = vec![
+                fit("  Unable to fetch models", width),
+                muted_line(&format!("  {error}"), width),
+                String::new(),
+            ];
+            let actions = self.manage.fetch_actions.len().max(1);
+            body.extend(list_lines(&self.manage.fetch_actions, actions, width));
+            return body;
+        }
+        let (list, footer) = if refresh {
+            let list = &self.manage.refresh;
+            (
+                list,
+                format!(
+                    "{} selected · {} with new metadata",
+                    list.selected_count(),
+                    list.available_count()
+                ),
+            )
+        } else {
+            (&self.manage.fetch, add_footer(&self.manage.fetch))
+        };
+        let query = list.query();
+        let label = if query.is_empty() {
+            "Search models…".to_owned()
+        } else {
+            caret(query, query.len())
+        };
+        let mut body = vec![row_line(&input_view(label), width)];
+        if list.is_empty() {
+            body.push(muted_line("  No models available", width));
+        } else {
+            body.extend(fetch_rows(list, VISIBLE, width, "Added"));
+        }
+        body.push(String::new());
+        body.push(muted_line(&format!("  {footer}"), width));
+        body
+    }
+
+    /// Manual id entry, followed by every id already registered so the user
+    /// can see what the entry will be compared against.
+    fn manual_body(&self, width: usize) -> Vec<String> {
+        vec![row_line(
+            &input_view(caret(self.manage.manual.value(), self.manage.manual.cursor)),
+            width,
+        )]
+    }
+
+    /// `Remove models` multi-select with its selection footer.
+    fn remove_body(&self, width: usize) -> Vec<String> {
+        if self.manage.remove.is_empty() {
+            return vec![muted_line("  No models configured", width)];
+        }
+        let mut body: Vec<String> = self
+            .manage
+            .remove
+            .visible_rows()
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                row_line(
+                    &RowView {
+                        marker: index
+                            == self
+                                .manage
+                                .remove
+                                .selected
+                                .min(self.manage.remove.len().saturating_sub(1)),
+                        checkbox: Some(row.checked),
+                        label: row.label.clone(),
+                        note: row.note.clone(),
+                    },
+                    width,
+                )
+            })
+            .collect();
+        body.push(String::new());
+        body.push(muted_line(
+            &format!(
+                "  {} selected · {} models",
+                self.manage.remove.selected_count(),
+                self.manage.remove.available_count()
+            ),
+            width,
+        ));
+        body
+    }
+
+    /// `Delete model(s)?` confirmation: the ids, then `Cancel` (default) and
+    /// `Delete models`.
+    fn remove_confirm_body(&self, width: usize) -> Vec<String> {
+        let mut body: Vec<String> = self
+            .manage
+            .pending_remove
+            .iter()
+            .map(|model| row_line(&plain_view(model.clone()), width))
+            .collect();
+        body.push(String::new());
+        for (index, label) in ["Cancel", "Delete models"].iter().enumerate() {
+            body.push(row_line(
+                &RowView {
+                    marker: index == self.manage.remove_confirm.selected,
+                    checkbox: None,
+                    label: (*label).to_owned(),
+                    note: String::new(),
+                },
+                width,
+            ));
+        }
+        body
     }
 
     /// Authentication sub-page: the current kind, the masked key when one is
@@ -1828,7 +2698,9 @@ impl Wizard {
                 width,
                 self.inline(self.model.thinking.selected),
             ),
-            Page::ModelEfforts { .. } => fetch_rows(&self.model.efforts, EFFORT_VISIBLE, width),
+            Page::ModelEfforts { .. } => {
+                fetch_rows(&self.model.efforts, EFFORT_VISIBLE, width, "selected")
+            }
             Page::ModelMapping { .. } => self.mapping_body(width),
             Page::ModelModalities { .. } => self.modality_body(width),
             Page::ModelCapabilities { .. } => settings_lines(
@@ -2010,7 +2882,12 @@ impl Wizard {
         if self.add.fetch_models.is_empty() {
             body.push(muted_line("  No models available", width));
         } else {
-            body.extend(fetch_rows(&self.add.fetch_models, VISIBLE, width));
+            body.extend(fetch_rows(
+                &self.add.fetch_models,
+                VISIBLE,
+                width,
+                "registered",
+            ));
         }
         body.push(String::new());
         body.push(muted_line(
@@ -2164,7 +3041,13 @@ impl Wizard {
             Page::DetailHeaderValue { id, name } => {
                 self.handle_detail_header_value(key, &id, &name)
             }
-            Page::Models(_) => self.handle_models_page(key),
+            Page::Models(_)
+            | Page::ViewModels(_)
+            | Page::ModelFetch(_)
+            | Page::ModelManual(_)
+            | Page::ModelRemove(_)
+            | Page::ModelRemoveConfirm(_)
+            | Page::ModelRefresh(_) => self.handle_models_page(key),
             _ => true,
         }
     }
@@ -2320,7 +3203,8 @@ impl Wizard {
             provider.settings.insert(copy_id.clone(), settings);
         }
         if self.commit_config(next, &format!("Duplicated as {copy_id}")) {
-            self.manage.rebuild_models(&self.config, id);
+            self.manage.rebuild_view(&self.config, id);
+            self.manage.rebuild_submenu(&self.config, id);
             self.rebuild_model_pages();
         }
     }
@@ -2807,7 +3691,8 @@ impl Wizard {
                             break;
                         }
                     }
-                    self.manage.rebuild_models(&self.config, id);
+                    self.manage.rebuild_view(&self.config, id);
+                    self.manage.rebuild_submenu(&self.config, id);
                 }
             }
             Key::Click { row, .. } => {
@@ -3088,7 +3973,8 @@ impl Wizard {
                 self.push(Page::DetailHeaders(id.to_owned()));
             }
             "Models" => {
-                self.manage.rebuild_models(&self.config, id);
+                self.manage.rebuild_view(&self.config, id);
+                self.manage.rebuild_submenu(&self.config, id);
                 self.push(Page::Models(id.to_owned()));
             }
             "Test connection" => {
@@ -3583,28 +4469,500 @@ impl Wizard {
     }
 
     fn handle_models_page(&mut self, key: Key) -> bool {
+        let page = self.current().clone();
+        match page {
+            Page::Models(id) => {
+                self.handle_submenu(key, &id);
+            }
+            Page::ViewModels(id) => {
+                self.handle_view_list(key, &id);
+            }
+            Page::ModelFetch(id) => {
+                self.handle_manage_fetch(key, &id, false);
+            }
+            Page::ModelRefresh(id) => {
+                self.handle_manage_fetch(key, &id, true);
+            }
+            Page::ModelManual(id) => {
+                self.handle_manual_model(key, &id);
+            }
+            Page::ModelRemove(id) => {
+                self.handle_remove_models(key, &id);
+            }
+            Page::ModelRemoveConfirm(id) => {
+                self.handle_remove_confirm(key, &id);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// `Models` submenu: the five actions, then the registered models.
+    fn handle_submenu(&mut self, key: Key, id: &str) -> bool {
+        if select_nav(&mut self.manage.submenu, key, MODEL_VISIBLE) {
+            return true;
+        }
         match key {
-            Key::Up | Key::MouseWheelUp => self.manage.models.up(MODEL_VISIBLE),
-            Key::Down | Key::MouseWheelDown => self.manage.models.down(MODEL_VISIBLE),
-            Key::PageUp => self.manage.models.page(-1, MODEL_VISIBLE),
-            Key::PageDown => self.manage.models.page(1, MODEL_VISIBLE),
-            Key::Home => self.manage.models.home(),
-            Key::End => self.manage.models.end(),
             Key::Enter => {
-                let Page::Models(id) = self.current().clone() else {
-                    return true;
-                };
+                let index = self.manage.submenu.selected;
+                match index {
+                    0 => {
+                        self.manage.rebuild_view(&self.config, id);
+                        self.set_status(None);
+                        self.push(Page::ViewModels(id.to_owned()));
+                    }
+                    1 => {
+                        self.manage.start_fetch(&self.config, id, false);
+                        self.set_status(None);
+                        self.push(Page::ModelFetch(id.to_owned()));
+                    }
+                    2 => {
+                        self.manage.manual.clear();
+                        self.set_status(None);
+                        self.push(Page::ModelManual(id.to_owned()));
+                    }
+                    3 => {
+                        self.manage.rebuild_remove(&self.config, id);
+                        self.manage.remove.clear_selection();
+                        self.set_status(None);
+                        self.push(Page::ModelRemove(id.to_owned()));
+                    }
+                    4 => {
+                        self.manage.start_fetch(&self.config, id, true);
+                        self.set_status(None);
+                        self.push(Page::ModelRefresh(id.to_owned()));
+                    }
+                    _ => {
+                        let Some(model) = self
+                            .manage
+                            .submenu_models
+                            .get(index.saturating_sub(MODEL_ACTIONS))
+                            .cloned()
+                        else {
+                            return true;
+                        };
+                        self.model.confirm = Confirm::new();
+                        self.set_status(None);
+                        self.push(Page::ModelDetail {
+                            id: id.to_owned(),
+                            model,
+                        });
+                        self.rebuild_model_pages();
+                    }
+                }
+            }
+            Key::Click { row, .. } => {
+                if let Some(index) = menu_click(row, MODEL_ACTIONS, self.manage.submenu.len()) {
+                    self.manage.submenu.click(index, MODEL_VISIBLE);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Read-only `View models` list; `Enter` opens the model detail page.
+    fn handle_view_list(&mut self, key: Key, id: &str) -> bool {
+        if select_nav(&mut self.manage.view, key, MODEL_VISIBLE) {
+            return true;
+        }
+        match key {
+            Key::Enter => {
                 let Some(model) = self
                     .manage
-                    .models
-                    .selected_row()
-                    .map(|row| row.label.clone())
+                    .view_models
+                    .get(self.manage.view.selected)
+                    .cloned()
                 else {
                     return true;
                 };
                 self.model.confirm = Confirm::new();
-                self.push(Page::ModelDetail { id, model });
+                self.set_status(None);
+                self.push(Page::ModelDetail {
+                    id: id.to_owned(),
+                    model,
+                });
                 self.rebuild_model_pages();
+            }
+            Key::Click { row, .. } => {
+                if let Some(index) = simple_click(LIST_TOP, row, self.manage.view.len()) {
+                    self.manage.view.click(index, MODEL_VISIBLE);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Add / refresh fetch page. Loading and failure share the page, exactly
+    /// like the add flow.
+    fn handle_manage_fetch(&mut self, key: Key, id: &str, refresh: bool) -> bool {
+        if self.manage.fetch_state.is_loading() {
+            if matches!(key, Key::Esc | Key::CtrlC) {
+                self.manage.cancel_fetch();
+                self.pop();
+            }
+            return true;
+        }
+        if self.manage.fetch_state.is_failed() {
+            return self.handle_manage_fetch_failure(key, id, refresh);
+        }
+        if refresh {
+            return self.handle_refresh_ready(key, id);
+        }
+        match key {
+            Key::Char(character) => {
+                let mut query = self.manage.fetch.query().to_owned();
+                query.push(character);
+                self.manage.fetch.set_query(query);
+            }
+            Key::Backspace => {
+                let mut query = self.manage.fetch.query().to_owned();
+                query.pop();
+                self.manage.fetch.set_query(query);
+            }
+            // `Added` models are already registered: they can never be
+            // selected for adding again.
+            Key::Space | Key::Tab => toggle_unless_added(&mut self.manage.fetch),
+            Key::Up | Key::MouseWheelUp => self.manage.fetch.up(),
+            Key::Down | Key::MouseWheelDown => self.manage.fetch.down(),
+            Key::PageUp => self.manage.fetch.page(-1, VISIBLE),
+            Key::PageDown => self.manage.fetch.page(1, VISIBLE),
+            Key::Home => self.manage.fetch.home(),
+            Key::End => self.manage.fetch.end(),
+            Key::Enter => self.add_fetched_models(id),
+            Key::Esc | Key::CtrlC => {
+                self.manage.cancel_fetch();
+                self.pop();
+            }
+            Key::Click { row, .. } => {
+                if let Some(index) = simple_click(SUCCESS_TOP, row, self.manage.fetch.len()) {
+                    self.manage.fetch.click(index);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Ready `Refresh metadata` list: search, multi-select and `enter apply`.
+    fn handle_refresh_ready(&mut self, key: Key, id: &str) -> bool {
+        match key {
+            Key::Char(character) => {
+                let mut query = self.manage.refresh.query().to_owned();
+                query.push(character);
+                self.manage.refresh.set_query(query);
+            }
+            Key::Backspace => {
+                let mut query = self.manage.refresh.query().to_owned();
+                query.pop();
+                self.manage.refresh.set_query(query);
+            }
+            Key::Space | Key::Tab => self.manage.refresh.toggle(),
+            Key::Up | Key::MouseWheelUp => self.manage.refresh.up(),
+            Key::Down | Key::MouseWheelDown => self.manage.refresh.down(),
+            Key::PageUp => self.manage.refresh.page(-1, VISIBLE),
+            Key::PageDown => self.manage.refresh.page(1, VISIBLE),
+            Key::Home => self.manage.refresh.home(),
+            Key::End => self.manage.refresh.end(),
+            Key::Enter => self.apply_refresh(id),
+            Key::Esc | Key::CtrlC => {
+                self.manage.cancel_fetch();
+                self.pop();
+            }
+            Key::Click { row, .. } => {
+                if let Some(index) = simple_click(SUCCESS_TOP, row, self.manage.refresh.len()) {
+                    self.manage.refresh.click(index);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Failure actions of the manage fetch: `Retry`, `Edit API key`,
+    /// `Edit base URL`, `Add manually`, `Back`.
+    fn handle_manage_fetch_failure(&mut self, key: Key, id: &str, refresh: bool) -> bool {
+        let actions = self.manage.fetch_actions.len().max(1);
+        if select_nav(&mut self.manage.fetch_actions, key, actions) {
+            return true;
+        }
+        match key {
+            Key::Enter => match self.manage.fetch_actions.selected {
+                0 => self.manage.start_fetch(&self.config, id, refresh),
+                1 => self.push(Page::DetailApiKey(id.to_owned())),
+                2 => {
+                    self.manage.edit.set(
+                        self.config
+                            .providers
+                            .get(id)
+                            .map(|provider| provider.base_url.clone())
+                            .unwrap_or_default(),
+                    );
+                    self.push(Page::DetailBaseUrl(id.to_owned()));
+                }
+                3 => {
+                    self.manage.manual.clear();
+                    self.push(Page::ModelManual(id.to_owned()));
+                }
+                _ => {
+                    self.manage.cancel_fetch();
+                    self.pop();
+                }
+            },
+            Key::Click { row, .. } => {
+                if let Some(index) = simple_click(FAILURE_TOP, row, actions) {
+                    self.manage.fetch_actions.click(index, actions);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.manage.cancel_fetch();
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Append the selected new ids (with whatever metadata the response
+    /// carried) and return to the submenu.
+    fn add_fetched_models(&mut self, id: &str) {
+        let chosen: Vec<usize> = self
+            .manage
+            .fetch
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.checked && !row.registered)
+            .map(|(index, _)| index)
+            .collect();
+        if chosen.is_empty() {
+            self.set_status(Some("Select at least one model".to_owned()));
+            return;
+        }
+        let mut next = self.config.clone();
+        let mut added = 0;
+        {
+            let Some(provider) = next.providers.get_mut(id) else {
+                return;
+            };
+            for index in chosen {
+                let Some(entry) = self.manage.fetch_entries.get(index) else {
+                    continue;
+                };
+                if provider.models.contains(&entry.id) {
+                    continue;
+                }
+                provider.models.push(entry.id.clone());
+                added += 1;
+                if !entry.meta.is_empty() {
+                    let settings = provider.settings.entry(entry.id.clone()).or_default();
+                    apply(settings, &entry.meta);
+                }
+            }
+        }
+        if added == 0 {
+            self.set_status(Some("No new models selected".to_owned()));
+            return;
+        }
+        let message = format!("Added {added} models");
+        if self.commit_config(next, &message) {
+            self.manage.rebuild_submenu(&self.config, id);
+            self.pop();
+        }
+    }
+
+    /// Apply the selected metadata to the still-unset fields only, never
+    /// overwriting a value the user set.
+    fn apply_refresh(&mut self, id: &str) {
+        if self.manage.refresh.is_empty() {
+            self.set_status(Some(refresh_status(0)));
+            return;
+        }
+        let chosen: Vec<usize> = self
+            .manage
+            .refresh
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.checked)
+            .map(|(index, _)| index)
+            .collect();
+        if chosen.is_empty() {
+            self.set_status(Some("Select at least one model".to_owned()));
+            return;
+        }
+        let mut next = self.config.clone();
+        let mut updated = 0;
+        {
+            let Some(provider) = next.providers.get_mut(id) else {
+                return;
+            };
+            for index in chosen {
+                let Some(model) = self
+                    .manage
+                    .refresh
+                    .rows
+                    .get(index)
+                    .map(|row| row.label.clone())
+                else {
+                    continue;
+                };
+                let Some(meta) = self.manage.refresh_meta.get(index) else {
+                    continue;
+                };
+                let settings = provider.settings.entry(model).or_default();
+                if apply(settings, meta) {
+                    updated += 1;
+                }
+            }
+        }
+        let message = refresh_status(updated);
+        if updated == 0 {
+            self.set_status(Some(message));
+            return;
+        }
+        if self.commit_config(next, &message) {
+            self.manage.rebuild_submenu(&self.config, id);
+            self.pop();
+        }
+    }
+
+    /// Comma/space separated manual ids. Empty input, ids with whitespace and
+    /// duplicates are rejected with a status; nothing is written then.
+    fn handle_manual_model(&mut self, key: Key, id: &str) -> bool {
+        match text_edit(&mut self.manage.manual, key) {
+            Some(_) => {}
+            None => match key {
+                Key::Enter => self.add_manual_ids(id),
+                Key::Esc => {
+                    self.pop();
+                }
+                Key::CtrlC => self.manage.manual.clear(),
+                _ => {}
+            },
+        }
+        true
+    }
+
+    /// Validate and append the ids typed on `Add model manually`.
+    fn add_manual_ids(&mut self, id: &str) {
+        let ids = parse_ids(self.manage.manual.value());
+        if ids.is_empty() {
+            self.set_status(Some("Enter at least one model id".to_owned()));
+            return;
+        }
+        let mut next = self.config.clone();
+        let mut error = None;
+        let mut added = 0;
+        {
+            let Some(provider) = next.providers.get_mut(id) else {
+                return;
+            };
+            for (index, model) in ids.iter().enumerate() {
+                // Splitting on whitespace already makes this unreachable; the
+                // guard keeps a future separator change honest.
+                if model.chars().any(char::is_whitespace) {
+                    error = Some("Model ids cannot contain whitespace".to_owned());
+                    break;
+                }
+                if ids[..index].contains(model) {
+                    error = Some(format!("Duplicate model id: {model}"));
+                    break;
+                }
+                if provider.models.contains(model) {
+                    error = Some(format!("{model} is already registered"));
+                    break;
+                }
+                provider.models.push(model.clone());
+                added += 1;
+            }
+        }
+        if let Some(error) = error {
+            self.set_status(Some(error));
+            return;
+        }
+        let message = format!("Added {added} models");
+        if self.commit_config(next, &message) {
+            self.manage.manual.clear();
+            self.manage.rebuild_submenu(&self.config, id);
+            self.pop();
+        }
+    }
+
+    /// `Remove models`: multi-select of the registered models.
+    fn handle_remove_models(&mut self, key: Key, id: &str) -> bool {
+        match key {
+            Key::Up | Key::MouseWheelUp => self.manage.remove.up(),
+            Key::Down | Key::MouseWheelDown => self.manage.remove.down(),
+            Key::PageUp => self.manage.remove.page(-1, MODEL_VISIBLE),
+            Key::PageDown => self.manage.remove.page(1, MODEL_VISIBLE),
+            Key::Home => self.manage.remove.home(),
+            Key::End => self.manage.remove.end(),
+            Key::Space | Key::Tab => self.manage.remove.toggle(),
+            Key::Enter => {
+                let picked: Vec<String> = self
+                    .manage
+                    .remove
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.checked)
+                    .filter_map(|(index, _)| self.manage.remove_models.get(index).cloned())
+                    .collect();
+                if picked.is_empty() {
+                    self.set_status(Some("Select at least one model".to_owned()));
+                    return true;
+                }
+                self.manage.pending_remove = picked;
+                self.manage.remove_confirm = Confirm::new();
+                self.set_status(None);
+                self.push(Page::ModelRemoveConfirm(id.to_owned()));
+            }
+            Key::Click { row, .. } => {
+                if let Some(index) = simple_click(LIST_TOP, row, self.manage.remove.len()) {
+                    self.manage.remove.click(index);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// `Delete model(s)?` confirmation; `Cancel` is the default.
+    fn handle_remove_confirm(&mut self, key: Key, id: &str) -> bool {
+        match key {
+            Key::Up | Key::MouseWheelUp => self.manage.remove_confirm.up(),
+            Key::Down | Key::MouseWheelDown => self.manage.remove_confirm.down(),
+            Key::Home => self.manage.remove_confirm.selected = 0,
+            Key::End => self.manage.remove_confirm.selected = 1,
+            Key::Enter => {
+                if self.manage.remove_confirm.selected == 0 {
+                    self.pop();
+                    return true;
+                }
+                let mut next = self.config.clone();
+                let removed = self.manage.pending_remove.len();
+                for model in &self.manage.pending_remove {
+                    next.remove_model(id, model);
+                }
+                let message = format!("Deleted {removed} models");
+                if self.commit_config(next, &message) {
+                    self.manage.pending_remove.clear();
+                    self.manage.rebuild_remove(&self.config, id);
+                    self.manage.rebuild_submenu(&self.config, id);
+                    self.pop_to(&Page::Models(id.to_owned()));
+                    self.rebuild_model_pages();
+                }
             }
             Key::Esc | Key::CtrlC => {
                 self.pop();
@@ -5840,15 +7198,21 @@ mod tests {
             vec![
                 ModelEntry {
                     id: "a".to_owned(),
-                    context: Some(1000)
+                    meta: ModelMetadata {
+                        context_window: Some(1000),
+                        ..ModelMetadata::default()
+                    }
                 },
                 ModelEntry {
                     id: "b".to_owned(),
-                    context: Some(2000)
+                    meta: ModelMetadata {
+                        context_window: Some(2000),
+                        ..ModelMetadata::default()
+                    }
                 },
                 ModelEntry {
                     id: "c".to_owned(),
-                    context: None
+                    meta: ModelMetadata::default()
                 },
             ]
         );
@@ -5856,7 +7220,7 @@ mod tests {
             parse_models(&serde_json::json!({"models": [{"id": "m"}]})),
             vec![ModelEntry {
                 id: "m".to_owned(),
-                context: None
+                meta: ModelMetadata::default()
             }]
         );
         assert_eq!(
@@ -5864,15 +7228,387 @@ mod tests {
             vec![
                 ModelEntry {
                     id: "x".to_owned(),
-                    context: None
+                    meta: ModelMetadata::default()
                 },
                 ModelEntry {
                     id: "y".to_owned(),
-                    context: None
+                    meta: ModelMetadata::default()
                 },
             ]
         );
         assert!(parse_models(&serde_json::json!({"unexpected": []})).is_empty());
+    }
+
+    #[test]
+    fn model_metadata_parses_openrouter_fields_and_skips_garbage() {
+        let models = parse_models(&serde_json::json!({"data": [
+            {
+                "id": "openai/gpt-4.1",
+                "context_length": 1048576,
+                "top_provider": {"max_completion_tokens": 32768},
+                "pricing": {"prompt": "0.000003", "completion": "0.000012"},
+                "architecture": {
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text"]
+                },
+                "supported_parameters": ["tools", "reasoning"]
+            },
+            {"id": "minimal"},
+            {"no-id": true},
+            7
+        ]}));
+        assert_eq!(models.len(), 2, "unparseable items are skipped: {models:?}");
+        let full = &models[0];
+        assert_eq!(full.meta.context_window, Some(1_048_576));
+        assert_eq!(full.meta.max_output_tokens, Some(32_768));
+        let pricing = full.meta.pricing.as_ref().expect("pricing is parsed");
+        assert_eq!(pricing.input_per_million, Some(3.0));
+        assert_eq!(pricing.output_per_million, Some(12.0));
+        assert_eq!(
+            full.meta.input_modalities,
+            Some(vec![Modality::Text, Modality::Image])
+        );
+        assert_eq!(full.meta.tool_calling, Some(true));
+        assert!(full.meta.reasoning);
+        // A minimal OpenAI entry carries no metadata at all.
+        assert_eq!(models[1].id, "minimal");
+        assert!(models[1].meta.is_empty());
+        // A payload that is not a list is an empty result, never an error.
+        assert!(parse_models(&serde_json::json!({"data": "nope"})).is_empty());
+    }
+
+    #[test]
+    fn refresh_never_overwrites_a_user_set_field() {
+        let mut settings = ModelSettings {
+            context_window: NonZeroU64::new(1_000_000),
+            input_modalities: Some(vec![Modality::Text, Modality::Image]),
+            ..ModelSettings::default()
+        };
+        let meta = ModelMetadata {
+            context_window: Some(200_000),
+            max_input_tokens: Some(100_000),
+            input_modalities: Some(vec![Modality::Text]),
+            pricing: Some(Pricing {
+                input_per_million: Some(1.0),
+                ..Pricing::default()
+            }),
+            ..ModelMetadata::default()
+        };
+        assert!(apply(&mut settings, &meta), "unset fields were filled");
+        // The two user-set fields survive untouched.
+        assert_eq!(settings.context_window, NonZeroU64::new(1_000_000));
+        assert_eq!(
+            settings.input_modalities,
+            Some(vec![Modality::Text, Modality::Image])
+        );
+        // The unset ones are filled.
+        assert_eq!(settings.max_input_tokens, NonZeroU64::new(100_000));
+        assert_eq!(
+            settings.pricing.as_ref().and_then(|p| p.input_per_million),
+            Some(1.0)
+        );
+        // A second pass changes nothing and reports the empty status.
+        assert!(!apply(&mut settings, &meta));
+        assert_eq!(refresh_status(0), "No metadata changes");
+        assert_eq!(refresh_status(3), "Updated 3 models");
+    }
+
+    #[test]
+    fn refresh_metadata_fills_only_the_unset_fields_against_the_server() {
+        let body = serde_json::json!({"data": [
+            {
+                "id": "a",
+                "context_length": 200000,
+                "pricing": {"prompt": "0.000003", "completion": "0.000012"},
+                "supported_parameters": ["tools", "reasoning"]
+            },
+            {"id": "b", "context_length": 128000},
+            {"id": "not-registered", "context_length": 64000}
+        ]})
+        .to_string();
+        let mock = mock(vec![(200, body)]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(&dir);
+        let mut entry = seeded("Acme", &["a", "b"], None, 0);
+        entry.base_url = mock.url.clone();
+        let mut config = seeded_config(&path, vec![("acme", entry)]);
+        // The user already chose `a`'s context window: refresh must not touch it.
+        config
+            .providers
+            .get_mut("acme")
+            .unwrap()
+            .settings
+            .entry("a".to_owned())
+            .or_default()
+            .context_window = NonZeroU64::new(1_000_000);
+        config.save(&path).unwrap();
+        let mut wizard = Wizard::new(config, path.clone());
+        open_detail(&mut wizard, 0);
+        feed(&mut wizard, b"\x1b[H");
+        for _ in 0..5 {
+            feed(&mut wizard, b"\x1b[B"); // ... Models
+        }
+        feed(&mut wizard, b"\r");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Models");
+        feed(&mut wizard, b"\x1b[H");
+        for _ in 0..4 {
+            feed(&mut wizard, b"\x1b[B"); // Refresh metadata
+        }
+        feed(&mut wizard, b"\r");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Models / Refresh");
+        wait(&mut wizard, |wizard| {
+            matches!(wizard.manage.fetch_state, FetchState::Ready)
+        });
+        // Only registered models with something to fill are offered, and the
+        // user-set context window is not advertised as fillable.
+        assert_eq!(wizard.manage.refresh.len(), 2);
+        let note = wizard.manage.refresh.rows[0].note.clone();
+        assert!(note.contains("pricing"), "{note:?}");
+        assert!(!note.contains("context"), "{note:?}");
+        assert!(
+            !wizard
+                .manage
+                .refresh
+                .rows
+                .iter()
+                .any(|row| row.label == "not-registered")
+        );
+
+        // Select the first row only and apply.
+        feed(&mut wizard, b" ");
+        feed(&mut wizard, b"\r");
+        assert_eq!(wizard.status(), Some("Updated 1 models"));
+        let saved = wizard.take_saved().expect("refresh publishes the config");
+        let settings = saved.providers["acme"].settings["a"].clone();
+        assert_eq!(settings.context_window, NonZeroU64::new(1_000_000));
+        assert_eq!(
+            settings.pricing.as_ref().and_then(|p| p.input_per_million),
+            Some(3.0)
+        );
+        assert_eq!(
+            settings.capabilities.as_ref().and_then(|c| c.tool_calling),
+            Some(Tristate::Enabled)
+        );
+        assert!(
+            saved.providers["acme"]
+                .settings
+                .get("b")
+                .is_none_or(|settings| settings.context_window.is_none()),
+            "an unselected model is untouched"
+        );
+        let reloaded = Config::load(&path).unwrap().expect("config on disk");
+        assert_eq!(reloaded.providers["acme"].settings["a"], settings);
+    }
+
+    /// Point the provider detail of the only fixture provider at the submenu.
+    fn open_models_menu(wizard: &mut Wizard) {
+        open_detail(wizard, 0);
+        feed(wizard, b"\x1b[H");
+        for _ in 0..5 {
+            feed(wizard, b"\x1b[B"); // ... Models
+        }
+        feed(wizard, b"\r");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Models");
+    }
+
+    #[test]
+    fn manage_fetch_marks_added_rows_and_appends_the_selected_new_ids() {
+        let body = serde_json::json!({"data": [
+            {"id": "a", "context_length": 200000},
+            {
+                "id": "new-model",
+                "context_length": 128000,
+                "pricing": {"prompt": "0.000003", "completion": "0.000012"},
+                "architecture": {"input_modalities": ["text", "image"]}
+            }
+        ]})
+        .to_string();
+        let mock = mock(vec![(200, body)]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(&dir);
+        let mut entry = seeded("Acme", &["a"], None, 0);
+        entry.base_url = mock.url.clone();
+        let config = seeded_config(&path, vec![("acme", entry)]);
+        let mut wizard = Wizard::new(config, path.clone());
+        open_models_menu(&mut wizard);
+        feed(&mut wizard, b"\x1b[H");
+        feed(&mut wizard, b"\x1b[B"); // Fetch available models
+        feed(&mut wizard, b"\r");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Models / Fetch");
+        wait(&mut wizard, |wizard| {
+            matches!(wizard.manage.fetch_state, FetchState::Ready)
+        });
+        let frame = plain(&wizard.lines(80).concat());
+        assert!(
+            frame.contains("0 selected · 1 new · 1 existing"),
+            "{frame:?}"
+        );
+        assert!(frame.contains("a"), "{frame:?}");
+        assert!(frame.contains("Added"), "{frame:?}");
+
+        // An already registered model cannot be selected again.
+        feed(&mut wizard, b" ");
+        assert_eq!(wizard.manage.fetch.selected_count(), 0);
+        // The new one can.
+        feed(&mut wizard, b"\x1b[B");
+        feed(&mut wizard, b" ");
+        assert_eq!(wizard.manage.fetch.selected_count(), 1);
+        feed(&mut wizard, b"\r");
+        assert_eq!(wizard.status(), Some("Added 1 models"));
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Models");
+        let saved = wizard.take_saved().expect("fetch publishes the config");
+        assert_eq!(saved.providers["acme"].models, vec!["a", "new-model"]);
+        let settings = &saved.providers["acme"].settings["new-model"];
+        assert_eq!(settings.context_window, NonZeroU64::new(128000));
+        assert_eq!(
+            settings.pricing.as_ref().and_then(|p| p.input_per_million),
+            Some(3.0)
+        );
+        assert_eq!(
+            settings.input_modalities,
+            Some(vec![Modality::Text, Modality::Image])
+        );
+        // The already registered model keeps its (absent) settings entry.
+        assert!(!saved.providers["acme"].settings.contains_key("a"));
+        let reloaded = Config::load(&path).unwrap().expect("config on disk");
+        assert_eq!(reloaded, saved);
+    }
+
+    /// Labels of the manage fetch failure page, in display order.
+    const MANAGE_FAILURE_ACTIONS: [&str; 5] = [
+        "Retry",
+        "Edit API key",
+        "Edit base URL",
+        "Add manually",
+        "Back",
+    ];
+
+    /// The failure page renders every action and the cursor can reach all of
+    /// them: an empty action list made the page a dead end once.
+    fn assert_manage_failure_actions(wizard: &mut Wizard, action: &str) -> String {
+        let text = plain(&wizard.lines(80).concat());
+        assert!(text.contains("Unable to fetch models"), "{text:?}");
+        for label in MANAGE_FAILURE_ACTIONS {
+            assert!(
+                text.contains(label),
+                "failure page is missing {label:?} ({action}):\n{text}"
+            );
+        }
+        // The marker walks over every row, one Down per action.
+        feed(wizard, b"\x1b[H");
+        for label in MANAGE_FAILURE_ACTIONS {
+            let marked = wizard
+                .lines(80)
+                .iter()
+                .filter(|line| line.contains('›'))
+                .map(|line| plain(line))
+                .next_back()
+                .unwrap_or_default();
+            assert!(
+                marked.contains(label),
+                "{action}: marker is on {marked:?}, expected {label:?}"
+            );
+            feed(wizard, b"\x1b[B");
+        }
+        text
+    }
+
+    /// `Providers / Acme / Models` -> `Fetch available models`.
+    fn open_manage_fetch(wizard: &mut Wizard) {
+        open_models_menu(wizard);
+        feed(wizard, b"\x1b[H");
+        feed(wizard, b"\x1b[B"); // Fetch available models
+        feed(wizard, b"\r");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Models / Fetch");
+    }
+
+    /// `Providers / Acme / Models` -> `Refresh metadata`.
+    fn open_manage_refresh(wizard: &mut Wizard) {
+        open_models_menu(wizard);
+        feed(wizard, b"\x1b[H");
+        for _ in 0..4 {
+            feed(wizard, b"\x1b[B"); // Refresh metadata
+        }
+        feed(wizard, b"\r");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Models / Refresh");
+    }
+
+    fn manage_failure_wizard(url: &str) -> Wizard {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(&dir);
+        let mut entry = seeded("Acme", &["a"], None, 0);
+        entry.base_url = url.to_owned();
+        let config = seeded_config(&path, vec![("acme", entry)]);
+        let mut wizard = Wizard::new(config, path);
+        open_manage_fetch(&mut wizard);
+        wait(&mut wizard, |wizard| {
+            matches!(wizard.manage.fetch_state, FetchState::Failed(_))
+        });
+        wizard
+    }
+
+    #[test]
+    fn manage_fetch_failure_page_offers_and_reaches_all_five_actions() {
+        let mock = mock(vec![(500, "boom".to_owned())]);
+        let mut wizard = manage_failure_wizard(&mock.url);
+        assert_manage_failure_actions(&mut wizard, "Fetch available models");
+
+        // `Edit base URL` (third action) opens the base-url editor.
+        feed(&mut wizard, b"\x1b[H");
+        feed(&mut wizard, b"\x1b[B\x1b[B");
+        feed(&mut wizard, b"\r");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Base URL");
+        feed(&mut wizard, b"\x1b");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Models / Fetch");
+
+        // `Add manually` (fourth action) opens the manual id entry.
+        feed(&mut wizard, b"\x1b[H");
+        feed(&mut wizard, b"\x1b[B\x1b[B\x1b[B");
+        feed(&mut wizard, b"\r");
+        assert_eq!(
+            wizard.breadcrumb(),
+            "Providers / Acme / Models / Add manually"
+        );
+        feed(&mut wizard, b"\x1b");
+
+        // `Back` (fifth action) leaves the page for the submenu, unsaved.
+        feed(&mut wizard, b"\x1b[H");
+        feed(&mut wizard, b"\x1b[F");
+        feed(&mut wizard, b"\r");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Models");
+        assert!(
+            wizard.take_saved().is_none(),
+            "a failed fetch saves nothing"
+        );
+
+        // `Retry` (first action) is reachable too: it requests the URL again.
+        let mut wizard = manage_failure_wizard(&mock.url);
+        feed(&mut wizard, b"\x1b[H");
+        feed(&mut wizard, b"\r");
+        assert!(wizard.manage.fetch_job.is_some(), "retry starts a request");
+        assert_eq!(wizard.manage.fetch_actions.selected, 0);
+    }
+
+    #[test]
+    fn manage_refresh_failure_page_offers_the_same_five_actions() {
+        let mock = mock(vec![(500, "boom".to_owned())]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(&dir);
+        let mut entry = seeded("Acme", &["a"], None, 0);
+        entry.base_url = mock.url.clone();
+        let config = seeded_config(&path, vec![("acme", entry)]);
+        let mut wizard = Wizard::new(config, path);
+        open_manage_refresh(&mut wizard);
+        wait(&mut wizard, |wizard| {
+            matches!(wizard.manage.fetch_state, FetchState::Failed(_))
+        });
+        assert_manage_failure_actions(&mut wizard, "Refresh metadata");
+
+        // `Back` returns to the submenu.
+        feed(&mut wizard, b"\x1b[H");
+        feed(&mut wizard, b"\x1b[F");
+        feed(&mut wizard, b"\r");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Models");
     }
 
     #[test]
@@ -6061,6 +7797,10 @@ mod tests {
                 let mut wizard = Wizard::new(config, config_path);
                 open_detail(&mut wizard, 0);
                 enter_detail_row(&mut wizard, 5);
+                // Since B3 the detail row `Models` opens the model submenu; the
+                // read-only list lives behind `View models` and its first row
+                // opens the model detail.
+                feed(&mut wizard, b"\r");
                 feed(&mut wizard, b"\r");
                 assert_eq!(wizard.breadcrumb(), "Providers / Àcme ψ / m1");
                 for index in path {
@@ -6323,13 +8063,20 @@ mod tests {
         feed(&mut wizard, b"\x1b[F"); // Delete
         feed(&mut wizard, b"\x1b[A\x1b[A\x1b[A"); // Models
         feed(&mut wizard, b"\r");
-        assert_eq!(wizard.breadcrumb(), "Providers / Acme / View models");
+        // B3: `Models` is a submenu; the registered models stay one Enter away.
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Models");
         let text = frame(&wizard, 80);
         assert!(text.contains("model-a"), "{text:?}");
         assert!(text.contains("model-b"), "{text:?}");
         assert_eq!(wizard.hints(), "↑↓ select    enter open    esc back");
 
-        // The list is the way into the model detail pages (behaviour B2).
+        // `View models` is the read-only list, and the way into the model
+        // detail pages (behaviour B2).
+        feed(&mut wizard, b"\r");
+        assert_eq!(
+            wizard.breadcrumb(),
+            "Providers / Acme / Models / View models"
+        );
         feed(&mut wizard, b"\r");
         assert_eq!(wizard.breadcrumb(), "Providers / Acme / model-a");
         assert_eq!(wizard.hints(), "↑↓ select    enter edit    esc back");
@@ -6337,7 +8084,12 @@ mod tests {
 
         // `Esc` unwinds one level and keeps the parent selections.
         feed(&mut wizard, b"\x1b");
-        assert_eq!(wizard.breadcrumb(), "Providers / Acme / View models");
+        assert_eq!(
+            wizard.breadcrumb(),
+            "Providers / Acme / Models / View models"
+        );
+        feed(&mut wizard, b"\x1b");
+        assert_eq!(wizard.breadcrumb(), "Providers / Acme / Models");
         feed(&mut wizard, b"\x1b");
         assert_eq!(wizard.breadcrumb(), "Providers / Acme");
         let detail = frame(&wizard, 80);

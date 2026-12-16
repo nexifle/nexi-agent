@@ -7,22 +7,46 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    cell::RefCell,
     env, fs,
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
 };
 
+/// One message to the worker thread.
+///
+/// `Config` is what makes a wizard save take effect without restarting: the
+/// worker rebuilds its `Llm` in place and keeps the conversation history.
+enum Command {
+    /// A user prompt with its pasted image paths.
+    Prompt(Prompt),
+    /// A freshly saved configuration, boxed: `Config` is much larger than a
+    /// `Prompt` and the channel is shared.
+    Config(Box<Config>),
+}
+
+/// Values the composer footer reads. Kept on the main thread and refreshed by
+/// [`Session::reconfigure`], so the footer is correct before the worker has
+/// answered anything.
+#[derive(Clone, Debug)]
+struct Live {
+    status: String,
+    effort: Option<String>,
+    context_window: Option<u64>,
+    config: Config,
+}
+
 pub struct Session {
-    prompts: Sender<Prompt>,
+    commands: Sender<Command>,
     replies: Receiver<Result<Reply>>,
-    pub status: String,
-    pub effort: Option<String>,
-    pub context_window: Option<u64>,
-    /// Configuration the session was created from (live-replaced on save).
-    pub config: Config,
+    /// Interior mutability keeps [`Session::reconfigure`] a `&self` method, so
+    /// the host can reconfigure while it holds the session.
+    live: RefCell<Live>,
     /// Path the configuration was loaded from.
     pub path: PathBuf,
+    /// `--model` override; wins over `default_model` on every reconfigure.
+    pinned: Option<String>,
 }
 
 /// Hint shown in the composer while no model is configured. Defined next to the
@@ -72,9 +96,71 @@ pub(crate) fn resolve_selection(
 ) -> Result<Option<(Provider, String)>> {
     match config.select(requested) {
         Ok((provider, model)) => Ok(Some((provider.clone(), model.to_owned()))),
+        // A bare model id (`--model gpt-4.1`) is accepted when exactly one
+        // provider registers it: `Config::select` only understands
+        // `provider/model`, and the ticket puts the override resolution here.
+        Err(_) if requested.is_some_and(|name| !name.contains('/')) => {
+            let name = requested.expect("checked above");
+            match unique_model(config, name) {
+                Some((provider, model)) => Ok(Some((provider.clone(), model.to_owned()))),
+                None => Err(anyhow::anyhow!(
+                    "--model harus menunjuk provider/model yang terdaftar: {name}"
+                )),
+            }
+        }
         Err(_) if requested.is_none() => Ok(None),
         Err(error) => Err(error.context("--model harus menunjuk provider/model yang terdaftar")),
     }
+}
+
+/// The one provider that registers `model`, when exactly one does.
+fn unique_model<'a>(config: &'a Config, model: &str) -> Option<(&'a Provider, &'a String)> {
+    let mut matches = config.providers.values().filter_map(|provider| {
+        provider
+            .models
+            .iter()
+            .find(|id| id.as_str() == model)
+            .map(|id| (provider, id))
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+/// Build the client a configuration resolves to, refusing a disabled model.
+///
+/// Used by both [`Session::load`] and the worker's `Config` rebuild, so the two
+/// paths can never disagree about what a valid selection is.
+fn build_client(config: &Config, pinned: Option<&str>) -> Result<Llm> {
+    let Some((provider, model)) = resolve_selection(config, pinned)? else {
+        bail!("There is no active model to switch to");
+    };
+    if provider
+        .settings
+        .get(&model)
+        .and_then(|settings| settings.enabled)
+        == Some(false)
+    {
+        bail!("Model {model} is disabled: enable it in the model detail page first");
+    }
+    Llm::new(&provider, &model)
+}
+
+/// The effort and context window of a selection, read from the settings exactly
+/// like `Llm::new` does, without building a client.
+fn selection_values(provider: &Provider, model: &str) -> (Option<String>, Option<u64>) {
+    let settings = provider.settings.get(model);
+    let effort = settings.and_then(|settings| {
+        settings
+            .thinking
+            .as_ref()
+            .and_then(|thinking| thinking.default_effort)
+            .map(|effort| effort.as_str().to_owned())
+            .or_else(|| settings.reasoning_effort.clone())
+    });
+    let context_window = settings
+        .and_then(|settings| settings.context_window)
+        .map(|tokens| tokens.get());
+    (effort, context_window)
 }
 
 impl Session {
@@ -108,36 +194,103 @@ impl Session {
             );
             return Ok(Start::local(None, Some(path)));
         };
-        let Some((provider, id)) = resolve_selection(&config, model.as_deref())? else {
-            // Local mode: identical to a first run, plus a one-time hint. The
-            // file is never rewritten here.
-            return Ok(Start::local(Some(config), Some(path)));
-        };
-        let client = Llm::new(&provider, &id)?;
-        let effort = client.effort.clone();
-        let context_window = provider
-            .settings
-            .get(&id)
-            .and_then(|settings| settings.context_window)
-            .map(|tokens| tokens.get());
         let mut images = Vec::new();
         for path in paths {
             let bytes = fs::read(&path).with_context(|| path.clone())?;
             images.push(Image::from_bytes(&bytes).context(path)?);
         }
-        let mut status = match &model {
+        Self::start(config, path, model, images)
+    }
+
+    /// Pure startup: everything `Session::load` does after it has parsed the
+    /// command line, so the tests can build a session against a mock server
+    /// without touching `env::args` or the real configuration path.
+    pub(crate) fn start(
+        config: Config,
+        path: PathBuf,
+        requested: Option<String>,
+        images: Vec<Image>,
+    ) -> Result<Start> {
+        let Some((provider, id)) = resolve_selection(&config, requested.as_deref())? else {
+            // Local mode: identical to a first run, plus a one-time hint. The
+            // file is never rewritten here.
+            return Ok(Start::local(Some(config), Some(path)));
+        };
+        let client = build_client(&config, requested.as_deref())?;
+        let (effort, context_window) = selection_values(&provider, &id);
+        let attachments = images.len();
+        let mut status = match &requested {
             Some(name) => name.clone(),
             None => config.default_model.clone(),
         };
-        if !images.is_empty() {
-            status.push_str(&format!(" · {} gambar", images.len()));
+        if attachments > 0 {
+            status.push_str(&format!(" · {attachments} gambar"));
         }
-        let (prompts, requests) = mpsc::channel::<Prompt>();
+        let session = Self::spawn(
+            Live {
+                status,
+                effort,
+                context_window,
+                config: config.clone(),
+            },
+            path.clone(),
+            requested.clone(),
+            client,
+            images,
+        );
+        Ok(Start {
+            session: Some(session),
+            config: Some(config),
+            path: Some(path),
+            pinned: requested,
+        })
+    }
+
+    /// Build a session outside `Session::load`, which parses `env::args`.
+    /// Used by the host when the first valid configuration lands in local mode,
+    /// and by the tests that prove a reconfigure reaches the new base URL.
+    #[allow(dead_code, reason = "session seam behind the live-reload tests")]
+    pub(crate) fn from_parts(config: Config, override_model: Option<String>) -> Result<Self> {
+        let path = Config::path().unwrap_or_default();
+        Self::start(config, path, override_model, Vec::new())?
+            .session
+            .context("There is no active model to switch to")
+    }
+
+    /// Spawn the worker that owns the client and the conversation history.
+    fn spawn(
+        live: Live,
+        path: PathBuf,
+        pinned: Option<String>,
+        client: Llm,
+        images: Vec<Image>,
+    ) -> Self {
+        let (commands, requests) = mpsc::channel::<Command>();
         let (responses, replies) = mpsc::channel();
         // Keep network I/O and the full multimodal history off the UI thread.
+        let worker_pinned = pinned.clone();
         thread::spawn(move || {
             let mut history = Vec::new();
-            for prompt in requests {
+            let mut images = images;
+            let mut client = client;
+            for command in requests {
+                let prompt = match command {
+                    // Rebuild the client in place. A failure is reported to the
+                    // main thread and the previous client stays in use, so a
+                    // broken save can never take the chat down.
+                    Command::Config(config) => {
+                        match build_client(&config, worker_pinned.as_deref()) {
+                            Ok(next) => client = next,
+                            Err(error) => {
+                                if responses.send(Err(error)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Command::Prompt(prompt) => prompt,
+                };
                 let pasted = prompt
                     .images
                     .iter()
@@ -177,24 +330,82 @@ impl Session {
                 }
             }
         });
-        Ok(Start {
-            session: Some(Self {
-                prompts,
-                replies,
-                status,
-                effort,
-                context_window,
-                config: config.clone(),
-                path: path.clone(),
-            }),
-            config: Some(config),
-            path: Some(path),
-            pinned: model,
-        })
+        Self {
+            commands,
+            replies,
+            live: RefCell::new(live),
+            path,
+            pinned,
+        }
+    }
+
+    /// Status shown in the composer (model name, or the vendor label).
+    pub fn status(&self) -> String {
+        self.live.borrow().status.clone()
+    }
+
+    /// Effort reported for the active model.
+    pub fn effort(&self) -> Option<String> {
+        self.live.borrow().effort.clone()
+    }
+
+    /// Context window of the active model.
+    pub fn context_window(&self) -> Option<u64> {
+        self.live.borrow().context_window
+    }
+
+    /// Configuration the session currently runs with.
+    pub fn config(&self) -> Config {
+        self.live.borrow().config.clone()
+    }
+
+    /// `--model` override, when the session was started with one.
+    #[allow(dead_code, reason = "read by the live-reload tests")]
+    pub fn pinned(&self) -> Option<&str> {
+        self.pinned.as_deref()
+    }
+
+    /// Apply a configuration saved by the wizard **without a restart**.
+    ///
+    /// The selection is resolved here (`--model` override first, then
+    /// `default_model`), the main-thread footer state is updated immediately and
+    /// the new configuration goes to the worker, which rebuilds its client. A
+    /// rejected configuration (invalid, or a disabled model) returns an error
+    /// and leaves both the client and the footer untouched.
+    pub fn reconfigure(&self, config: Config) -> Result<()> {
+        config.validate()?;
+        let Some((provider, model)) = resolve_selection(&config, self.pinned.as_deref())? else {
+            bail!("There is no active model to switch to");
+        };
+        if provider
+            .settings
+            .get(&model)
+            .and_then(|settings| settings.enabled)
+            == Some(false)
+        {
+            bail!("Model {model} is disabled: enable it in the model detail page first");
+        }
+        let (effort, context_window) = selection_values(&provider, &model);
+        let status = match &self.pinned {
+            Some(name) => name.clone(),
+            None => config.default_model.clone(),
+        };
+        {
+            let mut live = self.live.borrow_mut();
+            live.status = status;
+            live.effort = effort;
+            live.context_window = context_window;
+            live.config = config.clone();
+        }
+        self.commands
+            .send(Command::Config(Box::new(config)))
+            .context("Koneksi LLM terputus")
     }
 
     pub fn send(&self, prompt: Prompt) -> Result<()> {
-        self.prompts.send(prompt).context("Koneksi LLM terputus")
+        self.commands
+            .send(Command::Prompt(prompt))
+            .context("Koneksi LLM terputus")
     }
 
     pub fn poll(&self) -> Result<Option<Result<Reply>>> {
@@ -211,6 +422,7 @@ mod tests {
     use super::*;
     use crate::llm::Api;
     use std::collections::BTreeMap;
+    use std::num::NonZeroU64;
 
     fn provider(models: &[&str]) -> Provider {
         Provider {
@@ -269,6 +481,140 @@ mod tests {
         assert!(resolve_selection(&empty_provider, None).unwrap().is_none());
     }
 
+    /// One-shot HTTP mock: answers with a minimal Chat Completions body and
+    /// records the URL it received.
+    fn mock_server() -> (String, std::sync::mpsc::Receiver<String>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("mock server binds");
+        let address = server
+            .server_addr()
+            .to_ip()
+            .expect("mock server has an IP address");
+        let (seen, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok(request) = server.recv() {
+                let _ = seen.send(request.url().to_owned());
+                let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+                let header: tiny_http::Header = "Content-Type: application/json"
+                    .parse()
+                    .expect("header parses");
+                let _ = request.respond(tiny_http::Response::from_string(body).with_header(header));
+            }
+        });
+        (format!("http://{address}/v1"), requests)
+    }
+
+    fn http_config(base_url: &str) -> Config {
+        let mut entry = provider(&["m1"]);
+        entry.base_url = base_url.to_owned();
+        Config {
+            default_model: "acme/m1".to_owned(),
+            providers: BTreeMap::from([("acme".to_owned(), entry)]),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn reconfigure_updates_the_footer_and_rebuilds_the_client() {
+        let (base_a, seen_a) = mock_server();
+        let (base_b, seen_b) = mock_server();
+        let mut first = http_config(&base_a);
+        first
+            .providers
+            .get_mut("acme")
+            .expect("provider exists")
+            .settings
+            .entry("m1".to_owned())
+            .or_default()
+            .context_window = NonZeroU64::new(1_000);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("config.toml");
+        first.save(&path).expect("fixture configuration is written");
+        let start = Session::start(first, path, None, Vec::new()).expect("session starts");
+        let session = start.session.expect("a client is built");
+        assert_eq!(session.context_window(), Some(1_000));
+
+        // The same model moves to a second server with a bigger context window.
+        let mut second = http_config(&base_b);
+        second
+            .providers
+            .get_mut("acme")
+            .expect("provider exists")
+            .settings
+            .entry("m1".to_owned())
+            .or_default()
+            .context_window = NonZeroU64::new(2_000);
+        session.reconfigure(second).expect("the save applies");
+        // The footer state is correct before any reply arrives.
+        assert_eq!(session.status(), "acme/m1");
+        assert_eq!(session.context_window(), Some(2_000));
+        assert_eq!(session.config().default_model, "acme/m1");
+
+        session
+            .send(Prompt {
+                text: "hi".to_owned(),
+                images: Vec::new(),
+            })
+            .expect("the prompt is queued");
+        let mut reply = None;
+        for _ in 0..200 {
+            if let Some(result) = session.poll().expect("polling works") {
+                reply = Some(result);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        reply
+            .expect("the worker answers")
+            .expect("the reply parses");
+        assert_eq!(
+            seen_b
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("the new base URL received the request"),
+            "/v1/chat/completions"
+        );
+        assert!(
+            seen_a.try_recv().is_err(),
+            "the old base URL must not be contacted again"
+        );
+    }
+
+    #[test]
+    fn reconfigure_rejects_a_disabled_model_or_an_invalid_config() {
+        let (base, _seen) = mock_server();
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("config.toml");
+        let start =
+            Session::start(http_config(&base), path, None, Vec::new()).expect("session starts");
+        let session = start.session.expect("a client is built");
+
+        let mut disabled = http_config(&base);
+        disabled
+            .providers
+            .get_mut("acme")
+            .expect("provider exists")
+            .settings
+            .entry("m1".to_owned())
+            .or_default()
+            .enabled = Some(false);
+        let error = session
+            .reconfigure(disabled)
+            .expect_err("a disabled model is refused");
+        assert!(error.to_string().contains("disabled"), "{error}");
+
+        let mut invalid = http_config(&base);
+        invalid
+            .providers
+            .get_mut("acme")
+            .expect("provider exists")
+            .base_url = "https://api.example.com/v1?key=leak".to_owned();
+        let error = session
+            .reconfigure(invalid)
+            .expect_err("an invalid configuration is refused");
+        assert!(error.to_string().contains("base_url"), "{error}");
+        // The running selection is untouched by both rejections.
+        assert_eq!(session.config().default_model, "acme/m1");
+    }
+
     #[test]
     fn a_resolved_selection_wins_and_an_explicit_model_must_resolve() {
         let config = config("acme/m1", &["m1", "m2"]);
@@ -278,6 +624,12 @@ mod tests {
 
         // `--model` overrides the default and must still resolve.
         let (_, model) = resolve_selection(&config, Some("acme/m2"))
+            .unwrap()
+            .expect("resolved");
+        assert_eq!(model, "m2");
+
+        // A bare model id resolves when exactly one provider registers it.
+        let (_, model) = resolve_selection(&config, Some("m2"))
             .unwrap()
             .expect("resolved");
         assert_eq!(model, "m2");

@@ -582,6 +582,9 @@ pub struct Renderer {
     /// Session label the last footer was built from. Part of the cache key: a
     /// runtime drop to local mode (status -> `None`) must repaint `local`.
     status: Option<String>,
+    /// Context window the last footer was built from. A live reconfigure can
+    /// change only this, and the `ctx %` item must not stay stale.
+    context_window: Option<u64>,
 }
 
 fn composer_limit(rows: usize) -> usize {
@@ -654,11 +657,13 @@ impl Renderer {
             || self.usage != chat.usage
             || self.effort != chat.effort
             || self.status != chat.status
+            || self.context_window != chat.context_window
         {
             self.footer_lines = footer(frame, chat, cols, rows);
             self.usage = chat.usage;
             self.effort.clone_from(&chat.effort);
             self.status.clone_from(&chat.status);
+            self.context_window = chat.context_window;
         }
         // The wizard clamps an over-tall page to a scrollable window sized from
         // the terminal height; report it before asking for the frame.
