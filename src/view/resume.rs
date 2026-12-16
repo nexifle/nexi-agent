@@ -26,7 +26,7 @@ fn heading(workdir: &str, position: usize, count: usize, width: usize) -> String
     title
 }
 
-fn search(query: &str, width: usize) -> String {
+pub(super) fn search(query: &str, width: usize) -> String {
     let label = if width >= 24 || query.width() + 10 <= width {
         "Search › "
     } else {

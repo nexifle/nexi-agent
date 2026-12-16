@@ -141,17 +141,57 @@ fn open_image(path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+fn apply_selection(
+    chat: &mut Chat,
+    session: &mut Option<session::Session>,
+    selection: chat::picker::Selection,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use chat::picker::Selection;
+    match selection {
+        Selection::Model(id) => {
+            let config = chat.runtime_config();
+            match session {
+                Some(active) => active.switch_model(config, &id)?,
+                None => {
+                    *session = session::Session::start_in(
+                        config,
+                        chat.config_path.clone(),
+                        Some(id.clone()),
+                        Vec::new(),
+                        chat.directory.as_ref(),
+                    )?
+                    .session
+                }
+            }
+            chat.model_override = Some(id);
+        }
+        Selection::Effort(level) => {
+            let active = session.as_ref().context("Select a model first")?;
+            let id = chat.active_model_id().context("Select a model first")?;
+            let mut overrides = chat.effort_overrides.clone();
+            if let Some(level) = level {
+                overrides.insert(id, level);
+            } else {
+                overrides.remove(&id);
+            }
+            active.reconfigure(chat.config_with_efforts(&overrides))?;
+            chat.effort_overrides = overrides;
+        }
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let mut directory = storage::SessionDir::open()?;
     let start = session::Session::load(&mut directory)?;
-    // `--model` pins the session: a wizard save never switches it to local mode.
-    let pinned = start.pinned.is_some();
     let mut session = start.session;
     let loaded_config = start.config;
     let loaded_path = start.path;
     let terminal = Terminal::enter()?;
     let mut chat = Chat::default();
     chat.restore_chat(directory)?;
+    chat.model_override = start.pinned;
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
     chat.status = session.as_ref().map(|s| s.status());
     let cwd = std::env::current_dir()?;
@@ -186,8 +226,9 @@ fn main() -> anyhow::Result<()> {
             previous_size = None;
         }
         // A wizard save applies to the running session without a restart: the
-        // worker rebuilds its client, and the footer is corrected immediately.
-        if let Some(config) = chat.take_config_change() {
+        // worker receives the new client and the footer updates immediately.
+        if chat.take_config_change().is_some() {
+            let config = chat.runtime_config();
             previous_size = None;
             match &session {
                 Some(active) => match active.reconfigure(config.clone()) {
@@ -234,7 +275,7 @@ fn main() -> anyhow::Result<()> {
         // A wizard save can delete the provider/model the session points at.
         // Drop the client and continue in local mode instead of keeping a
         // session that can no longer build a request.
-        if session.is_some() && !pinned && chat.config.select(None).is_err() {
+        if session.is_some() && chat.model_override.is_none() && chat.config.select(None).is_err() {
             session = None;
             chat.status = None;
             chat.effort = None;
@@ -289,7 +330,10 @@ fn main() -> anyhow::Result<()> {
             stdout().flush()?;
             previous_size = Some(dimensions);
         }
-        let count = if chat.waiting || chat.wizard.as_ref().is_some_and(|wizard| wizard.busy()) {
+        let count = if chat.waiting
+            || chat.picker_escape_pending()
+            || chat.wizard.as_ref().is_some_and(|wizard| wizard.busy())
+        {
             wait_input(&stdin(), &mut buffer[..])?.unwrap_or_default()
         } else {
             rustix::io::read(stdin(), &mut buffer[..])?
@@ -313,6 +357,21 @@ fn main() -> anyhow::Result<()> {
                 }
                 return Ok(());
             }
+            if let Some(selection) = chat.selection.take() {
+                match apply_selection(&mut chat, &mut session, selection) {
+                    Ok(()) => {
+                        chat.status = session.as_ref().map(|s| s.status());
+                        chat.effort = session.as_ref().and_then(|s| s.effort());
+                        chat.context_window = session.as_ref().and_then(|s| s.context_window());
+                        chat.picker = None;
+                    }
+                    Err(error) => {
+                        if let Some(picker) = &mut chat.picker {
+                            picker.error = error.to_string();
+                        }
+                    }
+                }
+            }
             if let Some(action) = chat.session_action.take() {
                 let switch = || -> anyhow::Result<()> {
                     if let SessionAction::Resume(path) = &action
@@ -329,9 +388,9 @@ fn main() -> anyhow::Result<()> {
                         SessionAction::Exit => unreachable!("Exit is handled by the input loop"),
                     };
                     let next = session::Session::start_in(
-                        chat.config.clone(),
+                        chat.runtime_config(),
                         chat.config_path.clone(),
-                        start.pinned.clone(),
+                        chat.model_override.clone(),
                         Vec::new(),
                         Some(&dir),
                     )?;

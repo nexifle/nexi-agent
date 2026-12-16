@@ -1,5 +1,7 @@
 #[path = "view/agents.rs"]
 mod agents;
+#[path = "view/choices.rs"]
+mod choices;
 #[path = "view/resume.rs"]
 mod resume;
 use crate::chat::{Chat, Scroll, clean, draft_rows, prefix, wrap, wrap_words};
@@ -816,6 +818,7 @@ pub struct Renderer {
     usage: crate::usage::Usage,
     estimate: crate::usage::Estimate,
     footer_lines: usize,
+    choices_open: bool,
     running_agents: usize,
     menu_height: usize,
     hidden: (usize, usize),
@@ -989,7 +992,10 @@ impl Renderer {
         let (cols, rows) = size;
         let frame = &mut self.frame;
         frame.clear();
-        let resized = self.size != size;
+        let inline = chat.picker.as_ref().and_then(|p| p.inline_command());
+        let choices_open = inline.is_some();
+        let resized = self.size != size || self.choices_open != choices_open;
+        self.choices_open = choices_open;
         self.size = size;
         frame.push_str("\x1b[?25l");
         if resized {
@@ -1001,7 +1007,7 @@ impl Renderer {
         if cols < 8 || rows < 3 {
             return frame;
         }
-        if chat.picker.is_some() {
+        if chat.picker.is_some() && !choices_open {
             self.size = (0, 0);
             self.links.clear();
             resume::draw(frame, chat, cols, rows);
@@ -1020,7 +1026,9 @@ impl Renderer {
         let line = draft.partition_point(|&start| start <= chat.cursor) - 1;
         let column = TEXT_COL + chat.draft[draft[line]..chat.cursor].width();
         let old_lines = self.footer_lines;
-        if resized
+        if let Some(picker) = &mut chat.picker {
+            self.footer_lines = choices::draw(frame, picker, cols, rows);
+        } else if resized
             || self.running_agents != chat.running_agents
             || self.usage != chat.usage
             || self.estimate != chat.estimate
@@ -1217,7 +1225,18 @@ impl Renderer {
             } else {
                 frame.push_str("   ");
             }
-            if chat.draft.is_empty() {
+            if let Some(command) = inline {
+                write!(
+                    frame,
+                    "{COMMAND}{}{surface}",
+                    crate::wizard::fit(command, width)
+                )
+                .unwrap();
+                if width >= 20 {
+                    let active = compact(chat.status.as_deref().unwrap_or("local"), width - 10);
+                    write!(frame, "{MUTED}   {active}").unwrap();
+                }
+            } else if chat.draft.is_empty() {
                 // Local mode (a configuration exists but resolves to no model)
                 // shows a one-line hint instead of the plain placeholder.
                 let placeholder = placeholder(chat);
@@ -1264,7 +1283,7 @@ impl Renderer {
             }
             frame.push_str(RESET);
         }
-        if !(first..first + height).contains(&line) {
+        if choices_open || !(first..first + height).contains(&line) {
             return frame;
         }
         write!(
@@ -1294,7 +1313,8 @@ mod tests {
         chat.input(b"/");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains("› /agents"));
-        assert!(frame.contains("Manage providers and models"));
+        assert!(frame.contains("Adjust thinking effort for the active model"));
+        assert!(frame.contains("Choose a model for this run"));
         let heading = format!(" ─ Commands {}{RESET}", "─".repeat(87));
         assert!(frame.find(&heading).unwrap() < frame.find("› /agents").unwrap());
         assert!(frame.contains(&format!("Tab{MUTED} complete")));
@@ -1302,13 +1322,20 @@ mod tests {
         assert!(frame.contains(&format!("\x1b[{height};4H{BASE}")));
         assert!(!frame.contains("1/1"));
         assert!(!frame.contains(COMMAND));
+        chat.input(b"\x1b[A");
+        assert!(
+            renderer
+                .render(&mut chat, size)
+                .contains("Manage providers and models")
+        );
+        chat.input(b"\x1b[B");
         for n in 0..9 {
             chat.commands.register(&format!("/test{n}"), "test", |_| {});
         }
         chat.input(b"\x1b[A");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains("\x1b[1;33m › /test8"));
-        assert!(frame.contains("\x1b[1m15/15"));
+        assert!(frame.contains("\x1b[1m17/17"));
         assert!(!frame.contains("/test2"));
         let footer = format!("\x1b[{height};4H{BASE}↑↓{MUTED} select");
         assert!(frame.contains(&footer));
@@ -1316,12 +1343,12 @@ mod tests {
         chat.input(b"\x1b[B");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains(&footer));
-        assert!(frame.contains("\x1b[1m1/15"));
+        assert!(frame.contains("\x1b[1m1/17"));
         assert!(frame.contains("› /agents"));
         let narrow = renderer.render(&mut chat, (30, 12));
         assert!(narrow.contains("─ Commands ─"));
         assert!(narrow.contains("↑↓ Tab Enter Esc"));
-        assert!(narrow.contains("\x1b[1m1/15"));
+        assert!(narrow.contains("\x1b[1m1/17"));
         renderer.render(&mut chat, size);
         chat.input(b"\x1b");
         assert!(chat.expire_escape());

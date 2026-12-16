@@ -15,15 +15,10 @@ use std::{
 };
 
 /// One message to the worker thread.
-///
-/// `Config` is what makes a wizard save take effect without restarting: the
-/// worker rebuilds its `Llm` in place and keeps the conversation history.
 enum Command {
-    /// A user prompt with its pasted image paths.
     Prompt(Prompt),
-    /// A freshly saved configuration, boxed: `Config` is much larger than a
-    /// `Prompt` and the channel is shared.
-    Config(Box<Config>),
+    /// Replace only the client, preserving history, tools and pending images.
+    Client(Box<Llm>),
 }
 
 /// Values the composer footer reads. Kept on the main thread and refreshed by
@@ -58,7 +53,7 @@ pub struct Session {
     live: RefCell<Live>,
     /// Path the configuration was loaded from.
     pub path: PathBuf,
-    /// `--model` override; wins over `default_model` on every reconfigure.
+    /// Runtime override from `--model` or `/models`.
     pinned: Option<String>,
 }
 
@@ -141,7 +136,7 @@ fn unique_model<'a>(config: &'a Config, model: &str) -> Option<(&'a Provider, &'
 
 /// Build the client a configuration resolves to, refusing a disabled model.
 ///
-/// Used by both [`Session::load`] and the worker's `Config` rebuild, so the two
+/// Used by both [`Session::load`] and live configuration changes, so the two
 /// paths can never disagree about what a valid selection is.
 fn build_client(config: &Config, pinned: Option<&str>) -> Result<Llm> {
     let Some((provider, model)) = resolve_selection(config, pinned)? else {
@@ -336,7 +331,6 @@ impl Session {
         let (commands, requests) = mpsc::channel::<Command>();
         let (responses, replies) = mpsc::channel();
         // Keep network I/O and the full multimodal history off the UI thread.
-        let worker_pinned = pinned.clone();
         let mut tools = tools;
 
         tools.member = Some(team.root());
@@ -346,21 +340,9 @@ impl Session {
             let mut client = client;
             for command in requests {
                 let prompt = match command {
-                    // Rebuild the client in place. A failure is reported to the
-                    // main thread and the previous client stays in use, so a
-                    // broken save can never take the chat down.
-                    Command::Config(config) => {
-                        match build_client(&config, worker_pinned.as_deref()) {
-                            Ok(next) => {
-                                workers.configure(next.clone());
-                                client = next
-                            }
-                            Err(error) => {
-                                if responses.send(Event::Finished(Err(error))).is_err() {
-                                    break;
-                                }
-                            }
-                        }
+                    Command::Client(next) => {
+                        client = *next;
+                        workers.configure(client.clone());
                         continue;
                     }
                     Command::Prompt(prompt) => prompt,
@@ -466,48 +448,38 @@ impl Session {
         self.live.borrow().config.clone()
     }
 
-    /// `--model` override, when the session was started with one.
-    #[allow(dead_code, reason = "read by the live-reload tests")]
-    pub fn pinned(&self) -> Option<&str> {
-        self.pinned.as_deref()
+    pub fn switch_model(&mut self, config: Config, selection: &str) -> Result<()> {
+        self.apply(config, Some(selection))?;
+        self.pinned = Some(selection.to_owned());
+        Ok(())
     }
 
-    /// Apply a configuration saved by the wizard **without a restart**.
-    ///
-    /// The selection is resolved here (`--model` override first, then
-    /// `default_model`), the main-thread footer state is updated immediately and
-    /// the new configuration goes to the worker, which rebuilds its client. A
-    /// rejected configuration (invalid, or a disabled model) returns an error
-    /// and leaves both the client and the footer untouched.
     pub fn reconfigure(&self, config: Config) -> Result<()> {
+        self.apply(config, self.pinned.as_deref())
+    }
+
+    fn apply(&self, config: Config, selection: Option<&str>) -> Result<()> {
         config.validate()?;
-        let Some((provider, model)) = resolve_selection(&config, self.pinned.as_deref())? else {
+        let client = build_client(&config, selection)?;
+        let Some((provider, model)) = resolve_selection(&config, selection)? else {
             bail!("There is no active model to switch to");
         };
-        if provider
-            .settings
-            .get(&model)
-            .and_then(|settings| settings.enabled)
-            == Some(false)
-        {
-            bail!("Model {model} is disabled: enable it in the model detail page first");
-        }
         let (effort, context_window) = selection_values(&provider, &model);
         let status = selection_label(
             &provider,
-            self.pinned.as_deref().unwrap_or(&config.default_model),
+            selection.unwrap_or(&config.default_model),
             &model,
         );
-        {
-            let mut live = self.live.borrow_mut();
-            live.status = status;
-            live.effort = effort;
-            live.context_window = context_window;
-            live.config = config.clone();
-        }
         self.commands
-            .send(Command::Config(Box::new(config)))
-            .context("Lost connection to the LLM")
+            .send(Command::Client(Box::new(client)))
+            .context("Lost connection to the LLM")?;
+        *self.live.borrow_mut() = Live {
+            status,
+            effort,
+            context_window,
+            config,
+        };
+        Ok(())
     }
 
     pub fn send(&self, prompt: Prompt) -> Result<()> {
@@ -759,6 +731,32 @@ mod tests {
             seen_a.try_recv().is_err(),
             "the old base URL must not be contacted again"
         );
+    }
+
+    #[test]
+    fn model_switch_overrides_the_cli_pin_and_survives_reconfiguration() {
+        let mut config = config("acme/m1", &["m1", "m2", "m3"]);
+        config.model_settings_mut("acme", "m3").context_window = NonZeroU64::new(8192);
+        let mut session = Session::start(
+            config.clone(),
+            PathBuf::new(),
+            Some("acme/m2".into()),
+            vec![],
+        )
+        .unwrap()
+        .session
+        .unwrap();
+        session.switch_model(config.clone(), "acme/m3").unwrap();
+        assert_eq!(session.status(), "(Acme) m3");
+        assert_eq!(session.context_window(), Some(8192));
+        assert_eq!(session.config().default_model, "acme/m1");
+        assert!(
+            session
+                .switch_model(config.clone(), "acme/missing")
+                .is_err()
+        );
+        session.reconfigure(config).unwrap();
+        assert_eq!(session.status(), "(Acme) m3");
     }
 
     #[test]

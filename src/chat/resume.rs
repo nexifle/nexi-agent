@@ -3,58 +3,6 @@ use crate::storage::{Summary, atomic_write};
 use anyhow::{Context, Result, ensure};
 use std::io::{BufRead, BufReader, Write};
 
-#[derive(Default)]
-pub struct Picker {
-    entries: Vec<Summary>,
-    pub matches: Vec<usize>,
-    pub query: String,
-    pub selected: usize,
-    pub page: usize,
-    pub error: String,
-}
-
-impl Picker {
-    pub fn entry(&self, index: usize) -> Option<&Summary> {
-        self.entries.get(*self.matches.get(index)?)
-    }
-    fn filter(&mut self) {
-        let q = self.query.to_lowercase();
-        self.matches = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                s.title.to_lowercase().contains(&q)
-                    || s.opening.to_lowercase().contains(&q)
-                    || s.id().contains(&q)
-                    || s.model
-                        .as_ref()
-                        .is_some_and(|m| m.to_lowercase().contains(&q))
-            })
-            .map(|(i, _)| i)
-            .collect();
-        self.selected = 0;
-        self.error.clear();
-    }
-    pub(super) fn insert(&mut self, text: &str) {
-        self.query.push_str(&text.replace('\n', " "));
-        self.filter();
-    }
-    pub(super) fn navigate(&mut self, key: Command) {
-        let last = self.matches.len().saturating_sub(1);
-        self.selected = match key {
-            Command::Vertical(n) => self.selected.saturating_add_signed(n),
-            Command::Page(n) | Command::HistoryPage(n) => self
-                .selected
-                .saturating_add_signed(n * self.page.max(1) as isize),
-            Command::Home | Command::DraftStart => 0,
-            Command::End | Command::DraftEnd => last,
-            _ => self.selected,
-        }
-        .min(last);
-    }
-}
-
 // Prefer the first request over greetings, Markdown decoration and pasted data.
 // Keep identifiers, file names and the language of the original prompt intact.
 fn topic(text: &str) -> Option<String> {
@@ -138,72 +86,6 @@ impl Chat {
         crate::wizard::fit(fallback, 60)
     }
 
-    pub(super) fn open_resume(&mut self) {
-        let query = self
-            .draft
-            .trim_start()
-            .strip_prefix("/resume")
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        self.draft.clear();
-        self.cursor = 0;
-        self.attachments.clear();
-        let mut picker = Picker {
-            query,
-            ..Default::default()
-        };
-        match self
-            .directory
-            .as_ref()
-            .context("Session storage unavailable")
-            .and_then(SessionDir::list)
-        {
-            Ok(entries) => {
-                picker.entries = entries;
-                picker.filter();
-            }
-            Err(e) => picker.error = e.to_string(),
-        }
-        self.picker = Some(picker);
-    }
-    pub(super) fn resume_key(&mut self, key: u8) -> bool {
-        let p = self.picker.as_mut().unwrap();
-        match key {
-            4 => return false,
-            3 if p.query.is_empty() => return false,
-            3 | 23 => {
-                p.query.clear();
-                p.filter();
-            }
-            8 | 127 => {
-                p.query.truncate(
-                    p.query
-                        .grapheme_indices(true)
-                        .next_back()
-                        .map_or(0, |(i, _)| i),
-                );
-                p.filter();
-            }
-            13 => {
-                self.session_action = p
-                    .entry(p.selected)
-                    .map(|s| SessionAction::Resume(s.path.clone()))
-            }
-            32.. => {
-                self.pending.push(key);
-                match std::str::from_utf8(&self.pending) {
-                    Ok(t) => p.insert(&clean(t)),
-                    Err(e) if e.error_len().is_none() => return true,
-                    _ => {}
-                }
-                self.pending.clear();
-            }
-            _ => {}
-        }
-        true
-    }
-
     pub fn save_chat(&self) -> Result<()> {
         let Some(dir) = &self.directory else {
             return Ok(());
@@ -252,6 +134,8 @@ impl Chat {
     pub fn switch_chat(&mut self, dir: SessionDir) -> Result<()> {
         let mut next = Self::default();
         next.restore_chat(dir)?;
+        next.model_override = self.model_override.take();
+        next.effort_overrides = std::mem::take(&mut self.effort_overrides);
         next.workdir = std::mem::take(&mut self.workdir);
         next.config = std::mem::take(&mut self.config);
         next.config_path = std::mem::take(&mut self.config_path);

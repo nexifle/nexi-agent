@@ -152,7 +152,7 @@ impl Api {
     /// - `ReasoningEffortNested` always writes `reasoning.effort`.
     /// - `ThinkingBudget` writes `thinking.budget_tokens`.
     /// - `Custom(path)` writes the dotted path, creating objects as needed.
-    fn thinking(self, body: &mut Value, settings: &ModelSettings) {
+    pub(crate) fn thinking(self, body: &mut Value, settings: &ModelSettings) {
         let Some(thinking) = settings.thinking.as_ref() else {
             if let Some(effort) = &settings.reasoning_effort {
                 match self {

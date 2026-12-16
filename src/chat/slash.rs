@@ -13,6 +13,12 @@ pub struct Registry(BTreeMap<String, Entry>);
 impl Default for Registry {
     fn default() -> Self {
         let mut commands = Self(BTreeMap::new());
+        commands.register(
+            "/effort",
+            "Adjust thinking effort for the active model",
+            Chat::open_effort,
+        );
+        commands.register("/models", "Choose a model for this run", Chat::open_models);
         commands.register("/new", "Start a new session", Chat::new_session);
         commands.register(
             "/clear",
@@ -191,7 +197,9 @@ mod tests {
             [
                 "/agents",
                 "/clear",
+                "/effort",
                 "/exit",
+                "/models",
                 "/new",
                 "/plan",
                 "/provider",

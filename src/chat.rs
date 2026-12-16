@@ -1,5 +1,7 @@
 #[path = "chat/agents.rs"]
 pub mod agents;
+#[path = "chat/picker.rs"]
+pub mod picker;
 #[path = "chat/resume.rs"]
 pub mod resume;
 #[path = "chat/slash.rs"]
@@ -371,7 +373,10 @@ pub enum SessionAction {
 
 #[derive(Default)]
 pub struct Chat {
-    pub picker: Option<resume::Picker>,
+    pub picker: Option<picker::Picker>,
+    pub model_override: Option<String>,
+    pub selection: Option<picker::Selection>,
+    pub effort_overrides: BTreeMap<String, crate::config::Effort>,
     pub session_action: Option<SessionAction>,
     pub panel: Option<agents::Panel>,
     pub team: Option<crate::team::Team>,
@@ -746,7 +751,10 @@ impl Chat {
                     self.estimate = Default::default();
                 }
                 self.usage = reply.usage;
-                self.effort = reply.effort;
+                self.effort = self
+                    .active_effort_override()
+                    .map(|level| level.as_str().to_owned())
+                    .or(reply.effort);
                 if let Some(id) = partial {
                     self.messages[id].1 = clean(&reply.text);
                     return;
@@ -900,6 +908,10 @@ impl Chat {
         self.saved_config.take()
     }
 
+    pub fn picker_escape_pending(&self) -> bool {
+        self.picker.is_some() && self.pending == [27]
+    }
+
     pub fn expire_escape(&mut self) -> bool {
         if self.pending == [27] && self.picker.take().is_some() {
             self.pending.clear();
@@ -949,6 +961,11 @@ impl Chat {
                     self.insert_paste(data);
                 }
                 continue;
+            }
+            // A slash following a picker dismissal starts the next command,
+            // even if both keys arrive before the standalone Esc timeout.
+            if self.picker_escape_pending() && byte == b'/' {
+                self.expire_escape();
             }
             // Keep terminal replies out of the draft, even across reads. A control
             // key interrupts an incomplete reply and is handled normally below.
@@ -1057,7 +1074,7 @@ impl Chat {
                 }
             }
             if byte != 27 && self.picker.is_some() {
-                if !self.resume_key(byte) {
+                if !self.picker_key(byte) {
                     return false;
                 }
                 continue;

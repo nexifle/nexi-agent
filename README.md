@@ -24,6 +24,18 @@ Attachments appear as `[#image 1]`, `[#image 2]`, and so on, numbered in paste o
 
 Nexi creates `~/.nexi-agent/sessions/YYYY-MM-DD/<uuid>/` when you send the first message or paste a clipboard image. Opening Nexi, browsing sessions, or running `/new` or `/clear` leaves no new folder by itself. Images are named `image-1.png`, `image-2.png`, and so on. At startup, Nexi removes only empty UUID directories dated at least seven calendar days ago. It keeps directories containing files.
 
+## Choose a model
+
+Run `/models` to open the model list below the composer. Type to search by provider, model ID, or display name, or start with `/models query`. The check mark identifies the active model. Move the arrow with ↑/↓, Page Up/Down, Home/End, or the mouse wheel. Press Enter to switch or Esc to cancel.
+
+The selection takes effect on the next message and keeps the current conversation. It overrides `--model` for the rest of this run, including after `/new` and `/resume`. It leaves the saved default unchanged. Use `/provider` to add or enable models or set a persistent default.
+
+## Adjust thinking effort
+
+Open `/effort` to choose the active model's thinking level. Type to filter the list, or start with `/effort high`. Press Enter to apply the highlighted choice or Esc to cancel. Select **Default** to restore the model's configured behavior. Choices are remembered separately for each model during this run and do not change the configuration file.
+
+The panel previews the value sent to the provider, including mapped strings, booleans, token budgets, and custom fields. **Omit** sends no thinking parameter. Levels marked `unsupported` or excluded by `thinking.efforts` are hidden. Without an explicit list, Nexi offers the standard levels unless thinking is disabled. Check the provider's accepted levels before using an unconfigured model.
+
 ## Start or exit a session
 
 Use `/new` or its alias `/clear` to start a fresh conversation with the same working directory and model settings. Each new session has its own history, token counts and agents. The previous conversation stays available through `/resume`. Use `/exit` to close Nexi, just like Ctrl+D.
@@ -183,7 +195,7 @@ Nexi accepts OpenAI-style `{"data":[{"id": …}]}` responses from `/models` and 
 
 ### Live configuration updates
 
-Saving in the wizard updates the current session. The footer immediately reflects the model, effort, and context window. A worker thread rebuilds the HTTP client while preserving conversation history. Disabled models and invalid configurations trigger an error. If the new client fails to initialize, Nexi shows the error in chat and keeps the previous client for retries. Changing the default model through `Set as default`, deletion, or another save affects the next request.
+Saving in the wizard updates the current session. The footer immediately reflects the model, effort, and context window. The worker receives the updated HTTP client and keeps the conversation history. Disabled models and invalid configurations trigger an error. If the new client fails to initialize, Nexi shows the error in chat and keeps the previous client for retries. Changing the default model affects the next request unless you selected a model with `--model` or `/models`.
 
 ## Development
 
