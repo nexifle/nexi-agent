@@ -306,7 +306,7 @@ mod tests {
         }
         let (reply, events) = worker.join().unwrap();
         assert_eq!(reply.text, "Done");
-        assert_eq!(reply.usage.total, Some(30));
+        assert_eq!(reply.usage.total, Some(2));
         assert_eq!(events.len(), 29);
         assert_eq!(events[0], Progress::Commentary("Checking files".into()));
         assert_eq!(
@@ -441,7 +441,7 @@ mod tests {
                     .unwrap();
                 let reply = worker.join().unwrap().unwrap();
                 assert_eq!(reply.text, "done");
-                assert_eq!(reply.usage.total, Some(7));
+                assert_eq!(reply.usage.total, Some(4));
             }
         }
     }

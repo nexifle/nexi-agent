@@ -22,11 +22,24 @@ impl Usage {
         let cached = usage["input_tokens_details"]["cached_tokens"]
             .as_u64()
             .or_else(|| usage["prompt_tokens_details"]["cached_tokens"].as_u64());
-        Self {
+        let mut counts = Self {
             input,
             output,
             total,
             cached,
+        };
+        counts.complete_split();
+        counts
+    }
+
+    // Two reported counters determine the third without a tokenizer estimate.
+    fn complete_split(&mut self) {
+        if let Some(total) = self.total {
+            match (self.input, self.output) {
+                (Some(input), None) => self.output = total.checked_sub(input),
+                (None, Some(output)) => self.input = total.checked_sub(output),
+                _ => {}
+            }
         }
     }
 
@@ -39,22 +52,7 @@ impl Usage {
             .total
             .or_else(|| self.input?.checked_add(self.output?))
             .or(self.total);
-    }
-
-    /// Add independent requests in the same turn.
-    pub fn plus(self, next: Self) -> Self {
-        fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-            match (a, b) {
-                (Some(a), Some(b)) => a.checked_add(b),
-                _ => a.or(b),
-            }
-        }
-        Self {
-            input: sum(self.input, next.input),
-            output: sum(self.output, next.output),
-            total: sum(self.total, next.total),
-            cached: sum(self.cached, next.cached),
-        }
+        self.complete_split();
     }
 
     pub fn cache_rate(self) -> Option<f64> {
@@ -73,6 +71,19 @@ pub struct Estimate {
 }
 
 impl Estimate {
+    pub fn fallback(
+        actual: Usage,
+        input: Option<u64>,
+        bytes: u64,
+        elapsed: std::time::Duration,
+    ) -> Self {
+        Self {
+            input: input.filter(|_| actual.input.is_none()),
+            output: (actual.output.is_none() && bytes > 0).then(|| bytes.div_ceil(4)),
+            elapsed,
+        }
+    }
+
     pub fn counts(self, actual: Usage) -> Usage {
         let input = actual.input.or(self.input);
         let output = actual.output.or(self.output);
@@ -92,6 +103,7 @@ impl Estimate {
 }
 
 pub struct Reply {
+    pub estimate: Estimate,
     pub text: String,
     pub usage: Usage,
     pub effort: Option<String>,
@@ -101,6 +113,23 @@ pub struct Reply {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reported_totals_and_partial_counts_take_priority_over_estimates() {
+        for value in [
+            json!({"prompt_tokens":90,"total_tokens":100}),
+            json!({"output_tokens":10,"total_tokens":100}),
+        ] {
+            let usage = Usage::parse(&value);
+            let fallback = Estimate::fallback(usage, Some(500), 4, Default::default());
+            assert_eq!(fallback, Estimate::default());
+            assert_eq!(usage.input, Some(90));
+            assert_eq!(usage.output, Some(10));
+        }
+        let mut usage = Usage::parse(&json!({"input_tokens":90}));
+        usage.merge(Usage::parse(&json!({"total_tokens":100})));
+        assert_eq!(usage.output, Some(10));
+    }
 
     #[test]
     fn normalizes_both_protocols_and_missing_totals() {

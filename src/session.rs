@@ -379,40 +379,55 @@ impl Session {
                 };
                 // Measure arrival on the network thread, before UI batching.
                 let context = &tools.context;
-                let mut estimate = Estimate {
-                    input: None,
-                    ..Default::default()
-                };
-                let mut first = None;
+                let first = std::cell::Cell::new(None);
                 let bytes = std::cell::Cell::new(0u64);
-                let completed = std::cell::Cell::new(0u64);
-                let result = client.turn(
+                let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+                let mut result = client.turn(
                     std::slice::from_ref(&message),
                     &tools,
                     |delta, usage| {
-                        estimate.input = context.borrow().estimate;
                         if !delta.is_empty() {
                             let now = std::time::Instant::now();
-                            estimate.elapsed = now.duration_since(*first.get_or_insert(now));
+                            let start = first.get().unwrap_or(now);
+                            first.set(Some(start));
+                            elapsed.set(now.duration_since(start));
                             bytes.set(bytes.get() + delta.len() as u64);
-                            estimate.output = Some(bytes.get().div_ceil(4));
                         }
+                        let estimate = Estimate::fallback(
+                            usage,
+                            context.borrow().estimate,
+                            bytes.get(),
+                            elapsed.get(),
+                        );
                         responses
                             .send(Event::Delta(delta.to_owned(), usage, estimate))
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
                     |progress| {
-                        match &progress {
+                        if matches!(
+                            progress,
                             crate::llm::Progress::Superseded
-                            | crate::llm::Progress::Retrying(_) => bytes.set(completed.get()),
-                            crate::llm::Progress::Started { .. } => completed.set(bytes.get()),
-                            _ => {}
+                                | crate::llm::Progress::Retrying(_)
+                                | crate::llm::Progress::Started { .. }
+                        ) {
+                            first.set(None);
+                            bytes.set(0);
+                            elapsed.set(std::time::Duration::ZERO);
                         }
                         responses
                             .send(Event::Progress(progress))
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
                 );
+                if let Ok(reply) = &mut result {
+                    // Buffered replies and final Responses events may have no text deltas.
+                    reply.estimate = Estimate::fallback(
+                        reply.usage,
+                        context.borrow().estimate,
+                        reply.text.len() as u64,
+                        elapsed.get(),
+                    );
+                }
                 if result.is_err()
                     && let Message::User { images: retry, .. } = message
                 {
@@ -685,6 +700,77 @@ mod tests {
     }
 
     #[test]
+    fn footer_uses_only_the_current_request_after_a_tool_call() {
+        use std::time::Duration;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut config = http_config(&format!("http://{}/v1", server.server_addr()));
+        config.model_settings_mut("acme", "m1").context_window = NonZeroU64::new(10000);
+        let session = Session::from_parts(config, None).unwrap();
+        session
+            .send(Prompt {
+                text: "hi".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let respond = |body: &str| {
+            server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap()
+                .respond(tiny_http::Response::from_string(body))
+                .unwrap();
+        };
+        respond(
+            r#"data: {"choices":[{"delta":{"content":"checking","tool_calls":[{"index":0,"id":"1","type":"function","function":{"name":"list_agents","arguments":"{}"}}]}}],"usage":{"prompt_tokens":5980,"completion_tokens":20}}
+
+data: [DONE]
+
+"#,
+        );
+        respond(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":6400,\"completion_tokens\":100,\"total_tokens\":6500}}\n\ndata: [DONE]\n\n",
+        );
+        let mut chat = crate::chat::Chat::default();
+        chat.context_window = session.context_window();
+        loop {
+            match session
+                .replies
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+            {
+                Event::Finished(result) => {
+                    chat.finish(Ok(result.unwrap()));
+                    break;
+                }
+                Event::Delta(text, usage, estimate) => {
+                    if text == "done" {
+                        assert_eq!(usage, Usage::default());
+                        assert_eq!(estimate.output, Some(1));
+                    }
+                    chat.usage = usage;
+                    chat.estimate = estimate;
+                    if !text.is_empty() {
+                        chat.append_delta(&text);
+                    }
+                }
+                Event::Progress(event) => chat.progress(event),
+            }
+        }
+        let mut frame = String::new();
+        crate::view::footer(&mut frame, &chat, 160, 24);
+        assert!(
+            frame
+                .replace("\x1b[0m", "")
+                .replace(crate::view::MUTED, "")
+                .contains("ctx 65%"),
+            "{frame}"
+        );
+        assert_eq!(chat.usage.total, Some(6500));
+        assert_eq!(chat.usage.input, Some(6400));
+        assert_eq!(chat.usage.output, Some(100));
+    }
+
+    #[test]
     fn reconfigure_updates_the_footer_and_rebuilds_the_client() {
         let (base_a, seen_a) = mock_server();
         let (base_b, seen_b) = mock_server();
@@ -734,9 +820,12 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        reply
+        let reply = reply
             .expect("the worker answers")
             .expect("the reply parses");
+        assert_eq!(reply.usage, Usage::default());
+        assert!(reply.estimate.input.is_some());
+        assert_eq!(reply.estimate.output, Some(1));
         assert_eq!(
             seen_b
                 .recv_timeout(std::time::Duration::from_secs(2))

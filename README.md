@@ -282,11 +282,13 @@ The footer shows `(Provider) Model`, thinking effort, and request statistics on 
 
 | Indicator | Meaning |
 | --- | --- |
-| `ctx` | Estimated context usage as a percentage of model capacity, shown when capacity is known |
+| `ctx` | Latest request’s total tokens as a percentage of configured model capacity, capped at 100% |
 | `↑` / `↓` | Input and output tokens |
 | `tokens` | Total tokens for one request, including resubmitted history |
 | `tok/s` | Average output tokens per second from the first to the latest text chunk. Hidden for streams shorter than 50 ms. |
 | `cache` | Percentage of input tokens served from the provider cache |
+
+Each tool follow-up starts a new request. The footer uses the latest provider usage report, so repeated history is counted once.
 
 A `~` marks estimates based on roughly four UTF-8 bytes per token. Input estimates use the projected request including protocol overhead and reserve 1,024 tokens per image. Provider counts replace estimates as they arrive. Estimates remain marked if the provider omits usage.
 

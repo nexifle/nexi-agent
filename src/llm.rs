@@ -542,7 +542,6 @@ impl Llm {
             .as_ref()
             .and_then(|a| a.max_retries)
             .unwrap_or(3);
-        let mut usage = Usage::default();
         let key = self.api.input_key();
         let prefix = body[key]
             .as_array()
@@ -573,15 +572,14 @@ impl Llm {
             body[key].as_array_mut().unwrap().truncate(prefix);
             tools.context.borrow_mut().project(self, tools, &mut body)?;
             let mut retries = 0;
-            let (mut reply, calls) = loop {
+            let (reply, calls) = loop {
                 if let Some(member) = &tools.member {
                     member.check()?;
                 }
                 // Discard incomplete tool arguments before replaying the same request.
                 let mut calls = Calls::default();
-                let result = self.request_once(&mut body, mode, &mut calls, |text, counts| {
-                    emit(text, usage.plus(counts))
-                });
+                // Each request already includes the projected history and tool results.
+                let result = self.request_once(&mut body, mode, &mut calls, &mut emit);
                 match result {
                     Ok(reply) => break (reply, calls),
                     Err(error) => {
@@ -602,7 +600,6 @@ impl Llm {
                     }
                 }
             };
-            usage = usage.plus(reply.usage);
             let pending = calls.pending();
             if pending {
                 let mut round = json!({key: []});
@@ -637,7 +634,6 @@ impl Llm {
                     reply.usage,
                     Some(&reply.text),
                 );
-                reply.usage = usage;
                 return Ok(reply);
             }
         }
@@ -744,6 +740,7 @@ impl Llm {
         }
         calls.collect(self.api, &body);
         Ok(Reply {
+            estimate: Default::default(),
             text: self.api.reply_text(&body, calls.pending())?,
             usage: Usage::parse(&body["usage"]),
             effort: body["reasoning"]["effort"]

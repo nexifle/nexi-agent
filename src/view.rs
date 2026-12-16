@@ -107,8 +107,12 @@ pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) 
     {
         field(sep, &format!("thinking {}", compact(effort, 12)), "", "");
     }
-    if let (Some(n), Some(window)) = (usage.total, chat.context_window) {
-        let percent = marked(decimal(100.0 * n as f64 / window as f64), chat.usage.total);
+    if let (Some(n), Some(window)) = (usage.total, chat.context_window.filter(|w| *w > 0)) {
+        // A local estimate or outdated model setting can exceed the configured capacity.
+        let percent = marked(
+            decimal(100.0 * n.min(window) as f64 / window as f64),
+            chat.usage.total,
+        );
         field(sep, "ctx ", &compact(&percent, width - 5), "%");
     }
     if let Some(n) = usage.input {
@@ -1868,6 +1872,22 @@ mod tests {
     }
 
     #[test]
+    fn context_percentage_saturates_without_altering_token_counts() {
+        let mut chat = Chat::default();
+        chat.context_window = Some(100);
+        chat.estimate.input = Some(110);
+        chat.estimate.output = Some(2);
+        for (actual, marker) in [(None, "~"), (Some(123), "")] {
+            chat.usage.total = actual;
+            let mut frame = String::new();
+            footer(&mut frame, &chat, 160, 24);
+            let plain = frame.replace(BASE, "").replace(MUTED, "");
+            assert!(plain.contains(&format!("ctx {marker}100%")));
+            assert!(plain.contains(&format!("{marker}{} tokens", actual.unwrap_or(112))));
+        }
+    }
+
+    #[test]
     fn live_footer_keeps_last_snapshot_until_new_data_arrives() {
         let mut chat = Chat::default();
         chat.status = Some("model".into());
@@ -1890,6 +1910,7 @@ mod tests {
         chat.usage.input = Some(31);
         assert!(render(&mut chat).contains("↑ 31  ↓ ~5 · ~36 tokens · ~10 tok/s"));
         chat.finish(Ok(crate::usage::Reply {
+            estimate: chat.estimate,
             text: "Hi!".into(),
             usage: crate::usage::Usage {
                 input: Some(31),
@@ -1903,6 +1924,7 @@ mod tests {
         chat.input(b"again\r");
         assert!(render(&mut chat).contains("ctx 3.5% · ↑ 31  ↓ 4 · 35 tokens · 8 tok/s"));
         chat.finish(Ok(crate::usage::Reply {
+            estimate: Default::default(),
             text: "Done".into(),
             usage: crate::usage::Usage {
                 input: Some(42),
@@ -1971,6 +1993,7 @@ mod tests {
         assert!(frame.matches(SURFACE).count() >= 2);
         assert!(!frame.contains("cache") && !frame.contains("—"));
         chat.finish(Ok(crate::usage::Reply {
+            estimate: Default::default(),
             text: "hello".into(),
             effort: Some("high".into()),
             usage: crate::usage::Usage {
@@ -2086,6 +2109,7 @@ mod tests {
         r.render(&mut chat, (8, 5));
         assert_eq!(r.viewport.top, 1);
         chat.finish(Ok(crate::usage::Reply {
+            estimate: Default::default(),
             text: "another".into(),
             usage: Default::default(),
             effort: None,
@@ -2156,6 +2180,7 @@ mod tests {
         chat.append_delta("**Do");
         renderer.render(&mut chat, (12, 8));
         chat.finish(Ok(crate::usage::Reply {
+            estimate: Default::default(),
             text: "**Done**".into(),
             usage: Default::default(),
             effort: None,
@@ -2203,6 +2228,7 @@ mod tests {
         chat.append_delta("\nmore text that wraps");
         renderer.render(&mut chat, (10, 8));
         chat.finish(Ok(crate::usage::Reply {
+            estimate: Default::default(),
             text: "**Hello** 🌎\nmore text that wraps".into(),
             usage: Default::default(),
             effort: None,
@@ -2237,6 +2263,7 @@ mod tests {
         chat.input(b"hello\r");
         assert!(r.render(&mut chat, (30, 6)).contains('…'));
         chat.finish(Ok(crate::usage::Reply {
+            estimate: Default::default(),
             text: "reply".into(),
             usage: Default::default(),
             effort: None,

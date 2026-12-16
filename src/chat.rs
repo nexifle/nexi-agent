@@ -746,10 +746,7 @@ impl Chat {
         let partial = self.streaming.take();
         let (mark, text) = match result {
             Ok(reply) => {
-                if partial.is_none() {
-                    // A non-streaming reply has no timing or estimates of its own.
-                    self.estimate = Default::default();
-                }
+                self.estimate = reply.estimate;
                 self.usage = reply.usage;
                 self.effort = self
                     .active_effort_override()

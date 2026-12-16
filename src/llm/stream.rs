@@ -20,6 +20,7 @@ pub(super) fn read_with_calls(
     mut emit: impl FnMut(&str, Usage) -> Result<()>,
 ) -> Result<Reply> {
     let mut reply = Reply {
+        estimate: Default::default(),
         text: String::new(),
         usage: Usage::default(),
         effort: None,
