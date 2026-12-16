@@ -17,7 +17,7 @@ type Id = usize;
 type Scope = (String, String);
 // Standalone journal record: a manual boundary does not consume an event ID.
 const COMPACT: &[u8] = b"{\"compact\":true}\n";
-const RECENT: usize = 16;
+const CHECKPOINT_INTERVAL: usize = 16;
 const PAGE: usize = 4096;
 
 pub(super) fn definitions() -> [Value; 2] {
@@ -165,7 +165,7 @@ impl Index {
     fn expire(&mut self, id: Id) {
         // Retain entity and version indexes for recall. Only the live view ages.
         while let Some((source, _)) = self.expiring_files.front()
-            && id - source >= RECENT
+            && id - source >= CHECKPOINT_INTERVAL
         {
             let (source, path) = self.expiring_files.pop_front().unwrap();
             let key = ("file".into(), path);
@@ -176,13 +176,6 @@ impl Index {
             {
                 self.live.remove(&key);
             }
-        }
-        while self
-            .stale_candidates
-            .first()
-            .is_some_and(|old| id - old >= RECENT)
-        {
-            self.stale_candidates.pop_first();
         }
     }
 
@@ -497,7 +490,7 @@ impl Engine {
                     index.record(id, observation);
                 }
                 index.rounds += 1;
-                if index.rounds.is_multiple_of(RECENT) {
+                if index.rounds.is_multiple_of(CHECKPOINT_INTERVAL) {
                     index.checkpoint = index.rows(observations.last().map_or(0, |o| o.revision));
                     index.checkpoint_at = id;
                 }
@@ -507,10 +500,9 @@ impl Engine {
         if self.entries[id - 1].compact_before {
             self.recent.clear();
         }
+        // A checkpoint updates the index only. History stays eligible until a
+        // compaction boundary or until the projected request runs out of space.
         self.recent.push_back(id);
-        if self.recent.len() > RECENT {
-            self.recent.pop_front();
-        }
     }
 
     fn raw(&self, id: Id) -> Result<Vec<u8>> {
@@ -757,25 +749,37 @@ impl Engine {
         // protocol events can be selected, never a previous projected frame.
         let index = &self.scopes[&self.scope];
         let mut candidates = Vec::new();
-        let mut compact = self.len() > RECENT
-            || self
-                .recent
-                .front()
-                .is_some_and(|id| self.entries[id - 1].compact_before);
+        let has_boundary = self
+            .recent
+            .front()
+            .is_some_and(|id| self.entries[id - 1].compact_before);
         let mut possible = used;
-        for &id in self.recent.iter().rev() {
+        for &id in &self.recent {
             if !self.visible(id) || mandatory.contains(&id) {
-                continue;
-            }
-            if compact && index.stale_candidates.contains(&id) {
                 continue;
             }
             possible += self.entries[id - 1].optional_cost;
             candidates.push(id);
         }
-        compact |= possible > target;
-        let state = index.state(revision, self.len(), compact, target.saturating_sub(used));
-        used += items_cost(&state);
+        let state = index.state(
+            revision,
+            self.len(),
+            has_boundary || possible > target,
+            target.saturating_sub(used),
+        );
+        let state_cost = items_cost(&state);
+        used += state_cost;
+        // Discard superseded observations oldest first, only until the request fits.
+        let mut excess = possible.saturating_add(state_cost).saturating_sub(target);
+        if excess > 0 {
+            candidates.retain(|&id| {
+                if excess == 0 || !index.stale_candidates.contains(&id) {
+                    return true;
+                }
+                excess = excess.saturating_sub(self.entries[id - 1].optional_cost);
+                false
+            });
+        }
 
         // Explicit evidence links are mandatory. Large inferred observations can
         // use a page reference, retaining the protocol envelope and source ID.
@@ -813,7 +817,7 @@ impl Engine {
             limit / 4
         );
         // Greedy newest-first selection with atomic dependency closure and deduplication.
-        for id in candidates {
+        for id in candidates.into_iter().rev() {
             if selected.contains_key(&id) {
                 continue;
             }
@@ -1142,6 +1146,66 @@ mod tests {
     }
 
     #[test]
+    fn twenty_percent_usage_keeps_earlier_rounds_across_checkpoints() {
+        let (mut client, tools, _dir) = fixture();
+        client.settings.context_window = NonZeroU64::new(200_000);
+        client.settings.max_output_tokens = NonZeroU64::new(128_000);
+        let mut body = client.request(&tools);
+        client.api.output_limit(&mut body, &client.settings);
+        let usage = Usage::parse(&json!({"prompt_tokens":39_900,"completion_tokens":100}));
+        let data = "word ".repeat(920);
+        for n in 0..33 {
+            round(
+                &client,
+                &tools,
+                "read",
+                json!({"path":"note"}),
+                &format!("evidence-{n:02} {data}"),
+                false,
+            );
+            tools
+                .context
+                .borrow_mut()
+                .after_response(&client, &body, usage, None);
+        }
+        tools
+            .context
+            .borrow_mut()
+            .project(&client, &tools, &mut body)
+            .unwrap();
+        let projected = body.to_string();
+        for n in 0..33 {
+            assert!(
+                projected.contains(&format!("evidence-{n:02}")),
+                "lost round {n} at 20% usage"
+            );
+        }
+    }
+
+    #[test]
+    fn slight_budget_pressure_keeps_recent_versions() {
+        let (mut client, tools, _dir) = fixture();
+        client.compaction.scope = CompactScope::Input;
+        for n in 0..20 {
+            round(
+                &client,
+                &tools,
+                "read",
+                json!({"path":"note"}),
+                &format!("version-{n:02} {}", "x".repeat(1600)),
+                false,
+            );
+        }
+        let full = frame(&client, &tools);
+        client.compaction.limit = Some(cost(&full) / 4 - 1);
+        let projected = frame(&client, &tools);
+        assert!(cost(&projected) <= client.compaction.limit.unwrap() * 4);
+        let text = projected.to_string();
+        assert!(!text.contains("version-00"));
+        assert!(text.contains("version-01") && text.contains("version-19"));
+    }
+
+    #[test]
     fn post_turn_compaction_uses_final_request_usage_and_survives_rollback() {
         let (mut client, tools, _dir) = fixture();
         client.settings.context_window = NonZeroU64::new(200_000);
@@ -1206,7 +1270,9 @@ mod tests {
 
     #[test]
     fn projection_replays_exactly_and_keeps_transitive_evidence_once() {
-        let (client, tools, _dir) = fixture();
+        let (mut client, tools, _dir) = fixture();
+        client.compaction.scope = CompactScope::Input;
+        client.compaction.limit = Some(2_000);
         tools
             .context
             .borrow_mut()
@@ -1344,7 +1410,7 @@ mod tests {
             "old dependency",
             false,
         );
-        for _ in 0..(RECENT * 2 - 1) {
+        for _ in 0..(CHECKPOINT_INTERVAL * 2 - 1) {
             round(
                 &client,
                 &tools,
@@ -1354,6 +1420,12 @@ mod tests {
                 false,
             );
         }
+        assert!(
+            frame(&client, &tools)
+                .to_string()
+                .contains("old dependency")
+        );
+        assert!(tools.context.borrow_mut().compact().unwrap());
         let checkpoint = frame(&client, &tools);
         assert!(!checkpoint.to_string().contains("old dependency"));
         round(
