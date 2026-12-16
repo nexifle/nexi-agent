@@ -141,6 +141,17 @@ fn open_image(path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+fn sync_session_state(chat: &mut Chat, session: Option<&session::Session>) -> anyhow::Result<()> {
+    chat.status = session.map(|s| s.status());
+    chat.effort = session.and_then(|s| s.effort());
+    chat.context_window = session.and_then(|s| s.context_window());
+    chat.team = session.map(|s| s.team.clone());
+    if chat.sync_cache_target(session.map(|s| s.cache_target())) {
+        chat.save_chat()?;
+    }
+    Ok(())
+}
+
 fn apply_selection(
     chat: &mut Chat,
     session: &mut Option<session::Session>,
@@ -207,7 +218,6 @@ fn main() -> anyhow::Result<()> {
     chat.restore_chat(directory)?;
     chat.model_override = start.pinned;
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
-    chat.status = session.as_ref().map(|s| s.status());
     let cwd = std::env::current_dir()?;
     chat.workdir = std::env::home_dir()
         .and_then(|home| cwd.strip_prefix(home).ok())
@@ -222,11 +232,10 @@ fn main() -> anyhow::Result<()> {
     if let Some(session) = &session {
         chat.config = session.config();
         chat.config_path = session.path.clone();
-        chat.effort = session.effort();
-        chat.context_window = session.context_window();
     } else if let Some(config) = loaded_config {
         chat.config = config;
     }
+    sync_session_state(&mut chat, session.as_ref())?;
     let mut renderer = view::Renderer::default();
     // X11 owns clipboard data only while the handle stays alive.
     let mut clipboard = None;
@@ -246,11 +255,7 @@ fn main() -> anyhow::Result<()> {
             previous_size = None;
             match &session {
                 Some(active) => match active.reconfigure(config.clone()) {
-                    Ok(()) => {
-                        chat.status = Some(active.status());
-                        chat.effort = active.effort();
-                        chat.context_window = active.context_window();
-                    }
+                    Ok(()) => sync_session_state(&mut chat, Some(active))?,
                     // The old client keeps working: show why the save did not
                     // take effect instead of failing silently.
                     Err(error) => {
@@ -271,9 +276,7 @@ fn main() -> anyhow::Result<()> {
                         ) {
                             Ok(start) => {
                                 if let Some(started) = start.session {
-                                    chat.status = Some(started.status());
-                                    chat.effort = started.effort();
-                                    chat.context_window = started.context_window();
+                                    sync_session_state(&mut chat, Some(&started))?;
                                     session = Some(started);
                                 }
                             }
@@ -291,9 +294,7 @@ fn main() -> anyhow::Result<()> {
         // session that can no longer build a request.
         if session.is_some() && chat.model_override.is_none() && chat.config.select(None).is_err() {
             session = None;
-            chat.status = None;
-            chat.effort = None;
-            chat.context_window = None;
+            sync_session_state(&mut chat, None)?;
             previous_size = None;
         }
         chat.team = session.as_ref().map(|s| s.team.clone());
@@ -385,9 +386,7 @@ fn main() -> anyhow::Result<()> {
             if let Some(selection) = chat.selection.take() {
                 match apply_selection(&mut chat, &mut session, selection) {
                     Ok(()) => {
-                        chat.status = session.as_ref().map(|s| s.status());
-                        chat.effort = session.as_ref().and_then(|s| s.effort());
-                        chat.context_window = session.as_ref().and_then(|s| s.context_window());
+                        sync_session_state(&mut chat, session.as_ref())?;
                         chat.picker = None;
                     }
                     Err(error) => {
@@ -440,9 +439,7 @@ fn main() -> anyhow::Result<()> {
                     )?;
                     chat.switch_chat(dir)?;
                     session = next.session;
-                    chat.status = session.as_ref().map(|s| s.status());
-                    chat.effort = session.as_ref().and_then(|s| s.effort());
-                    chat.context_window = session.as_ref().and_then(|s| s.context_window());
+                    sync_session_state(&mut chat, session.as_ref())?;
                     renderer.reset_session();
                     feedback_until = None;
                     Ok(())
@@ -559,5 +556,271 @@ mod tests {
         }
         assert_eq!(chat.draft, "X界a\nbc\nd");
         assert!(chat.messages.is_empty());
+    }
+
+    #[test]
+    fn target_changes_reset_and_persist_cache_while_effort_and_same_model_preserve_it() {
+        use chat::picker::Selection;
+        use config::{Config, Effort, Provider};
+        use llm::Api;
+        use std::collections::BTreeMap;
+        use usage::{Estimate, Usage};
+
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let sessions_root = temp.path().join("sessions");
+        // `Session::drop` closes the worker channel without joining, so the
+        // worker thread can briefly hold the `Team` -> `SessionDir` flock.
+        let resume_unlocked = |path: &std::path::Path| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match storage::SessionDir::resume(path.to_owned()) {
+                    Ok(dir) => return dir,
+                    Err(err) if std::time::Instant::now() < deadline => {
+                        let _ = err;
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("failed to reopen session lock: {err:#}"),
+                }
+            }
+        };
+        let make_provider = |base_url: &str, api: Api, models: &[&str]| Provider {
+            name: None,
+            api,
+            base_url: base_url.to_owned(),
+            api_key: Some("sk-test".to_owned()),
+            api_key_env: None,
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+            headers: BTreeMap::new(),
+            settings: BTreeMap::new(),
+        };
+        let cfg = Config {
+            default_model: "acme/m1".into(),
+            providers: BTreeMap::from([
+                (
+                    "acme".into(),
+                    make_provider("https://a.example/v1", Api::ChatCompletions, &["m1", "m2"]),
+                ),
+                (
+                    "beta".into(),
+                    make_provider("https://b.example/v1", Api::Responses, &["m1"]),
+                ),
+            ]),
+            ..Config::default()
+        };
+        cfg.save(&config_path).unwrap();
+
+        let dir = storage::SessionDir::pending(&sessions_root, chrono::Local::now().date_naive());
+        let mut session =
+            session::Session::start_in(cfg.clone(), config_path.clone(), None, vec![], Some(&dir))
+                .unwrap()
+                .session;
+        let mut chat = Chat::default();
+        chat.config = cfg;
+        chat.config_path = config_path.clone();
+        chat.restore_chat(dir).unwrap();
+        sync_session_state(&mut chat, session.as_ref()).unwrap();
+        chat.input(b"hello\r");
+        chat.waiting = false;
+        chat.submission = None;
+        chat.commit_usage(
+            Usage {
+                input: Some(1_000),
+                output: Some(200),
+                total: Some(1_200),
+                cached: Some(800),
+            },
+            Estimate::default(),
+        );
+        chat.save_chat().unwrap();
+
+        // Changing /effort preserves cumulative cache counters.
+        apply_selection(
+            &mut chat,
+            &mut session,
+            Selection::Effort(Some(Effort::High)),
+        )
+        .unwrap();
+        sync_session_state(&mut chat, session.as_ref()).unwrap();
+        assert_eq!(chat.totals.cached, Some(800));
+        assert_eq!(chat.totals.actual_input, Some(1_000));
+
+        // Re-selecting the exact same model preserves cumulative cache counters.
+        apply_selection(&mut chat, &mut session, Selection::Model("acme/m1".into())).unwrap();
+        sync_session_state(&mut chat, session.as_ref()).unwrap();
+        assert_eq!(chat.totals.cached, Some(800));
+
+        // Switching to a different model resets only cache counters and persists to chat.jsonl.
+        apply_selection(&mut chat, &mut session, Selection::Model("acme/m2".into())).unwrap();
+        sync_session_state(&mut chat, session.as_ref()).unwrap();
+        assert_eq!(chat.totals.cached, None);
+        assert_eq!(chat.totals.actual_input, None);
+        assert_eq!(chat.totals.input, Some(1_000));
+        assert_eq!(chat.totals.output, Some(200));
+        let session_path = chat.directory.as_ref().unwrap().path().to_owned();
+        let saved_target = chat.cache_target().cloned();
+        drop(session);
+        drop(chat);
+
+        // Resuming immediately after Ctrl+D does not restore the stale cache rate.
+        let mut reopened = Chat::default();
+        reopened
+            .restore_chat(resume_unlocked(&session_path))
+            .unwrap();
+        assert_eq!(reopened.totals.cached, None);
+        assert_eq!(reopened.totals.actual_input, None);
+        assert_eq!(reopened.totals.input, Some(1_000));
+        assert_eq!(reopened.cache_target(), saved_target.as_ref());
+
+        // Dropping to local mode and reconnecting to beta/m1 resets cache and persists.
+        reopened.commit_usage(
+            Usage {
+                input: Some(500),
+                output: Some(50),
+                total: Some(550),
+                cached: Some(400),
+            },
+            Estimate::default(),
+        );
+        sync_session_state(&mut reopened, None).unwrap();
+        assert_eq!(reopened.cache_target(), saved_target.as_ref());
+        assert_eq!(reopened.totals.cached, Some(400));
+        let reloaded_cfg = Config::load(&config_path).unwrap().unwrap();
+        let beta = session::Session::start_in(
+            reloaded_cfg,
+            config_path.clone(),
+            Some("beta/m1".into()),
+            vec![],
+            reopened.directory.as_ref(),
+        )
+        .unwrap()
+        .session;
+        sync_session_state(&mut reopened, beta.as_ref()).unwrap();
+        assert_eq!(reopened.totals.cached, None);
+        assert_eq!(reopened.totals.actual_input, None);
+        assert_eq!(reopened.totals.input, Some(1_500));
+        assert_eq!(reopened.cache_target().unwrap().provider_key, "beta");
+        drop(beta);
+        drop(reopened);
+
+        let mut after_beta = Chat::default();
+        after_beta
+            .restore_chat(resume_unlocked(&session_path))
+            .unwrap();
+        assert_eq!(after_beta.totals.cached, None);
+        assert_eq!(after_beta.cache_target().unwrap().provider_key, "beta");
+
+        // Reconfigure changing endpoint/api resets and persists cache (wizard save path).
+        let mut reloaded_cfg = Config::load(&config_path).unwrap().unwrap();
+        let beta_session = session::Session::start_in(
+            reloaded_cfg.clone(),
+            config_path.clone(),
+            Some("beta/m1".into()),
+            vec![],
+            after_beta.directory.as_ref(),
+        )
+        .unwrap()
+        .session
+        .unwrap();
+        sync_session_state(&mut after_beta, Some(&beta_session)).unwrap();
+        after_beta.commit_usage(
+            Usage {
+                input: Some(400),
+                output: Some(40),
+                total: Some(440),
+                cached: Some(300),
+            },
+            Estimate::default(),
+        );
+        after_beta.save_chat().unwrap();
+        reloaded_cfg.providers.get_mut("beta").unwrap().api = Api::ChatCompletions;
+        beta_session.reconfigure(reloaded_cfg.clone()).unwrap();
+        sync_session_state(&mut after_beta, Some(&beta_session)).unwrap();
+        assert_eq!(after_beta.totals.cached, None);
+        assert_eq!(after_beta.totals.actual_input, None);
+        assert_eq!(after_beta.totals.input, Some(1_900));
+        assert_eq!(after_beta.cache_target().unwrap().api, Api::ChatCompletions);
+
+        // Resuming a session with a mismatched persisted target resets cache and persists it.
+        after_beta.commit_usage(
+            Usage {
+                input: Some(1_000),
+                output: Some(100),
+                total: Some(1_100),
+                cached: Some(900),
+            },
+            Estimate::default(),
+        );
+        after_beta.save_chat().unwrap();
+        drop(beta_session);
+        drop(after_beta);
+
+        let mut resumed_mismatch = Chat::default();
+        let dir = resume_unlocked(&session_path);
+        let acme_session = session::Session::start_in(
+            reloaded_cfg.clone(),
+            config_path.clone(),
+            Some("acme/m1".into()),
+            vec![],
+            Some(&dir),
+        )
+        .unwrap()
+        .session;
+        resumed_mismatch.restore_chat(dir).unwrap();
+        sync_session_state(&mut resumed_mismatch, acme_session.as_ref()).unwrap();
+        assert_eq!(resumed_mismatch.totals.cached, None);
+        assert_eq!(resumed_mismatch.totals.actual_input, None);
+        assert_eq!(resumed_mismatch.totals.input, Some(2_900));
+        assert_eq!(
+            resumed_mismatch.cache_target().unwrap().provider_key,
+            "acme"
+        );
+        drop(acme_session);
+        drop(resumed_mismatch);
+
+        // Verify the mismatch reset was persisted on disk before rewriting as legacy.
+        let dir = resume_unlocked(&session_path);
+        let mut persisted = Chat::default();
+        persisted.restore_chat(dir).unwrap();
+        assert_eq!(persisted.totals.cached, None);
+        assert_eq!(persisted.totals.actual_input, None);
+        assert_eq!(persisted.cache_target().unwrap().provider_key, "acme");
+        drop(persisted);
+
+        // Resuming a legacy/3a1778a session with cache_target: None adopts without wiping cache.
+        let file = session_path.join("chat.jsonl");
+        let lines: Vec<String> = std::fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let legacy = serde_json::to_string(&(
+            Usage {
+                input: Some(1_000),
+                output: Some(50),
+                total: Some(1_050),
+                cached: Some(750),
+            },
+            Estimate::default(),
+        ))
+        .unwrap();
+        std::fs::write(&file, format!("{}\n{legacy}\n{}\n", lines[0], lines[2])).unwrap();
+        let dir = resume_unlocked(&session_path);
+        let acme_session = session::Session::start_in(
+            reloaded_cfg,
+            config_path,
+            Some("acme/m1".into()),
+            vec![],
+            Some(&dir),
+        )
+        .unwrap()
+        .session;
+        let mut adopted = Chat::default();
+        adopted.restore_chat(dir).unwrap();
+        assert_eq!(adopted.cache_target(), None);
+        sync_session_state(&mut adopted, acme_session.as_ref()).unwrap();
+        assert_eq!(adopted.totals.cached, Some(750));
+        assert_eq!(adopted.totals.actual_input, Some(1_000));
+        assert_eq!(adopted.cache_target().unwrap().provider_key, "acme");
     }
 }

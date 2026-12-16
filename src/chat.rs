@@ -416,6 +416,71 @@ pub enum SessionAction {
     Exit,
 }
 
+/// Strip userinfo, query parameters, fragments, and trailing slashes from a
+/// base URL so endpoint identity never persists credentials in `chat.jsonl`.
+pub fn sanitize_base_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed)
+        && !parsed.cannot_be_a_base()
+        && parsed.set_username("").is_ok()
+        && parsed.set_password(None).is_ok()
+    {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.as_str().trim_end_matches('/').to_owned();
+    }
+    let without_fragment = trimmed.split('#').next().unwrap_or("");
+    let without_query = without_fragment.split('?').next().unwrap_or("");
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(authority_end);
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        format!("{scheme}://{host}{path}")
+            .trim_end_matches('/')
+            .to_owned()
+    } else {
+        without_query.trim_end_matches('/').to_owned()
+    }
+}
+
+/// Identity of the provider, model, protocol, and sanitized endpoint that
+/// cumulative cache counters belong to. Never stores API keys, headers, or URL
+/// credentials.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CacheTarget {
+    pub provider_key: String,
+    pub model_id: String,
+    pub api: crate::llm::Api,
+    pub base_url: String,
+}
+
+impl CacheTarget {
+    pub fn new(
+        provider_key: impl Into<String>,
+        model_id: impl Into<String>,
+        api: crate::llm::Api,
+        base_url: &str,
+    ) -> Self {
+        Self {
+            provider_key: provider_key.into(),
+            model_id: model_id.into(),
+            api,
+            base_url: sanitize_base_url(base_url),
+        }
+    }
+
+    pub fn sanitized(&self) -> Self {
+        Self {
+            provider_key: self.provider_key.clone(),
+            model_id: self.model_id.clone(),
+            api: self.api,
+            base_url: sanitize_base_url(&self.base_url),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub picker: Option<picker::Picker>,
@@ -439,6 +504,7 @@ pub struct Chat {
     pub estimate: Estimate,
     pub totals: SessionUsage,
     in_flight: SessionUsage,
+    cache_target: Option<CacheTarget>,
     pub waiting: bool,
     pub stop_requested: bool,
     stopping: bool,
@@ -740,6 +806,32 @@ impl Chat {
         self.estimate = estimate;
         self.totals.add(SessionUsage::from_request(usage, estimate));
         self.in_flight = SessionUsage::default();
+    }
+
+    pub fn reset_cache(&mut self) {
+        self.totals.reset_cache();
+        self.in_flight.reset_cache();
+    }
+
+    /// Update the active cache target. Resets cache counters and returns `true`
+    /// only when switching from one resolved target to a different one; `None`
+    /// (local mode) preserves the last known target so reconnecting elsewhere
+    /// still resets.
+    pub fn sync_cache_target(&mut self, target: Option<CacheTarget>) -> bool {
+        let Some(next) = target.map(|target| target.sanitized()) else {
+            return false;
+        };
+        let changed = self.cache_target.as_ref().is_some_and(|old| *old != next);
+        if changed {
+            self.reset_cache();
+        }
+        self.cache_target = Some(next);
+        changed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_target(&self) -> Option<&CacheTarget> {
+        self.cache_target.as_ref()
     }
 
     pub fn progress(&mut self, event: crate::llm::Progress) {
@@ -1755,22 +1847,26 @@ mod tests {
             input: Some(1_000),
             output: Some(200),
             total: Some(1_200),
-            cached: None,
+            cached: Some(600),
         };
         chat.update_usage(
             Usage {
                 input: Some(1_000),
                 output: Some(50),
                 total: Some(1_050),
-                cached: None,
+                cached: Some(600),
             },
             Estimate::default(),
         );
         assert_eq!(chat.displayed_totals().output, Some(50));
+        assert_eq!(chat.displayed_totals().cached, Some(600));
+        assert_eq!(chat.displayed_totals().actual_input, Some(1_000));
         // Intermediate commit locks in 200 and clears in-flight (no 50+200 or 200+200).
         chat.commit_usage(first, Estimate::default());
         assert_eq!(chat.totals.input, Some(1_000));
         assert_eq!(chat.totals.output, Some(200));
+        assert_eq!(chat.totals.cached, Some(600));
+        assert_eq!(chat.totals.actual_input, Some(1_000));
         assert_eq!(chat.displayed_totals(), chat.totals);
 
         // Second request streams partial data, then retries: in-flight clears without committing.
@@ -1779,15 +1875,19 @@ mod tests {
                 input: Some(1_500),
                 output: Some(80),
                 total: Some(1_580),
-                cached: None,
+                cached: Some(900),
             },
             Estimate::default(),
         );
         assert_eq!(chat.displayed_totals().input, Some(2_500));
         assert_eq!(chat.displayed_totals().output, Some(280));
+        assert_eq!(chat.displayed_totals().cached, Some(1_500));
+        assert_eq!(chat.displayed_totals().actual_input, Some(2_500));
         chat.progress(Progress::Retrying("Retry 1/3".into()));
         assert_eq!(chat.totals.input, Some(1_000));
         assert_eq!(chat.totals.output, Some(200));
+        assert_eq!(chat.totals.cached, Some(600));
+        assert_eq!(chat.totals.actual_input, Some(1_000));
         assert_eq!(chat.displayed_totals(), chat.totals);
 
         // Attempt 2 streams partial data, then fails: in-flight clears, latest usage/totals stay.
@@ -1795,14 +1895,154 @@ mod tests {
             input: Some(1_600),
             output: Some(30),
             total: Some(1_630),
-            cached: None,
+            cached: Some(1_200),
         };
         chat.update_usage(aborted, Estimate::default());
+        assert_eq!(chat.displayed_totals().cached, Some(1_800));
+        assert_eq!(chat.displayed_totals().actual_input, Some(2_600));
         chat.finish(Err(anyhow::anyhow!("Stopped by user")));
         assert_eq!(chat.totals.input, Some(1_000));
         assert_eq!(chat.totals.output, Some(200));
+        assert_eq!(chat.totals.cached, Some(600));
+        assert_eq!(chat.totals.actual_input, Some(1_000));
         assert_eq!(chat.displayed_totals(), chat.totals);
         assert_eq!(chat.usage, aborted);
+
+        // Final reply streams then finishes Ok: committed once without double-counting in-flight.
+        let final_usage = Usage {
+            input: Some(1_000),
+            output: Some(100),
+            total: Some(1_100),
+            cached: Some(400),
+        };
+        chat.update_usage(final_usage, Estimate::default());
+        assert_eq!(chat.displayed_totals().cached, Some(1_000));
+        assert_eq!(chat.displayed_totals().actual_input, Some(2_000));
+        chat.finish(Ok(Reply {
+            estimate: Estimate::default(),
+            text: "done".into(),
+            usage: final_usage,
+            effort: None,
+        }));
+        assert_eq!(chat.totals.cached, Some(1_000));
+        assert_eq!(chat.totals.actual_input, Some(2_000));
+        assert_eq!(chat.displayed_totals(), chat.totals);
+    }
+
+    #[test]
+    fn sanitize_base_url_and_sync_cache_target_semantics() {
+        use crate::llm::Api;
+
+        assert_eq!(
+            sanitize_base_url("https://user:s3cr3t@API.Example.COM:443/v1/?api_key=tok#frag"),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            sanitize_base_url("http://:onlypass@127.0.0.1:8080/v1?x=1#y"),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(
+            sanitize_base_url("https://user@example.com/v1/"),
+            "https://example.com/v1"
+        );
+        assert_eq!(
+            sanitize_base_url("https://secret:pw@bad host/v1?k=v#sec"),
+            "https://bad host/v1"
+        );
+
+        let mut chat = Chat::default();
+        chat.commit_usage(
+            Usage {
+                input: Some(1_000),
+                output: Some(100),
+                total: Some(1_100),
+                cached: Some(800),
+            },
+            Estimate::default(),
+        );
+        chat.update_usage(
+            Usage {
+                input: Some(500),
+                output: Some(25),
+                total: Some(525),
+                cached: Some(250),
+            },
+            Estimate::default(),
+        );
+
+        let base = CacheTarget::new(
+            "acme",
+            "m1",
+            Api::Responses,
+            "https://user:pass@api.example.com/v1/?key=secret#frag",
+        );
+        assert_eq!(base.base_url, "https://api.example.com/v1");
+
+        // None -> None is a no-op; None -> Some adopts without wiping cache.
+        assert!(!chat.sync_cache_target(None));
+        assert!(!chat.sync_cache_target(Some(base.clone())));
+        assert_eq!(chat.cache_target(), Some(&base));
+        assert_eq!(chat.totals.cached, Some(800));
+        assert_eq!(chat.displayed_totals().cached, Some(1_050));
+
+        // Re-syncing an equivalent target (even with trailing slash/secrets) does not reset.
+        let equivalent = CacheTarget {
+            provider_key: "acme".into(),
+            model_id: "m1".into(),
+            api: Api::Responses,
+            base_url: "https://other:pw@api.example.com/v1#x".into(),
+        };
+        assert!(!chat.sync_cache_target(Some(equivalent)));
+        assert_eq!(chat.totals.cached, Some(800));
+
+        // Dropping to local mode (None) keeps the target; reconnecting to the same target keeps cache.
+        assert!(!chat.sync_cache_target(None));
+        assert_eq!(chat.cache_target(), Some(&base));
+        assert!(!chat.sync_cache_target(Some(base.clone())));
+        assert_eq!(chat.totals.cached, Some(800));
+
+        // Changing any of provider_key, model_id, api, or sanitized base_url resets only cache.
+        let variants = [
+            CacheTarget::new("beta", "m1", Api::Responses, "https://api.example.com/v1"),
+            CacheTarget::new("beta", "m2", Api::Responses, "https://api.example.com/v1"),
+            CacheTarget::new(
+                "beta",
+                "m2",
+                Api::ChatCompletions,
+                "https://api.example.com/v1",
+            ),
+            CacheTarget::new(
+                "beta",
+                "m2",
+                Api::ChatCompletions,
+                "https://other.example.com/v1",
+            ),
+        ];
+        for next in variants {
+            chat.totals.cached = Some(400);
+            chat.totals.actual_input = Some(1_000);
+            chat.in_flight.cached = Some(200);
+            chat.in_flight.actual_input = Some(500);
+            let before_input = chat.displayed_totals().input;
+            let before_output = chat.displayed_totals().output;
+            assert!(chat.sync_cache_target(Some(next.clone())));
+            assert_eq!(chat.cache_target(), Some(&next));
+            assert_eq!(chat.totals.cached, None);
+            assert_eq!(chat.totals.actual_input, None);
+            assert_eq!(chat.in_flight.cached, None);
+            assert_eq!(chat.in_flight.actual_input, None);
+            assert_eq!(chat.displayed_totals().input, before_input);
+            assert_eq!(chat.displayed_totals().output, before_output);
+            assert_eq!(chat.usage.cached, Some(250));
+        }
+
+        // Dropping to local mode then reconnecting to a different target resets cache.
+        chat.totals.cached = Some(300);
+        chat.totals.actual_input = Some(600);
+        assert!(!chat.sync_cache_target(None));
+        assert!(chat.sync_cache_target(Some(base.clone())));
+        assert_eq!(chat.totals.cached, None);
+        assert_eq!(chat.totals.actual_input, None);
     }
 
     #[test]

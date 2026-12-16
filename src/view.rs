@@ -155,7 +155,7 @@ pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) 
             " tok/s",
         );
     }
-    if let Some(rate) = chat.usage.cache_rate().filter(|rate| *rate > 0.0) {
+    if let Some(rate) = totals.cache_rate().filter(|rate| *rate > 0.0) {
         let percent = if rate < 0.05 {
             "<0.1".to_owned()
         } else {
@@ -477,8 +477,7 @@ impl History {
             // activity sentinel; the bubble's own rows take its place.
             if pad
                 && id > 0
-                && (chat.messages[id - 1].0 == *mark
-                    || chat.activities.contains_key(&(id - 1)))
+                && (chat.messages[id - 1].0 == *mark || chat.activities.contains_key(&(id - 1)))
             {
                 self.extra.pop();
             }
@@ -2369,9 +2368,58 @@ mod tests {
         footer(&mut frame, &chat, 180, 24);
         let plain = frame.replace(BASE, "").replace(MUTED, "");
         assert!(
-            plain.contains("ctx 26.7% · ↑ 104K  ↓ 2.4K · 106.4K tokens · 700 tok/s · cache 10%"),
+            plain.contains("ctx 26.7% · ↑ 104K  ↓ 2.4K · 106.4K tokens · 700 tok/s · cache 30%"),
             "{plain}"
         );
+    }
+
+    #[test]
+    fn footer_repaints_when_only_cumulative_cache_changes_and_formats_weighted_rate() {
+        let mut chat = Chat::default();
+        chat.status = Some("(Riksa) model".into());
+        chat.commit_usage(
+            crate::usage::Usage {
+                input: Some(2_200_000),
+                output: Some(100),
+                total: Some(2_200_100),
+                cached: Some(2_090_000),
+            },
+            Default::default(),
+        );
+        chat.commit_usage(
+            crate::usage::Usage {
+                input: Some(71_800),
+                output: Some(20),
+                total: Some(71_820),
+                cached: Some(3_800),
+            },
+            Default::default(),
+        );
+        let mut renderer = Renderer::default();
+        let plain = |frame: &str| frame.replace(BASE, "").replace(MUTED, "");
+        let first = plain(renderer.render(&mut chat, (180, 24)));
+        assert!(first.contains("cache 92.2%"), "{first}");
+
+        // Identical state does not repaint the footer.
+        let unchanged = plain(renderer.render(&mut chat, (180, 24)));
+        assert!(!unchanged.contains("cache "), "{unchanged}");
+
+        // Changing only totals.cached triggers a footer repaint without changing usage or ↑/↓.
+        chat.totals.cached = Some(2_271_800 / 2);
+        let updated = plain(renderer.render(&mut chat, (180, 24)));
+        assert!(updated.contains("cache 50%"), "{updated}");
+
+        // Changing only totals.actual_input triggers a footer repaint too.
+        chat.totals.actual_input = Some(2_271_800 * 2);
+        let diluted = plain(renderer.render(&mut chat, (180, 24)));
+        assert!(diluted.contains("cache 25%"), "{diluted}");
+
+        // Resetting only cache counters repaints the footer and hides cache while keeping ↑/↓.
+        chat.reset_cache();
+        assert_eq!(chat.usage.cached, Some(3_800));
+        let cleared = plain(renderer.render(&mut chat, (180, 24)));
+        assert!(cleared.contains("↑ 2.3M  ↓ 120"), "{cleared}");
+        assert!(!cleared.contains("cache "), "{cleared}");
     }
 
     #[test]

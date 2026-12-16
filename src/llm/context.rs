@@ -160,20 +160,40 @@ struct Index {
     files: HashMap<String, Id>,
     checks: HashMap<String, Vec<Id>>,
     checkpoint: std::cell::OnceCell<BTreeMap<(String, String), Value>>,
-    checkpoint_size: usize,
     checkpoint_at: Id,
+    checkpoint_revision: u64,
     changes: BTreeMap<(String, String), Option<(Id, Observation)>>,
     revision: u64,
     stale_candidates: BTreeSet<Id>,
 }
 
+#[derive(Default)]
+struct ProjectedState {
+    checkpoint: Option<Value>,
+    trailing: Option<Value>,
+}
+
+impl ProjectedState {
+    fn cost(&self) -> u64 {
+        self.checkpoint.as_ref().map_or(0, |item| cost(item) + 1)
+            + self.trailing.as_ref().map_or(0, |item| cost(item) + 1)
+    }
+}
+
 impl Index {
+    fn at_checkpoint(checkpoint_at: Id) -> Self {
+        Self {
+            checkpoint_at,
+            ..Default::default()
+        }
+    }
+
     fn checkpoint(&mut self, id: Id) {
         // Defer serialization until projection. Only keys changed after
         // this boundary need an old value to reconstruct the baseline.
         self.checkpoint.take();
-        self.checkpoint_size = self.live.len();
         self.checkpoint_at = id;
+        self.checkpoint_revision = self.revision;
         self.changes.clear();
     }
 
@@ -272,30 +292,43 @@ impl Index {
         free: u64,
         with_history: u64,
         mandatory: &BTreeSet<Id>,
-    ) -> Vec<Value> {
+    ) -> ProjectedState {
+        // Before compaction (and while all history fits), omit state so the
+        // projected conversation remains strictly append-only for KV caching.
+        if !compact {
+            return ProjectedState::default();
+        }
         let rows = self.rows(revision);
-        if rows.is_empty() || (!compact && !rows.values().any(|v| v["status"] == "stale")) {
-            return vec![];
+        if rows.is_empty() && (self.checkpoint_at == 0 || self.changes.is_empty()) {
+            return ProjectedState::default();
         }
         // Reserve active evidence and unresolved errors first. Fill the
         // remaining state budget with whole facts, newest source first.
-        let full = |rows: BTreeMap<_, _>| {
-            let item = state_item(total, &rows, "checkpoint");
+        // Emit ephemeral full snapshots at the tail with `user` role so
+        // earlier retained messages stay unshifted and replay stays pure.
+        let full = |rows: &BTreeMap<_, _>, id: Id| -> ProjectedState {
+            if rows.is_empty() {
+                return ProjectedState::default();
+            }
+            let item = state_item(id, rows, "checkpoint", "user");
             if items_cost(std::slice::from_ref(&item)) <= free {
-                return vec![item];
+                return ProjectedState {
+                    checkpoint: None,
+                    trailing: Some(item),
+                };
             }
             let mut selected = BTreeMap::new();
             let mut optional = Vec::new();
             for (key, row) in rows {
-                let (id, observation) = &self.live[&key];
-                if observation.failed || mandatory.contains(id) || key.0 == "decision" {
-                    selected.insert(key, row);
+                let (obs_id, observation) = &self.live[key];
+                if observation.failed || mandatory.contains(obs_id) || key.0 == "decision" {
+                    selected.insert(key.clone(), row.clone());
                 } else {
-                    optional.push((*id, key, row));
+                    optional.push((*obs_id, key.clone(), row.clone()));
                 }
             }
-            optional.sort_by_key(|(id, _, _)| std::cmp::Reverse(*id));
-            let mut used = items_cost(&[state_item(total, &selected, "checkpoint")]);
+            optional.sort_by_key(|(obs_id, _, _)| std::cmp::Reverse(*obs_id));
+            let mut used = items_cost(&[state_item(id, &selected, "checkpoint", "user")]);
             for (_, key, row) in optional {
                 // Facts are JSON inside a JSON string. Count both escaping
                 // layers and the comma separating adjacent facts.
@@ -306,21 +339,32 @@ impl Index {
                     used += size;
                 }
             }
-            if selected.is_empty() {
-                vec![]
-            } else {
-                vec![state_item(total, &selected, "checkpoint")]
+            ProjectedState {
+                checkpoint: None,
+                trailing: (!selected.is_empty())
+                    .then(|| state_item(id, &selected, "checkpoint", "user")),
             }
         };
-        if self.checkpoint_at == 0 || self.revision != revision {
-            return full(rows);
+        if self.checkpoint_at == 0 {
+            return full(&rows, total);
         }
+        // Reconstruct the frozen baseline at `checkpoint_revision` so its bytes
+        // stay invariant across later revision bumps, reloads, and resumes.
         let checkpoint = self.checkpoint.get_or_init(|| {
-            let mut baseline = rows.clone();
+            let mut baseline = if self.checkpoint_revision == revision {
+                rows.clone()
+            } else {
+                self.live
+                    .iter()
+                    .map(|(key, (id, o))| {
+                        (key.clone(), Self::row(*id, o, self.checkpoint_revision))
+                    })
+                    .collect()
+            };
             for (key, previous) in &self.changes {
                 match previous {
                     Some((id, obs)) => {
-                        baseline.insert(key.clone(), Self::row(*id, obs, revision));
+                        baseline.insert(key.clone(), Self::row(*id, obs, self.checkpoint_revision));
                     }
                     None => {
                         baseline.remove(key);
@@ -329,26 +373,57 @@ impl Index {
             }
             baseline
         });
-        if checkpoint.iter().any(|(key, old)| {
-            rows.get(key)
-                .is_none_or(|row| row["status"] == "stale" && row != old)
-        }) {
-            return full(rows);
+        if rows.is_empty() && checkpoint.is_empty() {
+            return ProjectedState::default();
         }
-        let mut state = vec![state_item(self.checkpoint_at, checkpoint, "checkpoint")];
-        let delta = rows
+        let mut delta = rows
             .iter()
             .filter(|(k, v)| checkpoint.get(*k) != Some(*v))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect::<BTreeMap<_, _>>();
-        if !delta.is_empty() {
-            state.push(state_item(total, &delta, "delta"));
+        for (key, old) in checkpoint {
+            if !rows.contains_key(key) {
+                let source = old["entity"]
+                    .as_str()
+                    .zip(old["kind"].as_str())
+                    .and_then(|(entity, kind)| {
+                        self.versions.get(&(entity.to_owned(), kind.to_owned()))
+                    })
+                    .and_then(|ids| ids.last())
+                    .map(|id| json!(format!("event:{id}")))
+                    .unwrap_or_else(|| old["source"].clone());
+                delta.insert(
+                    key.clone(),
+                    json!({
+                        "source": source,
+                        "kind": old["kind"],
+                        "entity": old["entity"],
+                        "status": "resolved",
+                    }),
+                );
+            }
         }
-        if items_cost(&state) > with_history {
-            full(rows)
-        } else {
-            state
+        let state = ProjectedState {
+            checkpoint: (!checkpoint.is_empty())
+                .then(|| state_item(self.checkpoint_at, checkpoint, "checkpoint", "assistant")),
+            trailing: (!delta.is_empty()).then(|| state_item(total, &delta, "delta", "user")),
+        };
+        let state_cost = state.cost();
+        if state_cost > free {
+            let id = if state.trailing.is_none() {
+                self.checkpoint_at
+            } else {
+                total
+            };
+            return full(&rows, id);
         }
+        if state_cost > with_history && state.checkpoint.is_some() && state.trailing.is_some() {
+            let merged = full(&rows, total);
+            if merged.cost() < state_cost {
+                return merged;
+            }
+        }
+        state
     }
 }
 
@@ -552,6 +627,7 @@ pub(crate) struct Engine {
     entries: Vec<Entry>,
     scopes: HashMap<Scope, Index>,
     scope: Scope,
+    checkpoint_at: Id,
     pins: Vec<Id>,
     task: String,
     recent: VecDeque<Id>,
@@ -567,6 +643,7 @@ impl Engine {
             entries: vec![],
             scopes: HashMap::new(),
             scope: Default::default(),
+            checkpoint_at: 0,
             pins: vec![],
             task: String::new(),
             recent: VecDeque::new(),
@@ -813,26 +890,19 @@ impl Engine {
             Message::Exchange {
                 endpoint, model, ..
             } => {
+                let checkpoint_at = self.checkpoint_at;
                 let index = self
                     .scopes
                     .entry((endpoint.clone(), model.clone()))
-                    .or_default();
+                    .or_insert_with(|| Index::at_checkpoint(checkpoint_at));
                 if observations.is_empty() {
                     index.mail.push(id);
                 }
-                // A delta as broad as its baseline no longer saves state rows.
-                // Rebuild from live observations only, including on journal replay.
-                let revision = index.revision;
+                // Keep any existing checkpoint frozen until the next compaction
+                // boundary; `Index::record` retains prior values for trailing deltas.
                 for observation in observations {
                     index.record(id, observation);
                     index.revision = index.revision.max(observation.revision);
-                }
-                if index.checkpoint_at != 0
-                    && (index.revision != revision
-                        || index.changes.len() >= index.checkpoint_size
-                        || observations.iter().any(|o| o.resolved))
-                {
-                    index.checkpoint(id);
                 }
             }
             Message::Assistant(_) => {}
@@ -872,6 +942,7 @@ impl Engine {
         }
         self.acknowledge();
         self.scopes.clear();
+        self.checkpoint_at = 0;
         self.pins.clear();
         self.recent.clear();
         self.task.clear();
@@ -1014,6 +1085,7 @@ impl Engine {
 
     fn start_checkpoint(&mut self, id: Id) {
         self.recent.clear();
+        self.checkpoint_at = id;
         for index in self.scopes.values_mut() {
             index.checkpoint(id);
         }
@@ -1082,7 +1154,11 @@ impl Engine {
         let limit = budget.hard;
         let target = budget.target;
         let base = cost(body);
-        let index = self.scopes.entry(self.scope.clone()).or_default();
+        let checkpoint_at = self.checkpoint_at;
+        let index = self
+            .scopes
+            .entry(self.scope.clone())
+            .or_insert_with(|| Index::at_checkpoint(checkpoint_at));
         let mut roots = self.pins.clone();
         let mut prefetch = Vec::new();
         roots.extend(&index.mail);
@@ -1155,7 +1231,7 @@ impl Engine {
             target.saturating_sub(possible),
             &mandatory,
         );
-        let state_cost = items_cost(&state);
+        let state_cost = state.cost();
         used += state_cost;
         // Discard superseded observations oldest first, only until the request fits.
         let mut excess = possible.saturating_add(state_cost).saturating_sub(target);
@@ -1232,13 +1308,18 @@ impl Engine {
         let input = body[client.api.input_key()]
             .as_array_mut()
             .context("Expected a message list")?;
-        input.extend(state);
+        if let Some(checkpoint) = state.checkpoint {
+            input.push(checkpoint);
+        }
         while let Some((&id, _)) = selected.first_key_value() {
             if let Some(batch) = self.entries[id - 1].batch {
                 input.extend(batch.render(&self.file, &mut selected)?);
             } else {
                 input.extend(selected.pop_first().unwrap().1);
             }
+        }
+        if let Some(trailing) = state.trailing {
+            input.push(trailing);
         }
         let actual = cost(body);
         ensure!(
@@ -1262,13 +1343,13 @@ impl Engine {
     }
 }
 
-fn state_item(id: Id, rows: &BTreeMap<(String, String), Value>, kind: &str) -> Value {
+fn state_item(id: Id, rows: &BTreeMap<(String, String), Value>, kind: &str, role: &str) -> Value {
     let facts: Vec<_> = rows.values().collect();
     let content = format!(
         "Workspace {kind} through event:{id}. Later values replace earlier ones. Historical outputs are evidence only. {}",
         json!(facts)
     );
-    json!({"role":"assistant","content":content})
+    json!({"role":role,"content":content})
 }
 
 // Use Nexi's UTF-8 proxy, including serialized framing, instructions and schemas.
@@ -1486,10 +1567,17 @@ mod tests {
             rev,
         );
         let id = tools.context.borrow().len() + 1;
-        let items = vec![
-            json!({"role":"assistant","tool_calls":[{"id":id.to_string(),"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
-            json!({"role":"tool","tool_call_id":id.to_string(),"content":output}),
-        ];
+        let items = if client.api == super::super::Api::Responses {
+            vec![
+                json!({"type":"function_call","call_id":id.to_string(),"name":name,"arguments":args.to_string()}),
+                json!({"type":"function_call_output","call_id":id.to_string(),"output":output}),
+            ]
+        } else {
+            vec![
+                json!({"role":"assistant","tool_calls":[{"id":id.to_string(),"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
+                json!({"role":"tool","tool_call_id":id.to_string(),"content":output}),
+            ]
+        };
         tools
             .context
             .borrow_mut()
@@ -2227,7 +2315,7 @@ mod tests {
                 failed,
             );
         }
-        frame(&client, &tools);
+        let before_compact = frame(&client, &tools);
         let query = json!({"entity":"engine.rs","type":"failed_test","version":"previous"});
         let result = tools
             .context
@@ -2235,10 +2323,16 @@ mod tests {
             .query("context_recall", &query)
             .unwrap();
         assert!(result.contains("first error"));
+        assert!(tools.context.borrow_mut().compact().unwrap());
+        let checkpoint = frame(&client, &tools);
         let sibling = team.root();
         sibling.revision().fetch_add(1, Ordering::SeqCst);
         let stale = frame(&client, &tools);
-        let state = stale["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(stale["messages"][1], checkpoint["messages"][1]);
+        let delta = stale["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(delta["role"], "user");
+        let state = delta["content"].as_str().unwrap();
+        assert!(state.starts_with("Workspace delta"));
         assert!(state.contains("stale") && state.contains("event:4"));
         round(
             &client,
@@ -2248,10 +2342,15 @@ mod tests {
             "rerun",
             false,
         );
-        let state = frame(&client, &tools);
-        let state = state["messages"][1]["content"].as_str().unwrap();
+        let updated = frame(&client, &tools);
+        assert_eq!(updated["messages"][1], checkpoint["messages"][1]);
+        let state = updated["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
         assert!(state.contains("passed") && state.contains("event:5"));
         assert!(!state.contains("event:4"));
+        assert!(!before_compact.to_string().contains("Workspace "));
+        team.close();
     }
 
     #[test]
@@ -2292,9 +2391,14 @@ mod tests {
             false,
         );
         let delta = frame(&client, &tools);
-        assert_eq!(checkpoint["messages"][1], delta["messages"][1]);
+        let checkpoint_items = checkpoint["messages"].as_array().unwrap();
+        let delta_items = delta["messages"].as_array().unwrap();
+        assert_eq!(checkpoint_items[1], delta_items[1]);
+        assert!(delta_items[..delta_items.len() - 1].starts_with(checkpoint_items));
+        let tail = delta_items.last().unwrap();
+        assert_eq!(tail["role"], "user");
         assert!(
-            delta["messages"][2]["content"]
+            tail["content"]
                 .as_str()
                 .unwrap()
                 .starts_with("Workspace delta")
@@ -2305,6 +2409,7 @@ mod tests {
             .ingest(&user("Review `engine.rs`."), &[])
             .unwrap();
         let restored = frame(&client, &tools);
+        assert_eq!(restored["messages"][1], checkpoint_items[1]);
         assert_eq!(restored.to_string().matches("old dependency").count(), 1);
         assert_eq!(restored, frame(&client, &tools));
     }
@@ -2364,6 +2469,8 @@ mod tests {
             "applied",
             false,
         );
+        assert!(!frame(&client, &tools).to_string().contains("Workspace "));
+        assert!(tools.context.borrow_mut().compact().unwrap());
         let projected = frame(&client, &tools);
         let state = projected["messages"][1]["content"].as_str().unwrap();
         let facts: Value = serde_json::from_str(&state[state.find('[').unwrap()..]).unwrap();
@@ -2682,5 +2789,723 @@ mod tests {
         assert_eq!(engine.recent.len(), 2);
         assert!(!engine.after_response(&client, &body, full, None));
         assert!(!engine.entries[0].compact_before);
+    }
+
+    fn serialized_items(body: &Value, api: super::super::Api) -> Vec<String> {
+        body[api.input_key()]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Value::to_string)
+            .collect()
+    }
+
+    fn state_facts(item: &Value) -> Vec<Value> {
+        let content = item["content"].as_str().unwrap();
+        serde_json::from_str(&content[content.find('[').unwrap()..]).unwrap()
+    }
+
+    #[test]
+    fn pre_compaction_projection_is_strictly_append_only() {
+        for api in [
+            super::super::Api::ChatCompletions,
+            super::super::Api::Responses,
+        ] {
+            let (mut client, tools, _dir) = fixture();
+            client.api = api;
+            tools
+                .context
+                .borrow_mut()
+                .ingest(&user("start"), &[])
+                .unwrap();
+            let mut prev = serialized_items(&frame(&client, &tools), api);
+            let mut check = |body: Value| {
+                let text = body.to_string();
+                assert!(!text.contains("Workspace checkpoint"), "{api}: {text}");
+                assert!(!text.contains("Workspace delta"), "{api}: {text}");
+                let current = serialized_items(&body, api);
+                assert!(current.len() > prev.len(), "{api}");
+                assert_eq!(&current[..prev.len()], prev.as_slice(), "{api}");
+                prev = current;
+            };
+            round(&client, &tools, "read", json!({"path":"a.rs"}), "v1", false);
+            check(frame(&client, &tools));
+            round(
+                &client,
+                &tools,
+                "exec",
+                json!({"command":"echo hi"}),
+                "hi",
+                false,
+            );
+            check(frame(&client, &tools));
+            round(&client, &tools, "edit", json!({"path":"a.rs"}), "ok", false);
+            check(frame(&client, &tools));
+            tools
+                .context
+                .borrow_mut()
+                .ingest(&Message::Assistant("done".into()), &[])
+                .unwrap();
+            tools
+                .context
+                .borrow_mut()
+                .ingest(&user("next"), &[])
+                .unwrap();
+            check(frame(&client, &tools));
+        }
+    }
+
+    #[test]
+    fn post_compaction_keeps_frozen_checkpoint_and_appends_delta_at_tail() {
+        for api in [
+            super::super::Api::ChatCompletions,
+            super::super::Api::Responses,
+        ] {
+            for with_system in [false, true] {
+                let (mut client, tools, _dir) = fixture();
+                client.api = api;
+                let project_with_prefix = |tools: &Tools| {
+                    let mut body = client.request(tools).unwrap();
+                    if with_system {
+                        if api == super::super::Api::ChatCompletions {
+                            body["messages"]
+                                .as_array_mut()
+                                .unwrap()
+                                .insert(0, json!({"role":"system","content":"shared"}));
+                        } else {
+                            body["instructions"] = json!("shared");
+                        }
+                    }
+                    tools
+                        .context
+                        .borrow_mut()
+                        .project(&client, tools, &mut body)
+                        .unwrap();
+                    body
+                };
+                let prefix =
+                    1 + usize::from(with_system && api == super::super::Api::ChatCompletions);
+                tools
+                    .context
+                    .borrow_mut()
+                    .ingest(&user("rule"), &[])
+                    .unwrap();
+                round(&client, &tools, "read", json!({"path":"a.rs"}), "v1", false);
+                round(
+                    &client,
+                    &tools,
+                    "context_record",
+                    json!({"entity":"D","value":"keep"}),
+                    "saved",
+                    false,
+                );
+                tools
+                    .context
+                    .borrow_mut()
+                    .ingest(&Message::Assistant("first".into()), &[])
+                    .unwrap();
+                assert!(tools.context.borrow_mut().compact().unwrap());
+
+                let base = project_with_prefix(&tools);
+                let base_items = serialized_items(&base, api);
+                assert!(
+                    base[api.input_key()][prefix]["content"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Workspace checkpoint through event:4.")
+                );
+                assert!(!base.to_string().contains("Workspace delta"));
+
+                // Empty delta stays omitted on an unchanged follow-up user turn.
+                tools
+                    .context
+                    .borrow_mut()
+                    .ingest(&user("clarify"), &[])
+                    .unwrap();
+                let unchanged = project_with_prefix(&tools);
+                assert!(!unchanged.to_string().contains("Workspace delta"));
+                let mut prev_body = serialized_items(&unchanged, api);
+                assert_eq!(&prev_body[..base_items.len()], base_items.as_slice());
+
+                let assert_step = |prev_body: &mut Vec<String>, body: &Value| {
+                    let items = body[api.input_key()].as_array().unwrap();
+                    let raw = serialized_items(body, api);
+                    assert_eq!(&raw[..prefix], &base_items[..prefix]);
+                    assert_eq!(raw[prefix], base_items[prefix]);
+                    let tail = items.last().unwrap();
+                    assert_eq!(tail["role"], "user");
+                    assert!(
+                        tail["content"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("Workspace delta through event:")
+                    );
+                    for earlier in &items[..items.len() - 1] {
+                        assert!(
+                            !earlier["content"]
+                                .as_str()
+                                .is_some_and(|s| s.starts_with("Workspace delta"))
+                        );
+                    }
+                    let without_delta = &raw[..raw.len() - 1];
+                    assert!(without_delta.len() > prev_body.len());
+                    assert_eq!(&without_delta[..prev_body.len()], prev_body.as_slice());
+                    *prev_body = without_delta.to_vec();
+                };
+
+                round(&client, &tools, "read", json!({"path":"b.rs"}), "b1", false);
+                let after_read = project_with_prefix(&tools);
+                assert_step(&mut prev_body, &after_read);
+                let after_read_items = after_read[api.input_key()].as_array().unwrap();
+                let before_delta = &after_read_items[after_read_items.len() - 2];
+                if api == super::super::Api::Responses {
+                    assert_eq!(before_delta["type"], "function_call_output");
+                } else {
+                    assert_eq!(before_delta["role"], "tool");
+                }
+
+                round(
+                    &client,
+                    &tools,
+                    "exec",
+                    json!({"command":"echo hi"}),
+                    "hi",
+                    false,
+                );
+                let after_exec = project_with_prefix(&tools);
+                assert_step(&mut prev_body, &after_exec);
+                let exec_facts = state_facts(
+                    after_exec[api.input_key()]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap(),
+                );
+                assert!(
+                    exec_facts
+                        .iter()
+                        .any(|row| row["entity"] == "a.rs" && row["status"] == "stale")
+                );
+                assert!(
+                    exec_facts
+                        .iter()
+                        .any(|row| row["entity"] == "b.rs" && row["status"] == "stale")
+                );
+
+                round(&client, &tools, "edit", json!({"path":"a.rs"}), "ok", false);
+                let after_edit = project_with_prefix(&tools);
+                assert_step(&mut prev_body, &after_edit);
+
+                // A post-compaction decision added and retired stays strictly
+                // append-only and leaves no spurious tombstone in the delta.
+                round(
+                    &client,
+                    &tools,
+                    "context_record",
+                    json!({"entity":"E","value":"temp"}),
+                    "saved",
+                    false,
+                );
+                let after_e = project_with_prefix(&tools);
+                assert_step(&mut prev_body, &after_e);
+                assert!(
+                    state_facts(after_e[api.input_key()].as_array().unwrap().last().unwrap())
+                        .iter()
+                        .any(|row| row["entity"] == "E" && row["status"] == "passed")
+                );
+                round(
+                    &client,
+                    &tools,
+                    "context_record",
+                    json!({"entity":"E","value":"done","resolved":true}),
+                    "retired",
+                    false,
+                );
+                let after_e_retired = project_with_prefix(&tools);
+                assert_step(&mut prev_body, &after_e_retired);
+                assert!(
+                    !state_facts(
+                        after_e_retired[api.input_key()]
+                            .as_array()
+                            .unwrap()
+                            .last()
+                            .unwrap()
+                    )
+                    .iter()
+                    .any(|row| row["entity"] == "E")
+                );
+
+                // Retiring a pre-compaction decision drops its pre-compaction record
+                // from `selected` while keeping the frozen checkpoint intact and
+                // emitting a `resolved` tombstone in the trailing delta.
+                let retired_id = round(
+                    &client,
+                    &tools,
+                    "context_record",
+                    json!({"entity":"D","value":"done","resolved":true}),
+                    "retired",
+                    false,
+                );
+                let after_retire = project_with_prefix(&tools);
+                let retire_items = after_retire[api.input_key()].as_array().unwrap();
+                let retire_raw = serialized_items(&after_retire, api);
+                assert_eq!(&retire_raw[..=prefix], &base_items[..=prefix]);
+                assert_eq!(retire_items.last().unwrap()["role"], "user");
+                let retained_prev: Vec<_> = prev_body
+                    .iter()
+                    .filter(|item| {
+                        !item.contains("\"call_id\":\"3\"")
+                            && !item.contains("\"tool_call_id\":\"3\"")
+                            && !item.contains("\"id\":\"3\"")
+                    })
+                    .cloned()
+                    .collect();
+                assert_eq!(retained_prev.len() + 2, prev_body.len());
+                let retire_without_delta = &retire_raw[..retire_raw.len() - 1];
+                assert_eq!(
+                    &retire_without_delta[..retained_prev.len()],
+                    retained_prev.as_slice()
+                );
+                prev_body = retire_without_delta.to_vec();
+                let retire_facts = state_facts(retire_items.last().unwrap());
+                assert!(retire_facts.iter().any(|row| {
+                    row["kind"] == "decision"
+                        && row["entity"] == "D"
+                        && row["status"] == "resolved"
+                        && row["source"] == format!("event:{retired_id}")
+                }));
+
+                tools
+                    .context
+                    .borrow_mut()
+                    .ingest(&Message::Assistant("mid".into()), &[])
+                    .unwrap();
+                tools
+                    .context
+                    .borrow_mut()
+                    .ingest(&user("follow up"), &[])
+                    .unwrap();
+                let after_user = project_with_prefix(&tools);
+                assert_step(&mut prev_body, &after_user);
+
+                // Re-compaction advances checkpoint_at, drops retired keys, and resets delta.
+                let new_at = tools.context.borrow().len();
+                assert!(tools.context.borrow_mut().compact().unwrap());
+                let recompacted = project_with_prefix(&tools);
+                let recompacted_items = serialized_items(&recompacted, api);
+                assert_ne!(recompacted_items[prefix], base_items[prefix]);
+                let ckpt_text = recompacted[api.input_key()][prefix]["content"]
+                    .as_str()
+                    .unwrap();
+                assert!(
+                    ckpt_text.starts_with(&format!("Workspace checkpoint through event:{new_at}."))
+                );
+                assert!(ckpt_text.contains("a.rs") && ckpt_text.contains("b.rs"));
+                assert!(!ckpt_text.contains("\"entity\":\"D\""));
+                assert!(!recompacted.to_string().contains("Workspace delta"));
+
+                round(&client, &tools, "read", json!({"path":"c.rs"}), "c1", false);
+                let post_recompact = project_with_prefix(&tools);
+                let post_items = serialized_items(&post_recompact, api);
+                assert_eq!(post_items[prefix], recompacted_items[prefix]);
+                assert_eq!(
+                    &post_items[..recompacted_items.len()],
+                    recompacted_items.as_slice()
+                );
+                let tail = post_recompact[api.input_key()]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap();
+                assert_eq!(tail["role"], "user");
+                assert!(tail["content"].as_str().unwrap().contains("c.rs"));
+            }
+        }
+    }
+
+    #[test]
+    fn resume_revision_skew_preserves_prefix_before_and_after_compaction() {
+        for compacted in [false, true] {
+            let (mut client, _, dir) = fixture();
+            client.api = super::super::Api::Responses;
+            let workspace = dir.path().join("ws");
+            let sessions = dir.path().join("sessions");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let session =
+                crate::storage::SessionDir::pending(&sessions, chrono::Local::now().date_naive());
+
+            let team1 = Team::new(client.clone(), workspace.clone());
+            let mut tools1 = Tools::new(&workspace).unwrap();
+            team1.attach(&session, &mut tools1).unwrap();
+            tools1.member = Some(team1.root());
+            tools1
+                .context
+                .borrow_mut()
+                .ingest(&user("initial"), &[])
+                .unwrap();
+            round(
+                &client,
+                &tools1,
+                "read",
+                json!({"path":"a.rs"}),
+                "v1",
+                false,
+            );
+            round(
+                &client,
+                &tools1,
+                "exec",
+                json!({"command":"echo hi"}),
+                "hi",
+                false,
+            );
+            round(
+                &client,
+                &tools1,
+                "read",
+                json!({"path":"b.rs"}),
+                "v1",
+                false,
+            );
+            tools1
+                .context
+                .borrow_mut()
+                .ingest(&Message::Assistant("done".into()), &[])
+                .unwrap();
+            let saved_rev = tools1.revision().load(Ordering::SeqCst);
+            assert!(saved_rev >= 1);
+            let initial_frame = frame(&client, &tools1);
+            tools1.context.borrow_mut().persist(0).unwrap();
+            let pre_resume = if compacted {
+                assert!(tools1.context.borrow_mut().compact().unwrap());
+                frame(&client, &tools1)
+            } else {
+                initial_frame
+            };
+            team1.close();
+
+            let team2 = Team::new(client.clone(), workspace.clone());
+            let mut tools2 = Tools::new(&workspace).unwrap();
+            team2.attach(&session, &mut tools2).unwrap();
+            tools2.member = Some(team2.root());
+            assert_eq!(tools2.revision().load(Ordering::SeqCst), saved_rev + 1);
+
+            let pre_items = serialized_items(&pre_resume, client.api);
+            tools2
+                .context
+                .borrow_mut()
+                .ingest(&user("after resume 1"), &[])
+                .unwrap();
+            let r1 = frame(&client, &tools2);
+            tools2
+                .context
+                .borrow_mut()
+                .ingest(&Message::Assistant("reply 1".into()), &[])
+                .unwrap();
+            tools2
+                .context
+                .borrow_mut()
+                .ingest(&user("after resume 2"), &[])
+                .unwrap();
+            let r2 = frame(&client, &tools2);
+            team2.close();
+
+            let r1_items = serialized_items(&r1, client.api);
+            let r2_items = serialized_items(&r2, client.api);
+            if !compacted {
+                assert!(!r1.to_string().contains("Workspace "));
+                assert!(!r2.to_string().contains("Workspace "));
+                assert_eq!(&r1_items[..pre_items.len()], pre_items.as_slice());
+                assert_eq!(&r2_items[..r1_items.len()], r1_items.as_slice());
+            } else {
+                assert_eq!(r1_items[0], pre_items[0]);
+                assert_eq!(r1_items[1], pre_items[1]);
+                assert_eq!(r2_items[1], pre_items[1]);
+                assert!(
+                    r1["input"][1]["content"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Workspace checkpoint through event:5.")
+                );
+                let ckpt_facts = state_facts(&r1["input"][1]);
+                assert!(
+                    ckpt_facts
+                        .iter()
+                        .any(|row| row["entity"] == "a.rs" && row["status"] == "stale")
+                );
+                let r1_prefix = &r1_items[..r1_items.len() - 1];
+                let r2_prefix = &r2_items[..r2_items.len() - 1];
+                assert_eq!(&r1_prefix[..pre_items.len()], pre_items.as_slice());
+                assert_eq!(&r2_prefix[..r1_prefix.len()], r1_prefix);
+                for frame_body in [&r1, &r2] {
+                    let tail = frame_body["input"].as_array().unwrap().last().unwrap();
+                    assert_eq!(tail["role"], "user");
+                    let facts = state_facts(tail);
+                    // `a.rs` was already stale in the checkpoint, so it is not duplicated.
+                    assert!(!facts.iter().any(|row| row["entity"] == "a.rs"));
+                    // `b.rs` and `exec` were fresh at compaction and become stale after resume.
+                    assert!(
+                        facts
+                            .iter()
+                            .any(|row| row["entity"] == "b.rs" && row["status"] == "stale")
+                    );
+                    assert!(
+                        facts
+                            .iter()
+                            .any(|row| row["kind"] == "exec" && row["status"] == "stale")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retiring_only_checkpoint_key_keeps_checkpoint_frozen_with_resolved_delta() {
+        let (client, tools, _dir) = fixture();
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&user("rule"), &[])
+            .unwrap();
+        round(
+            &client,
+            &tools,
+            "context_record",
+            json!({"entity":"only","value":"active"}),
+            "saved",
+            false,
+        );
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&Message::Assistant("ok".into()), &[])
+            .unwrap();
+        assert!(tools.context.borrow_mut().compact().unwrap());
+        let before = frame(&client, &tools);
+        let retired_id = round(
+            &client,
+            &tools,
+            "context_record",
+            json!({"entity":"only","value":"done","resolved":true}),
+            "retired",
+            false,
+        );
+        let after = frame(&client, &tools);
+        assert_eq!(after["messages"][1], before["messages"][1]);
+        let tail = after["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(tail["role"], "user");
+        let facts = state_facts(tail);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["entity"], "only");
+        assert_eq!(facts[0]["status"], "resolved");
+        assert_eq!(facts[0]["source"], format!("event:{retired_id}"));
+    }
+
+    #[test]
+    fn post_compaction_scope_switch_keeps_prefix_stable_and_replays_cleanly() {
+        let (mut client, tools, dir) = fixture();
+        client.api = super::super::Api::Responses;
+        client.model = "M1".into();
+        let journal = dir.path().join("context-0.jsonl");
+        tools.context.borrow_mut().attach(&journal).unwrap();
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&user("hello turn 1"), &[])
+            .unwrap();
+        round(&client, &tools, "read", json!({"path":"a.rs"}), "v1", false);
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&Message::Assistant("m1".into()), &[])
+            .unwrap();
+        tools.context.borrow_mut().persist(0).unwrap();
+        assert!(tools.context.borrow_mut().compact().unwrap());
+
+        // Switch to a previously unused model after compaction.
+        client.model = "M2".into();
+        let start = tools.context.borrow().len();
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&user("m2 start"), &[])
+            .unwrap();
+        let r1 = frame(&client, &tools);
+        let r1_items = serialized_items(&r1, client.api);
+        assert_eq!(r1["input"][1]["content"], "hello turn 1");
+        assert!(!r1.to_string().contains("Workspace "));
+
+        round(
+            &client,
+            &tools,
+            "read",
+            json!({"path":"note.txt"}),
+            "body",
+            false,
+        );
+        let r2 = frame(&client, &tools);
+        let r2_items = serialized_items(&r2, client.api);
+        assert_eq!(r2["input"][1]["content"], "hello turn 1");
+        assert!(!r2.to_string().contains("Workspace checkpoint"));
+        assert_eq!(&r2_items[..r1_items.len()], r1_items.as_slice());
+        let r2_tail = r2["input"].as_array().unwrap().last().unwrap();
+        assert_eq!(r2_tail["role"], "user");
+        assert!(
+            r2_tail["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Workspace delta through event:")
+        );
+        assert!(
+            state_facts(r2_tail)
+                .iter()
+                .any(|row| row["entity"] == "note.txt" && row["status"] == "passed")
+        );
+
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&Message::Assistant("m2 mid".into()), &[])
+            .unwrap();
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&user("m2 follow up"), &[])
+            .unwrap();
+        let r3 = frame(&client, &tools);
+        let r3_items = serialized_items(&r3, client.api);
+        assert_eq!(r3["input"][1]["content"], "hello turn 1");
+        assert_eq!(
+            &r3_items[..r2_items.len() - 1],
+            &r2_items[..r2_items.len() - 1]
+        );
+        assert_eq!(
+            r3["input"].as_array().unwrap().last().unwrap()["role"],
+            "user"
+        );
+
+        // Replay via both `abort(len)` and journal `attach` matches identically.
+        tools.context.borrow_mut().persist(start).unwrap();
+        let len = tools.context.borrow().len();
+        tools.context.borrow_mut().abort(len).unwrap();
+        assert_eq!(frame(&client, &tools), r3);
+        let mut restored = Engine::new().unwrap();
+        restored.attach(&journal).unwrap();
+        tools.context.replace(restored);
+        assert_eq!(frame(&client, &tools), r3);
+
+        // Re-compacting on M2 promotes its live state into a frozen checkpoint.
+        assert!(tools.context.borrow_mut().compact().unwrap());
+        let r4 = frame(&client, &tools);
+        let ckpt = r4["input"][1]["content"].as_str().unwrap();
+        assert!(ckpt.starts_with(&format!("Workspace checkpoint through event:{len}.")));
+        assert!(ckpt.contains("note.txt"));
+        assert!(!r4.to_string().contains("Workspace delta"));
+    }
+
+    #[test]
+    fn implicit_budget_pressure_without_compaction_emits_snapshot_at_tail_and_replays() {
+        let (mut client, tools, _dir) = fixture();
+        client.api = super::super::Api::Responses;
+        client.compaction = crate::config::Compaction::default();
+        client.settings.max_input_tokens = NonZeroU64::new(3200);
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&user("first"), &[])
+            .unwrap();
+        let r0 = frame(&client, &tools);
+        let r0_items = serialized_items(&r0, client.api);
+        assert_eq!(r0["input"][1]["content"], "first");
+
+        round(
+            &client,
+            &tools,
+            "read",
+            json!({"path":"big.txt"}),
+            &"x".repeat(6000),
+            false,
+        );
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&Message::Assistant("a1".into()), &[])
+            .unwrap();
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&user("second"), &[])
+            .unwrap();
+        let r1 = frame(&client, &tools);
+        let r1_items = serialized_items(&r1, client.api);
+        assert_eq!(&r1_items[..r0_items.len()], r0_items.as_slice());
+        assert_eq!(r1["input"][1]["content"], "first");
+
+        // Second plain user turn keeps earlier retained messages unshifted and
+        // places the ephemeral budget-pressure snapshot at the tail.
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&Message::Assistant("a2".into()), &[])
+            .unwrap();
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&user("third"), &[])
+            .unwrap();
+        let r2 = frame(&client, &tools);
+        let r2_items = serialized_items(&r2, client.api);
+        assert_eq!(&r2_items[..r0_items.len()], r0_items.as_slice());
+        assert_eq!(r2["input"][1]["content"], "first");
+
+        // Trigger explicit overflow (`possible > target`) with another large read
+        // and verify the snapshot lands at the tail (never mutating `input[1]`).
+        client.settings.max_input_tokens = NonZeroU64::new(1000);
+        let r3 = frame(&client, &tools);
+        assert!(cost(&r3) <= 4000);
+        assert_eq!(r3["input"][1]["content"], "first");
+        let tail = r3["input"].as_array().unwrap().last().unwrap();
+        assert_eq!(tail["role"], "user");
+        assert!(
+            tail["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Workspace checkpoint through event:")
+        );
+        assert!(tail["content"].as_str().unwrap().contains("big.txt"));
+
+        // Plain follow-up turn under persistent pressure still keeps `input[1]` unshifted.
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&Message::Assistant("a3".into()), &[])
+            .unwrap();
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&user("fourth"), &[])
+            .unwrap();
+        let r4 = frame(&client, &tools);
+        let r3_items = serialized_items(&r3, client.api);
+        let r4_items = serialized_items(&r4, client.api);
+        assert!(cost(&r4) <= 4000);
+        assert_eq!(r4["input"][1]["content"], "first");
+        assert_eq!(
+            &r4_items[..r3_items.len() - 1],
+            &r3_items[..r3_items.len() - 1]
+        );
+        let r4_tail = r4["input"].as_array().unwrap().last().unwrap();
+        assert_eq!(r4_tail["role"], "user");
+        assert!(
+            r4_tail["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Workspace checkpoint through event:")
+        );
+
+        // Replay determinism via `abort(len)` is preserved.
+        let len = tools.context.borrow().len();
+        tools.context.borrow_mut().abort(len).unwrap();
+        assert_eq!(frame(&client, &tools), r4);
     }
 }

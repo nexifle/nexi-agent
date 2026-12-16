@@ -646,15 +646,13 @@ mod tests {
             f.team.send(None, 1, "follow up").unwrap();
             let (req, body) = f.capture("follow up");
             let key = if chat { "messages" } else { "input" };
-            // Resume may insert a stale-observation checkpoint before the task,
-            // but the entire static prefix must remain byte-for-byte identical.
-            let prefix = 1 + usize::from(chat);
+            // Pre-compaction resume omits checkpoint/delta state, so the entire
+            // prior conversation prefix must remain byte-for-byte identical.
+            let initial = first[key].as_array().unwrap();
+            let resumed = body[key].as_array().unwrap();
             assert_eq!(body["instructions"], first["instructions"]);
             assert_eq!(body["tools"], first["tools"]);
-            assert_eq!(
-                &body[key].as_array().unwrap()[..prefix],
-                &first[key].as_array().unwrap()[..prefix]
-            );
+            assert_eq!(&resumed[..initial.len()], initial.as_slice());
             assert_eq!(body.to_string().matches("original guide").count(), 1);
             assert!(!body.to_string().contains("modified guide"));
             let text = body.to_string();
@@ -853,12 +851,20 @@ mod tests {
                 f.calls(f.receive(task), &[("read", json!({"path":"large"}))]);
                 let (request, body) = f.capture("Archived at event:2");
                 let items = body[key].as_array().unwrap();
-                let last = items.last().unwrap();
+                let tail = items.last().unwrap();
+                assert_eq!(tail["role"], "user");
+                assert!(
+                    tail["content"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Workspace checkpoint through event:")
+                );
+                let tool_result = &items[items.len() - 2];
                 assert_eq!(
                     if chat {
-                        &last["tool_call_id"]
+                        &tool_result["tool_call_id"]
                     } else {
-                        &last["call_id"]
+                        &tool_result["call_id"]
                     },
                     "0"
                 );

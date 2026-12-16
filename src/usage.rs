@@ -103,13 +103,17 @@ impl Estimate {
 }
 
 /// Cumulative main-agent token totals across a session. Kept separate from
-/// [`Usage`] so `ctx %`, `tok/s`, `cache %`, and compaction remain per-request.
+/// [`Usage`] so `ctx %`, `tok/s`, and compaction remain per-request.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionUsage {
     pub input: Option<u64>,
     pub output: Option<u64>,
     pub input_estimated: bool,
     pub output_estimated: bool,
+    #[serde(default)]
+    pub cached: Option<u64>,
+    #[serde(default)]
+    pub actual_input: Option<u64>,
 }
 
 impl SessionUsage {
@@ -124,11 +128,18 @@ impl SessionUsage {
             (None, Some(n)) => (Some(n), true),
             (None, None) => (None, false),
         };
+        let (cached, actual_input) = match actual.input {
+            Some(input) if actual.cached.is_some_and(|cached| cached > input) => (None, None),
+            Some(input) => (actual.cached, Some(input)),
+            None => (None, None),
+        };
         Self {
             input,
             output,
             input_estimated,
             output_estimated,
+            cached,
+            actual_input,
         }
     }
 
@@ -148,7 +159,23 @@ impl SessionUsage {
             output: sum(self.output, next.output),
             input_estimated: self.input_estimated || next.input_estimated,
             output_estimated: self.output_estimated || next.output_estimated,
+            cached: sum(self.cached, next.cached),
+            actual_input: sum(self.actual_input, next.actual_input),
         }
+    }
+
+    pub fn cache_rate(self) -> Option<f64> {
+        Usage {
+            input: self.actual_input,
+            cached: self.cached,
+            ..Default::default()
+        }
+        .cache_rate()
+    }
+
+    pub fn reset_cache(&mut self) {
+        self.cached = None;
+        self.actual_input = None;
     }
 
     /// Combined input and output so `↑ + ↓ == tokens` always holds in the footer.
@@ -275,8 +302,156 @@ mod tests {
             output: Some(1),
             input_estimated: false,
             output_estimated: false,
+            cached: Some(u64::MAX),
+            actual_input: Some(u64::MAX),
         };
         assert_eq!(max.total(), Some(u64::MAX));
         assert_eq!(max.plus(max).input, Some(u64::MAX));
+        assert_eq!(max.plus(max).cached, Some(u64::MAX));
+        assert_eq!(max.plus(max).actual_input, Some(u64::MAX));
+    }
+
+    #[test]
+    fn session_usage_cache_rate_is_token_weighted_and_excludes_invalid_or_estimated_inputs() {
+        let mut totals = SessionUsage::default();
+        assert_eq!(totals.cache_rate(), None);
+
+        // Estimated-only request (input: None) never enters cache accounting, even with cached set.
+        totals.add(SessionUsage::from_request(
+            Usage {
+                input: None,
+                output: None,
+                total: None,
+                cached: Some(500),
+            },
+            Estimate {
+                input: Some(10_000),
+                output: Some(50),
+                elapsed: Default::default(),
+            },
+        ));
+        assert_eq!(totals.input, Some(10_000));
+        assert!(totals.input_estimated);
+        assert_eq!(totals.cached, None);
+        assert_eq!(totals.actual_input, None);
+        assert_eq!(totals.cache_rate(), None);
+
+        // Zero cached tokens on a zero-input request stays None; on positive input matches Usage.
+        let zero_zero = SessionUsage::from_request(
+            Usage {
+                input: Some(0),
+                output: None,
+                total: None,
+                cached: Some(0),
+            },
+            Estimate::default(),
+        );
+        assert_eq!(zero_zero.cache_rate(), None);
+        let zero_pos = SessionUsage::from_request(
+            Usage {
+                input: Some(100),
+                output: None,
+                total: None,
+                cached: Some(0),
+            },
+            Estimate::default(),
+        );
+        assert_eq!(
+            zero_pos.cache_rate(),
+            Usage {
+                input: Some(100),
+                cached: Some(0),
+                ..Default::default()
+            }
+            .cache_rate()
+        );
+        assert_eq!(zero_pos.cache_rate(), Some(0.0));
+
+        // Token-weighted accumulation across a large warm history and a small mostly cold request.
+        totals.add(SessionUsage::from_request(
+            Usage {
+                input: Some(2_200_000),
+                output: Some(100),
+                total: Some(2_200_100),
+                cached: Some(2_090_000),
+            },
+            Estimate::default(),
+        ));
+        totals.add(SessionUsage::from_request(
+            Usage {
+                input: Some(71_800),
+                output: Some(20),
+                total: Some(71_820),
+                cached: Some(3_800),
+            },
+            Estimate::default(),
+        ));
+        assert_eq!(totals.cached, Some(2_093_800));
+        assert_eq!(totals.actual_input, Some(2_271_800));
+        let rate = totals.cache_rate().unwrap();
+        assert!((rate - (100.0 * 2_093_800.0 / 2_271_800.0)).abs() < 1e-12);
+        assert_eq!(format!("{rate:.1}"), "92.2");
+
+        // Invalid cached > input is ignored for cache accounting while keeping input totals intact.
+        totals.add(SessionUsage::from_request(
+            Usage {
+                input: Some(1_000),
+                output: Some(10),
+                total: Some(1_010),
+                cached: Some(1_500),
+            },
+            Estimate::default(),
+        ));
+        assert_eq!(totals.cached, Some(2_093_800));
+        assert_eq!(totals.actual_input, Some(2_271_800));
+        assert_eq!(totals.input, Some(2_282_800));
+
+        // A cold request omitting cached_tokens still increments actual_input.
+        totals.add(SessionUsage::from_request(
+            Usage {
+                input: Some(28_200),
+                output: Some(5),
+                total: Some(28_205),
+                cached: None,
+            },
+            Estimate::default(),
+        ));
+        assert_eq!(totals.cached, Some(2_093_800));
+        assert_eq!(totals.actual_input, Some(2_300_000));
+
+        // reset_cache clears only cache counters and preserves all other totals and flags.
+        totals.reset_cache();
+        assert_eq!(totals.cached, None);
+        assert_eq!(totals.actual_input, None);
+        assert_eq!(totals.cache_rate(), None);
+        assert_eq!(totals.input, Some(2_311_000));
+        assert_eq!(totals.output, Some(185));
+        assert!(totals.input_estimated);
+        assert!(totals.output_estimated);
+
+        // Deserialized/tampered cached > actual_input stays None.
+        let invalid = SessionUsage {
+            cached: Some(101),
+            actual_input: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(invalid.cache_rate(), None);
+
+        // Legacy 4-field SessionUsage JSON from 3a1778a defaults cache fields to None.
+        let legacy: SessionUsage = serde_json::from_str(
+            r#"{"input":1200,"output":300,"input_estimated":false,"output_estimated":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy,
+            SessionUsage {
+                input: Some(1_200),
+                output: Some(300),
+                input_estimated: false,
+                output_estimated: true,
+                cached: None,
+                actual_input: None,
+            }
+        );
     }
 }

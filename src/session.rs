@@ -1,4 +1,4 @@
-use crate::chat::Prompt;
+use crate::chat::{CacheTarget, Prompt};
 use crate::config::Provider;
 use crate::usage::{Estimate, Reply, Usage};
 use crate::{
@@ -30,6 +30,7 @@ struct Live {
     status: String,
     effort: Option<String>,
     context_window: Option<u64>,
+    cache_target: CacheTarget,
     config: Config,
 }
 
@@ -101,23 +102,28 @@ impl Start {
     }
 }
 
-/// Resolve the configuration the session should run with.
-///
-/// `Ok(None)` means "local mode": nothing resolved, so no client is built.
-/// An explicit `--model` must resolve, otherwise the startup fails loudly.
-pub(crate) fn resolve_selection(
+fn resolve_target_selection(
     config: &Config,
     requested: Option<&str>,
-) -> Result<Option<(Provider, String)>> {
+) -> Result<Option<(String, Provider, String)>> {
+    let selection = requested.unwrap_or(&config.default_model);
     match config.select(requested) {
-        Ok((provider, model)) => Ok(Some((provider.clone(), model.to_owned()))),
+        Ok((provider, model)) => {
+            let key = selection
+                .split_once('/')
+                .map_or(selection, |(key, _)| key)
+                .to_owned();
+            Ok(Some((key, provider.clone(), model.to_owned())))
+        }
         // A bare model id (`--model gpt-4.1`) is accepted when exactly one
         // provider registers it: `Config::select` only understands
         // `provider/model`, and the ticket puts the override resolution here.
         Err(_) if requested.is_some_and(|name| !name.contains('/')) => {
             let name = requested.expect("checked above");
             match unique_model(config, name) {
-                Some((provider, model)) => Ok(Some((provider.clone(), model.to_owned()))),
+                Some((key, provider, model)) => {
+                    Ok(Some((key.to_owned(), provider.clone(), model.to_owned())))
+                }
                 None => Err(anyhow::anyhow!(
                     "--model must refer to a registered provider/model: {name}"
                 )),
@@ -128,17 +134,40 @@ pub(crate) fn resolve_selection(
     }
 }
 
+/// Resolve the configuration the session should run with.
+///
+/// `Ok(None)` means "local mode": nothing resolved, so no client is built.
+/// An explicit `--model` must resolve, otherwise the startup fails loudly.
+pub(crate) fn resolve_selection(
+    config: &Config,
+    requested: Option<&str>,
+) -> Result<Option<(Provider, String)>> {
+    Ok(resolve_target_selection(config, requested)?.map(|(_, provider, model)| (provider, model)))
+}
+
 /// The one provider that registers `model`, when exactly one does.
-fn unique_model<'a>(config: &'a Config, model: &str) -> Option<(&'a Provider, &'a String)> {
-    let mut matches = config.providers.values().filter_map(|provider| {
+fn unique_model<'a>(
+    config: &'a Config,
+    model: &str,
+) -> Option<(&'a str, &'a Provider, &'a String)> {
+    let mut matches = config.providers.iter().filter_map(|(key, provider)| {
         provider
             .models
             .iter()
             .find(|id| id.as_str() == model)
-            .map(|id| (provider, id))
+            .map(|id| (key.as_str(), provider, id))
     });
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
+}
+
+fn selection_cache_target(provider_key: String, provider: &Provider, model: &str) -> CacheTarget {
+    let api = provider
+        .settings
+        .get(model)
+        .and_then(|settings| settings.api)
+        .unwrap_or(provider.api);
+    CacheTarget::new(provider_key, model, api, &provider.base_url)
 }
 
 /// Build the client a configuration resolves to, refusing a disabled model.
@@ -266,13 +295,16 @@ impl Session {
         directory: Option<&crate::storage::SessionDir>,
     ) -> Result<Start> {
         let runtime = config.with_efforts();
-        let Some((provider, id)) = resolve_selection(&runtime, requested.as_deref())? else {
+        let Some((provider_key, provider, id)) =
+            resolve_target_selection(&runtime, requested.as_deref())?
+        else {
             // Local mode: identical to a first run, plus a one-time hint. The
             // file is never rewritten here.
             return Ok(Start::local(Some(config), Some(path)));
         };
         let client = build_client(&runtime, requested.as_deref())?;
         let (effort, context_window) = selection_values(&provider, &id);
+        let cache_target = selection_cache_target(provider_key, &provider, &id);
         let attachments = images.len();
         let mut status = selection_label(
             &provider,
@@ -298,6 +330,7 @@ impl Session {
                 status,
                 effort,
                 context_window,
+                cache_target,
                 config: config.clone(),
             },
             path.clone(),
@@ -505,6 +538,11 @@ impl Session {
         self.live.borrow().context_window
     }
 
+    /// Active cache identity for the resolved provider, model, protocol, and endpoint.
+    pub fn cache_target(&self) -> CacheTarget {
+        self.live.borrow().cache_target.clone()
+    }
+
     /// Configuration the session currently runs with.
     pub fn config(&self) -> Config {
         self.live.borrow().config.clone()
@@ -524,10 +562,12 @@ impl Session {
         config.validate()?;
         let runtime = config.with_efforts();
         let client = build_client(&runtime, selection)?;
-        let Some((provider, model)) = resolve_selection(&runtime, selection)? else {
+        let Some((provider_key, provider, model)) = resolve_target_selection(&runtime, selection)?
+        else {
             bail!("There is no active model to switch to");
         };
         let (effort, context_window) = selection_values(&provider, &model);
+        let cache_target = selection_cache_target(provider_key, &provider, &model);
         let status = selection_label(
             &provider,
             selection.unwrap_or(&config.default_model),
@@ -540,6 +580,7 @@ impl Session {
             status,
             effort,
             context_window,
+            cache_target,
             config,
         };
         Ok(())
@@ -1585,6 +1626,8 @@ data: [DONE]
                     output: Some(80),
                     input_estimated: false,
                     output_estimated: false,
+                    cached: None,
+                    actual_input: Some(2200),
                 },
                 "{api:?}"
             );
@@ -1816,5 +1859,44 @@ data: [DONE]
         let error = resolve_selection(&config, Some("acme/ghost")).expect_err("must fail");
         let text = format!("{error:#}");
         assert!(text.contains("--model"), "{text}");
+    }
+
+    #[test]
+    fn cache_target_resolves_bare_model_per_model_api_and_sanitizes_base_url() {
+        let mut cfg = config("acme/m1", &["m1", "m2"]);
+        cfg.providers.get_mut("acme").unwrap().base_url =
+            "https://user:secret@example.com/v1/".into();
+        cfg.model_settings_mut("acme", "m2").api = Some(Api::Responses);
+
+        let bare = Session::start(cfg.clone(), PathBuf::new(), Some("m1".into()), vec![])
+            .unwrap()
+            .session
+            .unwrap();
+        let mut full = Session::start(cfg.clone(), PathBuf::new(), Some("acme/m1".into()), vec![])
+            .unwrap()
+            .session
+            .unwrap();
+        let expected_m1 =
+            CacheTarget::new("acme", "m1", Api::ChatCompletions, "https://example.com/v1");
+        assert_eq!(bare.cache_target(), expected_m1);
+        assert_eq!(full.cache_target(), expected_m1);
+
+        full.switch_model(cfg.clone(), "acme/m2").unwrap();
+        assert_eq!(
+            full.cache_target(),
+            CacheTarget::new("acme", "m2", Api::Responses, "https://example.com/v1")
+        );
+
+        // Failed reconfigure does not alter the live cache target.
+        let mut bad = cfg.clone();
+        bad.providers.get_mut("acme").unwrap().base_url = "https://other.example/v1?k=1".into();
+        assert!(full.reconfigure(bad).is_err());
+        assert_eq!(full.cache_target().base_url, "https://example.com/v1");
+
+        // Changing provider base_url updates the live cache target.
+        let mut moved = cfg;
+        moved.providers.get_mut("acme").unwrap().base_url = "https://other.example/v1".into();
+        full.reconfigure(moved).unwrap();
+        assert_eq!(full.cache_target().base_url, "https://other.example/v1");
     }
 }

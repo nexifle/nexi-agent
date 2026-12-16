@@ -6,7 +6,8 @@ use std::io::{BufRead, BufReader, Write};
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum SavedUsage {
-    Current(Usage, Estimate, SessionUsage),
+    Current(Usage, Estimate, SessionUsage, Option<CacheTarget>),
+    V2(Usage, Estimate, SessionUsage),
     Legacy(Usage, Estimate),
 }
 
@@ -120,7 +121,11 @@ impl Chat {
         atomic_write(&dir.writable_path()?.join("chat.jsonl"), |out| {
             serde_json::to_writer(&mut *out, &summary)?;
             writeln!(out)?;
-            serde_json::to_writer(&mut *out, &(self.usage, self.estimate, self.totals))?;
+            let cache_target = self.cache_target.as_ref().map(CacheTarget::sanitized);
+            serde_json::to_writer(
+                &mut *out,
+                &(self.usage, self.estimate, self.totals, cache_target),
+            )?;
             writeln!(out)?;
             for (i, message) in self.messages.iter().enumerate() {
                 serde_json::to_writer(
@@ -162,12 +167,21 @@ impl Chat {
                 summary.cwd == std::env::current_dir()?,
                 "Session belongs to another working directory"
             );
-            let (usage, estimate, totals) =
+            let (usage, estimate, totals, cache_target) =
                 match serde_json::from_str(&lines.next().context("Missing usage")??)? {
-                    SavedUsage::Current(usage, estimate, totals) => (usage, estimate, totals),
-                    SavedUsage::Legacy(usage, estimate) => {
-                        (usage, estimate, SessionUsage::from_request(usage, estimate))
-                    }
+                    SavedUsage::Current(usage, estimate, totals, cache_target) => (
+                        usage,
+                        estimate,
+                        totals,
+                        cache_target.map(|target| target.sanitized()),
+                    ),
+                    SavedUsage::V2(usage, estimate, totals) => (usage, estimate, totals, None),
+                    SavedUsage::Legacy(usage, estimate) => (
+                        usage,
+                        estimate,
+                        SessionUsage::from_request(usage, estimate),
+                        None,
+                    ),
                 };
             let mut messages = Vec::new();
             let mut attachments = BTreeMap::new();
@@ -226,6 +240,7 @@ impl Chat {
             self.estimate = estimate;
             self.totals = totals;
             self.in_flight = SessionUsage::default();
+            self.cache_target = cache_target;
             self.pending_compacted = false;
             self.scroll = vec![Scroll::Bottom];
             self.retry = None;
@@ -428,6 +443,8 @@ mod tests {
                 output: Some(20),
                 input_estimated: false,
                 output_estimated: false,
+                cached: None,
+                actual_input: Some(100),
             }
         );
         assert_eq!(chat.displayed_totals(), chat.totals);
@@ -507,8 +524,14 @@ mod tests {
     fn resume_handles_current_and_legacy_usage_records() {
         let root = tempfile::tempdir().unwrap();
 
-        // Current 3-tuple format preserves totals and estimation flags across resume.
+        // Current 4-tuple format preserves totals, cache counters, flags, and sanitized target.
         let mut chat = new_chat(root.path());
+        chat.sync_cache_target(Some(CacheTarget {
+            provider_key: "acme".into(),
+            model_id: "m1".into(),
+            api: crate::llm::Api::Responses,
+            base_url: "https://alice:topsecret@api.example.com/v1/?api_key=leak#frag".into(),
+        }));
         chat.input(b"hello\r");
         chat.commit_usage(
             Usage {
@@ -534,8 +557,24 @@ mod tests {
         );
         chat.save_chat().unwrap();
         let dir_path = chat.directory.as_ref().unwrap().path().to_owned();
+        let raw_saved = std::fs::read_to_string(dir_path.join("chat.jsonl")).unwrap();
+        assert!(!raw_saved.contains("alice"), "{raw_saved}");
+        assert!(!raw_saved.contains("topsecret"), "{raw_saved}");
+        assert!(!raw_saved.contains("api_key"), "{raw_saved}");
+        assert!(!raw_saved.contains("leak"), "{raw_saved}");
+        assert!(!raw_saved.contains("#frag"), "{raw_saved}");
+        assert!(
+            raw_saved.contains("https://api.example.com/v1"),
+            "{raw_saved}"
+        );
         drop(chat);
 
+        let expected_target = CacheTarget::new(
+            "acme",
+            "m1",
+            crate::llm::Api::Responses,
+            "https://api.example.com/v1",
+        );
         let mut loaded = Chat::default();
         loaded
             .restore_chat(SessionDir::resume(dir_path.clone()).unwrap())
@@ -547,19 +586,89 @@ mod tests {
                 output: Some(140),
                 input_estimated: false,
                 output_estimated: true,
+                cached: Some(50),
+                actual_input: Some(1_200),
             }
         );
+        assert_eq!(loaded.cache_target(), Some(&expected_target));
         assert_eq!(loaded.usage.input, Some(700));
         assert_eq!(loaded.displayed_totals(), loaded.totals);
+        // Switching to a fresh session clears cache_target so /new and /clear start clean.
+        loaded
+            .switch_chat(SessionDir::pending(
+                root.path(),
+                chrono::Local::now().date_naive(),
+            ))
+            .unwrap();
+        assert_eq!(loaded.cache_target(), None);
         drop(loaded);
 
-        // Rewrite line 2 as a legacy 2-tuple with recorded usage -> seeded from (usage, estimate).
+        // Rewrite line 2 as a 3a1778a 3-tuple without cached/actual_input: must stay None
+        // (never seeded from the single last usage.cached because totals are multi-turn).
         let file = dir_path.join("chat.jsonl");
         let lines: Vec<String> = std::fs::read_to_string(&file)
             .unwrap()
             .lines()
             .map(str::to_owned)
             .collect();
+        let v2_usage = serde_json::json!([
+            Usage {
+                input: Some(700),
+                output: Some(40),
+                total: Some(740),
+                cached: Some(350),
+            },
+            Estimate::default(),
+            {
+                "input": 50_000,
+                "output": 4_000,
+                "input_estimated": false,
+                "output_estimated": false
+            }
+        ]);
+        std::fs::write(&file, format!("{}\n{v2_usage}\n{}\n", lines[0], lines[2])).unwrap();
+        let mut v2 = Chat::default();
+        v2.restore_chat(SessionDir::resume(dir_path.clone()).unwrap())
+            .unwrap();
+        assert_eq!(
+            v2.totals,
+            SessionUsage {
+                input: Some(50_000),
+                output: Some(4_000),
+                input_estimated: false,
+                output_estimated: false,
+                cached: None,
+                actual_input: None,
+            }
+        );
+        assert_eq!(v2.cache_target(), None);
+        assert_eq!(v2.totals.cache_rate(), None);
+        drop(v2);
+
+        // Rewrite line 2 with an unsanitized 4-tuple base_url -> sanitized on load.
+        let dirty_v3 = serde_json::json!([
+            Usage::default(),
+            Estimate::default(),
+            SessionUsage::default(),
+            {
+                "provider_key": "acme",
+                "model_id": "m1",
+                "api": "chat-completions",
+                "base_url": "https://user:pw@example.com/v1/?token=abc#h"
+            }
+        ]);
+        std::fs::write(&file, format!("{}\n{dirty_v3}\n{}\n", lines[0], lines[2])).unwrap();
+        let mut sanitized = Chat::default();
+        sanitized
+            .restore_chat(SessionDir::resume(dir_path.clone()).unwrap())
+            .unwrap();
+        assert_eq!(
+            sanitized.cache_target().unwrap().base_url,
+            "https://example.com/v1"
+        );
+        drop(sanitized);
+
+        // Rewrite line 2 as a legacy 2-tuple with recorded usage -> seeded from (usage, estimate).
         let legacy_usage = serde_json::to_string(&(
             Usage {
                 input: Some(180_992),
@@ -586,8 +695,11 @@ mod tests {
                 output: Some(1_406),
                 input_estimated: false,
                 output_estimated: false,
+                cached: Some(3_828),
+                actual_input: Some(180_992),
             }
         );
+        assert_eq!(legacy.cache_target(), None);
         drop(legacy);
 
         // Empty legacy 2-tuple stays empty (no spurious 0 or ~0).
