@@ -22,7 +22,7 @@ Attachments appear as `[#image 1]`, `[#image 2]`, and so on, numbered in paste o
 
 **Ctrl+click** an underlined image label in the draft or chat history to open its PNG in a desktop app. Manually typed labels cannot open files. Nexi provides OSC 8 links and handles Ctrl+click when the terminal forwards SGR mouse events. Some terminals use their own link shortcuts. You can also open the file directly from the session folder.
 
-Each launch, including local mode, creates `~/.nexi-agent/sessions/YYYY-MM-DD/<uuid>/` using the local date. Images are named `image-1.png`, `image-2.png`, and so on. At startup, Nexi removes only empty UUID directories dated at least seven calendar days ago. It keeps directories containing files.
+Nexi creates `~/.nexi-agent/sessions/YYYY-MM-DD/<uuid>/` when you send the first message or paste a clipboard image. Opening Nexi, browsing sessions, or running `/new` or `/clear` leaves no new folder by itself. Images are named `image-1.png`, `image-2.png`, and so on. At startup, Nexi removes only empty UUID directories dated at least seven calendar days ago. It keeps directories containing files.
 
 ## Start or exit a session
 

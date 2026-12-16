@@ -152,7 +152,7 @@ impl Team {
         if (s.save || force)
             && let Some(dir) = &s.directory
         {
-            crate::storage::atomic_write(&dir.path().join("agents.json"), |out| {
+            crate::storage::atomic_write(&dir.writable_path()?.join("agents.json"), |out| {
                 serde_json::to_writer(out, &s.agents)?;
                 Ok(())
             })?;
@@ -239,7 +239,7 @@ impl Team {
             tools
                 .context
                 .get_mut()
-                .attach(&dir.path().join(format!("context-{id}.jsonl")))?;
+                .attach(&dir.writable_path()?.join(format!("context-{id}.jsonl")))?;
         }
         let mut agent = Agent::new(name, Some(parent));
         agent.receive(format!("Task · {task}"));
@@ -506,14 +506,15 @@ mod tests {
     fn resumed_child_reuses_its_id_history_and_tool_results_only_when_messaged() {
         for chat in [true, false] {
             let mut f = Fixture::new(chat);
-            let dir = crate::storage::SessionDir::create(
+            let dir = crate::storage::SessionDir::pending(
                 f._dir.path(),
                 chrono::Local::now().date_naive(),
-            )
-            .unwrap();
+            );
             f.team
                 .attach(&dir, &mut Tools::new(f._dir.path()).unwrap())
                 .unwrap();
+            f.team.save(false).unwrap();
+            assert!(!dir.path().exists());
             std::fs::write(f._dir.path().join("note"), "saved observation").unwrap();
             f.team
                 .spawn(0, "Reader".into(), "first task".into())

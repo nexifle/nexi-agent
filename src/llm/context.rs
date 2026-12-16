@@ -320,7 +320,7 @@ struct SavedEvent {
 }
 
 pub(crate) struct Engine {
-    journal: Option<File>,
+    journal: Option<std::path::PathBuf>,
     file: File,
     entries: Vec<Entry>,
     scopes: HashMap<Scope, Index>,
@@ -350,13 +350,11 @@ impl Engine {
     // boundaries so recall references remain stable across process restarts.
     pub(crate) fn attach(&mut self, path: &std::path::Path) -> Result<u64> {
         use std::io::{BufRead, BufReader};
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = File::options()
-            .read(true)
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(path)?;
+        self.journal = Some(path.to_owned());
+        if !path.try_exists()? {
+            return Ok(0);
+        }
+        let file = File::options().read(true).write(true).open(path)?;
         let mut reader = BufReader::new(&file);
         let mut line = Vec::new();
         let mut revision = 0;
@@ -384,14 +382,13 @@ impl Engine {
                 )?;
             }
         }
-        self.journal = Some(file);
         Ok(revision)
     }
 
     pub(super) fn persist(&mut self, start: usize) -> Result<()> {
-        if self.journal.is_none() {
+        let Some(path) = &self.journal else {
             return Ok(());
-        }
+        };
         let mut turn = Vec::new();
         for i in start..self.len() {
             let (message, observations) = self.read(i + 1)?;
@@ -405,7 +402,12 @@ impl Engine {
         }
         let mut line = serde_json::to_vec(&turn)?;
         line.push(b'\n');
-        let file = self.journal.as_mut().unwrap();
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = File::options()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(path)?;
         let start = file.metadata()?.len();
         if let Err(error) = file.write_all(&line) {
             file.set_len(start)?;
@@ -895,6 +897,7 @@ mod tests {
         let path = dir.path().join("context-0.jsonl");
         let mut engine = Engine::new().unwrap();
         engine.attach(&path).unwrap();
+        assert!(!path.exists());
         engine
             .ingest(
                 &Message::User {

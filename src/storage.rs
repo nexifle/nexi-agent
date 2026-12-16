@@ -17,7 +17,7 @@ pub enum Paste {
 
 #[derive(Clone)]
 pub struct SessionDir {
-    _lock: std::sync::Arc<fs::File>,
+    lock: std::sync::Arc<std::sync::Mutex<Option<fs::File>>>,
     path: PathBuf,
     images: usize,
 }
@@ -27,17 +27,35 @@ impl SessionDir {
         let root = env::home_dir()
             .context("Could not determine the home directory")?
             .join(".nexi-agent/sessions");
-        Self::create(&root, Local::now().date_naive())
-            .with_context(|| format!("Failed to open session at {}", root.display()))
+        Ok(Self::pending(&root, Local::now().date_naive()))
     }
 
-    pub(crate) fn create(root: &Path, today: NaiveDate) -> Result<Self> {
-        let day = root.join(today.to_string());
-        DirBuilder::new().recursive(true).mode(0o700).create(&day)?;
+    pub(crate) fn pending(root: &Path, today: NaiveDate) -> Self {
         cleanup(root, today);
-        let path = day.join(Uuid::new_v4().to_string());
-        DirBuilder::new().mode(0o700).create(&path)?;
-        Self::resume(path)
+        Self {
+            path: root
+                .join(today.to_string())
+                .join(Uuid::new_v4().to_string()),
+            lock: Default::default(),
+            images: 0,
+        }
+    }
+
+    // Chat and team share the same lock, even when cloned before the first write.
+    pub fn writable_path(&self) -> Result<&Path> {
+        let mut lock = self.lock.lock().unwrap();
+        if lock.is_none() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(self.path.parent().unwrap())?;
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&self.path)
+                .with_context(|| format!("Failed to create session at {}", self.path.display()))?;
+            *lock = Some(Self::acquire_lock(&self.path)?);
+        }
+        Ok(&self.path)
     }
 
     pub fn paste(&mut self) -> Result<Paste> {
@@ -56,7 +74,7 @@ impl SessionDir {
 
     fn save_image(&mut self, image: ImageData<'_>) -> Result<Paste> {
         let number = self.images + 1;
-        let path = self.path.join(format!("image-{number}.png"));
+        let path = self.writable_path()?.join(format!("image-{number}.png"));
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -158,7 +176,12 @@ impl SessionDir {
         use std::io::{BufRead, BufReader};
         let cwd = env::current_dir()?;
         let mut list = Vec::new();
-        for day in fs::read_dir(self.path.parent().unwrap().parent().unwrap())?.flatten() {
+        let days = match fs::read_dir(self.path.parent().unwrap().parent().unwrap()) {
+            Ok(days) => days,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(list),
+            Err(e) => return Err(e.into()),
+        };
+        for day in days.flatten() {
             if !day.file_type()?.is_dir()
                 || day
                     .file_name()
@@ -215,10 +238,15 @@ impl SessionDir {
         Self::resume(info.path)
     }
 
-    pub fn resume(path: PathBuf) -> Result<Self> {
-        let lock = fs::File::open(&path)?;
+    fn acquire_lock(path: &Path) -> Result<fs::File> {
+        let lock = fs::File::open(path)?;
         lock.try_lock()
             .context("Session is already open or cannot be locked")?;
+        Ok(lock)
+    }
+
+    pub fn resume(path: PathBuf) -> Result<Self> {
+        let lock = Self::acquire_lock(&path)?;
         let images = fs::read_dir(&path)?
             .flatten()
             .filter_map(|e| {
@@ -234,7 +262,7 @@ impl SessionDir {
         Ok(Self {
             path,
             images,
-            _lock: lock.into(),
+            lock: std::sync::Mutex::new(Some(lock)).into(),
         })
     }
 }
@@ -249,18 +277,23 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("sessions");
         let today = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let create = |date| {
+            let dir = SessionDir::pending(&root, date);
+            dir.writable_path().unwrap();
+            dir
+        };
         let old = today - chrono::Days::new(7);
-        let empty = SessionDir::create(&root, old).unwrap();
-        let full = SessionDir::create(&root, old).unwrap();
+        let empty = create(old);
+        let full = create(old);
         let saved = full.path.join("chat.jsonl");
         fs::write(&saved, "keep").unwrap();
-        let recent = SessionDir::create(&root, old.succ_opt().unwrap()).unwrap();
+        let recent = create(old.succ_opt().unwrap());
         let other = root.join(old.to_string()).join("unrelated");
         fs::create_dir(&other).unwrap();
         let outside = temp.path().join("other").join(Uuid::new_v4().to_string());
         fs::create_dir_all(&outside).unwrap();
         symlink(outside.parent().unwrap(), root.join("2020-01-01")).unwrap();
-        let a = SessionDir::create(&root, today).unwrap();
+        let a = create(today);
         assert!(!empty.path.exists());
         assert!(recent.path.is_dir() && other.is_dir() && outside.is_dir());
         assert_eq!(fs::read_to_string(&saved).unwrap(), "keep");
@@ -272,7 +305,7 @@ mod tests {
             4
         );
         fs::remove_file(saved).unwrap();
-        let b = SessionDir::create(&root, today).unwrap();
+        let b = create(today);
         assert!(!full.path.exists());
         assert_ne!(a.path, b.path);
         assert!(a.path.is_dir() && b.path.is_dir());
@@ -282,7 +315,7 @@ mod tests {
     fn saved_pngs_are_private_unique_and_retained() {
         let temp = tempfile::tempdir().unwrap();
         let today = Local::now().date_naive();
-        let mut session = SessionDir::create(temp.path(), today).unwrap();
+        let mut session = SessionDir::pending(temp.path(), today);
         for i in 1..=2 {
             let image = ImageData {
                 width: 1,

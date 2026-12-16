@@ -228,7 +228,7 @@ impl Chat {
             model: self.status.clone(),
             path: Default::default(),
         };
-        atomic_write(&dir.path().join("chat.jsonl"), |out| {
+        atomic_write(&dir.writable_path()?.join("chat.jsonl"), |out| {
             serde_json::to_writer(&mut *out, &summary)?;
             writeln!(out)?;
             serde_json::to_writer(&mut *out, &(self.usage, self.estimate))?;
@@ -345,9 +345,39 @@ mod tests {
 
     fn new_chat(root: &Path) -> Chat {
         Chat {
-            directory: Some(SessionDir::create(root, chrono::Local::now().date_naive()).unwrap()),
+            directory: Some(SessionDir::pending(root, chrono::Local::now().date_naive())),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn empty_sessions_and_resume_search_leave_no_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let mut chat = new_chat(&root);
+        for _ in 0..2 {
+            chat.messages.push(('!', "Local notification".into()));
+            chat.input(b"unsent draft");
+            chat.save_chat().unwrap();
+            let dir = chat.directory.as_ref().unwrap();
+            assert!(dir.list().unwrap().is_empty());
+            assert!(dir.select("").is_err());
+            chat.switch_chat(SessionDir::pending(
+                &root,
+                chrono::Local::now().date_naive(),
+            ))
+            .unwrap();
+            assert!(!root.exists());
+        }
+        let shared = chat.directory.clone().unwrap();
+        chat.input(b"first message\r");
+        chat.save_chat().unwrap();
+        assert!(shared.writable_path().unwrap().join("chat.jsonl").is_file());
+        assert_eq!(shared.list().unwrap().len(), 1);
+        drop(chat);
+        assert!(shared.select("").is_err());
+        drop(shared);
+        assert!(new_chat(&root).directory.unwrap().select("").is_ok());
     }
 
     #[test]
@@ -405,7 +435,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut chat = new_chat(root.path());
         let dir = chat.directory.as_ref().unwrap();
-        let path = dir.path().to_owned();
+        let path = dir.writable_path().unwrap().to_owned();
         let image = path.join("image-5.png");
         std::fs::write(&image, b"fixture").unwrap();
         chat.input(b"First ");
@@ -423,7 +453,8 @@ mod tests {
             .directory
             .as_ref()
             .unwrap()
-            .path()
+            .writable_path()
+            .unwrap()
             .join("chat.jsonl");
         let original = std::fs::read_to_string(path.join("chat.jsonl")).unwrap();
         let mut summary: Summary = serde_json::from_str(original.lines().next().unwrap()).unwrap();
@@ -453,7 +484,7 @@ mod tests {
         chat.append_delta("partial");
         chat.input(b"/clear\r");
         chat.save_chat().unwrap();
-        let next = SessionDir::create(root.path(), chrono::Local::now().date_naive()).unwrap();
+        let next = SessionDir::pending(root.path(), chrono::Local::now().date_naive());
         chat.switch_chat(next).unwrap();
         assert!(chat.messages.is_empty() && chat.draft.is_empty());
         assert!(!chat.waiting && chat.streaming.is_none() && chat.usage.total.is_none());
