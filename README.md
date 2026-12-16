@@ -24,11 +24,15 @@ Attachments appear as `[#image 1]`, `[#image 2]`, and so on, numbered in paste o
 
 Each launch, including local mode, creates `~/.nexi-agent/sessions/YYYY-MM-DD/<uuid>/` using the local date. Images are named `image-1.png`, `image-2.png`, and so on. At startup, Nexi removes only empty UUID directories dated at least seven calendar days ago. It keeps directories containing files.
 
+## Start or exit a session
+
+Use `/new` or its alias `/clear` to start a fresh conversation with the same working directory and model settings. Each new session has its own history, token counts and agents. The previous conversation stays available through `/resume`. Use `/exit` to close Nexi, just like Ctrl+D.
+
 ## Resume a conversation
 
 Run `nexi --resume` or `nexi resume` to continue the most recently updated conversation in the current working directory. Supply a session ID or a unique prefix with `nexi --resume ID` or `nexi resume ID`. Empty sessions are skipped. A session can only be open in one process at a time.
 
-In chat, type `/resume` to see sessions from this directory, newest first. Type to filter by opening prompt, model label or ID. You can also start with `/resume query`. Navigate with ↑/↓, Page Up/Down, Home/End or the mouse wheel. Press Enter to continue or Esc to go back. The picker shows the last update time, message and subagent counts, model and session ID.
+In chat, type `/resume` to see sessions from this directory, newest first. Nexi automatically names each session from the first meaningful user request, skipping greetings and attachment labels when possible. It generates the name locally without another model request. Type to filter by session name, opening prompt, model label or ID. You can also start with `/resume query`. Navigate with ↑/↓, Page Up/Down, Home/End or the mouse wheel. Press Enter to continue or Esc to go back. The picker shows the last update time, message and subagent counts, model and session ID.
 
 Nexi uses the current model configuration, including any `--model` override. It restores completed model turns and keeps local-only messages in the transcript. Open `/agents` to review subagent logs and send follow-ups. Interrupted workers wait for a new message. Resuming never reruns a tool automatically.
 

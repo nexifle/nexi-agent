@@ -120,6 +120,8 @@ pub struct Summary {
     pub cwd: PathBuf,
     pub updated: i64,
     pub title: String,
+    #[serde(default)]
+    pub opening: String,
     pub messages: usize,
     pub agents: usize,
     pub model: Option<String>,

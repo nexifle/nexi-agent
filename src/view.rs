@@ -1308,7 +1308,7 @@ mod tests {
         chat.input(b"\x1b[A");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains("\x1b[1;33m › /test8"));
-        assert!(frame.contains("\x1b[1m12/12"));
+        assert!(frame.contains("\x1b[1m15/15"));
         assert!(!frame.contains("/test2"));
         let footer = format!("\x1b[{height};4H{BASE}↑↓{MUTED} select");
         assert!(frame.contains(&footer));
@@ -1316,12 +1316,12 @@ mod tests {
         chat.input(b"\x1b[B");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains(&footer));
-        assert!(frame.contains("\x1b[1m1/12"));
+        assert!(frame.contains("\x1b[1m1/15"));
         assert!(frame.contains("› /agents"));
         let narrow = renderer.render(&mut chat, (30, 12));
         assert!(narrow.contains("─ Commands ─"));
         assert!(narrow.contains("↑↓ Tab Enter Esc"));
-        assert!(narrow.contains("\x1b[1m1/12"));
+        assert!(narrow.contains("\x1b[1m1/15"));
         renderer.render(&mut chat, size);
         chat.input(b"\x1b");
         assert!(chat.expire_escape());

@@ -25,6 +25,7 @@ impl Picker {
             .enumerate()
             .filter(|(_, s)| {
                 s.title.to_lowercase().contains(&q)
+                    || s.opening.to_lowercase().contains(&q)
                     || s.id().contains(&q)
                     || s.model
                         .as_ref()
@@ -54,7 +55,89 @@ impl Picker {
     }
 }
 
+// Prefer the first request over greetings, Markdown decoration and pasted data.
+// Keep identifiers, file names and the language of the original prompt intact.
+fn topic(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut line = line.trim();
+        if let Some((marker, rest)) = line.split_once(' ')
+            && (matches!(marker, "-" | "*" | ">") || marker.chars().all(|c| c == '#'))
+        {
+            line = rest.trim_start();
+        }
+        if line.starts_with("```") {
+            continue;
+        }
+        const PREFIXES: &[&str] = &[
+            "hello",
+            "hey",
+            "hi",
+            "halo",
+            "hai",
+            "could you",
+            "can you",
+            "please",
+            "tolong",
+            "mohon",
+        ];
+        const SEPARATORS: &[char] = &[' ', ',', '!', '.', '?', ':'];
+        while let Some(rest) = PREFIXES.iter().find_map(|prefix| {
+            let (head, rest) = line.split_at_checked(prefix.len())?;
+            (head.eq_ignore_ascii_case(prefix) && (rest.is_empty() || rest.starts_with(SEPARATORS)))
+                .then_some(rest)
+        }) {
+            line = rest.trim_start_matches(SEPARATORS);
+        }
+        let mut title = String::new();
+        for word in line.split_whitespace().take(10) {
+            let word = word.trim_matches(['*', '`']);
+            let end = word.ends_with(['.', '!', '?']);
+            let word = word
+                .trim_end_matches(['.', '!', '?'])
+                .trim_matches(['*', '`']);
+            if !word.is_empty() {
+                if !title.is_empty() {
+                    title.push(' ');
+                }
+                title.push_str(word);
+            }
+            if end {
+                break;
+            }
+        }
+        if title.chars().any(char::is_alphanumeric) {
+            return Some(crate::wizard::fit(&title, 60));
+        }
+    }
+    None
+}
+
 impl Chat {
+    fn session_title(&self, opening: &str) -> String {
+        let mut fallback = opening;
+        for (id, (mark, text)) in self.messages.iter().enumerate() {
+            if *mark != '›' {
+                continue;
+            }
+            let mut prompt = String::new();
+            let mut offset = 0;
+            for item in self.message_attachments.get(&id).into_iter().flatten() {
+                fallback = match item.body {
+                    Body::Image(_) => "Image discussion",
+                    Body::Text(_) => "Pasted text",
+                };
+                prompt.push_str(&text[offset..item.range.start]);
+                prompt.push(' ');
+                offset = item.range.end;
+            }
+            prompt.push_str(&text[offset..]);
+            if let Some(title) = topic(&prompt) {
+                return title;
+            }
+        }
+        crate::wizard::fit(fallback, 60)
+    }
+
     pub(super) fn open_resume(&mut self) {
         let query = self
             .draft
@@ -102,7 +185,11 @@ impl Chat {
                 );
                 p.filter();
             }
-            13 => self.resume_path = p.entry(p.selected).map(|s| s.path.clone()),
+            13 => {
+                self.session_action = p
+                    .entry(p.selected)
+                    .map(|s| SessionAction::Resume(s.path.clone()))
+            }
             32.. => {
                 self.pending.push(key);
                 match std::str::from_utf8(&self.pending) {
@@ -121,19 +208,21 @@ impl Chat {
         let Some(dir) = &self.directory else {
             return Ok(());
         };
-        let Some((_, title)) = self.messages.iter().find(|(mark, _)| *mark == '›') else {
+        let Some((_, first)) = self.messages.iter().find(|(mark, _)| *mark == '›') else {
             return Ok(());
         };
+        let opening = first
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(180)
+            .collect::<String>();
         let summary = Summary {
             cwd: std::env::current_dir()?,
             updated: chrono::Local::now().timestamp_millis(),
-            title: title
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(180)
-                .collect(),
+            title: self.session_title(&opening),
+            opening,
             messages: self.messages.len(),
             agents: self.team.as_ref().map_or(0, |t| t.count()),
             model: self.status.clone(),
@@ -157,6 +246,20 @@ impl Chat {
             }
             Ok(())
         })
+    }
+
+    // Only replace the active conversation after the new one loads successfully.
+    pub fn switch_chat(&mut self, dir: SessionDir) -> Result<()> {
+        let mut next = Self::default();
+        next.restore_chat(dir)?;
+        next.workdir = std::mem::take(&mut self.workdir);
+        next.config = std::mem::take(&mut self.config);
+        next.config_path = std::mem::take(&mut self.config_path);
+        next.commands = std::mem::take(&mut self.commands);
+        next.backspace_is_bs = self.backspace_is_bs;
+        next.background = self.background;
+        *self = next;
+        Ok(())
     }
 
     pub fn restore_chat(&mut self, dir: SessionDir) -> Result<()> {
@@ -248,6 +351,56 @@ mod tests {
     }
 
     #[test]
+    fn titles_keep_identifiers_and_respect_unicode_cell_width() {
+        assert_eq!(
+            topic("Hi!\n### Could you please fix `src/main.rs`? More details").unwrap(),
+            "fix src/main.rs"
+        );
+        assert_eq!(
+            topic("Halo, tolong perbaiki fitur resume. Terima kasih").unwrap(),
+            "perbaiki fitur resume"
+        );
+        assert_eq!(topic("history of Rust").unwrap(), "history of Rust");
+        assert_eq!(topic("Hello!"), None);
+        assert!(topic(&"界".repeat(90)).unwrap().width() <= 60);
+    }
+
+    #[test]
+    fn attachment_only_session_gets_a_provisional_name() {
+        let mut chat = Chat::default();
+        chat.attach_image(1, "image-1.png".into());
+        chat.input(b"\r");
+        assert_eq!(chat.session_title("[#image 1]"), "Image discussion");
+        chat.input(b"Please explain this layout\r");
+        assert_eq!(chat.session_title("[#image 1]"), "explain this layout");
+    }
+
+    #[test]
+    fn name_survives_resume_and_the_original_opening_remains_searchable() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"Hello!\r");
+        chat.insert_paste("private log\n".repeat(40).into_bytes());
+        chat.input(b" Please fix login. Additional context\r");
+        chat.save_chat().unwrap();
+        drop(chat);
+        let mut chat = new_chat(root.path());
+        chat.input(b"/resume hello\r");
+        let selected = chat.picker.as_ref().unwrap().entry(0).unwrap();
+        assert_eq!(selected.title, "fix login");
+        let dir = SessionDir::resume(selected.path.clone()).unwrap();
+        chat.input(b"\x1b[27u");
+        chat.restore_chat(dir).unwrap();
+        chat.input(b"Unrelated follow-up\r");
+        chat.save_chat().unwrap();
+        chat.input(b"/resume login\r");
+        assert_eq!(
+            chat.picker.as_ref().unwrap().entry(0).unwrap().title,
+            "fix login"
+        );
+    }
+
+    #[test]
     fn resume_round_trip_skips_empty_and_foreign_sessions_and_preserves_attachments() {
         let root = tempfile::tempdir().unwrap();
         let mut chat = new_chat(root.path());
@@ -288,6 +441,66 @@ mod tests {
     }
 
     #[test]
+    fn fresh_session_resets_conversation_and_preserves_the_saved_chat() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.workdir = "workspace".into();
+        chat.backspace_is_bs = true;
+        chat.input(b"old prompt\r");
+        chat.usage.total = Some(120);
+        chat.save_chat().unwrap();
+        chat.waiting = true;
+        chat.append_delta("partial");
+        chat.input(b"/clear\r");
+        chat.save_chat().unwrap();
+        let next = SessionDir::create(root.path(), chrono::Local::now().date_naive()).unwrap();
+        chat.switch_chat(next).unwrap();
+        assert!(chat.messages.is_empty() && chat.draft.is_empty());
+        assert!(!chat.waiting && chat.streaming.is_none() && chat.usage.total.is_none());
+        assert!(chat.backspace_is_bs);
+        assert_eq!(chat.workdir, "workspace");
+        chat.input(b"\x1a");
+        assert!(chat.draft.is_empty());
+        let old = chat.directory.as_ref().unwrap().select("").unwrap();
+        chat.switch_chat(old).unwrap();
+        assert_eq!(
+            chat.messages,
+            [('›', "old prompt".into()), ('●', "partial".into())]
+        );
+    }
+
+    #[test]
+    fn narrow_picker_keeps_selection_search_and_shortcuts_visible() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"Please fix login forms on mobile devices\r");
+        chat.save_chat().unwrap();
+        let mut renderer = Renderer::default();
+        chat.input(b"/resume\r");
+        let frame = renderer.render(&mut chat, (20, 14));
+        assert!(
+            frame.contains("› fix login forms")
+                && frame.contains("on mobile")
+                && frame.contains("devices")
+        );
+        assert!(frame.contains("1 msg") && frame.contains("Current · "));
+        assert!(frame.contains("↑↓  Enter  Esc"));
+        assert!(!frame.contains('…'));
+        chat.input("long search with a wide tail 界".as_bytes());
+        for cols in [14, 16, 20, 30, 40, 60] {
+            let frame = renderer.render(&mut chat, (cols, 10));
+            assert!(frame.contains("界▏") && frame.contains("Esc"));
+        }
+        chat.input(b"\x03");
+        assert!(renderer.render(&mut chat, (16, 6)).contains("› fix login"));
+        assert!(
+            renderer
+                .render(&mut chat, (90, 20))
+                .contains("fix login forms on mobile devices")
+        );
+    }
+
+    #[test]
     fn picker_filters_pages_resizes_and_decodes_terminal_variants() {
         let root = tempfile::tempdir().unwrap();
         for n in 0..12 {
@@ -313,7 +526,10 @@ mod tests {
         }
         assert_eq!(chat.picker.as_ref().unwrap().matches.len(), 1);
         chat.input(b"\x1b[27;1;13~");
-        assert!(chat.resume_path.is_some());
+        assert!(matches!(
+            chat.session_action.take(),
+            Some(SessionAction::Resume(_))
+        ));
         chat.input(b"\x1b[27u");
         assert!(chat.picker.is_none());
         chat.input(b"/resume xyz\r");

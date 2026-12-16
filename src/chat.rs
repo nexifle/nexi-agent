@@ -363,10 +363,16 @@ impl Activity {
     }
 }
 
+pub enum SessionAction {
+    New,
+    Resume(PathBuf),
+    Exit,
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub picker: Option<resume::Picker>,
-    pub resume_path: Option<PathBuf>,
+    pub session_action: Option<SessionAction>,
     pub panel: Option<agents::Panel>,
     pub team: Option<crate::team::Team>,
     pub running_agents: usize,
@@ -837,14 +843,14 @@ impl Chat {
     }
 
     fn submit(&mut self) {
-        if self.waiting
-            && self.draft.trim() != "/agents"
-            && !matches!(
-                self.suggestions().nth(self.selected_suggestion()),
-                Some(("/agents", _))
-            )
-        {
-            return;
+        if self.waiting {
+            let command = self
+                .suggestions()
+                .nth(self.selected_suggestion())
+                .map_or(self.draft.trim(), |(name, _)| name);
+            if !matches!(command, "/agents" | "/exit" | "/new" | "/clear") {
+                return;
+            }
         }
         if self.draft.trim_start().starts_with('/') {
             self.slash();
@@ -1083,7 +1089,12 @@ impl Chat {
                 3 => self.edit(0..self.draft.len(), ""),
                 26 => self.restore(true),
                 25 => self.restore(false),
-                13 => self.submit(),
+                13 => {
+                    self.submit();
+                    if let Some(action) = &self.session_action {
+                        return !matches!(action, SessionAction::Exit);
+                    }
+                }
                 10 => self.edit(self.cursor..self.cursor, "\n"),
                 11 => self.delete_line(),
                 22 => self.paste_clipboard(),

@@ -1,5 +1,5 @@
 //! One registry for command discovery, completion, highlighting and dispatch.
-use super::{Chat, Wizard};
+use super::{Chat, SessionAction, Wizard};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -13,6 +13,15 @@ pub struct Registry(BTreeMap<String, Entry>);
 impl Default for Registry {
     fn default() -> Self {
         let mut commands = Self(BTreeMap::new());
+        commands.register("/new", "Start a new session", Chat::new_session);
+        commands.register(
+            "/clear",
+            "Start a new session (alias for /new)",
+            Chat::new_session,
+        );
+        commands.register("/exit", "Exit Nexi", |chat| {
+            chat.session_action = Some(SessionAction::Exit);
+        });
         commands.register(
             "/resume",
             "Search and resume sessions in this directory",
@@ -56,6 +65,13 @@ pub(super) struct Menu {
 }
 
 impl Chat {
+    fn new_session(&mut self) {
+        self.draft.clear();
+        self.cursor = 0;
+        self.attachments.clear();
+        self.session_action = Some(SessionAction::New);
+    }
+
     fn slash_token(&self) -> Option<&str> {
         let text = self.draft.trim_start();
         text.starts_with('/')
@@ -138,6 +154,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn session_commands_are_local_and_accept_modified_terminal_encodings() {
+        for enter in ["\r", "\x1b[13u", "\x1b[27;1;13~"] {
+            for waiting in [false, true] {
+                for command in ["/new", "/clear", "/exit"] {
+                    let mut chat = Chat {
+                        waiting,
+                        status: Some("model".into()),
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        chat.input(format!("{command}{enter}").as_bytes()),
+                        command != "/exit"
+                    );
+                    if command != "/exit" {
+                        assert!(matches!(chat.session_action, Some(SessionAction::New)));
+                        assert!(chat.draft.is_empty());
+                    }
+                    assert!(chat.messages.is_empty() && chat.submission.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn runtime_registration_drives_filter_completion_and_dispatch() {
         let mut chat = Chat::default();
         chat.input(b"  /");
@@ -148,7 +188,15 @@ mod tests {
         assert!(!chat.commands.register("/bad name", "", |_| {}));
         assert_eq!(
             chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
-            ["/agents", "/plan", "/provider", "/resume"]
+            [
+                "/agents",
+                "/clear",
+                "/exit",
+                "/new",
+                "/plan",
+                "/provider",
+                "/resume"
+            ]
         );
         chat.input(b"pl");
         assert_eq!(chat.suggestions().count(), 1);

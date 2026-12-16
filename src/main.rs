@@ -15,7 +15,7 @@ mod usage;
 mod view;
 mod wizard;
 
-use chat::Chat;
+use chat::{Chat, SessionAction};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 use std::io::{self, IsTerminal, Write, stdin, stdout};
@@ -301,7 +301,10 @@ fn main() -> anyhow::Result<()> {
         } else {
             let before = chat.messages.len();
             let keep_running = read_input(&stdin(), &mut chat, &buffer[..count])?;
-            if chat.messages.len() != before || (!keep_running && chat.waiting) {
+            if chat.messages.len() != before
+                || (chat.waiting
+                    && (!keep_running || matches!(chat.session_action, Some(SessionAction::New))))
+            {
                 chat.save_chat()?;
             }
             if !keep_running {
@@ -310,15 +313,21 @@ fn main() -> anyhow::Result<()> {
                 }
                 return Ok(());
             }
-            if let Some(path) = chat.resume_path.take() {
+            if let Some(action) = chat.session_action.take() {
                 let switch = || -> anyhow::Result<()> {
-                    if chat.directory.as_ref().is_some_and(|d| d.path() == path) {
+                    if let SessionAction::Resume(path) = &action
+                        && chat.directory.as_ref().is_some_and(|d| d.path() == path)
+                    {
                         return Ok(());
                     }
                     if let Some(team) = &chat.team {
-                        team.save(chat.running_agents > 0)?;
+                        team.save(chat.waiting || chat.running_agents > 0)?;
                     }
-                    let dir = storage::SessionDir::resume(path)?;
+                    let dir = match action {
+                        SessionAction::New => storage::SessionDir::open()?,
+                        SessionAction::Resume(path) => storage::SessionDir::resume(path)?,
+                        SessionAction::Exit => unreachable!("Exit is handled by the input loop"),
+                    };
                     let next = session::Session::start_in(
                         chat.config.clone(),
                         chat.config_path.clone(),
@@ -326,19 +335,26 @@ fn main() -> anyhow::Result<()> {
                         Vec::new(),
                         Some(&dir),
                     )?;
-                    chat.restore_chat(dir)?;
+                    chat.switch_chat(dir)?;
                     session = next.session;
                     chat.status = session.as_ref().map(|s| s.status());
                     chat.effort = session.as_ref().and_then(|s| s.effort());
                     chat.context_window = session.as_ref().and_then(|s| s.context_window());
                     renderer.reset_session();
+                    feedback_until = None;
                     Ok(())
                 };
                 match switch() {
                     Ok(()) => chat.picker = None,
                     Err(e) => {
                         if let Some(p) = &mut chat.picker {
-                            p.error = e.to_string()
+                            p.error = e.to_string();
+                        } else {
+                            chat.messages.push((
+                                '!',
+                                chat::clean(&format!("Could not start a new session: {e}")),
+                            ));
+                            chat.scroll.push(chat::Scroll::Bottom);
                         }
                     }
                 }
