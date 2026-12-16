@@ -1,5 +1,11 @@
+#[path = "llm/calls.rs"]
+mod calls;
+use calls::Calls;
+use tools::Tools;
 #[path = "llm/stream.rs"]
 mod stream;
+#[path = "llm/tools.rs"]
+pub mod tools;
 use crate::config::Tristate;
 use crate::config::validate_base_url;
 use crate::config::{Budget, Effort, EffortValue, ModelSettings, Provider, RequestFormat};
@@ -242,7 +248,12 @@ impl Api {
         body[field] = json!(limit.get());
     }
 
+    #[cfg(test)]
     fn reply(self, body: &Value) -> Result<String> {
+        self.reply_text(body, false)
+    }
+
+    fn reply_text(self, body: &Value, pending: bool) -> Result<String> {
         if let Some(error) = body["error"]["message"].as_str() {
             bail!("{error}");
         }
@@ -294,7 +305,10 @@ impl Api {
                 parts.join("\n")
             }
         };
-        ensure!(!text.trim().is_empty(), "The provider returned no text");
+        ensure!(
+            pending || !text.trim().is_empty(),
+            "The provider returned no text"
+        );
         Ok(text)
     }
 }
@@ -417,10 +431,20 @@ impl Llm {
         self.complete_with(history, |_, _| Ok(()))
     }
 
+    #[cfg(test)]
     pub fn complete_with(
         &self,
         history: &[Message],
         emit: impl FnMut(&str, Usage) -> Result<()>,
+    ) -> Result<Reply> {
+        self.turn(history, None, emit)
+    }
+
+    pub fn turn(
+        &self,
+        history: &[Message],
+        tools: Option<&Tools>,
+        mut emit: impl FnMut(&str, Usage) -> Result<()>,
     ) -> Result<Reply> {
         let mode = self
             .settings
@@ -440,8 +464,46 @@ impl Llm {
         } else {
             body.as_object_mut().unwrap().remove("stream_options");
         }
+        let caps = self.settings.capabilities.as_ref();
+        let tools = tools.filter(|_| caps.and_then(|c| c.tool_calling) != Some(Tristate::Disabled));
+        if let Some(tools) = tools {
+            body["tools"] = calls::definitions(self.api, tools);
+            if let Some(setting) = caps
+                .and_then(|c| c.parallel_tool_calls)
+                .filter(|s| *s != Tristate::Auto)
+            {
+                body["parallel_tool_calls"] = json!(setting.resolve());
+            }
+        }
+        let mut usage = Usage::default();
+        for round in 0..=12 {
+            let mut calls = Calls::default();
+            let mut reply = self.request_once(&mut body, mode, &mut calls, |text, counts| {
+                emit(text, usage.plus(counts))
+            })?;
+            usage = usage.plus(reply.usage);
+            if !calls.pending() {
+                reply.usage = usage;
+                return Ok(reply);
+            }
+            ensure!(round < 12, "Tool round limit reached");
+            let tools = tools.context("The provider requested tools while tools are disabled")?;
+            calls.run(self.api, tools, &mut body, &reply.text, |name| {
+                emit(&format!("\nRunning {name}…\n"), usage)
+            })?;
+        }
+        unreachable!()
+    }
+
+    fn request_once(
+        &self,
+        body: &mut Value,
+        mode: Tristate,
+        calls: &mut Calls,
+        emit: impl FnMut(&str, Usage) -> Result<()>,
+    ) -> Result<Reply> {
         let response = loop {
-            let response = self.post(&body)?;
+            let response = self.post(body)?;
             let status = response.status();
             if status.is_success() {
                 break response;
@@ -484,13 +546,14 @@ impl Llm {
         }
         if body.get("stream").is_some() && !matches!(reader.fill_buf()?.first(), Some(b'{' | b'['))
         {
-            let mut reply = stream::read(reader, self.api, emit)?;
+            let mut reply = stream::read_with_calls(reader, self.api, calls, emit)?;
             reply.effort = reply.effort.or_else(|| self.effort.clone());
             return Ok(reply);
         }
         let body: Value = serde_json::from_reader(reader)?;
+        calls.collect(self.api, &body)?;
         Ok(Reply {
-            text: self.api.reply(&body)?,
+            text: self.api.reply_text(&body, calls.pending())?,
             usage: Usage::parse(&body["usage"]),
             effort: body["reasoning"]["effort"]
                 .as_str()

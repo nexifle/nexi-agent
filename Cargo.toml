@@ -18,7 +18,9 @@ png = "0.18"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 pulldown-cmark = { version = "0.13", default-features = false }
+rust-agent-tool = { version = "0.2.0", features = ["runner"] }
+futures-executor = "0.3.34"
+tempfile = "3.27.0"
 
 [dev-dependencies]
-tempfile = "3.27.0"
 tiny_http = "0.12"

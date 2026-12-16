@@ -41,6 +41,22 @@ impl Usage {
             .or(self.total);
     }
 
+    /// Add independent requests in the same turn.
+    pub fn plus(self, next: Self) -> Self {
+        fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+            match (a, b) {
+                (Some(a), Some(b)) => a.checked_add(b),
+                _ => a.or(b),
+            }
+        }
+        Self {
+            input: sum(self.input, next.input),
+            output: sum(self.output, next.output),
+            total: sum(self.total, next.total),
+            cached: sum(self.cached, next.cached),
+        }
+    }
+
     pub fn cache_rate(self) -> Option<f64> {
         let (cached, input) = (self.cached?, self.input?);
         (input > 0 && cached <= input).then(|| 100.0 * cached as f64 / input as f64)

@@ -1,6 +1,6 @@
 # Nexi Agent
 
-Nexi Agent is a Rust coding CLI for ANSI-compatible Unix terminals. It renders the interface directly using ANSI escape sequences. To start, install stable Rust and Cargo and run the following command.
+Nexi Agent is a Rust coding CLI for ANSI-compatible Unix terminals. It renders the interface directly using ANSI escape sequences. To start, install Rust 1.99.1 or later and Cargo and run the following command.
 
 ```sh
 cargo run
@@ -48,6 +48,30 @@ cargo run -- --model openai/gpt-4.1-mini --image screen.png --image diagram.jpg
 Each `--image` attaches one local image to the first message. Choose a model that accepts images. Supported formats include PNG, JPEG, WebP, and non-animated GIF. Nexi detects the format from the file header. The provider validates the contents.
 
 Nexi resends session history, including images, with every request to the selected provider. This can increase token costs. Replies appear as the provider sends text. You can scroll, copy text, and edit your next draft while waiting. Press Enter after the reply finishes to send it. If the first request fails, images remain attached for the next attempt.
+
+### Agent tools
+
+Start Nexi in the project directory with a configured model that supports function calls. Tools are off by default. Choose one mode for the session.
+
+```sh
+cargo run -- --tools files
+cargo run -- --tools all
+```
+
+Both modes use [rust-agent-tool](https://crates.io/crates/rust-agent-tool) with Chat Completions and Responses, including streaming. Setting `capabilities.tool_calling = "disabled"` disables tools for that model.
+
+| Tool | Mode | Behavior |
+| --- | --- | --- |
+| `read` | files, all | Read a file up to 32 MiB and return a revision for editable text. |
+| `write` | files, all | Create parent directories and create or replace a whole file. |
+| `edit` | files, all | Apply a batch of line operations against a revision from `read`. Read again after a conflict. |
+| `exec` | all | Run a command with `/bin/sh` and return captured output. |
+
+**Calls run automatically and results go to the provider.** Use trusted projects and providers. File tools require relative paths in the launch directory and reject symlinks and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
+
+**Shell commands run with your account privileges.** The initial working directory must be inside the project, but commands can access files outside it and use the network. Use an isolated environment for untrusted work.
+
+Nexi runs calls in order, up to 32 calls per round and 12 rounds per prompt. Only the final answer and original prompt carry over to later turns. If a request fails, completed file changes and commands still take effect.
 
 ### Streaming responses
 

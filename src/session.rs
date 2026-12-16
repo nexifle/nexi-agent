@@ -3,7 +3,7 @@ use crate::config::Provider;
 use crate::usage::{Estimate, Reply, Usage};
 use crate::{
     config::Config,
-    llm::{Image, Llm, Message},
+    llm::{Image, Llm, Message, tools::Tools},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -19,6 +19,7 @@ use std::{
 /// `Config` is what makes a wizard save take effect without restarting: the
 /// worker rebuilds its `Llm` in place and keeps the conversation history.
 enum Command {
+    Tools(Tools),
     /// A user prompt with its pasted image paths.
     Prompt(Prompt),
     /// A freshly saved configuration, boxed: `Config` is much larger than a
@@ -189,9 +190,17 @@ impl Session {
     pub fn load() -> Result<Start> {
         let mut args = env::args().skip(1);
         let mut model = None;
+        let mut tools = None;
         let mut paths = Vec::new();
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--tools" => {
+                    tools = Some(match args.next().as_deref() {
+                        Some("files") => false,
+                        Some("all") => true,
+                        _ => bail!("--tools requires files or all"),
+                    })
+                }
                 "--model" => {
                     model = Some(
                         args.next()
@@ -201,7 +210,7 @@ impl Session {
                 "--image" => paths.push(args.next().context("--image requires a file path")?),
                 "--help" | "-h" => {
                     println!(
-                        "nexi [--model provider/model] [--image FILE]...\nConfig: $XDG_CONFIG_HOME/nexi-agent/config.toml (default: ~/.config/nexi-agent/config.toml)"
+                        "nexi [--model provider/model] [--image FILE]... [--tools files|all]\nTools run automatically. files allows workspace reads and changes. all also allows unrestricted shell commands.\nConfig: $XDG_CONFIG_HOME/nexi-agent/config.toml (default: ~/.config/nexi-agent/config.toml)"
                     );
                     std::process::exit(0);
                 }
@@ -213,7 +222,7 @@ impl Session {
         let (loaded, path) = Config::load_default()?;
         let Some(config) = loaded else {
             ensure!(
-                model.is_none() && paths.is_empty(),
+                model.is_none() && paths.is_empty() && tools.is_none(),
                 "Create {} first",
                 path.display()
             );
@@ -224,7 +233,18 @@ impl Session {
             let bytes = fs::read(&path).with_context(|| path.clone())?;
             images.push(Image::from_bytes(&bytes).context(path)?);
         }
-        Self::start(config, path, model, images)
+        let start = Self::start(config, path, model, images)?;
+        if let Some(shell) = tools {
+            let session = start
+                .session
+                .as_ref()
+                .context("Select a model before enabling tools")?;
+            session
+                .commands
+                .send(Command::Tools(Tools::new(&env::current_dir()?, shell)?))
+                .map_err(|_| anyhow::anyhow!("Session closed"))?;
+        }
+        Ok(start)
     }
 
     /// Pure startup: everything `Session::load` does after it has parsed the
@@ -300,6 +320,7 @@ impl Session {
         let worker_pinned = pinned.clone();
         thread::spawn(move || {
             let mut history = Vec::new();
+            let mut tools = None;
             let mut images = images;
             let mut client = client;
             for command in requests {
@@ -316,6 +337,10 @@ impl Session {
                                 }
                             }
                         }
+                        continue;
+                    }
+                    Command::Tools(set) => {
+                        tools = Some(set);
                         continue;
                     }
                     Command::Prompt(prompt) => prompt,
@@ -357,7 +382,7 @@ impl Session {
                 };
                 let mut first = None;
                 let mut bytes = 0u64;
-                let result = client.complete_with(&history, |delta, usage| {
+                let result = client.turn(&history, tools.as_ref(), |delta, usage| {
                     if !delta.is_empty() {
                         let now = std::time::Instant::now();
                         estimate.elapsed = now.duration_since(*first.get_or_insert(now));

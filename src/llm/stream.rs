@@ -1,12 +1,22 @@
 //! Read server-sent events independently of HTTP chunk and UTF-8 boundaries.
-use super::{Api, Reply, Usage};
+use super::{Api, Calls, Reply, Usage};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::io::BufRead;
 
-pub(super) fn read(
+#[cfg(test)]
+fn read(
     reader: impl BufRead,
     api: Api,
+    emit: impl FnMut(&str, Usage) -> Result<()>,
+) -> Result<Reply> {
+    read_with_calls(reader, api, &mut Calls::default(), emit)
+}
+
+pub(super) fn read_with_calls(
+    reader: impl BufRead,
+    api: Api,
+    calls: &mut Calls,
     mut emit: impl FnMut(&str, Usage) -> Result<()>,
 ) -> Result<Reply> {
     let mut reply = Reply {
@@ -74,16 +84,23 @@ pub(super) fn read(
                     finished = true;
                 }
                 let part = &choice["delta"];
+                calls.chat_delta(part)?;
                 part["content"]
                     .as_str()
                     .or_else(|| part["refusal"].as_str())
             }
             Api::Responses => match kind {
                 "response.output_text.delta" | "response.refusal.delta" => chunk["delta"].as_str(),
+                "response.output_item.done" => {
+                    // Some compatible endpoints omit the final output array.
+                    calls.finished_item(&chunk["item"]);
+                    None
+                }
                 "response.completed" => {
                     let response = &chunk["response"];
                     if response["output"].is_array() {
-                        reply.text = api.reply(response)?;
+                        calls.collect(api, response)?;
+                        reply.text = api.reply_text(response, calls.pending())?;
                     }
                     reply.usage.merge(usage);
                     reply.effort = response["reasoning"]["effort"].as_str().map(str::to_owned);
@@ -108,7 +125,7 @@ pub(super) fn read(
     }
     ensure!(finished, "Response stream ended before completion");
     ensure!(
-        !reply.text.trim().is_empty(),
+        calls.pending() || !reply.text.trim().is_empty(),
         "The provider returned no text"
     );
     Ok(reply)
