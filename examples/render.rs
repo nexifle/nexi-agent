@@ -8,6 +8,8 @@ mod config;
 mod llm;
 #[path = "../src/markdown.rs"]
 mod markdown;
+#[path = "../src/session.rs"]
+mod session;
 #[path = "../src/storage.rs"]
 mod storage;
 #[path = "../src/team.rs"]

@@ -456,8 +456,8 @@ impl Team {
             id: 0,
         }
     }
-    // Retained for contract compatibility after Session::apply switched to configure_runtime.
-    #[allow(dead_code)]
+    // Only exercised by unit tests since Session::apply switched to configure_runtime.
+    #[cfg(test)]
     pub fn configure(&self, client: Llm) {
         let mut s = self.0.state.lock().unwrap();
         s.client = client;
@@ -466,6 +466,11 @@ impl Team {
     }
     pub fn configure_runtime(&self, config: Arc<Config>, active_model: String, client: Llm) {
         let mut s = self.0.state.lock().unwrap();
+        if s.active_model.as_deref() != Some(active_model.as_str()) {
+            // Flag the UI refresh loop (running_count_if_changed) without
+            // touching Shared.revision, which tracks workspace observations.
+            s.dirty = true;
+        }
         s.config = Some(config);
         s.active_model = Some(active_model);
         s.client = client;
@@ -2358,8 +2363,19 @@ mod tests {
         wait_until_idle(&team, &[3]);
         assert!(server3.try_recv().unwrap().is_none());
 
-        // Switching supervisor to p3/m3 invalidates cache; b stays on p2/m2, c moves to p3/m3.
+        // Switching supervisor to p3/m3 invalidates cache and marks the UI snapshot dirty
+        // without bumping the workspace observation revision; b stays on p2/m2, c moves to p3/m3.
+        let _ = team.running_count_if_changed();
+        let rev_before = team.0.revision.load(std::sync::atomic::Ordering::SeqCst);
+        team.configure_runtime(Arc::new(config.clone()), "p3/m3".into(), client3.clone());
+        assert_eq!(team.running_count_if_changed(), Some(0));
+        assert_eq!(
+            team.0.revision.load(std::sync::atomic::Ordering::SeqCst),
+            rev_before
+        );
+        // Re-applying the same active_model keeps the UI clean.
         team.configure_runtime(Arc::new(config), "p3/m3".into(), client3);
+        assert_eq!(team.running_count_if_changed(), None);
         let gen2 = {
             let s = team.0.state.lock().unwrap();
             assert!(s.clients.is_empty());

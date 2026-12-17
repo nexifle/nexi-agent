@@ -1380,6 +1380,7 @@ impl Chat {
                         if let Some(p) = &mut self.picker {
                             p.navigate(action);
                         } else if let Some(panel) = &mut self.panel {
+                            panel.sync_team(self.team.as_ref());
                             panel
                                 .navigate(action, self.team.as_ref().map_or(0, |team| team.count()))
                         } else {

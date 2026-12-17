@@ -8006,7 +8006,7 @@ models = [\"m1\"]
         const SET_ENV: &str = "NEXI_TEST_REG_MODELS_SET_7A1B";
         const BLANK_ENV: &str = "NEXI_TEST_REG_MODELS_BLANK_7A1B";
         const MISSING_ENV: &str = "NEXI_TEST_REG_MODELS_MISSING_7A1B";
-        let _set = EnvGuard::set(SET_ENV, "sk-env-secret-value-999");
+        let _set = EnvGuard::set(SET_ENV, "sk-test-env-999");
         let _blank = EnvGuard::set(BLANK_ENV, "   \t ");
         let _missing = EnvGuard::unset(MISSING_ENV);
 
@@ -8195,7 +8195,7 @@ models = [\"m1\"]
         let serialized = serde_json::to_string(&models).unwrap();
         for forbidden in [
             "sk-super-secret-inline",
-            "sk-env-secret-value-999",
+            "sk-test-env-999",
             "secret-host.example",
             "user:pass",
             "X-Secret-Header",
