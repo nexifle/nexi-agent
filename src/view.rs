@@ -1406,19 +1406,22 @@ impl Renderer {
             // erase-to-eol per row, no prompt gutter, no placeholder, no
             // caret. Its own lines already carry header/hints/status.
             let lines = panel.lines(width);
-            // A page clamped to the window still has hidden lines: keep the
-            // scrollbar thumb so the overflow stays visible.
-            let total = panel.content_height_at(width).max(lines.len());
-            let top = panel.window_start(width);
-            panel.set_bounds(divider, height, top, width);
-            let bar = thumb(top, total, height);
+            // A page clamped to the window still has hidden lines: draw the
+            // scrollbar strictly beside the panel's scrollable row range.
+            let sb = panel.scrollbar(width, height);
+            panel.set_bounds(divider, height, sb.top, width);
+            let bar = thumb(sb.top, sb.total, sb.visible);
             for row in 0..height {
                 write!(frame, "\x1b[{};1H{surface}\x1b[K", divider + 1 + row).unwrap();
                 if let Some(text) = lines.get(row) {
                     frame.push_str(text);
                 }
-                if !bar.is_empty() {
-                    let glyph = if bar.contains(&row) { "┃" } else { "│" };
+                if !bar.is_empty() && row >= sb.start_row && row < sb.start_row + sb.visible {
+                    let glyph = if bar.contains(&(row - sb.start_row)) {
+                        "┃"
+                    } else {
+                        "│"
+                    };
                     write!(frame, "\x1b[{cols}G{MUTED}{glyph}").unwrap();
                 }
                 frame.push_str(RESET);
@@ -2928,14 +2931,16 @@ mod tests {
         let frame = r.render(&mut chat, (60, 10)).to_owned();
         assert_eq!(chat.composer.area.len(), 6, "clamped to rows*3/5");
         assert!(frame.contains("› Save provider"), "selected row visible");
-        let start_before = chat.composer_panel.as_ref().unwrap().window_start(60);
+        let sb_before = chat.composer_panel.as_ref().unwrap().scrollbar(60, 6);
+        assert_eq!((sb_before.start_row, sb_before.visible), (0, 6));
+        let start_before = sb_before.top;
         chat.input(b"\x1b[B\x1b[B");
         let frame = r.render(&mut chat, (60, 10)).to_owned();
         assert!(
             frame.contains("› Discard"),
             "scrolling follows the selection: {frame:?}"
         );
-        let start_after = chat.composer_panel.as_ref().unwrap().window_start(60);
+        let start_after = chat.composer_panel.as_ref().unwrap().scrollbar(60, 6).top;
         assert!(
             start_after > start_before,
             "window scroll offset advances with selection ({start_before} -> {start_after})"
@@ -3043,6 +3048,93 @@ mod tests {
         // Header (+1), "Compaction" (+2), row 0 label (+3), row 0 value (+4).
         chat.input(format!("\x1b[<0;4;{}M", narrow_div + 4).as_bytes());
         assert!(r.render(&mut chat, (32, 16)).contains("1/7"));
+    }
+
+    #[test]
+    fn config_panel_scrollbar_stays_strictly_beside_body_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = Chat::default();
+        chat.config_path = dir.path().join("config.toml");
+        chat.input(b"/config\r");
+        let mut r = Renderer::default();
+        let (cols, rows) = (80, 24);
+        let width = cols - 4;
+
+        let panel_row_has_bar = |frame: &str, divider: usize, row: usize| -> bool {
+            let marker = format!("\x1b[{};1H", divider + 1 + row);
+            let start = frame.find(&marker).expect("missing rendered panel row");
+            let rest = &frame[start + marker.len()..];
+            let next_row = format!("\x1b[{};1H", divider + 2 + row);
+            let end = rest.find(&next_row).unwrap_or(rest.len());
+            let slice = &rest[..end];
+            let thumb_seq = format!("\x1b[{cols}G{MUTED}┃");
+            let track_seq = format!("\x1b[{cols}G{MUTED}│");
+            slice.contains(&thumb_seq) || slice.contains(&track_seq)
+        };
+
+        // Unfiltered 80x24: 10 body lines fit into 9 visible body rows (header at 0,
+        // divider/desc/note/hints at 10..14).
+        let frame = r.render(&mut chat, (cols, rows)).to_owned();
+        let divider = chat.composer.area.start;
+        let height = chat.composer.area.len();
+        let sb = chat
+            .composer_panel
+            .as_ref()
+            .unwrap()
+            .scrollbar(width, height);
+        assert_eq!(sb.start_row, 1);
+        assert!(sb.total > sb.visible);
+        assert!(
+            !panel_row_has_bar(&frame, divider, 0),
+            "header row must not have scrollbar"
+        );
+        for row in 0..height {
+            let expected = row >= sb.start_row && row < sb.start_row + sb.visible;
+            assert_eq!(
+                panel_row_has_bar(&frame, divider, row),
+                expected,
+                "unfiltered row {row} (sb={sb:?})"
+            );
+        }
+
+        // Entering search adds the sticky search row at index 1; scrollbar shifts to row 2.
+        chat.input(b"/");
+        let frame = r.render(&mut chat, (cols, rows)).to_owned();
+        let divider = chat.composer.area.start;
+        let height = chat.composer.area.len();
+        let sb = chat
+            .composer_panel
+            .as_ref()
+            .unwrap()
+            .scrollbar(width, height);
+        assert_eq!(sb.start_row, 2);
+        assert!(sb.total > sb.visible);
+        for row in 0..height {
+            let expected = row >= sb.start_row && row < sb.start_row + sb.visible;
+            assert_eq!(
+                panel_row_has_bar(&frame, divider, row),
+                expected,
+                "search row {row} (sb={sb:?})"
+            );
+        }
+
+        // Filtering to one match hides the scrollbar completely.
+        chat.input(b"rto");
+        let frame = r.render(&mut chat, (cols, rows)).to_owned();
+        let divider = chat.composer.area.start;
+        let height = chat.composer.area.len();
+        let sb = chat
+            .composer_panel
+            .as_ref()
+            .unwrap()
+            .scrollbar(width, height);
+        assert!(sb.total <= sb.visible);
+        for row in 0..height {
+            assert!(
+                !panel_row_has_bar(&frame, divider, row),
+                "row {row} should have no scrollbar"
+            );
+        }
     }
 
     #[test]

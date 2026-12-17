@@ -12,7 +12,9 @@ use super::components::{
     COLUMN_GAP, Key, KeyParser, MAX_LABEL_COLUMN, TextInput, fit, pad_column_parts_with_gap,
     width_of,
 };
-use super::{DANGER, PanelOutcome, PanelSave, RESET, TITLE, muted, provider, styled};
+use super::{
+    DANGER, PanelOutcome, PanelSave, PanelScrollbar, RESET, TITLE, muted, provider, styled,
+};
 use crate::chat::clean;
 use crate::config::{
     Config, EnumOption, SETTINGS, SettingContext, SettingKind, SettingPatch, SettingSection,
@@ -33,6 +35,15 @@ const UNBOUNDED_ROWS: usize = usize::MAX;
 const CUSTOM: &str = "\x1b[1;39m";
 /// Subtle green foreground for confirmation status messages.
 const SUCCESS: &str = "\x1b[32m";
+const SEARCH_PLACEHOLDER: &str = "Filter settings…";
+const EMPTY_SEARCH_DETAIL: &str = "Press Esc to clear the filter or / to refine.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Browse,
+    Search,
+    Edit,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Status {
@@ -50,12 +61,22 @@ struct RenderedLayout {
     lines: Vec<String>,
     /// Setting index rendered on each visible line (for mouse hit-testing).
     line_settings: Vec<Option<usize>>,
+    /// 0-based row offset of the sticky search bar when visible.
+    search_row: Option<usize>,
     scroll: usize,
-    total_height: usize,
+    /// 0-based row offset of the first scrollable body line inside `lines`.
+    body_start: usize,
+    /// Number of visible body lines rendered.
+    body_visible: usize,
+    /// Total number of body lines before scrolling.
+    body_total: usize,
+    /// Rendered rows per setting (`1` inline, `2` narrow stacked).
+    rows_per_setting: usize,
 }
 
 struct DetailLines {
     primary: String,
+    primary_muted: bool,
     secondary: Option<String>,
     secondary_is_error: bool,
     secondary_clamped: bool,
@@ -66,6 +87,7 @@ struct DetailLines {
 struct Chrome {
     header: bool,
     top_gap: bool,
+    search: bool,
     section_gaps: bool,
     bottom_gap: bool,
     divider: bool,
@@ -73,6 +95,18 @@ struct Chrome {
     note: bool,
     status: bool,
     hints: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ChromeInput {
+    limit: usize,
+    show_search: bool,
+    has_status: bool,
+    status_in_note: bool,
+    rows_per_setting: usize,
+    compact_body_len: usize,
+    section_gap_count: usize,
+    has_note: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +118,17 @@ struct InlineRow<'a> {
     focused: bool,
     editing: bool,
     is_default: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BodySpec<'a> {
+    matches: &'a [usize],
+    active: Option<usize>,
+    width: usize,
+    indent: &'a str,
+    inner: usize,
+    stacked: bool,
+    section_gaps: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -99,6 +144,7 @@ impl Chrome {
     fn non_body_rows(self) -> usize {
         usize::from(self.header)
             + usize::from(self.top_gap)
+            + usize::from(self.search)
             + usize::from(self.bottom_gap)
             + usize::from(self.divider)
             + usize::from(self.desc)
@@ -115,7 +161,8 @@ pub struct ConfigPanel {
     path: PathBuf,
     context: SettingContext,
     selected: usize,
-    editing: bool,
+    mode: Mode,
+    search: TextInput,
     edit: TextInput,
     status: Option<Status>,
     saved: Option<PanelSave>,
@@ -131,7 +178,7 @@ impl fmt::Debug for ConfigPanel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConfigPanel")
             .field("selected", &self.selected)
-            .field("editing", &self.editing)
+            .field("mode", &self.mode)
             .finish_non_exhaustive()
     }
 }
@@ -144,7 +191,8 @@ impl ConfigPanel {
             path,
             context,
             selected: 0,
-            editing: false,
+            mode: Mode::Browse,
+            search: TextInput::new(),
             edit: TextInput::new(),
             status: None,
             saved: None,
@@ -159,6 +207,17 @@ impl ConfigPanel {
 
     pub(crate) fn set_context(&mut self, context: SettingContext) {
         self.context = context;
+    }
+
+    pub(crate) fn set_query(&mut self, query: &str) {
+        let cleaned = clean(query).replace('\n', " ");
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            self.search.clear();
+        } else {
+            self.search.set(trimmed);
+        }
+        self.sync_selection();
     }
 
     pub(crate) fn set_backspace_is_bs(&mut self, value: bool) {
@@ -185,12 +244,14 @@ impl ConfigPanel {
         self.layout(width).lines.len()
     }
 
-    pub(crate) fn content_height_at(&self, width: usize) -> usize {
-        self.layout(width).total_height
-    }
-
-    pub(crate) fn window_start(&self, width: usize) -> usize {
-        self.layout(width).scroll
+    pub(crate) fn scrollbar(&self, width: usize) -> PanelScrollbar {
+        let layout = self.layout(width);
+        PanelScrollbar {
+            top: layout.scroll,
+            total: layout.body_total,
+            start_row: layout.body_start,
+            visible: layout.body_visible,
+        }
     }
 
     pub(crate) fn lines(&self, width: usize) -> Vec<String> {
@@ -226,15 +287,62 @@ impl ConfigPanel {
     }
 
     fn page_step(&self) -> usize {
-        self.viewport_height.saturating_sub(2).clamp(1, 4)
+        let layout = self.layout(self.last_width);
+        (layout.body_visible / layout.rows_per_setting)
+            .saturating_sub(1)
+            .max(1)
+    }
+
+    fn has_filter(&self) -> bool {
+        !self.search.value().trim().is_empty()
+    }
+
+    fn filtered_indices(&self) -> Vec<usize> {
+        let query = self.search.value();
+        SETTINGS
+            .iter()
+            .enumerate()
+            .filter_map(|(index, spec)| spec.matches_query(query).then_some(index))
+            .collect()
+    }
+
+    fn active_selection(&self, matches: &[usize]) -> Option<usize> {
+        if matches.contains(&self.selected) {
+            Some(self.selected)
+        } else {
+            matches.first().copied()
+        }
+    }
+
+    fn sync_selection(&mut self) {
+        let matches = self.filtered_indices();
+        if let Some(&first) = matches.first()
+            && !matches.contains(&self.selected)
+        {
+            self.selected = first;
+            self.scroll = 0;
+        }
+    }
+
+    fn enter_search(&mut self) {
+        self.mode = Mode::Search;
+        self.search.end();
+        self.status = None;
+    }
+
+    fn leave_search_keeping_filter(&mut self) {
+        if self.search.value().trim().is_empty() {
+            self.search.clear();
+        }
+        self.mode = Mode::Browse;
     }
 
     fn handle_keys(&mut self, keys: &[Key]) -> PanelOutcome {
         for &key in keys {
-            let outcome = if self.editing {
-                self.handle_edit_key(key)
-            } else {
-                self.handle_browse_key(key)
+            let outcome = match self.mode {
+                Mode::Browse => self.handle_browse_key(key),
+                Mode::Search => self.handle_search_key(key),
+                Mode::Edit => self.handle_edit_key(key),
             };
             if outcome != PanelOutcome::Open {
                 return outcome;
@@ -243,67 +351,157 @@ impl ConfigPanel {
         PanelOutcome::Open
     }
 
+    fn handle_nav_key(&mut self, key: Key, allow_home_end: bool) -> bool {
+        let is_nav = matches!(
+            key,
+            Key::Up
+                | Key::Down
+                | Key::MouseWheelUp
+                | Key::MouseWheelDown
+                | Key::PageUp
+                | Key::PageDown
+        ) || (allow_home_end && matches!(key, Key::Home | Key::End));
+        if !is_nav {
+            return false;
+        }
+        let matches = self.filtered_indices();
+        let Some(last) = matches.len().checked_sub(1) else {
+            return true;
+        };
+        let pos = matches
+            .iter()
+            .position(|&index| index == self.selected)
+            .unwrap_or(0);
+        let next_pos = match key {
+            Key::Up => {
+                if pos == 0 {
+                    last
+                } else {
+                    pos - 1
+                }
+            }
+            Key::Down => (pos + 1) % matches.len(),
+            Key::MouseWheelUp => pos.saturating_sub(1),
+            Key::MouseWheelDown => (pos + 1).min(last),
+            Key::Home => 0,
+            Key::End => last,
+            Key::PageUp => pos.saturating_sub(self.page_step()),
+            Key::PageDown => (pos + self.page_step()).min(last),
+            _ => return false,
+        };
+        let next = matches[next_pos];
+        if next != self.selected {
+            self.selected = next;
+            self.status = None;
+        }
+        true
+    }
+
     fn handle_browse_key(&mut self, key: Key) -> PanelOutcome {
-        let count = SETTINGS.len();
-        if count == 0 {
-            return match key {
-                Key::CtrlD => PanelOutcome::Exit,
-                Key::Esc | Key::CtrlC => PanelOutcome::Close,
-                _ => PanelOutcome::Open,
-            };
+        if self.handle_nav_key(key, true) {
+            return PanelOutcome::Open;
         }
         match key {
             Key::CtrlD => return PanelOutcome::Exit,
-            Key::Esc | Key::CtrlC => return PanelOutcome::Close,
-            Key::Up | Key::MouseWheelUp | Key::Char('k') => {
-                self.selected = if self.selected == 0 {
-                    count - 1
+            Key::Esc | Key::CtrlC => {
+                if self.has_filter() {
+                    self.search.clear();
+                    self.status = None;
+                    self.sync_selection();
                 } else {
-                    self.selected - 1
-                };
-                self.status = None;
+                    return PanelOutcome::Close;
+                }
             }
-            Key::Down | Key::MouseWheelDown | Key::Char('j') => {
-                self.selected = (self.selected + 1) % count;
-                self.status = None;
+            Key::Char('/') | Key::CtrlF => self.enter_search(),
+            Key::Char(ch) if !ch.is_control() && ch != ' ' => {
+                self.enter_search();
+                self.search.insert(ch);
+                self.sync_selection();
             }
-            Key::Home => {
-                self.selected = 0;
-                self.status = None;
+            Key::Backspace if self.has_filter() => {
+                self.enter_search();
+                self.search.backspace();
+                self.sync_selection();
             }
-            Key::End => {
-                self.selected = count - 1;
-                self.status = None;
-            }
-            Key::PageUp => {
-                self.selected = self.selected.saturating_sub(self.page_step());
-                self.status = None;
-            }
-            Key::PageDown => {
-                self.selected = (self.selected + self.page_step()).min(count - 1);
-                self.status = None;
+            Key::CtrlW if self.has_filter() => {
+                self.enter_search();
+                self.search.delete_word();
+                self.sync_selection();
             }
             Key::Enter => {
-                let spec = &SETTINGS[self.selected];
-                if let Some(patch) = spec.id.cycle_value(&self.config) {
-                    self.save_patch(patch);
+                let matches = self.filtered_indices();
+                if let Some(index) = self.active_selection(&matches) {
+                    self.selected = index;
+                    let spec = &SETTINGS[index];
+                    if let Some(patch) = spec.id.cycle_value(&self.config) {
+                        self.save_patch(patch);
+                    } else {
+                        self.edit.set(self.config.format_setting_input(spec.id));
+                        self.mode = Mode::Edit;
+                        self.status = None;
+                    }
+                }
+            }
+            Key::Space | Key::Right => {
+                let matches = self.filtered_indices();
+                if let Some(index) = self.active_selection(&matches) {
+                    self.selected = index;
+                    let spec = &SETTINGS[index];
+                    if let Some(patch) = spec.id.step_value(&self.config, 1) {
+                        self.save_patch(patch);
+                    }
+                }
+            }
+            Key::Left => {
+                let matches = self.filtered_indices();
+                if let Some(index) = self.active_selection(&matches) {
+                    self.selected = index;
+                    let spec = &SETTINGS[index];
+                    if let Some(patch) = spec.id.step_value(&self.config, -1) {
+                        self.save_patch(patch);
+                    }
+                }
+            }
+            Key::Click { row, .. } => self.handle_click(row),
+            _ => {}
+        }
+        PanelOutcome::Open
+    }
+
+    fn handle_search_key(&mut self, key: Key) -> PanelOutcome {
+        if key == Key::CtrlD {
+            return PanelOutcome::Exit;
+        }
+        if key == Key::CtrlA {
+            self.search.home();
+            return PanelOutcome::Open;
+        }
+        if self.handle_nav_key(key, false) {
+            return PanelOutcome::Open;
+        }
+        if let Some(changed) = provider::text_edit(&mut self.search, key) {
+            if changed {
+                self.status = None;
+                self.sync_selection();
+            }
+            return PanelOutcome::Open;
+        }
+        match key {
+            Key::Enter => self.leave_search_keeping_filter(),
+            Key::Esc => {
+                self.search.clear();
+                self.mode = Mode::Browse;
+                self.status = None;
+                self.sync_selection();
+            }
+            Key::CtrlC => {
+                if self.search.is_empty() {
+                    self.mode = Mode::Browse;
                 } else {
-                    self.edit.set(self.config.format_setting_input(spec.id));
-                    self.editing = true;
-                    self.status = None;
+                    self.search.clear();
+                    self.sync_selection();
                 }
-            }
-            Key::Space | Key::Right | Key::Char('l') => {
-                let spec = &SETTINGS[self.selected];
-                if let Some(patch) = spec.id.step_value(&self.config, 1) {
-                    self.save_patch(patch);
-                }
-            }
-            Key::Left | Key::Char('h') => {
-                let spec = &SETTINGS[self.selected];
-                if let Some(patch) = spec.id.step_value(&self.config, -1) {
-                    self.save_patch(patch);
-                }
+                self.status = None;
             }
             Key::Click { row, .. } => self.handle_click(row),
             _ => {}
@@ -331,11 +529,11 @@ impl ConfigPanel {
                 match spec.id.parse_input(self.edit.value()) {
                     Ok(patch) => {
                         if self.config.setting_matches(patch) {
-                            self.editing = false;
+                            self.mode = Mode::Browse;
                             self.edit.clear();
                             self.status = None;
                         } else if self.save_patch(patch) {
-                            self.editing = false;
+                            self.mode = Mode::Browse;
                             self.edit.clear();
                         }
                     }
@@ -345,13 +543,13 @@ impl ConfigPanel {
                 }
             }
             Key::Esc => {
-                self.editing = false;
+                self.mode = Mode::Browse;
                 self.edit.clear();
                 self.status = None;
             }
             Key::CtrlC => {
                 if self.edit.is_empty() {
-                    self.editing = false;
+                    self.mode = Mode::Browse;
                 } else {
                     self.edit.clear();
                 }
@@ -369,9 +567,17 @@ impl ConfigPanel {
         if local == 0 || local > self.viewport_height {
             return;
         }
+        let line_idx = local - 1;
         let layout = self.layout(self.last_width);
-        if let Some(Some(index)) = layout.line_settings.get(local - 1) {
-            if *index == self.selected && !self.editing {
+        if layout.search_row == Some(line_idx) && self.mode != Mode::Edit {
+            self.enter_search();
+            return;
+        }
+        if let Some(Some(index)) = layout.line_settings.get(line_idx) {
+            if self.mode == Mode::Search {
+                self.leave_search_keeping_filter();
+            }
+            if *index == self.selected && self.mode != Mode::Edit {
                 let spec = &SETTINGS[*index];
                 if let Some(patch) = spec.id.step_value(&self.config, 1) {
                     self.save_patch(patch);
@@ -415,47 +621,80 @@ impl ConfigPanel {
         let inner = width.saturating_sub(indent.len());
         let has_status = self.status.is_some();
         let narrow = width < MEDIUM_WIDTH;
-        let sections = section_count();
+        let filtered = self.has_filter();
+        let show_search = self.mode == Mode::Search || filtered;
+        let matches = self.filtered_indices();
+        let active = self.active_selection(&matches);
+        let sections = section_count(&matches);
         let section_gap_count = sections.saturating_sub(1);
-        let stacked = narrow && limit >= 4 + usize::from(has_status);
+        let stacked = narrow
+            && !matches.is_empty()
+            && limit >= 4 + usize::from(has_status) + usize::from(show_search);
         let rows_per_setting = 1 + usize::from(stacked);
-        let compact_body_len = sections + SETTINGS.len() * rows_per_setting;
+        let compact_body_len = if matches.is_empty() {
+            1
+        } else {
+            sections + matches.len() * rows_per_setting
+        };
 
-        let status_in_note = self.editing && matches!(self.status, Some(Status::Error(_)));
-        let detail = self.detail_lines(inner);
-        let chrome = choose_chrome(
+        let status_in_note =
+            self.mode == Mode::Edit && matches!(self.status, Some(Status::Error(_)));
+        let detail = self.detail_lines(active, inner);
+        let chrome = choose_chrome(ChromeInput {
             limit,
+            show_search,
             has_status,
             status_in_note,
             rows_per_setting,
             compact_body_len,
             section_gap_count,
-            detail.reserve_secondary || detail.secondary.is_some(),
-        );
+            has_note: detail.reserve_secondary || detail.secondary.is_some(),
+        });
 
-        let body = self.build_body(width, indent, inner, stacked, chrome.section_gaps);
+        let body = self.build_body(BodySpec {
+            matches: &matches,
+            active,
+            width,
+            indent,
+            inner,
+            stacked,
+            section_gaps: chrome.section_gaps,
+        });
         let body_budget = limit.saturating_sub(chrome.non_body_rows()).max(1);
-        let scroll = compute_scroll(self.scroll, &body, self.selected, body_budget);
-        let visible_body = body.len().min(body_budget);
+        let scroll = active
+            .map(|selected| compute_scroll(self.scroll, &body, selected, body_budget))
+            .unwrap_or(0);
+        let body_visible = body.len().min(body_budget);
+        let body_total = body.len();
 
-        let mut lines = Vec::with_capacity(limit.min(chrome.non_body_rows() + visible_body));
+        let mut lines = Vec::with_capacity(limit.min(chrome.non_body_rows() + body_visible));
         let mut line_settings = Vec::with_capacity(lines.capacity());
-        let mut push = |text: String, setting: Option<usize>| {
+        let mut push = |text: String, setting: Option<usize>| -> usize {
+            let row = lines.len();
             lines.push(text);
             line_settings.push(setting);
+            row
         };
 
         if chrome.header {
-            push(self.render_header(width, indent, inner), None);
+            push(
+                self.render_header(&matches, filtered, width, indent, inner),
+                None,
+            );
         }
         if chrome.top_gap {
             push(String::new(), None);
         }
-        let mut slice_end = scroll + visible_body;
+        let search_row = chrome
+            .search
+            .then(|| push(self.render_search_bar(width, indent, inner), None));
+        let body_start =
+            usize::from(chrome.header) + usize::from(chrome.top_gap) + usize::from(chrome.search);
+        let mut slice_end = scroll + body_visible;
         // Avoid leaving a section heading dangling alone on the last visible
         // row when further items sit scrolled off below it.
         if body.len() > body_budget
-            && visible_body > 0
+            && body_visible > 0
             && slice_end < body.len()
             && body[slice_end - 1].setting.is_none()
             && !body[slice_end - 1].text.is_empty()
@@ -465,7 +704,7 @@ impl ConfigPanel {
         for line in &body[scroll..slice_end] {
             push(line.text.clone(), line.setting);
         }
-        for _ in slice_end..scroll + visible_body {
+        for _ in slice_end..scroll + body_visible {
             push(String::new(), None);
         }
         if chrome.bottom_gap {
@@ -480,7 +719,12 @@ impl ConfigPanel {
             push(rule, None);
         }
         if chrome.desc {
-            push(fit(&format!("{indent}{}", detail.primary), width), None);
+            let line = if detail.primary_muted {
+                muted(&format!("{indent}{}", detail.primary), width)
+            } else {
+                fit(&format!("{indent}{}", detail.primary), width)
+            };
+            push(line, None);
         }
         if chrome.note {
             let line = match &detail.secondary {
@@ -505,44 +749,41 @@ impl ConfigPanel {
             push(render_status(status, indent, width), None);
         }
         if chrome.hints {
-            let hints = select_hints(self.editing, self.is_selected_enum(), inner);
+            let is_enum = active
+                .and_then(|index| SETTINGS.get(index))
+                .is_some_and(|spec| matches!(spec.kind, SettingKind::Enum(_)));
+            let hints = select_hints(self.mode, filtered, is_enum, inner);
             push(muted(&format!("{indent}{hints}"), width), None);
         }
-
-        let total_height = if body.len() > body_budget {
-            chrome.non_body_rows() + body.len()
-        } else {
-            lines.len()
-        };
 
         RenderedLayout {
             lines,
             line_settings,
+            search_row,
             scroll,
-            total_height,
+            body_start,
+            body_visible,
+            body_total,
+            rows_per_setting,
         }
     }
 
-    fn is_selected_enum(&self) -> bool {
-        SETTINGS
-            .get(self.selected)
-            .is_some_and(|spec| matches!(spec.kind, SettingKind::Enum(_)))
-    }
-
-    fn detail_lines(&self, inner: usize) -> DetailLines {
-        let Some(spec) = SETTINGS.get(self.selected) else {
+    fn detail_lines(&self, active: Option<usize>, inner: usize) -> DetailLines {
+        let Some(spec) = active.and_then(|index| SETTINGS.get(index)) else {
             return DetailLines {
-                primary: String::new(),
+                primary: EMPTY_SEARCH_DETAIL.to_owned(),
+                primary_muted: true,
                 secondary: None,
                 secondary_is_error: false,
                 secondary_clamped: false,
                 reserve_secondary: false,
             };
         };
-        if self.editing {
+        if self.mode == Mode::Edit {
             if let Some(Status::Error(message)) = &self.status {
                 return DetailLines {
                     primary: spec.input_hint.to_owned(),
+                    primary_muted: false,
                     secondary: Some(clean(message).replace('\n', " ")),
                     secondary_is_error: true,
                     secondary_clamped: false,
@@ -554,6 +795,7 @@ impl ConfigPanel {
                     .preview_setting_input(spec.id, self.edit.value(), self.context);
             return DetailLines {
                 primary: spec.input_hint.to_owned(),
+                primary_muted: false,
                 secondary_clamped: preview.as_ref().is_some_and(|p| p.clamped),
                 secondary: preview.map(|p| p.text),
                 secondary_is_error: false,
@@ -578,6 +820,7 @@ impl ConfigPanel {
         };
         DetailLines {
             primary,
+            primary_muted: false,
             secondary: Some(self.config.setting_detail_note(spec.id, self.context)),
             secondary_is_error: false,
             secondary_clamped: false,
@@ -585,11 +828,38 @@ impl ConfigPanel {
         }
     }
 
-    fn render_header(&self, width: usize, indent: &str, inner: usize) -> String {
+    fn render_header(
+        &self,
+        matches: &[usize],
+        filtered: bool,
+        width: usize,
+        indent: &str,
+        inner: usize,
+    ) -> String {
         let title = "Config";
-        let count = SETTINGS.len();
-        let counter = format!("{}/{}", (self.selected + 1).min(count), count);
-        if width >= 16 && count > 0 && title.len() + 2 + counter.len() <= inner {
+        let total = SETTINGS.len();
+        let (wide_counter, short_counter) = if !filtered {
+            let counter = format!("{}/{}", (self.selected + 1).min(total), total);
+            (counter.clone(), counter)
+        } else if matches.is_empty() {
+            let counter = format!("0/{total}");
+            (counter.clone(), counter)
+        } else {
+            let pos = matches
+                .iter()
+                .position(|&index| index == self.selected)
+                .unwrap_or(0)
+                + 1;
+            let short = format!("{pos}/{}", matches.len());
+            let wide = format!("{short} of {total}");
+            (wide, short)
+        };
+        let counter = if width >= 32 && title.len() + 2 + wide_counter.len() <= inner {
+            wide_counter
+        } else {
+            short_counter
+        };
+        if width >= 16 && total > 0 && title.len() + 2 + counter.len() <= inner {
             let gap = inner - title.len() - counter.len();
             format!(
                 "{indent}{TITLE}{title}{RESET}{}{MUTED}{counter}{RESET}",
@@ -600,14 +870,48 @@ impl ConfigPanel {
         }
     }
 
-    fn build_body(
-        &self,
-        width: usize,
-        indent: &str,
-        inner: usize,
-        stacked: bool,
-        section_gaps: bool,
-    ) -> Vec<BodyLine> {
+    fn render_search_bar(&self, width: usize, indent: &str, inner: usize) -> String {
+        if width == 0 {
+            return String::new();
+        }
+        if self.mode != Mode::Search {
+            let prefix = if inner >= 2 { "/ " } else { "/" };
+            return muted(&format!("{indent}{prefix}{}", self.search.value()), width);
+        }
+        if inner == 0 {
+            return String::new();
+        }
+        if inner == 1 {
+            return "█".to_owned();
+        }
+        let prefix = if inner >= 3 { "/ " } else { "/" };
+        let budget = inner - prefix.len();
+        let input = render_inline_input(
+            self.search.value(),
+            self.search.cursor,
+            SEARCH_PLACEHOLDER,
+            budget,
+        );
+        format!("{indent}{ACCENT}{prefix}{RESET}{input}")
+    }
+
+    fn build_body(&self, spec: BodySpec<'_>) -> Vec<BodyLine> {
+        let BodySpec {
+            matches,
+            active,
+            width,
+            indent,
+            inner,
+            stacked,
+            section_gaps,
+        } = spec;
+        if matches.is_empty() {
+            let query = clean(self.search.value().trim()).replace('\n', " ");
+            return vec![BodyLine {
+                text: muted(&format!("{indent}No settings match \"{query}\""), width),
+                setting: None,
+            }];
+        }
         let wide = width >= WIDE_WIDTH;
         let widest_label = SETTINGS
             .iter()
@@ -626,7 +930,8 @@ impl ConfigPanel {
 
         let mut body = Vec::new();
         let mut prev_section: Option<SettingSection> = None;
-        for (index, spec) in SETTINGS.iter().enumerate() {
+        for &index in matches {
+            let spec = &SETTINGS[index];
             if prev_section != Some(spec.section) {
                 if prev_section.is_some() && section_gaps {
                     body.push(BodyLine {
@@ -640,8 +945,8 @@ impl ConfigPanel {
                 });
                 prev_section = Some(spec.section);
             }
-            let focused = index == self.selected;
-            let editing_here = focused && self.editing;
+            let focused = active == Some(index);
+            let editing_here = focused && self.mode == Mode::Edit;
             let marker = if focused { "› " } else { "  " };
             let head = format!("{marker}{}", spec.label);
             let value = self.config.format_setting_for(spec.id, self.context);
@@ -921,30 +1226,34 @@ fn value_style(is_default: bool) -> &'static str {
     if is_default { MUTED } else { CUSTOM }
 }
 
-fn section_count() -> usize {
+fn section_count(matches: &[usize]) -> usize {
     let mut prev: Option<SettingSection> = None;
     let mut count = 0;
-    for spec in SETTINGS {
-        if prev != Some(spec.section) {
+    for &index in matches {
+        let section = SETTINGS[index].section;
+        if prev != Some(section) {
             count += 1;
-            prev = Some(spec.section);
+            prev = Some(section);
         }
     }
     count
 }
 
-fn choose_chrome(
-    limit: usize,
-    has_status: bool,
-    status_in_note: bool,
-    rows_per_setting: usize,
-    compact_body_len: usize,
-    section_gap_count: usize,
-    has_note: bool,
-) -> Chrome {
+fn choose_chrome(input: ChromeInput) -> Chrome {
+    let ChromeInput {
+        limit,
+        show_search,
+        has_status,
+        status_in_note,
+        rows_per_setting,
+        compact_body_len,
+        section_gap_count,
+        has_note,
+    } = input;
     let mut chrome = Chrome {
         header: false,
         top_gap: false,
+        search: false,
         section_gaps: false,
         bottom_gap: false,
         divider: false,
@@ -962,7 +1271,15 @@ fn choose_chrome(
         return chrome;
     }
     chrome.header = true;
+    chrome.search = show_search;
     if limit == 3 {
+        if !show_search {
+            chrome.status = has_status;
+            chrome.hints = !has_status;
+        }
+        return chrome;
+    }
+    if limit == 4 && show_search {
         chrome.status = has_status;
         chrome.hints = !has_status;
         return chrome;
@@ -1051,31 +1368,50 @@ fn render_status(status: &Status, indent: &str, width: usize) -> String {
     }
 }
 
-fn select_hints(editing: bool, is_enum: bool, width: usize) -> &'static str {
-    let options: &[&str] = if editing {
-        &[
-            "Enter save    Empty resets    Esc cancel",
+fn select_hints(mode: Mode, filtered: bool, is_enum: bool, width: usize) -> &'static str {
+    let options: &[&str] = match (mode, filtered, is_enum) {
+        (Mode::Edit, _, _) => &[
+            "Enter save   Empty resets   Esc cancel",
             "Enter save  Empty resets  Esc cancel",
             "Enter save  Esc cancel",
             "Enter  Esc",
             "Esc",
-        ]
-    } else if is_enum {
-        &[
-            "↑↓ move    ←→ / Space / Enter switch    Esc close",
-            "↑↓ move  ←→/Space/Enter switch  Esc close",
+        ],
+        (Mode::Search, _, _) => &[
+            "Type to filter   ↑↓ move   Enter select   Esc clear",
+            "Type to filter  ↑↓  Enter select  Esc clear",
+            "↑↓  Enter select  Esc clear",
+            "Enter  Esc",
+            "Esc",
+        ],
+        (Mode::Browse, true, true) => &[
+            "Type to filter   ↑↓   ←→/Space switch   Esc clear",
+            "Type to filter  ←→/Space  Esc clear",
+            "↑↓  ←→/Space  Esc clear",
+            "←→  Esc",
+            "Esc",
+        ],
+        (Mode::Browse, true, false) => &[
+            "Type to filter   ↑↓ move   Enter edit   Esc clear",
+            "Type to filter  Enter edit  Esc clear",
+            "↑↓  Enter edit  Esc clear",
+            "Enter Esc",
+            "Esc",
+        ],
+        (Mode::Browse, false, true) => &[
+            "Type to search   ↑↓   ←→/Space switch   Esc close",
+            "Type to search  ←→/Space  Esc close",
             "↑↓  ←→/Space  Esc",
             "←→  Esc",
             "Esc",
-        ]
-    } else {
-        &[
-            "↑↓ move    Enter edit    Esc close",
-            "↑↓ move  Enter edit  Esc close",
+        ],
+        (Mode::Browse, false, false) => &[
+            "Type to search   ↑↓ move   Enter edit   Esc close",
+            "Type to search  Enter edit  Esc close",
             "↑↓  Enter edit  Esc",
             "Enter Esc",
             "Esc",
-        ]
+        ],
     };
     options
         .iter()
@@ -1271,13 +1607,13 @@ mod tests {
 
         // 0: Enter -> Enter on unchanged default stays default without creating config.toml.
         assert_eq!(panel.input_deferred(b"\r"), PanelOutcome::Open);
-        assert!(panel.editing && panel.edit.is_empty());
+        assert!(panel.mode == Mode::Edit && panel.edit.is_empty());
         assert!(
             joined_plain(&panel, 76).contains("█ e.g. 60000 or 64k"),
             "empty edit shows ghost placeholder"
         );
         assert_eq!(panel.input_deferred(b"\r"), PanelOutcome::Open);
-        assert!(!panel.editing);
+        assert_eq!(panel.mode, Mode::Browse);
         assert!(panel.take_saved().is_none());
         assert!(
             !path.exists(),
@@ -1288,7 +1624,7 @@ mod tests {
         assert_eq!(panel.input_deferred(b"\r64k"), PanelOutcome::Open);
         assert!(joined_plain(&panel, 76).contains("→ 65,536 tokens (51% of 128k default)"));
         assert_eq!(panel.input_deferred(b"\r"), PanelOutcome::Open);
-        assert!(!panel.editing);
+        assert_eq!(panel.mode, Mode::Browse);
         assert!(path.exists());
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
@@ -1305,8 +1641,8 @@ mod tests {
         assert!(save.affects_client);
         assert_eq!(save.config.model_auto_compact_token_limit, None);
 
-        // 1: Auto-compact scope -> toggle via Space, Enter, Right/Left, and l/h.
-        panel.input_deferred(b"j ");
+        // 1: Auto-compact scope -> toggle via Space, Enter, Right, and Left.
+        panel.input_deferred(b"\x1b[B ");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
         assert_eq!(
@@ -1340,27 +1676,9 @@ mod tests {
                 .model_auto_compact_token_limit_scope,
             AutoCompactScope::Total
         );
-        panel.input_deferred(b"l");
-        assert_eq!(
-            panel
-                .take_saved()
-                .unwrap()
-                .config
-                .model_auto_compact_token_limit_scope,
-            AutoCompactScope::BodyAfterPrefix
-        );
-        panel.input_deferred(b"h");
-        assert_eq!(
-            panel
-                .take_saved()
-                .unwrap()
-                .config
-                .model_auto_compact_token_limit_scope,
-            AutoCompactScope::Total
-        );
 
         // 2: Post-turn compact threshold -> default starts empty; type 80% directly, then reset.
-        panel.input_deferred(b"j\r80%\r");
+        panel.input_deferred(b"\x1b[B\r80%\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
         assert_eq!(save.config.model_post_turn_compact_threshold_percent, 80);
@@ -1375,7 +1693,7 @@ mod tests {
         );
 
         // 3: Scroll lines -> 12 (UI-only: affects_client == false), then reset -> 3.
-        panel.input_deferred(b"j\r12\r");
+        panel.input_deferred(b"\x1b[B\r12\r");
         let save = panel.take_saved().unwrap();
         assert!(!save.affects_client);
         assert_eq!(save.config.scroll_lines, 12);
@@ -1387,7 +1705,7 @@ mod tests {
         assert_eq!(save.config.scroll_lines, 3);
 
         // 4: Paste collapse lines -> 0 (off, UI-only), then reset -> 30.
-        panel.input_deferred(b"j\r0\r");
+        panel.input_deferred(b"\x1b[B\r0\r");
         let save = panel.take_saved().unwrap();
         assert!(!save.affects_client);
         assert_eq!(save.config.paste_collapse_lines, 0);
@@ -1396,7 +1714,7 @@ mod tests {
         assert_eq!(panel.take_saved().unwrap().config.paste_collapse_lines, 30);
 
         // 5: Request timeout -> 45s (client-affecting), then reset -> 120.
-        panel.input_deferred(b"j\r45s\r");
+        panel.input_deferred(b"\x1b[B\r45s\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
         assert_eq!(save.config.request_timeout_secs, 45);
@@ -1404,7 +1722,7 @@ mod tests {
         assert_eq!(panel.take_saved().unwrap().config.request_timeout_secs, 120);
 
         // 6: Max retries -> 0 (off, client-affecting), then reset -> 3.
-        panel.input_deferred(b"j\r0\r");
+        panel.input_deferred(b"\x1b[B\r0\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
         assert_eq!(save.config.max_retries, 0);
@@ -1419,7 +1737,7 @@ mod tests {
         assert_eq!(panel.take_saved().unwrap().config.max_retries, 3);
 
         // Navigating clears the status message.
-        panel.input_deferred(b"k");
+        panel.input_deferred(b"\x1b[A");
         assert!(panel.status.is_none());
 
         // Every setting returned to default; persisted file matches default config.
@@ -1452,14 +1770,18 @@ mod tests {
         ];
         for (id, bad) in invalid_cases {
             panel.selected = SETTINGS.iter().position(|spec| spec.id == id).unwrap();
-            panel.editing = false;
+            panel.mode = Mode::Browse;
             panel.status = None;
             panel.input_deferred(b"\r");
             if !panel.edit.is_empty() {
                 panel.input_deferred(b"\x03");
             }
             panel.input_deferred(format!("{bad}\r").as_bytes());
-            assert!(panel.editing, "{id:?} with {bad:?} must stay in edit mode");
+            assert_eq!(
+                panel.mode,
+                Mode::Edit,
+                "{id:?} with {bad:?} must stay in edit mode"
+            );
             assert_eq!(panel.edit.value(), bad);
             assert!(panel.take_saved().is_none());
             let raw = panel.lines(76).join("\n");
@@ -1467,9 +1789,9 @@ mod tests {
             assert!(!path.exists(), "invalid value must not create config.toml");
             // First Ctrl+C clears the invalid text; second cancels edit.
             panel.input_deferred(b"\x03");
-            assert!(panel.editing && panel.edit.is_empty());
+            assert!(panel.mode == Mode::Edit && panel.edit.is_empty());
             panel.input_deferred(b"\x03");
-            assert!(!panel.editing);
+            assert_eq!(panel.mode, Mode::Browse);
         }
 
         // Pre-existing invalid TOML triggers save error and stays in edit mode.
@@ -1480,7 +1802,7 @@ mod tests {
             .position(|spec| spec.id == SettingId::ScrollLines)
             .unwrap();
         panel.input_deferred(b"\r5\r");
-        assert!(panel.editing);
+        assert_eq!(panel.mode, Mode::Edit);
         assert!(panel.take_saved().is_none());
         let raw = panel.lines(76).join("\n");
         assert!(raw.contains(DANGER));
@@ -1494,7 +1816,7 @@ mod tests {
         let (mut panel, _) = panel_in(&dir);
         // Toggle AutoCompactScope (client-affecting) then edit ScrollLines (UI-only)
         // in one input call before draining `take_saved`.
-        panel.input_deferred(b"j jj\r9\r");
+        panel.input_deferred(b"\x1b[B \x1b[B\x1b[B\r9\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
         assert_eq!(save.config.scroll_lines, 9);
@@ -1510,9 +1832,9 @@ mod tests {
         let (mut panel, _) = panel_in(&dir);
 
         // Wrapping across section headings.
-        panel.input_deferred(b"k");
+        panel.input_deferred(b"\x1b[A");
         assert_eq!(panel.selected, SETTINGS.len() - 1);
-        panel.input_deferred(b"j");
+        panel.input_deferred(b"\x1b[B");
         assert_eq!(panel.selected, 0);
         panel.input_deferred(b"\x1b[F");
         assert_eq!(panel.selected, SETTINGS.len() - 1);
@@ -1537,20 +1859,20 @@ mod tests {
         ] {
             panel.input_deferred(seq);
             assert!(panel.take_saved().is_none(), "{seq:?} must not toggle");
-            assert!(!panel.editing, "{seq:?} must not open edit");
+            assert_eq!(panel.mode, Mode::Browse, "{seq:?} must not open edit");
         }
 
         // Open edit with modifyOtherKeys Enter; bracketed paste + OSC do not
         // submit or leak; Ctrl+J does not submit; BS honors backspace_is_bs.
-        panel.input_deferred(b"k\x1b[27;1;13~");
-        assert!(panel.editing);
+        panel.input_deferred(b"\x1b[A\x1b[27;1;13~");
+        assert_eq!(panel.mode, Mode::Edit);
         panel.input_deferred(b"\x1b[200~64k\r\n\x1b[201~");
-        assert!(panel.editing);
+        assert_eq!(panel.mode, Mode::Edit);
         assert_eq!(panel.edit.value(), "64k");
         panel.input_deferred(b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\");
         assert_eq!(panel.edit.value(), "64k");
         panel.input_deferred(b"\n");
-        assert!(panel.editing);
+        assert_eq!(panel.mode, Mode::Edit);
 
         panel.set_backspace_is_bs(true);
         panel.input_deferred(b"\x08");
@@ -1561,12 +1883,12 @@ mod tests {
 
         // Cancel edit with modifyOtherKeys Esc.
         assert_eq!(panel.input_deferred(b"\x1b[27;1;27~"), PanelOutcome::Open);
-        assert!(!panel.editing);
+        assert_eq!(panel.mode, Mode::Browse);
 
         // Ctrl+D exits in both browse and edit modes.
         assert_eq!(panel.input_deferred(b"\x04"), PanelOutcome::Exit);
         panel.input_deferred(b"\r");
-        assert!(panel.editing);
+        assert_eq!(panel.mode, Mode::Edit);
         assert_eq!(panel.input_deferred(b"\x1b[27;5;100~"), PanelOutcome::Exit);
         panel.input_deferred(b"\x1b[27u");
 
@@ -1596,13 +1918,24 @@ mod tests {
             panel.set_max_height(cap);
             for selected in 0..SETTINGS.len() {
                 panel.selected = selected;
-                for state in 0..7 {
-                    panel.editing = matches!(state, 1 | 4 | 5 | 6);
+                for state in 0..13 {
+                    panel.mode = match state {
+                        1 | 4 | 5 | 6 | 12 => Mode::Edit,
+                        7..=10 => Mode::Search,
+                        _ => Mode::Browse,
+                    };
+                    match state {
+                        7 => panel.search.clear(),
+                        8 | 11 | 12 => panel.search.set("compact"),
+                        9 => panel.search.set(long_input.clone()),
+                        10 => panel.search.set("zzz-none"),
+                        _ => panel.search.clear(),
+                    }
                     match state {
                         1 => panel.edit.set(long_input.clone()),
                         4 => panel.edit.clear(),
                         5 => panel.edit.set("200k"),
-                        6 => panel.edit.set("abc"),
+                        6 | 12 => panel.edit.set("abc"),
                         _ => {}
                     }
                     panel.status = match state {
@@ -1632,17 +1965,26 @@ mod tests {
                         );
                     }
                     let layout = panel.layout(width);
-                    assert!(
-                        layout.line_settings.contains(&Some(selected)),
-                        "{cols}x{rows} sel={selected} state={state}: focused row must stay visible"
-                    );
+                    let matches = panel.filtered_indices();
+                    if let Some(active) = panel.active_selection(&matches) {
+                        assert!(
+                            layout.line_settings.contains(&Some(active)),
+                            "{cols}x{rows} sel={selected} state={state}: focused row must stay visible"
+                        );
+                    } else {
+                        assert!(
+                            layout.line_settings.iter().all(Option::is_none),
+                            "{cols}x{rows} sel={selected} state={state}: empty state has no click target"
+                        );
+                    }
                 }
             }
         }
 
         // Check breakpoint cues explicitly.
         panel.selected = 0;
-        panel.editing = false;
+        panel.mode = Mode::Browse;
+        panel.search.clear();
         panel.status = None;
         panel.set_rows(24);
         panel.set_max_height(14);
@@ -1803,6 +2145,18 @@ mod tests {
                 );
             }
         }
+        check("empty_search_detail", EMPTY_SEARCH_DETAIL);
+        check("search_placeholder", &format!("/ █ {SEARCH_PLACEHOLDER}"));
+        for mode in [Mode::Browse, Mode::Search, Mode::Edit] {
+            for filtered in [false, true] {
+                for is_enum in [false, true] {
+                    check(
+                        &format!("hints({mode:?},{filtered},{is_enum})"),
+                        select_hints(mode, filtered, is_enum, usize::MAX),
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1913,9 +2267,377 @@ mod tests {
         assert_eq!(panel.selected, 2, "click on blanked orphan row is ignored");
 
         // Scrolling down to `Scroll lines` brings `Interface` into view above it.
-        panel.input_deferred(b"j");
+        panel.input_deferred(b"\x1b[B");
         assert_eq!(panel.selected, 3);
         let scrolled = joined_plain(&panel, width);
         assert!(scrolled.contains("Interface") && scrolled.contains("Scroll lines"));
+    }
+
+    #[test]
+    fn scrollbar_geometry_covers_only_body_with_and_without_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut panel, path) = panel_in(&dir);
+        panel.set_rows(24);
+        panel.set_max_height(14);
+        let width = 76;
+
+        let sb = panel.scrollbar(width);
+        assert_eq!(
+            sb,
+            PanelScrollbar {
+                top: 0,
+                total: 10,
+                start_row: 1,
+                visible: 9,
+            }
+        );
+
+        panel.input_deferred(b"/");
+        let sb_search = panel.scrollbar(width);
+        assert_eq!(
+            sb_search,
+            PanelScrollbar {
+                top: 0,
+                total: 10,
+                start_row: 2,
+                visible: 8,
+            }
+        );
+
+        panel.input_deferred(b"rto");
+        let sb_filtered = panel.scrollbar(width);
+        assert_eq!(sb_filtered.total, 2);
+        assert_eq!(sb_filtered.visible, 2);
+        assert_eq!(sb_filtered.top, 0);
+
+        // Provider wizard keeps full-height scrollbar geometry starting at row 0.
+        let provider_panel = super::super::ComposerPanel::provider(Config::default(), path);
+        let psb = provider_panel.scrollbar(60, 6);
+        assert_eq!((psb.start_row, psb.visible), (0, 6));
+    }
+
+    #[test]
+    fn mouse_wheel_clamps_without_wrapping_and_preserves_status_at_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut panel, _) = panel_in(&dir);
+        panel.status = Some(Status::Saved("Saved"));
+
+        // Wheel up at top stays at 0 and keeps the Saved banner.
+        panel.input_deferred(b"\x1b[<64;5;5M");
+        assert_eq!(panel.selected, 0);
+        assert_eq!(panel.status, Some(Status::Saved("Saved")));
+
+        // Wheel down moves to 1 and clears status.
+        panel.input_deferred(b"\x1b[<65;5;5M");
+        assert_eq!(panel.selected, 1);
+        assert_eq!(panel.status, None);
+
+        // Jump to bottom, set Saved, wheel down clamps at last and keeps Saved.
+        panel.selected = SETTINGS.len() - 1;
+        panel.status = Some(Status::Saved("Saved"));
+        panel.input_deferred(b"\x1b[<65;5;5M");
+        assert_eq!(panel.selected, SETTINGS.len() - 1);
+        assert_eq!(panel.status, Some(Status::Saved("Saved")));
+
+        // Filtered list ("compaction" -> indices 0, 1, 2): wheel clamps at 0 and 2.
+        panel.set_query("compaction");
+        panel.selected = 0;
+        panel.status = Some(Status::Saved("Saved"));
+        panel.input_deferred(b"\x1b[<64;5;5M");
+        assert_eq!(panel.selected, 0);
+        assert_eq!(panel.status, Some(Status::Saved("Saved")));
+        panel.input_deferred(b"\x1b[<65;5;5M\x1b[<65;5;5M");
+        assert_eq!(panel.selected, 2);
+        panel.status = Some(Status::Saved("Saved"));
+        panel.input_deferred(b"\x1b[<65;5;5M");
+        assert_eq!(panel.selected, 2);
+        assert_eq!(panel.status, Some(Status::Saved("Saved")));
+    }
+
+    #[test]
+    fn page_up_and_page_down_scale_with_viewport_and_stacked_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut panel, _) = panel_in(&dir);
+
+        // Tall body viewport (limit 11 -> 6 visible body rows -> step 5, past old cap of 4).
+        panel.set_max_height(11);
+        panel.set_bounds(0, 11, 0, 76);
+        assert_eq!(panel.page_step(), 5);
+        panel.input_deferred(b"\x1b[6~");
+        assert_eq!(panel.selected, 5);
+        panel.input_deferred(b"\x1b[6~");
+        assert_eq!(panel.selected, SETTINGS.len() - 1);
+        panel.input_deferred(b"\x1b[5~");
+        assert_eq!(panel.selected, SETTINGS.len() - 1 - 5);
+        panel.input_deferred(b"\x1b[5~");
+        assert_eq!(panel.selected, 0);
+
+        // Narrow stacked mode (rows_per_setting == 2) scales down accordingly.
+        panel.set_max_height(14);
+        panel.set_bounds(0, 14, 0, 28);
+        assert_eq!(panel.layout(28).rows_per_setting, 2);
+        assert_eq!(panel.page_step(), 3);
+        panel.input_deferred(b"\x1b[6~");
+        assert_eq!(panel.selected, 3);
+
+        // Tiny viewport clamps step to at least 1.
+        panel.set_max_height(1);
+        panel.set_bounds(0, 1, 0, 76);
+        assert_eq!(panel.page_step(), 1);
+
+        // Filtered list clamps to 0..filtered_len - 1 without wrapping.
+        panel.set_max_height(14);
+        panel.set_bounds(0, 14, 0, 76);
+        panel.set_query("network");
+        assert_eq!(panel.selected, 5);
+        panel.input_deferred(b"\x1b[6~");
+        assert_eq!(panel.selected, 6);
+        panel.input_deferred(b"\x1b[6~");
+        assert_eq!(panel.selected, 6);
+        panel.input_deferred(b"\x1b[5~");
+        assert_eq!(panel.selected, 5);
+        panel.input_deferred(b"\x1b[5~");
+        assert_eq!(panel.selected, 5);
+    }
+
+    #[test]
+    fn search_auto_activates_on_typing_and_preserves_space_toggle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut panel, _) = panel_in(&dir);
+
+        // Space on a numeric row does not open search.
+        panel.input_deferred(b" ");
+        assert_eq!(panel.mode, Mode::Browse);
+        assert!(panel.search.is_empty());
+
+        // Space on an enum row toggles it without opening search.
+        panel.selected = 1;
+        panel.input_deferred(b" ");
+        assert_eq!(panel.mode, Mode::Browse);
+        assert!(panel.search.is_empty());
+        assert_eq!(
+            panel.config.model_auto_compact_token_limit_scope,
+            AutoCompactScope::BodyAfterPrefix
+        );
+
+        // Backspace / Ctrl+W when unfiltered in Browse are no-ops.
+        panel.input_deferred(b"\x7f\x17");
+        assert_eq!(panel.mode, Mode::Browse);
+
+        // Typing h/j/k/l auto-activates Search instead of navigating or stepping.
+        for ch in ['h', 'j', 'k', 'l'] {
+            panel.mode = Mode::Browse;
+            panel.search.clear();
+            panel.selected = 1;
+            let scope_before = panel.config.model_auto_compact_token_limit_scope;
+            panel.input_deferred(ch.to_string().as_bytes());
+            assert_eq!(panel.mode, Mode::Search, "{ch} must open search");
+            assert_eq!(panel.search.value(), ch.to_string());
+            assert_eq!(
+                panel.config.model_auto_compact_token_limit_scope, scope_before,
+                "{ch} must not toggle enum"
+            );
+        }
+
+        // Typing "rto" from Browse enters Search immediately, clears status, and filters.
+        panel.mode = Mode::Browse;
+        panel.search.clear();
+        panel.selected = 0;
+        panel.status = Some(Status::Saved("Saved"));
+        panel.input_deferred(b"rto");
+        assert_eq!(panel.mode, Mode::Search);
+        assert_eq!(panel.search.value(), "rto");
+        assert_eq!(panel.status, None);
+        assert_eq!(panel.selected, 5);
+        assert!(joined_plain(&panel, 76).contains("/ rto█"));
+
+        // Backspace on active filter in Browse re-enters Search and deletes last char.
+        panel.input_deferred(b"\r");
+        assert_eq!(panel.mode, Mode::Browse);
+        panel.input_deferred(b"\x7f");
+        assert_eq!(panel.mode, Mode::Search);
+        assert_eq!(panel.search.value(), "rt");
+
+        // Ctrl+W on active filter in Browse re-enters Search and deletes word.
+        panel.input_deferred(b"o\r\x17");
+        assert_eq!(panel.mode, Mode::Search);
+        assert!(panel.search.is_empty());
+        assert!(joined_plain(&panel, 76).contains("/ █ Filter settings…"));
+        // Enter on empty Search returns to Browse and hides the search bar.
+        panel.input_deferred(b"\r");
+        assert_eq!(panel.mode, Mode::Browse);
+        assert_eq!(panel.layout(76).search_row, None);
+
+        // Space inside Search inserts a space for multi-word queries.
+        panel.input_deferred(b"compact turn");
+        assert_eq!(panel.search.value(), "compact turn");
+        assert_eq!(panel.filtered_indices(), vec![2]);
+
+        // `/` and Ctrl+F (raw, modifyOtherKeys, Kitty) enter Search without inserting `/`.
+        for trigger in [&b"/"[..], b"\x06", b"\x1b[27;5;102~", b"\x1b[102;5u"] {
+            panel.mode = Mode::Browse;
+            panel.search.clear();
+            panel.input_deferred(trigger);
+            assert_eq!(panel.mode, Mode::Search, "{trigger:?}");
+            assert!(panel.search.is_empty(), "{trigger:?}");
+        }
+        // Inside Search, `/` inserts a literal `/`.
+        panel.input_deferred(b"/");
+        assert_eq!(panel.search.value(), "/");
+    }
+
+    #[test]
+    fn search_selection_stability_lifecycle_clicks_and_empty_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut panel, _) = panel_in(&dir);
+        panel.set_rows(24);
+        panel.set_max_height(14);
+        panel.set_bounds(0, 14, 0, 76);
+
+        // Selection stays on AutoCompactScope (1) while still matching "compaction".
+        panel.selected = 1;
+        panel.input_deferred(b"/compaction");
+        assert_eq!(panel.mode, Mode::Search);
+        assert_eq!(panel.selected, 1);
+        assert_eq!(panel.filtered_indices(), vec![0, 1, 2]);
+
+        let plain = joined_plain(&panel, 76);
+        assert!(plain.contains("2/3 of 7"), "{plain}");
+        assert!(plain.contains("Compaction"));
+        assert!(!plain.contains("Interface"));
+        assert!(!plain.contains("Requests"));
+        // Narrow header drops ` of 7`.
+        assert!(joined_plain(&panel, 28).contains("2/3"));
+        assert!(!joined_plain(&panel, 28).contains("of 7"));
+
+        // Up/Down/Wheel navigate live while staying in Search.
+        panel.input_deferred(b"\x1b[B");
+        assert_eq!(panel.mode, Mode::Search);
+        assert_eq!(panel.selected, 2);
+        panel.input_deferred(b"\x1b[<64;5;5M");
+        assert_eq!(panel.mode, Mode::Search);
+        assert_eq!(panel.selected, 1);
+
+        // Enter returns to Browse keeping filter; Enter toggles/edits keeping filter.
+        panel.input_deferred(b"\r");
+        assert_eq!(panel.mode, Mode::Browse);
+        assert_eq!(panel.search.value(), "compaction");
+        panel.input_deferred(b"\x1b[A\r64k\r");
+        assert_eq!(panel.mode, Mode::Browse);
+        assert_eq!(panel.search.value(), "compaction");
+        assert_eq!(
+            panel.config.model_auto_compact_token_limit,
+            NonZeroU64::new(65_536)
+        );
+
+        // Clicking the search bar in Browse focuses Search.
+        let layout = panel.layout(76);
+        let search_click_row = layout.search_row.unwrap() + 1;
+        panel.input_deferred(format!("\x1b[<0;5;{search_click_row}M").as_bytes());
+        assert_eq!(panel.mode, Mode::Search);
+
+        // Clicking a filtered enum row focuses it, and clicking again toggles it.
+        let layout = panel.layout(76);
+        let enum_row = layout
+            .line_settings
+            .iter()
+            .position(|setting| *setting == Some(1))
+            .unwrap()
+            + 1;
+        panel.input_deferred(format!("\x1b[<0;5;{enum_row}M").as_bytes());
+        assert_eq!(panel.selected, 1);
+        assert_eq!(
+            panel.config.model_auto_compact_token_limit_scope,
+            AutoCompactScope::Total
+        );
+        panel.input_deferred(format!("\x1b[<0;5;{enum_row}M").as_bytes());
+        assert_eq!(
+            panel.config.model_auto_compact_token_limit_scope,
+            AutoCompactScope::BodyAfterPrefix
+        );
+
+        // Clicking the search bar while editing is ignored.
+        panel.input_deferred(b"\x1b[A\r");
+        assert_eq!(panel.mode, Mode::Edit);
+        let search_click_row = panel.layout(76).search_row.unwrap() + 1;
+        panel.input_deferred(format!("\x1b[<0;5;{search_click_row}M").as_bytes());
+        assert_eq!(panel.mode, Mode::Edit);
+        panel.input_deferred(b"\x1b");
+        panel.expire_escape();
+        assert_eq!(panel.mode, Mode::Browse);
+
+        // Narrowing out the selected item falls back to first match; clearing preserves it.
+        panel.input_deferred(b"\x06\x03rto");
+        assert_eq!(panel.selected, 5);
+        panel.input_deferred(b"\r");
+        // 1st Esc clears filter, keeping Request timeout (5) selected.
+        panel.input_deferred(b"\x1b");
+        assert_eq!(panel.expire_escape(), (PanelOutcome::Open, true));
+        assert!(panel.search.is_empty());
+        assert_eq!(panel.selected, 5);
+        // 2nd Esc closes panel.
+        panel.input_deferred(b"\x1b");
+        assert_eq!(panel.expire_escape(), (PanelOutcome::Close, true));
+
+        // Esc from Search clears query and returns to Browse.
+        panel.input_deferred(b"rto\x1b");
+        assert_eq!(panel.expire_escape(), (PanelOutcome::Open, true));
+        assert_eq!(panel.mode, Mode::Browse);
+        assert!(panel.search.is_empty());
+
+        // Ctrl+C in Search clears query first (staying in Search), then returns to Browse.
+        panel.input_deferred(b"rto\x03");
+        assert_eq!(panel.mode, Mode::Search);
+        assert!(panel.search.is_empty());
+        panel.input_deferred(b"\x03");
+        assert_eq!(panel.mode, Mode::Browse);
+
+        // Ctrl+D exits from Search.
+        panel.input_deferred(b"rto");
+        assert_eq!(panel.input_deferred(b"\x04"), PanelOutcome::Exit);
+
+        // Empty search state shows clean message and muted detail, no stale description.
+        panel.search.set("nomatch");
+        let raw_lines = panel.lines(76);
+        let raw = raw_lines.join("\n");
+        let plain = strip_sgr(&raw);
+        assert!(plain.contains("0/7"), "{plain}");
+        assert!(plain.contains("No settings match \"nomatch\""), "{plain}");
+        assert!(plain.contains(EMPTY_SEARCH_DETAIL), "{plain}");
+        for spec in SETTINGS {
+            assert!(
+                !plain.contains(spec.description),
+                "stale desc: {}",
+                spec.key
+            );
+        }
+        let detail_line = raw_lines
+            .iter()
+            .find(|line| strip_sgr(line).contains(EMPTY_SEARCH_DETAIL))
+            .unwrap();
+        assert!(detail_line.contains(MUTED));
+        assert!(!raw.contains("\x1b[0m") && !raw.contains("\x1b[48;"));
+        // Actions on 0 matches are no-ops.
+        let _ = panel.take_saved();
+        panel.mode = Mode::Browse;
+        panel.input_deferred(b"\r \x1b[C\x1b[D\x1b[A\x1b[B");
+        assert_eq!(panel.mode, Mode::Browse);
+        assert!(panel.take_saved().is_none());
+
+        // Chrome degradation keeps the search bar for limit >= 3, dropping divider/note/desc first.
+        panel.mode = Mode::Search;
+        for limit in 3..=12 {
+            panel.set_max_height(limit);
+            let layout = panel.layout(76);
+            assert!(
+                layout.search_row.is_some(),
+                "limit={limit} must keep search row"
+            );
+            assert!(layout.lines.len() <= limit);
+        }
+        panel.set_max_height(8);
+        let short = joined_plain(&panel, 76);
+        assert!(!short.contains("───"));
+        assert!(short.contains("/ nomatch█"));
     }
 }

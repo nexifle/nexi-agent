@@ -707,6 +707,15 @@ pub(crate) enum PanelOutcome {
     Exit,
 }
 
+/// Scrollbar geometry for a composer-swapping panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PanelScrollbar {
+    pub top: usize,
+    pub total: usize,
+    pub start_row: usize,
+    pub visible: usize,
+}
+
 /// Active section replacing the composer block in-place. Using one enum ensures
 /// mutually exclusive ownership of the composer area.
 #[derive(Debug)]
@@ -728,6 +737,13 @@ impl ComposerPanel {
         match self {
             Self::Provider(_) => {}
             Self::Config(panel) => panel.set_context(context),
+        }
+    }
+
+    pub(crate) fn set_query(&mut self, query: &str) {
+        match self {
+            Self::Provider(_) => {}
+            Self::Config(panel) => panel.set_query(query),
         }
     }
 
@@ -766,17 +782,15 @@ impl ComposerPanel {
         }
     }
 
-    pub(crate) fn content_height_at(&self, width: usize) -> usize {
+    pub(crate) fn scrollbar(&self, width: usize, height: usize) -> PanelScrollbar {
         match self {
-            Self::Provider(wizard) => wizard.content_height_at(width),
-            Self::Config(panel) => panel.content_height_at(width),
-        }
-    }
-
-    pub(crate) fn window_start(&self, width: usize) -> usize {
-        match self {
-            Self::Provider(wizard) => wizard.window_start(width),
-            Self::Config(panel) => panel.window_start(width),
+            Self::Provider(wizard) => PanelScrollbar {
+                top: wizard.window_start(width),
+                total: wizard.content_height_at(width).max(height),
+                start_row: 0,
+                visible: height,
+            },
+            Self::Config(panel) => panel.scrollbar(width),
         }
     }
 

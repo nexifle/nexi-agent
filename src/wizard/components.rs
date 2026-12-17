@@ -31,6 +31,7 @@ pub enum Key {
     CtrlA,
     CtrlC,
     CtrlD,
+    CtrlF,
     CtrlW,
     Char(char),
     MouseWheelUp,
@@ -194,6 +195,7 @@ fn step(buf: &[u8], backspace_is_bs: bool) -> Step {
         1 => Step::Emit(Key::CtrlA, 1),
         3 => Step::Emit(Key::CtrlC, 1),
         4 => Step::Emit(Key::CtrlD, 1),
+        6 => Step::Emit(Key::CtrlF, 1),
         23 => Step::Emit(Key::CtrlW, 1),
         0..=31 => Step::Skip(1),
         _ => utf8(buf),
@@ -413,7 +415,7 @@ fn decode_modified(
         (c, 4) if c < 0x80 && (c as u8).is_ascii_alphabetic() => {
             control(c as u8 & 0x1f, backspace_is_bs)
         }
-        (1 | 3 | 4 | 10 | 23, 4) => control(code as u8, backspace_is_bs),
+        (1 | 3 | 4 | 6 | 10 | 23, 4) => control(code as u8, backspace_is_bs),
         (33..=126, 0 | 1) => {
             let resolved = if modifiers == 1 {
                 shifted.unwrap_or_else(|| (code as u8).to_ascii_uppercase() as u32)
@@ -443,6 +445,7 @@ fn control(byte: u8, backspace_is_bs: bool) -> Option<Key> {
         1 => Some(Key::CtrlA),
         3 => Some(Key::CtrlC),
         4 => Some(Key::CtrlD),
+        6 => Some(Key::CtrlF),
         8 => Some(if backspace_is_bs {
             Key::Backspace
         } else {
@@ -1596,7 +1599,7 @@ mod tests {
     fn parses_plain_and_control_keys() {
         let mut parser = KeyParser::new();
         assert_eq!(
-            keys(&mut parser, b"\r\n\t \x7f\x08\x01\x03\x04\x17"),
+            keys(&mut parser, b"\r\n\t \x7f\x08\x01\x03\x04\x06\x17"),
             vec![
                 Key::Enter,
                 Key::CtrlJ,
@@ -1607,6 +1610,7 @@ mod tests {
                 Key::CtrlA,
                 Key::CtrlC,
                 Key::CtrlD,
+                Key::CtrlF,
                 Key::CtrlW,
             ]
         );
@@ -1643,6 +1647,7 @@ mod tests {
             (&b"\x1b[27;3;8~"[..], Key::CtrlW),
             (&b"\x1b[27;5;99~"[..], Key::CtrlC),
             (&b"\x1b[27;5;100~"[..], Key::CtrlD),
+            (&b"\x1b[27;5;102~"[..], Key::CtrlF),
             (&b"\x1b[27;2;37~"[..], Key::Char('%')),
             (&b"\x1b[13;2u"[..], Key::CtrlJ),
             (&b"\x1b[10u"[..], Key::CtrlJ),
@@ -1770,6 +1775,7 @@ mod tests {
             (&b"\x1b[97;5u"[..], Key::CtrlA),
             (&b"\x1b[99;5u"[..], Key::CtrlC),
             (&b"\x1b[100;5u"[..], Key::CtrlD),
+            (&b"\x1b[102;5u"[..], Key::CtrlF),
             (&b"\x1b[115u"[..], Key::Char('s')),
         ] {
             let mut parser = KeyParser::new();

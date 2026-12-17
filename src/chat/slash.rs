@@ -46,9 +46,18 @@ impl Default for Registry {
             chat.open_agents();
         });
         commands.register("/config", "Edit global configuration settings", |chat| {
+            let query = chat
+                .draft
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, rest)| rest.trim())
+                .replace('\n', " ");
             let context = chat.config.setting_context(chat.model_override.as_deref());
             let mut panel =
                 ComposerPanel::config(chat.config.clone(), chat.config_path.clone(), context);
+            if !query.is_empty() {
+                panel.set_query(&query);
+            }
             panel.set_backspace_is_bs(chat.backspace_is_bs);
             chat.composer_panel = Some(panel);
             chat.stash = None;
@@ -97,7 +106,7 @@ impl Chat {
         self.session_action = Some(SessionAction::New);
     }
 
-    fn slash_token(&self) -> Option<&str> {
+    pub(super) fn slash_token(&self) -> Option<&str> {
         let text = self.draft.trim_start();
         text.starts_with('/')
             .then(|| text.split_whitespace().next().unwrap())

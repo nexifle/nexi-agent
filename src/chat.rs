@@ -1127,7 +1127,9 @@ impl Chat {
                     .suggestions()
                     .nth(self.selected_suggestion())
                     .map_or(self.draft.trim(), |(name, _)| name);
-                if !matches!(command, "/agents" | "/config" | "/exit" | "/new" | "/clear") {
+                if !matches!(command, "/agents" | "/config" | "/exit" | "/new" | "/clear")
+                    && self.slash_token() != Some("/config")
+                {
                     return;
                 }
             }
@@ -2649,17 +2651,17 @@ mod tests {
 
         // Scroll lines (index 3) -> 7: defaults start empty, so Enter + 7 + Enter saves
         // immediately without backspacing or triggering a client reconfigure.
-        assert!(chat.input(b"jjj\r7\r"));
+        assert!(chat.input(b"\x1b[B\x1b[B\x1b[B\r7\r"));
         assert_eq!(chat.config.scroll_lines, 7);
         assert!(chat.take_config_change().is_none());
 
         // Paste collapse lines (index 4) -> 0: disables line-count check, no reconfigure.
-        assert!(chat.input(b"j\r0\r"));
+        assert!(chat.input(b"\x1b[B\r0\r"));
         assert_eq!(chat.config.paste_collapse_lines, 0);
         assert!(chat.take_config_change().is_none());
 
         // Request timeout (index 5) -> 45: triggers client reconfigure.
-        assert!(chat.input(b"j\r45\r"));
+        assert!(chat.input(b"\x1b[B\r45\r"));
         assert_eq!(chat.config.request_timeout_secs, 45);
         assert!(chat.take_config_change().is_some());
 
@@ -2724,5 +2726,49 @@ models = [{ id = "m", context_window = 200000 }]
             .join("\n");
         assert!(rendered.contains("150,000 tokens"), "{rendered}");
         assert!(rendered.contains("200k model"), "{rendered}");
+
+        // `/config <query>` opens pre-filtered (including while waiting) in browse mode,
+        // so Enter edits the matched setting, 1st Esc clears the filter, 2nd Esc closes
+        // and leaves the draft empty.
+        let mut filtered = Chat {
+            status: Some("test".into()),
+            waiting: true,
+            config_path: dir.path().join("filtered.toml"),
+            ..Chat::default()
+        };
+        assert!(filtered.input(b"/config rto\r"));
+        assert!(filtered.composer_panel.is_some());
+        assert!(filtered.draft.is_empty());
+        let text = filtered
+            .composer_panel
+            .as_ref()
+            .unwrap()
+            .lines(76)
+            .join("\n");
+        assert!(text.contains("/ rto") && text.contains("Request timeout"));
+        assert!(!text.contains("Scroll lines"));
+        assert!(
+            !text.contains('█'),
+            "opens in browse mode without search caret"
+        );
+        assert!(filtered.input(b"\r90\r"));
+        assert_eq!(filtered.config.request_timeout_secs, 90);
+        // 1st Esc clears filter (panel stays open); 2nd Esc closes and clears draft.
+        assert!(filtered.input(b"\x1b"));
+        assert!(filtered.expire_escape());
+        assert!(filtered.composer_panel.is_some());
+        assert!(
+            filtered
+                .composer_panel
+                .as_ref()
+                .unwrap()
+                .lines(76)
+                .join("\n")
+                .contains("Scroll lines")
+        );
+        assert!(filtered.input(b"\x1b"));
+        assert!(filtered.expire_escape());
+        assert!(filtered.composer_panel.is_none());
+        assert!(filtered.draft.is_empty() && filtered.cursor == 0);
     }
 }

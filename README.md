@@ -207,7 +207,7 @@ Type `/` at the start of a message to open **Commands** above the composer. Keep
 
 ## Settings (`/config`)
 
-Run `/config` to edit global settings directly in place of the composer while keeping chat history visible above. You can also open `/config` while a reply is streaming. Closing the panel clears the composer draft.
+Run `/config` (or `/config <query>` to open pre-filtered) to edit global settings directly in place of the composer while keeping chat history visible above. You can also open `/config` while a reply is streaming. Closing the panel clears the composer draft.
 
 Settings are grouped visually under **Compaction**, **Interface**, and **Requests**, and stored as flat top-level keys in `config.toml`:
 
@@ -221,7 +221,7 @@ Settings are grouped visually under **Compaction**, **Interface**, and **Request
 | Request timeout | `request_timeout_secs` | `120s` | Default HTTP timeout in seconds (optional `s`/`sec`/`seconds`); per-model `advanced.request_timeout_secs` overrides it. Applies next turn. |
 | Max retries | `max_retries` | `3 retries` | Default retry attempts (`0`, `off`, or `none` disables retries); per-model `advanced.max_retries` overrides it. Applies next turn. |
 
-Move with ↑/↓, `j`/`k`, Page Up/Down, Home/End, or the mouse wheel/click. Press **Enter** to edit a numeric value (defaults start empty with a placeholder and live preview; customized values pre-fill; empty or `default` resets to default; invalid input keeps the editor open and displays the error in red) or **←**/**→**, `h`/`l`, **Space**, or **Enter** to switch an enum value. Press **Esc** to cancel an edit or close the panel, **Ctrl+C** to clear an inline input (or cancel/close when browsing), and **Ctrl+D** to exit Nexi. Changes save immediately and atomically to `config.toml` (`0600`), preserving comments, formatting, and other keys, and removing keys reverted to their defaults. Provider and per-model settings stay in `/provider`.
+Start typing to search settings by name, TOML key, section, description, option, or keyword (or press **/** or **Ctrl+F** to focus the search bar; press **Backspace** or **Ctrl+W** while browsing to edit an active filter). Move with ↑/↓, **PgUp**/**PgDn** (scaled to the visible list height), Home/End, or the mouse wheel/click (the mouse wheel clamps at the top and bottom without wrapping). Press **Enter** in search mode to keep the filter and return to browsing; in browse mode press **Enter** to edit a numeric value (defaults start empty with a placeholder and live preview; customized values pre-fill; empty or `default` resets to default; invalid input keeps the editor open and displays the error in red) or **←**/**→**, **Space**, **Enter**, or click the focused row to switch an enum value. Press **Esc** to cancel an edit, clear an active search filter, or close the panel, **Ctrl+C** to clear an active input or filter (or exit search/edit when empty, or close when unfiltered), and **Ctrl+D** to exit Nexi. Changes save immediately and atomically to `config.toml` (`0600`), preserving comments, formatting, and other keys, and removing keys reverted to their defaults. Provider and per-model settings stay in `/provider`.
 
 ## Provider wizard
 

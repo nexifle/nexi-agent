@@ -156,6 +156,7 @@ pub struct SettingSpec {
     pub section: SettingSection,
     pub label: &'static str,
     pub description: &'static str,
+    pub keywords: &'static [&'static str],
     pub placeholder: &'static str,
     pub input_hint: &'static str,
     pub default_display: &'static str,
@@ -205,6 +206,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         section: SettingSection::Compaction,
         label: "Auto-compact token limit",
         description: "Compact conversation when the active request reaches this many tokens.",
+        keywords: &["context", "window", "memory", "tokens"],
         placeholder: "e.g. 60000 or 64k",
         input_hint: "Enter tokens (e.g. 60000, 64k). Empty or \"auto\" uses 75% of window.",
         default_display: "auto (75%)",
@@ -220,6 +222,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         section: SettingSection::Compaction,
         label: "Auto-compact scope",
         description: "Choose which tokens count toward the auto-compact limit.",
+        keywords: &["context", "prefix", "window"],
         placeholder: "",
         input_hint: "Press Space, Enter, or ←/→ to switch.",
         default_display: "Full request",
@@ -232,6 +235,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         section: SettingSection::Compaction,
         label: "Post-turn compact threshold",
         description: "Compact after a reply once usage reaches this share of usable headroom.",
+        keywords: &["percent", "after", "reply", "context"],
         placeholder: "0–100, e.g. 80",
         input_hint: "Enter 0 or \"off\" to disable, or 1–100 (e.g. 80).",
         default_display: "off",
@@ -244,6 +248,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         section: SettingSection::Interface,
         label: "Scroll lines",
         description: "Chat rows scrolled per mouse wheel step.",
+        keywords: &["wheel", "mouse", "speed"],
         placeholder: "1–100 (default 3)",
         input_hint: "Enter a whole number from 1 to 100. Empty resets to 3.",
         default_display: "3 lines",
@@ -261,6 +266,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         section: SettingSection::Interface,
         label: "Paste collapse lines",
         description: "Collapse pasted text into a compact chip over this many lines.",
+        keywords: &["clipboard", "chip", "multiline"],
         placeholder: "e.g. 30 (0 = off)",
         input_hint: "0 or \"off\" disables (4,000-char limit stays). Empty resets to 30.",
         default_display: "30 lines",
@@ -278,6 +284,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         section: SettingSection::Requests,
         label: "Request timeout",
         description: "Default HTTP timeout for provider requests (per-model overrides win).",
+        keywords: &["rto", "http", "seconds", "network"],
         placeholder: "seconds, e.g. 120",
         input_hint: "Enter 1 or more seconds (e.g. 60 or 120s). Empty resets to 120s.",
         default_display: "120s",
@@ -295,6 +302,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         section: SettingSection::Requests,
         label: "Max retries",
         description: "Default retries for transient request failures (per-model overrides win).",
+        keywords: &["retry", "backoff", "attempts", "network"],
         placeholder: "e.g. 3 (0 = off)",
         input_hint: "Enter 0 or \"off\" to disable retries. Empty resets to 3.",
         default_display: "3 retries",
@@ -307,6 +315,36 @@ pub const SETTINGS: &[SettingSpec] = &[
         effect: SettingEffect::NextTurn,
     },
 ];
+
+impl SettingSpec {
+    /// Returns whether every whitespace-separated term in `query` matches at
+    /// least one searchable field of this setting (case-insensitively).
+    pub fn matches_query(&self, query: &str) -> bool {
+        let mut terms = query.split_whitespace();
+        let Some(first) = terms.next() else {
+            return true;
+        };
+        let matches_term = |raw_term: &str| {
+            let term = raw_term.to_lowercase();
+            let has = |field: &str| field.to_lowercase().contains(&term);
+            if has(self.label)
+                || has(self.key)
+                || has(self.section.title())
+                || has(self.description)
+                || self.keywords.iter().any(|keyword| has(keyword))
+            {
+                return true;
+            }
+            if let SettingKind::Enum(options) = self.kind {
+                return options.iter().any(|option| {
+                    has(option.label) || has(option.value) || has(option.description)
+                });
+            }
+            false
+        };
+        matches_term(first) && terms.all(matches_term)
+    }
+}
 
 /// Typed single-setting update persisted by [`Config::save_setting`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7460,6 +7498,53 @@ models = ["shared", "unique"]
                 clamped: false,
             })
         );
+    }
+
+    #[test]
+    fn setting_spec_matches_query_fields_keywords_and_multi_word_and() {
+        let matched = |query: &str| -> Vec<SettingId> {
+            SETTINGS
+                .iter()
+                .filter(|spec| spec.matches_query(query))
+                .map(|spec| spec.id)
+                .collect()
+        };
+
+        assert_eq!(matched("").len(), SETTINGS.len());
+        assert_eq!(matched("   \t\n  ").len(), SETTINGS.len());
+        assert_eq!(matched("rto"), vec![SettingId::RequestTimeoutSecs]);
+        assert_eq!(matched("RTO"), vec![SettingId::RequestTimeoutSecs]);
+        assert_eq!(matched("BACKOFF"), vec![SettingId::MaxRetries]);
+        assert_eq!(
+            matched("network"),
+            vec![SettingId::RequestTimeoutSecs, SettingId::MaxRetries]
+        );
+        assert_eq!(matched("network http"), vec![SettingId::RequestTimeoutSecs]);
+        assert_eq!(matched("network backoff"), vec![SettingId::MaxRetries]);
+        assert_eq!(
+            matched("paste_collapse"),
+            vec![SettingId::PasteCollapseLines]
+        );
+        assert_eq!(
+            matched("interface"),
+            vec![SettingId::ScrollLines, SettingId::PasteCollapseLines]
+        );
+        assert_eq!(
+            matched("headroom"),
+            vec![SettingId::PostTurnCompactThresholdPercent]
+        );
+        assert_eq!(
+            matched("body_after_prefix"),
+            vec![SettingId::AutoCompactScope]
+        );
+        assert_eq!(matched("INITIAL"), vec![SettingId::AutoCompactScope]);
+        assert_eq!(
+            matched("compact turn"),
+            vec![SettingId::PostTurnCompactThresholdPercent]
+        );
+        assert!(matched("rto retries").is_empty());
+        assert!(matched("definitely-nonexistent").is_empty());
+        assert!(matched("CAFÉ").is_empty());
     }
 
     #[test]
