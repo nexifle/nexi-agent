@@ -172,7 +172,7 @@ const AUTO_COMPACT_SCOPE_OPTIONS: &[EnumOption] = &[
     EnumOption {
         value: AutoCompactScope::BodyAfterPrefix.as_str(),
         label: "After initial input",
-        description: "Subtracts the first request's input; counts only new growth (full-window safety limit still applies).",
+        description: "Counts only growth after the first input (full safety limit applies).",
     },
 ];
 
@@ -206,7 +206,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         label: "Auto-compact token limit",
         description: "Compact conversation when the active request reaches this many tokens.",
         placeholder: "e.g. 60000 or 64k",
-        input_hint: "Enter tokens (e.g. 60000, 64k; 1k = 1,024). Empty or \"auto\" uses 75% of window.",
+        input_hint: "Enter tokens (e.g. 60000, 64k). Empty or \"auto\" uses 75% of window.",
         default_display: "auto (75%)",
         kind: SettingKind::TokenCount {
             min: 1,
@@ -231,7 +231,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         key: "model_post_turn_compact_threshold_percent",
         section: SettingSection::Compaction,
         label: "Post-turn compact threshold",
-        description: "Also compact right after a reply once context reaches this share of usable headroom.",
+        description: "Compact after a reply once usage reaches this share of usable headroom.",
         placeholder: "0–100, e.g. 80",
         input_hint: "Enter 0 or \"off\" to disable, or 1–100 (e.g. 80).",
         default_display: "off",
@@ -262,7 +262,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         label: "Paste collapse lines",
         description: "Collapse pasted text into a compact chip over this many lines.",
         placeholder: "e.g. 30 (0 = off)",
-        input_hint: "Enter 0 or \"off\" to disable (4,000-char limit still applies). Empty resets to 30.",
+        input_hint: "0 or \"off\" disables (4,000-char limit stays). Empty resets to 30.",
         default_display: "30 lines",
         kind: SettingKind::Integer {
             min: 0,
@@ -277,7 +277,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         key: "request_timeout_secs",
         section: SettingSection::Requests,
         label: "Request timeout",
-        description: "Default HTTP timeout in seconds for provider requests (per-model overrides win).",
+        description: "Default HTTP timeout for provider requests (per-model overrides win).",
         placeholder: "seconds, e.g. 120",
         input_hint: "Enter 1 or more seconds (e.g. 60 or 120s). Empty resets to 120s.",
         default_display: "120s",
@@ -1122,7 +1122,7 @@ impl Config {
         match self.setting_value(id) {
             SettingPatch::AutoCompactTokenLimit(Some(tokens)) if tokens.get() > hard => {
                 format!(
-                    "Clamped to {} (max 95% of {win_label} to avoid overflow) · Default: auto · {effect}",
+                    "Clamped to {} (max 95% to avoid overflow) · Default: auto",
                     format_grouped(hard)
                 )
             }
@@ -1143,14 +1143,14 @@ impl Config {
             SettingPatch::PostTurnCompactThresholdPercent(0) => {
                 let sample = post_turn_trigger(hard, 80);
                 format!(
-                    "Default: off · e.g. 80% triggers at {} tokens ({win_label}) · {effect}",
+                    "Default: off · e.g. 80% = {} tokens ({win_label}) · Next turn",
                     format_grouped(sample)
                 )
             }
             SettingPatch::PostTurnCompactThresholdPercent(percent) => {
                 let trigger = post_turn_trigger(hard, percent);
                 format!(
-                    "Triggers at {} tokens ({win_label}) · Default: off · {effect}",
+                    "Triggers at {} tokens ({win_label}) · Default: off · Next turn",
                     format_grouped(trigger)
                 )
             }
@@ -1191,7 +1191,7 @@ impl Config {
                 if n > hard {
                     SettingPreview {
                         text: format!(
-                            "→ {} tokens (clamped to {} — max 95% of window to avoid overflow)",
+                            "→ {} tokens (clamped to {}; max 95% to avoid overflow)",
                             format_grouped(n),
                             format_grouped(hard)
                         ),
@@ -7316,11 +7316,11 @@ models = ["shared", "unique"]
         );
         assert_eq!(
             base.setting_detail_note(SettingId::PostTurnCompactThresholdPercent, default_ctx),
-            "Default: off · e.g. 80% triggers at 97,280 tokens (128k default) · Applies next turn"
+            "Default: off · e.g. 80% = 97,280 tokens (128k default) · Next turn"
         );
         assert_eq!(
             base.setting_detail_note(SettingId::PostTurnCompactThresholdPercent, model_ctx),
-            "Default: off · e.g. 80% triggers at 152,000 tokens (200k model) · Applies next turn"
+            "Default: off · e.g. 80% = 152,000 tokens (200k model) · Next turn"
         );
 
         let custom = Config {
@@ -7333,10 +7333,9 @@ models = ["shared", "unique"]
             custom.format_setting_for(SettingId::AutoCompactTokenLimit, default_ctx),
             "204,800 tokens (clamped to 121,600)"
         );
-        assert!(
-            custom
-                .setting_detail_note(SettingId::AutoCompactTokenLimit, default_ctx)
-                .contains("Clamped to 121,600")
+        assert_eq!(
+            custom.setting_detail_note(SettingId::AutoCompactTokenLimit, default_ctx),
+            "Clamped to 121,600 (max 95% to avoid overflow) · Default: auto"
         );
         assert_eq!(
             custom.setting_detail_note(SettingId::AutoCompactScope, default_ctx),
@@ -7344,7 +7343,7 @@ models = ["shared", "unique"]
         );
         assert_eq!(
             custom.setting_detail_note(SettingId::PostTurnCompactThresholdPercent, default_ctx),
-            "Triggers at 97,280 tokens (128k default) · Default: off · Applies next turn"
+            "Triggers at 97,280 tokens (128k default) · Default: off · Next turn"
         );
 
         // Live previews.
@@ -7378,16 +7377,14 @@ models = ["shared", "unique"]
         assert_eq!(
             base.preview_setting_input(SettingId::AutoCompactTokenLimit, "200k", default_ctx),
             Some(SettingPreview {
-                text: "→ 204,800 tokens (clamped to 121,600 — max 95% of window to avoid overflow)"
-                    .to_owned(),
+                text: "→ 204,800 tokens (clamped to 121,600; max 95% to avoid overflow)".to_owned(),
                 clamped: true,
             })
         );
         assert_eq!(
             base.preview_setting_input(SettingId::AutoCompactTokenLimit, "200k", model_ctx),
             Some(SettingPreview {
-                text: "→ 204,800 tokens (clamped to 190,000 — max 95% of window to avoid overflow)"
-                    .to_owned(),
+                text: "→ 204,800 tokens (clamped to 190,000; max 95% to avoid overflow)".to_owned(),
                 clamped: true,
             })
         );

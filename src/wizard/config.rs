@@ -371,6 +371,13 @@ impl ConfigPanel {
         }
         let layout = self.layout(self.last_width);
         if let Some(Some(index)) = layout.line_settings.get(local - 1) {
+            if *index == self.selected && !self.editing {
+                let spec = &SETTINGS[*index];
+                if let Some(patch) = spec.id.step_value(&self.config, 1) {
+                    self.save_patch(patch);
+                    return;
+                }
+            }
             self.selected = *index;
             self.status = None;
         }
@@ -1704,7 +1711,7 @@ mod tests {
             .find(|line| strip_sgr(line).contains("clamped to 121,600"))
             .expect("expected clamped preview");
         assert!(preview.contains(ACCENT));
-        assert!(strip_sgr(preview).contains("max 95% of window to avoid overflow"));
+        assert!(strip_sgr(preview).contains("max 95% to avoid overflow"));
         // Saving above the ceiling keeps a clamped note in browse mode.
         panel.input_deferred(b"\r");
         let plain = joined_plain(&panel, 116);
@@ -1724,6 +1731,137 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn detail_copy_and_previews_fit_standard_80x24_inner_width() {
+        const MAX_INNER: usize = 74; // cols=80 -> width=76 -> indent=2 -> inner=74
+        let check = |label: &str, text: &str| {
+            let cells = width_of(text);
+            assert!(
+                cells <= MAX_INNER,
+                "{label} is {cells} cells (> {MAX_INNER}): {text:?}"
+            );
+        };
+        let default_ctx = SettingContext::default();
+        let model_ctx = SettingContext {
+            context_window: Some(200_000),
+        };
+        let default_cfg = Config::default();
+        let custom_cfg = Config {
+            model_auto_compact_token_limit: NonZeroU64::new(204_800),
+            model_auto_compact_token_limit_scope: AutoCompactScope::BodyAfterPrefix,
+            model_post_turn_compact_threshold_percent: 80,
+            ..Config::default()
+        };
+        for spec in SETTINGS {
+            check(&format!("{}.description", spec.key), spec.description);
+            check(&format!("{}.input_hint", spec.key), spec.input_hint);
+            if let SettingKind::Enum(options) = spec.kind {
+                for option in options {
+                    check(
+                        &format!("{}.{}.description", spec.key, option.value),
+                        option.description,
+                    );
+                }
+            }
+            for (ctx_name, ctx) in [("128k", default_ctx), ("200k", model_ctx)] {
+                check(
+                    &format!("{}.note.default.{ctx_name}", spec.key),
+                    &default_cfg.setting_detail_note(spec.id, ctx),
+                );
+                check(
+                    &format!("{}.note.custom.{ctx_name}", spec.key),
+                    &custom_cfg.setting_detail_note(spec.id, ctx),
+                );
+                if let Some(preview) = default_cfg.preview_setting_input(spec.id, "", ctx) {
+                    check(
+                        &format!("{}.preview.empty.{ctx_name}", spec.key),
+                        &preview.text,
+                    );
+                }
+            }
+        }
+        for (id, raw) in [
+            (SettingId::AutoCompactTokenLimit, "auto"),
+            (SettingId::AutoCompactTokenLimit, "64k"),
+            (SettingId::AutoCompactTokenLimit, "200k"),
+            (SettingId::PostTurnCompactThresholdPercent, "off"),
+            (SettingId::PostTurnCompactThresholdPercent, "80"),
+            (SettingId::ScrollLines, "12"),
+            (SettingId::PasteCollapseLines, "off"),
+            (SettingId::PasteCollapseLines, "30"),
+            (SettingId::RequestTimeoutSecs, "120"),
+            (SettingId::MaxRetries, "off"),
+            (SettingId::MaxRetries, "3"),
+        ] {
+            for (ctx_name, ctx) in [("128k", default_ctx), ("200k", model_ctx)] {
+                let preview = default_cfg.preview_setting_input(id, raw, ctx).unwrap();
+                check(
+                    &format!("{id:?}.preview({raw:?}).{ctx_name}"),
+                    &preview.text,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_focused_enum_row_toggles_while_unfocused_and_divider_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut panel, _) = panel_in(&dir);
+        let width = 76;
+        let cap = 14;
+        panel.set_rows(24);
+        panel.set_max_height(cap);
+        panel.set_bounds(0, cap, 0, width);
+        let layout = panel.layout(width);
+        let enum_idx = SETTINGS
+            .iter()
+            .position(|spec| spec.id == SettingId::AutoCompactScope)
+            .unwrap();
+        let enum_row = layout
+            .line_settings
+            .iter()
+            .position(|setting| *setting == Some(enum_idx))
+            .unwrap()
+            + 1;
+        let divider_row = layout
+            .lines
+            .iter()
+            .position(|line| strip_sgr(line).contains("───"))
+            .unwrap()
+            + 1;
+        assert_eq!(panel.selected, 0);
+
+        // First click focuses the enum row without toggling.
+        panel.input_deferred(format!("\x1b[<0;10;{enum_row}M").as_bytes());
+        assert_eq!(panel.selected, enum_idx);
+        assert!(panel.take_saved().is_none());
+        assert_eq!(
+            panel.config.model_auto_compact_token_limit_scope,
+            AutoCompactScope::Total
+        );
+
+        // Second click on the already-focused enum row toggles it.
+        panel.input_deferred(format!("\x1b[<0;10;{enum_row}M").as_bytes());
+        let save = panel.take_saved().unwrap();
+        assert_eq!(
+            save.config.model_auto_compact_token_limit_scope,
+            AutoCompactScope::BodyAfterPrefix
+        );
+
+        // Clicking again toggles back to Total.
+        panel.input_deferred(format!("\x1b[<0;10;{enum_row}M").as_bytes());
+        let save = panel.take_saved().unwrap();
+        assert_eq!(
+            save.config.model_auto_compact_token_limit_scope,
+            AutoCompactScope::Total
+        );
+
+        // Clicking the hairline divider is ignored.
+        panel.input_deferred(format!("\x1b[<0;10;{divider_row}M").as_bytes());
+        assert_eq!(panel.selected, enum_idx);
+        assert!(panel.take_saved().is_none());
     }
 
     #[test]
