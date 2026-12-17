@@ -294,7 +294,7 @@ fn draw_activity(frame: &mut String, group: &crate::chat::Activity, row: usize, 
         "edit" => ("Editing", "Edited"),
         "spawn_agent" => ("Starting", "Started"),
         "send_message" => ("Messaging", "Messaged"),
-        "list_agents" => ("Listing", "Listed"),
+        "list_agents" | "list_models" => ("Listing", "Listed"),
         "wait_agent" => ("Waiting for", "Checked"),
         _ => ("Calling", "Called"),
     };

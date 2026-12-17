@@ -1,5 +1,5 @@
 use super::{Chat, Command, Scroll};
-use crate::team::Status;
+use crate::team::{Status, Team, tree_order};
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -10,6 +10,22 @@ pub enum Mode {
     Stop,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RosterLayout {
+    pub(crate) left: usize,
+    pub(crate) stride: usize,
+    pub(crate) list_rows: usize,
+    pub(crate) start: usize,
+}
+
+pub(crate) fn resolve_selected(selected: usize, order: &[(usize, usize)]) -> usize {
+    if selected > 0 && order.iter().any(|&(id, _)| id == selected) {
+        selected
+    } else {
+        order.first().map_or(1, |&(id, _)| id)
+    }
+}
+
 pub struct Panel {
     pub selected: usize,
     pub offset: usize,
@@ -18,6 +34,8 @@ pub struct Panel {
     pub text: String,
     pub cursor: usize,
     pub error: String,
+    pub(crate) roster: RosterLayout,
+    team: Option<Team>,
 }
 
 impl Panel {
@@ -27,6 +45,9 @@ impl Panel {
             self.cursor += text.len();
             self.error.clear();
         }
+    }
+    pub(crate) fn sync_team(&mut self, team: Option<&Team>) {
+        self.team = team.cloned();
     }
     fn left(&self) -> usize {
         self.text[..self.cursor]
@@ -44,15 +65,51 @@ impl Panel {
     pub fn scroll(&mut self, delta: isize) {
         self.offset = self.offset.saturating_add_signed(-delta);
     }
+    fn move_selection(&mut self, delta: isize, order: &[(usize, usize)]) {
+        if order.is_empty() {
+            self.selected = 1;
+            self.offset = 0;
+            return;
+        }
+        let prev = self.selected;
+        let next = match order
+            .iter()
+            .position(|&(id, _)| id == self.selected && id > 0)
+        {
+            Some(index) => {
+                let target = index.saturating_add_signed(delta).min(order.len() - 1);
+                order[target].0
+            }
+            None => order[0].0,
+        };
+        self.selected = next;
+        if next != prev {
+            self.offset = 0;
+        }
+    }
     pub(super) fn navigate(&mut self, key: Command, count: usize) {
         match key {
             Command::Page(n) | Command::HistoryPage(n) => self.scroll(n * self.page as isize),
             Command::Vertical(n) if self.mode == Mode::Browse => {
-                self.selected = self
-                    .selected
-                    .saturating_add_signed(n)
-                    .clamp(1, count.max(1));
-                self.offset = 0;
+                if count > 0
+                    && let Some(team) = self.team.clone()
+                {
+                    let agents = team.snapshot(usize::MAX);
+                    let order = tree_order(&agents);
+                    self.move_selection(n, &order);
+                } else {
+                    let prev = self.selected;
+                    self.selected = if self.selected == 0 || self.selected > count {
+                        1
+                    } else {
+                        self.selected
+                            .saturating_add_signed(n)
+                            .clamp(1, count.max(1))
+                    };
+                    if self.selected != prev {
+                        self.offset = 0;
+                    }
+                }
             }
             Command::Home if self.mode == Mode::Browse => self.offset = usize::MAX,
             Command::End if self.mode == Mode::Browse => self.offset = 0,
@@ -70,14 +127,20 @@ impl Panel {
 
 impl Chat {
     pub(super) fn open_agents(&mut self) {
+        let selected = self.team.as_ref().map_or(1, |team| {
+            let agents = team.snapshot(usize::MAX);
+            resolve_selected(0, &tree_order(&agents))
+        });
         self.panel = Some(Panel {
-            selected: 1,
+            selected,
             offset: 0,
             page: 1,
             mode: Mode::Browse,
             text: String::new(),
             cursor: 0,
             error: String::new(),
+            roster: RosterLayout::default(),
+            team: self.team.clone(),
         });
     }
     pub(super) fn panel_escape(&mut self) {
@@ -92,10 +155,40 @@ impl Chat {
         }
     }
     pub(super) fn panel_pointer(&mut self, action: Option<Scroll>) {
-        if let Some(Scroll::Wheel { delta, .. }) = action
-            && let Some(p) = &mut self.panel
-        {
-            p.scroll(delta);
+        let Some(p) = &mut self.panel else { return };
+        p.sync_team(self.team.as_ref());
+        match action {
+            Some(Scroll::Wheel { delta, .. }) => p.scroll(delta),
+            Some(Scroll::Press {
+                col,
+                row,
+                ctrl: false,
+            }) if p.mode == Mode::Browse
+                && p.roster.stride > 0
+                && p.roster.list_rows > 0
+                && row >= 2
+                && (2..=p.roster.left).contains(&col) =>
+            {
+                let visual = (row - 2) / p.roster.stride;
+                if visual < p.roster.list_rows
+                    && let Some(team) = &self.team
+                {
+                    let agents = team.snapshot(usize::MAX);
+                    let order = tree_order(&agents);
+                    if let Some(&(slot_id, _)) = p
+                        .roster
+                        .start
+                        .checked_add(visual)
+                        .and_then(|i| order.get(i))
+                        && slot_id > 0
+                        && slot_id != p.selected
+                    {
+                        p.selected = slot_id;
+                        p.offset = 0;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     pub(super) fn panel_key(&mut self, key: u8) -> bool {
@@ -117,6 +210,7 @@ impl Chat {
             self.panel_escape();
             return true;
         }
+        p.sync_team(self.team.as_ref());
         let Some(team) = &self.team else { return true };
         if key >= 128 || !self.pending.is_empty() {
             self.pending.push(key);
@@ -130,13 +224,14 @@ impl Chat {
         }
         if p.mode == Mode::Message {
             match key {
-                13 => match team.send(None, p.selected, &p.text) {
+                13 if p.selected > 0 => match team.send(None, p.selected, &p.text) {
                     Ok(()) => {
                         p.offset = 0;
                         self.panel_escape();
                     }
                     Err(e) => p.error = e.to_string(),
                 },
+                13 => p.error = "Unknown agent".into(),
                 8 | 127 => {
                     let left = p.left();
                     p.text.drain(left..p.cursor);
@@ -147,17 +242,25 @@ impl Chat {
                 _ => {}
             }
         } else if p.mode == Mode::Stop {
-            if key == b'y' {
+            if key == b'y' && p.selected > 0 && p.selected <= team.count() {
                 team.stop(p.selected);
             }
             self.panel_escape();
         } else {
             match key {
                 b'x' | b'm' | 13 => {
-                    if team
-                        .snapshot(usize::MAX)
-                        .get(p.selected)
-                        .is_some_and(|a| !matches!(a.status, Status::Stopped | Status::Failed))
+                    let agents = team.snapshot(usize::MAX);
+                    let order = tree_order(&agents);
+                    let resolved = resolve_selected(p.selected, &order);
+                    if resolved != p.selected {
+                        p.selected = resolved;
+                        p.offset = 0;
+                    }
+                    if !order.is_empty()
+                        && p.selected > 0
+                        && agents
+                            .get(p.selected)
+                            .is_some_and(|a| !matches!(a.status, Status::Stopped | Status::Failed))
                     {
                         p.mode = if key == b'x' {
                             Mode::Stop
@@ -166,13 +269,75 @@ impl Chat {
                         };
                     }
                 }
-                b'j' | b'k' => p.navigate(
-                    Command::Vertical(if key == b'j' { 1 } else { -1 }),
-                    team.count(),
-                ),
+                b'j' | b'k' => {
+                    let agents = team.snapshot(usize::MAX);
+                    let order = tree_order(&agents);
+                    p.move_selection(if key == b'j' { 1 } else { -1 }, &order);
+                }
                 _ => {}
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panel(selected: usize) -> Panel {
+        Panel {
+            selected,
+            offset: 7,
+            page: 10,
+            mode: Mode::Browse,
+            text: String::new(),
+            cursor: 0,
+            error: String::new(),
+            roster: RosterLayout::default(),
+            team: None,
+        }
+    }
+
+    #[test]
+    fn resolve_and_move_follow_tree_order() {
+        let order = [(1, 0), (3, 1), (4, 2), (2, 0)];
+        assert_eq!(resolve_selected(3, &order), 3);
+        assert_eq!(resolve_selected(0, &order), 1);
+        assert_eq!(resolve_selected(99, &order), 1);
+        assert_eq!(resolve_selected(5, &[]), 1);
+
+        let mut p = panel(1);
+        p.move_selection(-1, &order);
+        assert_eq!((p.selected, p.offset), (1, 7));
+
+        p.move_selection(1, &order);
+        assert_eq!((p.selected, p.offset), (3, 0));
+
+        p.offset = 4;
+        p.move_selection(1, &order);
+        assert_eq!((p.selected, p.offset), (4, 0));
+
+        p.move_selection(1, &order);
+        assert_eq!(p.selected, 2);
+
+        p.offset = 5;
+        p.move_selection(1, &order);
+        assert_eq!((p.selected, p.offset), (2, 5));
+
+        p.move_selection(-1, &order);
+        assert_eq!((p.selected, p.offset), (4, 0));
+
+        let mut invalid = panel(0);
+        invalid.move_selection(1, &order);
+        assert_eq!((invalid.selected, invalid.offset), (1, 0));
+
+        let mut out_of_range = panel(99);
+        out_of_range.move_selection(-1, &order);
+        assert_eq!((out_of_range.selected, out_of_range.offset), (1, 0));
+
+        let mut empty = panel(3);
+        empty.move_selection(1, &[]);
+        assert_eq!((empty.selected, empty.offset), (1, 0));
     }
 }

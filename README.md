@@ -107,7 +107,7 @@ Nexi automatically selects context before each request. User prompts and their i
 
 ### Agent tools
 
-Run `nexi` in the project directory with a model that supports function calls. Every model session automatically offers all four [rust-agent-tool](https://crates.io/crates/rust-agent-tool) tools, including after a model switch. This works with Chat Completions and Responses, including streaming. The model decides when to call a tool.
+Run `nexi` in the project directory with a model that supports function calls. Every model session automatically offers all four [rust-agent-tool](https://crates.io/crates/rust-agent-tool) workspace tools, along with two context tools and five team tools, including after a model switch. This works with Chat Completions and Responses, including streaming. The model decides when to call a tool.
 
 | Tool | Behavior |
 | --- | --- |
@@ -117,6 +117,11 @@ Run `nexi` in the project directory with a model that supports function calls. E
 | `exec` | Run a command with `/bin/sh` and return captured output. |
 | `context_recall` | Retrieve an original event or a page of it by reference or indexed entity. |
 | `context_record` | Record, replace or retire an agent decision or task status with explicit evidence dependencies. |
+| `spawn_agent` | Start a child subagent with a short lowercase name, a task, and an optional `model` override (only when explicitly instructed by the user). |
+| `list_agents` | List all agents in the session with their canonical path, name, parent path, status, and effective model. |
+| `send_message` | Send a message to another agent by its canonical path (`to`). |
+| `wait_agent` | Wait for updates from active children or pending messages. |
+| `list_models` | List enabled models registered in `config.toml` with metadata, availability, and which model is current for the caller. |
 
 **Calls run automatically and results go to the provider.** Use trusted projects and providers. Nexi sends the absolute launch directory in the initial context of each conversation. The four workspace tools accept paths relative to this directory and absolute paths inside it. Each `exec` starts there unless given a different workspace `cwd`. File tools reject symlinks, parent components and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
 
@@ -128,7 +133,7 @@ The transcript keeps the model’s progress notes and groups consecutive actions
 
 ### Prompt caching and history
 
-Nexi keeps instructions and tool definitions stable across agents. The first context message supplies the workspace path, agent ID and invoker. When system messages are disabled, the shared instructions go in the tool descriptions. New tasks and team updates follow the existing conversation. While history fits before compaction, the projected conversation stays strictly append-only; after compaction, a frozen checkpoint sits at the front and state updates append as a trailing delta after the selected history (and any budget-pressure fallback snapshot also appends at the tail).
+Nexi keeps instructions and tool definitions stable across agents. The first context message supplies the workspace path, agent path and invoker. When system messages are disabled, the shared instructions go in the tool descriptions. New tasks and team updates follow the existing conversation. While history fits before compaction, the projected conversation stays strictly append-only; after compaction, a frozen checkpoint sits at the front and state updates append as a trailing delta after the selected history (and any budget-pressure fallback snapshot also appends at the tail).
 
 #### Context compaction
 
@@ -146,7 +151,7 @@ Nexi checks before adding the next prompt and before continuing a tool or steeri
 
 Run `/compact` between turns to compact the main agent's context immediately. Nexi keeps the latest answer and required context, including your prompts. Older optional details leave the next request but remain available through `context_recall`. The chat transcript stays intact and the compaction boundary survives `/resume`.
 
-Main and every subagent use Reversible Context Projection before each inference, including tool follow-ups. Compaction makes no model requests. Each worker archives the original messages and provider responses with tool calls in a private temporary file and saves its context journal at the end of each turn. Each new tool observation gets its own event ID, including repeated operations on the same entity in one response. The next request acknowledges all pending calls. Historical evidence can be selected individually as complete call/output pairs with their images. When all records fit, Nexi reuses the original provider envelope including reasoning. Older journals keep their original IDs and batch granularity. The archive retains what the tool returned, including any truncation that the tool already applied.
+`supervisor` and every subagent use Reversible Context Projection before each inference, including tool follow-ups. Compaction makes no model requests. Each worker archives the original messages and provider responses with tool calls in a private temporary file and saves its context journal at the end of each turn. Each new tool observation gets its own event ID, including repeated operations on the same entity in one response. The next request acknowledges all pending calls. Historical evidence can be selected individually as complete call/output pairs with their images. When all records fit, Nexi reuses the original provider envelope including reasoning. Older journals keep their original IDs and batch granularity. The archive retains what the tool returned, including any truncation that the tool already applied.
 
 Event IDs start at `event:1` within each agent. An idle agent keeps its archive. Resuming a session rebuilds the recall index from the saved journal with the same event IDs. Archive size grows with the conversation. Failed turns are excluded from future projections and recall. Completed commands and edits still take effect. Switching endpoints or models preserves user prompts and final replies. Tool rounds, team updates and their indexes stay scoped to their original endpoint and model.
 
@@ -163,22 +168,26 @@ By default, Nexi relies on provider-managed caching. Set `capabilities.prompt_ca
 
 ### Working with subagents
 
-Only the main model and its subagents can create subagents. Open **/agents** to monitor their work, send a follow-up or stop an agent. **Ctrl+T** opens the same panel while a reply is streaming and preserves your chat draft. The panel shows each agent's ID, status, invoker and activity. On narrow terminals the roster moves above the selected agent's log.
+Only `supervisor` and its subagents can create subagents. Open **/agents** to monitor their work, send a follow-up or stop an agent. **Ctrl+T** opens the same panel while a reply is streaming and preserves your chat draft. The panel shows subagents in an indented hierarchy with each agent's status, canonical path, invoker, effective model (when configured) and activity. On narrow terminals the roster moves above the selected agent's log.
 
 | Key | Action |
 | --- | --- |
-| ↑ / ↓ or j / k | Select an agent |
+| ↑ / ↓ or j / k | Select an agent (or click a roster row) |
 | PgUp / PgDn, Home / End | Scroll the log or jump to its beginning or end |
 | m or Enter | Message the selected agent, including an idle one |
 | Enter / Ctrl+J | Send the draft or insert a newline |
 | x then y | Stop the selected agent |
 | Esc | Cancel the current action or return to chat |
 
-Each agent can use `spawn_agent`, `list_agents`, `send_message` and `wait_agent`. Main is #0. Agents can delegate recursively and send messages across branches. Messages arrive between provider requests. An agent can wait for updates from its active children and receives their results automatically. An idle subagent resumes with its own conversation history when messaged. Messages for an idle main agent are collected on its next turn.
+The root agent is `supervisor`. Each subagent has a short, straightforward lowercase name (1–24 characters using `a-z`, `0-9`, `_`, and `-`, starting and ending with `a-z` or `0-9`, such as `tool_researcher`) that must be unique among siblings of the same parent across all statuses. Names combine into nested canonical paths such as `supervisor/tool_researcher/helper`; the same leaf name may be reused under different parents.
 
-Agents share the project directory, workspace tools and account permissions. They have separate conversations and use the active model when starting a turn. Coordinate edits to shared files. Stopping an agent prevents further calls and leaves its children independent. An in-flight request or command may still finish. Nexi saves the team and activity logs with the session.
+Each agent can use the five team tools: `spawn_agent` (with an optional `model`), `list_agents`, `send_message` (using a `to` canonical path), `wait_agent`, and `list_models`. Agents can delegate recursively and send messages across branches. Messages arrive between provider requests. An agent can wait for updates from its active children and receives their results automatically. An idle subagent resumes with its own conversation history when messaged. Messages for an idle `supervisor` are collected on its next turn.
 
-Nexi sets no limit on team size or delegation depth. Each subagent uses a worker thread and can incur provider charges. The chat footer counts the main agent's usage only. Machine resources and provider limits still apply.
+By default, omitting `model` (or passing `null`) in `spawn_agent` inherits the invoker's effective model, including across nested delegation. Neither `supervisor` nor any subagent may set a subagent's model unilaterally; a model override may be used only when explicitly instructed by the user (for example, "use model X for the subagent" or "use an appropriate model for the subagent"), calling `list_models` first to inspect enabled models registered in `config.toml`.
+
+Agents share the project directory, workspace tools and account permissions, and keep separate conversations. Subagents without an explicit model override in their ancestor chain follow the active model when starting a turn. Coordinate edits to shared files. Stopping an agent prevents further calls and leaves its children independent. An in-flight request or command may still finish. Nexi saves the team and activity logs with the session.
+
+Nexi sets no limit on team size or delegation depth. Each subagent uses a worker thread and can incur provider charges. The chat footer counts `supervisor`'s usage only. Machine resources and provider limits still apply.
 
 ### Streaming responses
 

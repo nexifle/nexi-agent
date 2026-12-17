@@ -1,18 +1,92 @@
 use super::*;
-use crate::{chat::agents::Mode, team::Status, wizard::fit};
+use crate::{
+    chat::agents::{Mode, RosterLayout, resolve_selected},
+    team::{ROOT_NAME, Status, tree_order},
+    wizard::fit,
+};
+
+fn format_header(path: &str, parent: &str, model: Option<&str>, scroll: &str, w: usize) -> String {
+    let path = clean(path).replace('\n', " ");
+    let parent = clean(parent).replace('\n', " ");
+    let model = model
+        .map(|m| clean(m).replace('\n', " "))
+        .filter(|m| !m.is_empty());
+    let scroll = if !scroll.is_empty() && w >= scroll.width() + 12 {
+        scroll
+    } else {
+        ""
+    };
+    let budget = w.saturating_sub(scroll.width());
+    let path_w = path.width();
+    let parent_w = parent.width();
+    let model_w = model.as_deref().map_or(0, UnicodeWidthStr::width);
+    let model_sep = usize::from(model.is_some()) * 3;
+    if path_w + 8 + parent_w + model_sep + model_w <= budget {
+        return match model {
+            Some(m) => format!("{path} · From {parent} · {m}{scroll}"),
+            None => format!("{path} · From {parent}{scroll}"),
+        };
+    }
+    if budget < 24 {
+        return format!("{}{scroll}", compact(&path, budget));
+    }
+    let parent_cap = if parent_w <= 10 {
+        parent_w
+    } else {
+        ((budget - 8) / 3).clamp(10, parent_w)
+    };
+    let rem = budget.saturating_sub(8 + parent_cap);
+    let (path_limit, model_limit) = if model.is_some() {
+        let after_sep = rem.saturating_sub(3);
+        if after_sep >= 14 {
+            let want_model = model_w.min((after_sep / 3).max(6));
+            let path_lim = path_w.min(after_sep - want_model);
+            let model_lim = model_w.min(after_sep - path_lim);
+            (path_lim, model_lim)
+        } else {
+            (rem, 0)
+        }
+    } else {
+        (rem, 0)
+    };
+    let path_out = compact(&path, path_limit);
+    let parent_out = compact(&parent, parent_cap);
+    if let Some(m) = model
+        && model_limit > 0
+    {
+        let model_out = compact(&m, model_limit);
+        format!("{path_out} · From {parent_out} · {model_out}{scroll}")
+    } else {
+        format!("{path_out} · From {parent_out}{scroll}")
+    }
+}
 
 pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize) {
     frame.push_str("\x1b[0m\x1b[H\x1b[2J");
     let p = chat.panel.as_mut().unwrap();
-    let agents = chat
+    p.sync_team(chat.team.as_ref());
+    let mut agents = chat
         .team
         .as_ref()
         .map(|t| t.snapshot(p.selected))
         .unwrap_or_default();
-    let count = agents.len().saturating_sub(1);
-    let active = agents
+    let mut order = tree_order(&agents);
+    let resolved = resolve_selected(p.selected, &order);
+    if resolved != p.selected {
+        p.selected = resolved;
+        p.offset = 0;
+        if !order.is_empty()
+            && let Some(team) = chat.team.as_ref()
+        {
+            agents = team.snapshot(p.selected);
+            order = tree_order(&agents);
+            p.selected = resolve_selected(p.selected, &order);
+        }
+    }
+    let count = order.len();
+    let active = order
         .iter()
-        .skip(1)
+        .filter_map(|&(id, _)| agents.get(id))
         .filter(|a| matches!(a.status, Status::Running | Status::Waiting))
         .count();
     let width = cols - 2;
@@ -33,6 +107,7 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
         &format!("Agents   {active} active · {count} total"),
     );
     if rows < 7 || cols < 20 {
+        p.roster = RosterLayout::default();
         put(2, 2, BASE, "Resize to view agents");
         put(rows, 2, MUTED, "Esc back");
         return;
@@ -45,11 +120,19 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
     } else {
         (rows / 4).min(count).min(rows - 6)
     };
-    let start = p
-        .selected
+    let selected_pos = order
+        .iter()
+        .position(|&(id, _)| id == p.selected)
+        .unwrap_or(0);
+    let start = selected_pos
         .saturating_sub(list_rows / 2)
-        .min((count + 1).saturating_sub(list_rows))
-        .max(1);
+        .min(count.saturating_sub(list_rows));
+    p.roster = RosterLayout {
+        left,
+        stride,
+        list_rows,
+        start,
+    };
     let bottom = rows - 2;
     put(2, 2, MUTED, &"─".repeat(width));
     if count == 0 {
@@ -60,23 +143,23 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
             put(4, 2, BASE, "Set up a model with /provider.");
         }
     }
-    for (i, (id, a)) in agents
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(list_rows)
-        .enumerate()
-    {
+    let label_width = left.saturating_sub(10);
+    let max_depth = (label_width / 6).min(3);
+    for (i, &(id, depth)) in order.iter().skip(start).take(list_rows).enumerate() {
+        let Some(a) = agents.get(id) else {
+            continue;
+        };
         let row = 3 + i * stride;
         let selected = id == p.selected;
         let marker = if selected { "›" } else { " " };
         let color = if selected { "\x1b[1;33m" } else { BASE };
+        let indent = "  ".repeat(depth.min(max_depth));
         let name = clean(&a.name).replace('\n', " ");
         put(
             row,
             2,
             color,
-            &fit(&format!("{marker} #{id} {name}"), left - 10),
+            &fit(&format!("{indent}{marker} {name}"), label_width),
         );
         let style = match a.status {
             Status::Running => "\x1b[32m",
@@ -89,10 +172,20 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
             && let Some(line) = a.log.last()
         {
             let preview = clean(line).replace('\n', " ");
-            put(row + 1, 4, MUTED, &fit(&preview, left - 3));
+            put(
+                row + 1,
+                4 + indent.len(),
+                MUTED,
+                &fit(&preview, left.saturating_sub(3 + indent.len())),
+            );
         }
     }
-    if let Some(a) = agents.get(p.selected) {
+    let selected_agent = if !order.is_empty() && p.selected > 0 {
+        agents.get(p.selected)
+    } else {
+        None
+    };
+    if let Some(a) = selected_agent {
         let (top, x) = if wide {
             for row in 3..=bottom {
                 put(row, left + 2, MUTED, "│");
@@ -102,9 +195,10 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
             (3 + list_rows, 2)
         };
         let parent = match a.parent {
-            Some(0) => "Main".into(),
-            Some(id) => format!("#{id}"),
-            None => "Main".into(),
+            Some(0) | None => ROOT_NAME,
+            Some(parent_id) => agents
+                .get(parent_id)
+                .map_or("unknown", |parent| parent.path.as_str()),
         };
         let w = cols - x;
         let mut lines = vec![];
@@ -125,12 +219,8 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
         } else {
             String::new()
         };
-        put(
-            top,
-            x,
-            "\x1b[1m",
-            &format!("#{} · From {parent}{scroll} · {}", p.selected, a.name),
-        );
+        let header = format_header(&a.path, parent, a.model.as_deref(), &scroll, w);
+        put(top, x, "\x1b[1m", &header);
         for (i, line) in lines[end.saturating_sub(p.page)..end].iter().enumerate() {
             let style = if line.starts_with("Tool ·") {
                 MUTED
@@ -144,8 +234,10 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
             put(top + i + 1, x, style, line);
         }
     }
+    let selected_path = selected_agent.map_or("", |a| a.path.as_str());
     if p.mode == Mode::Message {
-        let label = format!("To #{} › ", p.selected);
+        let path_max = width.saturating_sub(12).min((width / 2).max(20));
+        let label = format!("To {} › ", compact(&clean(selected_path), path_max));
         put(rows - 1, 2, ACCENT, &label);
         let room = width.saturating_sub(label.width());
         let before = compact(
@@ -172,13 +264,13 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
         )
         .unwrap();
     } else if p.mode == Mode::Stop {
-        put(rows - 1, 2, ACCENT, &format!("Stop agent #{}?", p.selected));
+        let target = compact(&clean(selected_path), width.saturating_sub(6));
+        put(rows - 1, 2, ACCENT, &format!("Stop {target}?"));
         put(rows, 2, BASE, "y confirm   Esc cancel");
     } else {
         put(rows - 1, 2, MUTED, &"─".repeat(width));
-        let available = agents
-            .get(p.selected)
-            .is_some_and(|a| !matches!(a.status, Status::Stopped | Status::Failed));
+        let available =
+            selected_agent.is_some_and(|a| !matches!(a.status, Status::Stopped | Status::Failed));
         let hints = if count == 0 {
             "Esc back"
         } else if !available {
@@ -191,5 +283,71 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
             "Esc ↑↓ m msg x stop"
         };
         put(rows, 2, BASE, hints);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_preserves_parent_and_path_tail_across_widths() {
+        let wide = format_header(
+            "supervisor/reviewer",
+            ROOT_NAME,
+            Some("openai/gpt-4.1-mini"),
+            "",
+            63,
+        );
+        assert_eq!(
+            wide,
+            "supervisor/reviewer · From supervisor · openai/gpt-4.1-mini"
+        );
+
+        let standard = format_header(
+            "supervisor/reviewer",
+            ROOT_NAME,
+            Some("openai/gpt-4.1-mini"),
+            "",
+            50,
+        );
+        assert_eq!(
+            standard,
+            "supervisor/reviewer · From supervisor · …-4.1-mini"
+        );
+        assert!(standard.width() <= 50);
+
+        let narrow = format_header("supervisor/reviewer", ROOT_NAME, None, "", 38);
+        assert_eq!(narrow, "supervisor/reviewer · From supervisor");
+
+        let long_narrow = format_header(
+            "supervisor/very_long_subagent_name",
+            ROOT_NAME,
+            None,
+            "",
+            38,
+        );
+        assert!(long_narrow.width() <= 38);
+        assert!(long_narrow.starts_with('…'));
+        assert!(long_narrow.ends_with(" · From supervisor"));
+
+        let scrolled = format_header("supervisor/a", ROOT_NAME, None, " · 2/10", 38);
+        assert_eq!(scrolled, "supervisor/a · From supervisor · 2/10");
+
+        let tiny = format_header(
+            "supervisor/reviewer",
+            ROOT_NAME,
+            Some("openai/gpt-4.1"),
+            "",
+            18,
+        );
+        assert!(tiny.width() <= 18);
+        assert!(tiny.ends_with("reviewer"));
+
+        let sanitized = format_header("supervisor/a\x1b[2Jb", ROOT_NAME, Some("p/m\x07"), "", 60);
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\x07'));
+
+        assert_eq!(format_header("supervisor/a", ROOT_NAME, None, "", 0), "");
     }
 }
