@@ -71,6 +71,7 @@ pub(crate) fn workspace_guide(root: &Path) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MailOutcome {
     Received(String),
+    Completed(String),
     Empty,
 }
 
@@ -291,11 +292,14 @@ impl Tools {
         if name == "wait_agent" {
             return match &self.member {
                 Some(member) => match member.mail(true, false) {
-                    Ok(Some(mail)) => (
-                        ToolOutput::text(mail.text),
-                        None,
-                        Some(MailOutcome::Received(mail.summary)),
-                    ),
+                    Ok(Some(mail)) => {
+                        let outcome = if mail.completed {
+                            MailOutcome::Completed(mail.summary)
+                        } else {
+                            MailOutcome::Received(mail.summary)
+                        };
+                        (ToolOutput::text(mail.text), None, Some(outcome))
+                    }
                     Ok(None) => (
                         ToolOutput::text(crate::team::NO_MAIL_UPDATES),
                         None,

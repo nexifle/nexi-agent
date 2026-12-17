@@ -256,7 +256,8 @@ pub fn clean(text: &str) -> String {
 }
 
 fn sanitize_action_target(raw: &str) -> String {
-    let cleaned = clean(raw).replace('\n', " ");
+    let stripped = crate::team::strip_ansi(raw);
+    let cleaned = clean(&stripped).replace('\n', " ");
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         "team".to_owned()
@@ -914,19 +915,22 @@ impl Chat {
                 name,
                 target,
             } => self.finish_action(error.as_deref(), name, target.as_deref()),
-            Progress::Received(summary) => {
-                self.streaming = None;
-                if self.last_activity().is_none() {
-                    self.messages.push(('◆', String::new()));
-                }
-                let group = self.activities.entry(self.messages.len() - 1).or_default();
-                group.actions.push(Action {
-                    name: "receive_mail".into(),
-                    target: sanitize_action_target(&summary),
-                    state: ActionState::Succeeded,
-                });
-            }
+            Progress::Received(summary) => self.push_activity_action("receive_mail", &summary),
+            Progress::Completed(summary) => self.push_activity_action("complete_agent", &summary),
         }
+    }
+
+    fn push_activity_action(&mut self, name: &str, target: &str) {
+        self.streaming = None;
+        if self.last_activity().is_none() {
+            self.messages.push(('◆', String::new()));
+        }
+        let group = self.activities.entry(self.messages.len() - 1).or_default();
+        group.actions.push(Action {
+            name: name.to_owned(),
+            target: sanitize_action_target(target),
+            state: ActionState::Succeeded,
+        });
     }
 
     fn finish_action(&mut self, error: Option<&str>, name: Option<&str>, target: Option<&str>) {
@@ -2876,21 +2880,21 @@ models = [{ id = "m", context_window = 200000 }]
         assert_eq!(chat.activities[&0].actions[2].name, "receive_mail");
         assert_eq!(chat.activities[&0].actions[2].target, "team");
 
-        // Progress::Received appends to trailing activity group, sanitizes, and falls back.
+        // Progress::Received appends to trailing activity group, strips ANSI/control chars,
+        // and falls back to "team" when empty.
         chat.progress(Progress::Received("supervisor/a\n\t\x07\x1b[31m".into()));
         let sanitized = &chat.activities[&0].actions[3];
         assert_eq!(sanitized.name, "receive_mail");
         assert!(sanitized.state == ActionState::Succeeded);
-        assert!(
-            !sanitized
-                .target
-                .chars()
-                .any(|c| c.is_control() || c == '\n')
-        );
-        assert!(sanitized.target.contains("supervisor/a"));
+        assert_eq!(sanitized.target, "supervisor/a");
 
         chat.progress(Progress::Received("   \n\x00".into()));
         assert_eq!(chat.activities[&0].actions[4].target, "team");
+        chat.progress(Progress::Received("\x1b[2J\x1b]0;title\x07".into()));
+        assert_eq!(chat.activities[&0].actions[5].target, "team");
+        chat.progress(Progress::Completed("\x1b[2J\x1b]0;title\x07".into()));
+        assert_eq!(chat.activities[&0].actions[6].name, "complete_agent");
+        assert_eq!(chat.activities[&0].actions[6].target, "team");
         assert_eq!(chat.messages.len(), 1);
 
         // Streaming followed directly by Received clears streaming and opens a new group.
@@ -2923,5 +2927,35 @@ models = [{ id = "m", context_window = 200000 }]
         assert_eq!(chat.messages.last().map(|(m, _)| *m), Some('◆'));
         let last_id = chat.messages.len() - 1;
         assert_eq!(chat.activities[&last_id].actions[0].target, "supervisor/d");
+
+        // wait_agent completion and Progress::Completed use complete_agent without failing.
+        chat.progress(Progress::Started {
+            name: "wait_agent".into(),
+            target: "team".into(),
+        });
+        chat.progress(Progress::Finished {
+            error: None,
+            name: Some("complete_agent"),
+            target: Some("supervisor/rani".into()),
+        });
+        assert_eq!(chat.activities[&last_id].actions[1].name, "complete_agent");
+        assert_eq!(
+            chat.activities[&last_id].actions[1].target,
+            "supervisor/rani"
+        );
+        assert!(chat.activities[&last_id].actions[1].state == ActionState::Succeeded);
+        assert_eq!(chat.activities[&last_id].failures, 0);
+
+        chat.append_delta("premature-3");
+        chat.progress(Progress::Superseded);
+        chat.progress(Progress::Completed("supervisor/bima".into()));
+        assert!(chat.streaming.is_none());
+        assert!(chat.messages.iter().all(|(_, text)| text != "premature-3"));
+        assert_eq!(chat.activities[&last_id].actions[2].name, "complete_agent");
+        assert_eq!(
+            chat.activities[&last_id].actions[2].target,
+            "supervisor/bima"
+        );
+        assert!(chat.activities[&last_id].actions[2].state == ActionState::Succeeded);
     }
 }

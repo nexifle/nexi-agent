@@ -5,6 +5,102 @@ use crate::{
     wizard::fit,
 };
 
+fn is_direct_child(parent_path: &str, sender: &str) -> bool {
+    sender
+        .strip_prefix(parent_path)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|rest| {
+            !rest.is_empty() && !rest.contains('/') && !rest.chars().any(char::is_whitespace)
+        })
+}
+
+struct StyledLine {
+    text: String,
+    prefix_len: usize,
+    prefix_style: &'static str,
+    style: &'static str,
+}
+
+fn format_log_entry(agent_path: &str, entry: &str) -> (String, usize, &'static str, &'static str) {
+    if entry.starts_with("Result · ") {
+        return (entry.to_owned(), "Result · ".len(), "\x1b[32m", BASE);
+    }
+    if let Some((sender, body)) = entry
+        .strip_prefix("From ")
+        .and_then(|rest| rest.split_once(" · "))
+        && is_direct_child(agent_path, sender)
+    {
+        if let Some(rest) = body.strip_prefix("Result · ") {
+            let label = format!("Completed {sender} · ");
+            let len = label.len();
+            return (format!("{label}{rest}"), len, "\x1b[32m", BASE);
+        }
+        if let Some(rest) = body.strip_prefix("Failed · ") {
+            let label = format!("Failed {sender} · ");
+            let len = label.len();
+            return (format!("{label}{rest}"), len, "\x1b[31m", BASE);
+        }
+        if body == "Stopped by user" {
+            return (format!("Stopped {sender}"), 0, BASE, MUTED);
+        }
+    }
+    let style = if entry.starts_with("Tool ·") {
+        MUTED
+    } else if entry.starts_with("Failed ·") || entry.starts_with("Error ·") {
+        "\x1b[31m"
+    } else if entry.starts_with("From ") || entry.starts_with("To ") {
+        ACCENT
+    } else {
+        BASE
+    };
+    (entry.to_owned(), 0, BASE, style)
+}
+
+fn format_styled_line(line: &StyledLine, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let cleaned = clean(&line.text).replace('\n', " ");
+    let fitted = fit(&cleaned, limit);
+    if line.prefix_len == 0 {
+        return format!("{}{fitted}{RESET}", line.style);
+    }
+    let mut end = line.prefix_len.min(line.text.len());
+    while !line.text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix_source = clean(&line.text[..end]).replace('\n', " ");
+    let prefix_end = fitted
+        .strip_prefix(&prefix_source)
+        .map_or(fitted.len(), |rest| fitted.len() - rest.len());
+    let (head, tail) = fitted.split_at(prefix_end);
+    if tail.is_empty() {
+        format!("{}{head}{RESET}", line.prefix_style)
+    } else {
+        format!(
+            "{}{head}{RESET}{}{tail}{RESET}",
+            line.prefix_style, line.style
+        )
+    }
+}
+
+fn wrap_log_entry(agent_path: &str, entry: &str, width: usize, out: &mut Vec<StyledLine>) {
+    let text = clean(entry);
+    let (display, prefix_len, prefix_style, style) = format_log_entry(agent_path, &text);
+    let mut breaks = vec![];
+    wrap_words(&display, width, |i| breaks.push(i));
+    breaks.push(display.len());
+    for pair in breaks.windows(2) {
+        let slice = display[pair[0]..pair[1]].trim_end();
+        out.push(StyledLine {
+            text: slice.to_owned(),
+            prefix_len: prefix_len.saturating_sub(pair[0]).min(slice.len()),
+            prefix_style,
+            style,
+        });
+    }
+}
+
 fn format_header(
     path: &str,
     parent: &str,
@@ -108,7 +204,7 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
         .filter(|a| matches!(a.status, Status::Running | Status::Waiting))
         .count();
     let width = cols - 2;
-    let mut put = |row: usize, col: usize, style: &str, text: &str| {
+    let put_raw = |frame: &mut String, row: usize, col: usize, style: &str, text: &str| {
         if row <= rows && col < cols {
             write!(
                 frame,
@@ -117,6 +213,9 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
             )
             .unwrap();
         }
+    };
+    let mut put = |row: usize, col: usize, style: &str, text: &str| {
+        put_raw(frame, row, col, style, text);
     };
     put(
         1,
@@ -221,13 +320,7 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
         let w = cols - x;
         let mut lines = vec![];
         for entry in &a.log {
-            let text = clean(entry);
-            let mut breaks = vec![];
-            wrap_words(&text, w, |i| breaks.push(i));
-            breaks.push(text.len());
-            for pair in breaks.windows(2) {
-                lines.push(text[pair[0]..pair[1]].trim_end().to_string());
-            }
+            wrap_log_entry(&a.path, entry, w, &mut lines);
         }
         p.page = bottom.saturating_sub(top).max(1);
         p.offset = p.offset.min(lines.len().saturating_sub(p.page));
@@ -247,18 +340,20 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
         );
         put(top, x, "\x1b[1m", &header);
         for (i, line) in lines[end.saturating_sub(p.page)..end].iter().enumerate() {
-            let style = if line.starts_with("Tool ·") {
-                MUTED
-            } else if line.starts_with("Failed ·") || line.starts_with("Error ·") {
-                "\x1b[31m"
-            } else if line.starts_with("From ") || line.starts_with("To ") {
-                ACCENT
-            } else {
-                BASE
-            };
-            put(top + i + 1, x, style, line);
+            let row = top + i + 1;
+            if row <= rows && x < cols {
+                write!(
+                    frame,
+                    "\x1b[{row};{x}H{}",
+                    format_styled_line(line, cols - x)
+                )
+                .unwrap();
+            }
         }
     }
+    let mut put = |row: usize, col: usize, style: &str, text: &str| {
+        put_raw(frame, row, col, style, text);
+    };
     let selected_path = selected_agent.map_or("", |a| a.path.as_str());
     if p.mode == Mode::Message {
         let path_max = width.saturating_sub(12).min((width / 2).max(20));
@@ -462,5 +557,241 @@ mod tests {
             format_header("supervisor/a", ROOT_NAME, None, None, "", 0),
             ""
         );
+    }
+
+    #[test]
+    fn detail_log_formats_completion_without_changing_sidebar_or_header() {
+        use crate::{
+            config::Provider,
+            llm::{Llm, tools::Tools},
+            storage::SessionDir,
+            team::Team,
+        };
+        use serde_json::json;
+
+        // Direct-child check rejects peers, grandchildren, empty segments, and whitespace.
+        assert!(is_direct_child("supervisor/rani", "supervisor/rani/sub"));
+        assert!(!is_direct_child("supervisor/rani", "supervisor/peer"));
+        assert!(!is_direct_child("supervisor/rani", "supervisor/rani2"));
+        assert!(!is_direct_child("supervisor/rani", "supervisor/rani/"));
+        assert!(!is_direct_child(
+            "supervisor/rani",
+            "supervisor/rani/sub/grand"
+        ));
+        assert!(!is_direct_child("supervisor/rani", "supervisor/rani/sub\n"));
+        assert!(!is_direct_child("supervisor/rani", "supervisor/rani/sub "));
+        assert!(!is_direct_child("supervisor/rani", "supervisor/rani/\tsub"));
+
+        // Full /agents panel draw via attached agents.json fixture.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::pending(temp.path(), chrono::Local::now().date_naive());
+        std::fs::write(
+            dir.writable_path().unwrap().join("agents.json"),
+            json!([
+                {"name": "supervisor", "parent": null, "status": "Running", "log": [], "inbox": [], "draft": ""},
+                {
+                    "name": "rani",
+                    "parent": 0,
+                    "status": "Idle",
+                    "log": [
+                        "Task · work",
+                        "From supervisor/rani/sub · Result · sub ok",
+                        "From supervisor/rani/err · Failed · boom",
+                        "From supervisor/rani/halt · Stopped by user",
+                        "From supervisor/peer · Result · peer ok",
+                        "From supervisor/rani/sub/grand · Result · grand ok",
+                        "Result · line one\nline two"
+                    ],
+                    "inbox": [],
+                    "draft": ""
+                },
+                {
+                    "name": "bima",
+                    "parent": 0,
+                    "status": "Idle",
+                    "log": [format!("Result · {}", "x".repeat(120))],
+                    "inbox": [],
+                    "draft": ""
+                },
+                {
+                    "name": "interrupted",
+                    "parent": 0,
+                    "status": "Running",
+                    "log": ["Result · old"],
+                    "inbox": [],
+                    "draft": ""
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api": "responses",
+            "base_url": "http://127.0.0.1:1/v1",
+            "models": ["test"]
+        }))
+        .unwrap();
+        let team = Team::new(Llm::new(&provider, "test").unwrap(), temp.path().into());
+        team.attach(&dir, &mut Tools::new(temp.path()).unwrap())
+            .unwrap();
+
+        let mut chat = Chat::default();
+        chat.team = Some(team.clone());
+        chat.input(b"/agents\r");
+        let mut renderer = Renderer::default();
+        let frame = renderer.render(&mut chat, (100, 20)).to_owned();
+        let roster = chat.panel.as_ref().unwrap().roster;
+        assert_eq!(roster.left, 33);
+        assert_eq!(roster.stride, 2);
+
+        // Top bar, sidebar status column (muted Idle at col 26), and raw stride == 2 previews stay unchanged.
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains("Agents   0 active · 3 total"), "{plain}");
+        assert!(
+            frame.contains(&format!("\x1b[3;26H{MUTED}Idle\x1b[0m")),
+            "{frame:?}"
+        );
+        assert!(
+            frame.contains(&format!("\x1b[5;26H{MUTED}Idle\x1b[0m")),
+            "{frame:?}"
+        );
+        assert!(
+            frame.contains(&format!("\x1b[7;26H{MUTED}Idle\x1b[0m")),
+            "{frame:?}"
+        );
+        assert!(
+            frame.contains(&format!(
+                "\x1b[4;4H{MUTED}Result · line one line two\x1b[0m"
+            )),
+            "{frame:?}"
+        );
+        assert!(
+            frame.contains(&format!("\x1b[6;4H{MUTED}Result · x")),
+            "{frame:?}"
+        );
+        assert!(
+            frame.contains(&format!("\x1b[8;4H{MUTED}Interrupted\x1b[0m")),
+            "{frame:?}"
+        );
+        assert!(!plain.contains("Done"), "{plain}");
+
+        // Detail header omits any " · Completed" suffix.
+        assert!(
+            frame.contains("\x1b[3;37H\x1b[1msupervisor/rani · From supervisor\x1b[0m"),
+            "{frame:?}"
+        );
+
+        // Detail log styling: direct-child entries formatted, peer/grandchild untouched,
+        // own Result keeps text with plain green prefix and BASE continuation.
+        assert!(
+            frame.contains(&format!(
+                "\x1b[32mCompleted supervisor/rani/sub · {RESET}{BASE}sub ok{RESET}"
+            )),
+            "{frame:?}"
+        );
+        assert!(
+            frame.contains(&format!(
+                "\x1b[31mFailed supervisor/rani/err · {RESET}{BASE}boom{RESET}"
+            )),
+            "{frame:?}"
+        );
+        assert!(
+            frame.contains(&format!("{MUTED}Stopped supervisor/rani/halt{RESET}")),
+            "{frame:?}"
+        );
+        assert!(
+            frame.contains(&format!(
+                "{ACCENT}From supervisor/peer · Result · peer ok{RESET}"
+            )),
+            "{frame:?}"
+        );
+        assert!(
+            frame.contains(&format!(
+                "{ACCENT}From supervisor/rani/sub/grand · Result · grand ok{RESET}"
+            )),
+            "{frame:?}"
+        );
+        assert!(
+            frame.contains(&format!("\x1b[32mResult · {RESET}{BASE}line one{RESET}")),
+            "{frame:?}"
+        );
+        assert!(!frame.contains("\x1b[1;32m"), "{frame:?}");
+        assert!(
+            frame.contains(&format!("\x1b[11;37H{BASE}line two{RESET}")),
+            "{frame:?}"
+        );
+
+        // Also smoke-render narrow mode without panicking.
+        let _ = renderer.render(&mut chat, (40, 15));
+        team.close();
+
+        // Wrapped styled prefix retains prefix color across wrapped rows when w < prefix.width().
+        let wrap_entry = |parent: &str, raw: &str, w: usize| -> Vec<String> {
+            let mut lines = vec![];
+            wrap_log_entry(parent, raw, w, &mut lines);
+            lines
+                .iter()
+                .map(|styled| format_styled_line(styled, w))
+                .collect()
+        };
+        let wrapped_ok = wrap_entry(
+            "supervisor/rani",
+            "From supervisor/rani/very_long_child · Result · done\nmore",
+            20,
+        );
+        assert_eq!(
+            wrapped_ok,
+            vec![
+                format!("\x1b[32mCompleted{RESET}"),
+                format!("\x1b[32msupervisor/rani/very{RESET}"),
+                format!("\x1b[32m_long_child · {RESET}{BASE}done{RESET}"),
+                format!("{BASE}more{RESET}"),
+            ]
+        );
+        for line in &wrapped_ok {
+            assert!(crate::team::strip_ansi(line).width() <= 20, "{line:?}");
+        }
+
+        let wrapped_fail = wrap_entry(
+            "supervisor/rani",
+            "From supervisor/rani/very_long_child · Failed · err",
+            20,
+        );
+        assert!(wrapped_fail[0].starts_with("\x1b[31m"), "{wrapped_fail:?}");
+        assert!(wrapped_fail[1].starts_with("\x1b[31m"), "{wrapped_fail:?}");
+        assert!(
+            wrapped_fail
+                .last()
+                .unwrap()
+                .contains(&format!("· {RESET}{BASE}err{RESET}")),
+            "{wrapped_fail:?}"
+        );
+
+        // Narrow-width UTF-8 / CJK / combining grapheme prefix truncation.
+        for raw in [
+            "Result · 你好世界",
+            "From supervisor/花子 · Result · こんにちは",
+            "Result · e\u{0301}x",
+        ] {
+            let cleaned = clean(raw);
+            let (display, prefix_len, prefix_style, style) =
+                format_log_entry("supervisor", &cleaned);
+            let styled = StyledLine {
+                text: display,
+                prefix_len,
+                prefix_style,
+                style,
+            };
+            for limit in 0..=40 {
+                let out = format_styled_line(&styled, limit);
+                assert!(!out.contains('\n'), "limit={limit} out={out:?}");
+                let visible = crate::team::strip_ansi(&out);
+                assert!(
+                    visible.width() <= limit,
+                    "raw={raw:?} limit={limit} width={} visible={visible:?}",
+                    visible.width()
+                );
+            }
+        }
     }
 }

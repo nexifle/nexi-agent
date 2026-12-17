@@ -297,6 +297,7 @@ fn draw_activity(frame: &mut String, group: &crate::chat::Activity, row: usize, 
         "list_agents" | "list_models" => ("Listing", "Listed"),
         "wait_agent" => ("Waiting for", "Checked"),
         "receive_mail" => ("Receiving", "Received"),
+        "complete_agent" => ("Completing", "Completed"),
         _ => ("Calling", "Called"),
     };
     let (label, tint) = match &action.state {
@@ -3442,6 +3443,16 @@ mod tests {
                         target: "supervisor/rani (failed)".into(),
                         state: ActionState::Succeeded,
                     },
+                    Action {
+                        name: "complete_agent".into(),
+                        target: "supervisor/bima".into(),
+                        state: ActionState::Succeeded,
+                    },
+                    Action {
+                        name: "receive_mail".into(),
+                        target: "supervisor/rani, supervisor/bima (completed)".into(),
+                        state: ActionState::Succeeded,
+                    },
                 ],
                 failures: 0,
             },
@@ -3470,6 +3481,17 @@ mod tests {
             row_text(restored_group, 2, 60).contains("Received supervisor/rani (failed)"),
             "{:?}",
             row_text(restored_group, 2, 60)
+        );
+        assert!(
+            row_text(restored_group, 3, 60).contains("Completed supervisor/bima"),
+            "{:?}",
+            row_text(restored_group, 3, 60)
+        );
+        assert!(
+            row_text(restored_group, 4, 80)
+                .contains("Received supervisor/rani, supervisor/bima (completed)"),
+            "{:?}",
+            row_text(restored_group, 4, 80)
         );
     }
 }

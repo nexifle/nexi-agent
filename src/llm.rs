@@ -651,7 +651,12 @@ impl Llm {
                 vec![json!({"role":"user","content":format!("Team updates\n{}", mail.text)})],
                 &[],
             )?;
-            progress(Progress::Received(mail.summary))
+            let event = if mail.completed {
+                Progress::Completed(mail.summary)
+            } else {
+                Progress::Received(mail.summary)
+            };
+            progress(event)
         };
         let deliver_steers = |steers: Vec<tools::Steer>,
                               reply: Option<&Reply>,
@@ -2668,7 +2673,16 @@ thinking.mapping = {{ off = "omit", high = "deep" }}
                     .then_some(i)
             })
             .collect();
-        assert_eq!(received_positions.len(), 3, "{events:?}");
+        assert_eq!(received_positions.len(), 2, "{events:?}");
+        let completed_positions: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, event)| {
+                matches!(event, Progress::Completed(summary) if summary == "supervisor/alpha")
+                    .then_some(i)
+            })
+            .collect();
+        assert_eq!(completed_positions.len(), 1, "{events:?}");
         let started_pos = events
             .iter()
             .position(
@@ -2688,7 +2702,7 @@ thinking.mapping = {{ off = "omit", high = "deep" }}
             received_positions[1] > finished_pos && received_positions[1] < superseded_pos,
             "{events:?}"
         );
-        assert_eq!(received_positions[2], superseded_pos + 1, "{events:?}");
+        assert_eq!(completed_positions[0], superseded_pos + 1, "{events:?}");
 
         let rendered_events = format!("{events:?}");
         for secret in ["SECRET_START", "SECRET_TOOL", "SECRET_END"] {

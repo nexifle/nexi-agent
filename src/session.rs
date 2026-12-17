@@ -491,6 +491,7 @@ impl Session {
                                 | crate::llm::Progress::Retrying(_)
                                 | crate::llm::Progress::Started { .. }
                                 | crate::llm::Progress::Received(_)
+                                | crate::llm::Progress::Completed(_)
                         ) {
                             first.set(None);
                             bytes.set(0);

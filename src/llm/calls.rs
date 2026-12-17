@@ -31,6 +31,9 @@ pub enum Progress {
     /// Incoming team mail outside `wait_agent`. Contains only a sanitized
     /// sender and status summary, never raw message body content.
     Received(String),
+    /// Incoming subagent completion mail outside `wait_agent`. Contains only a
+    /// sanitized sender summary, never raw message body content.
+    Completed(String),
 }
 
 #[derive(Default)]
@@ -295,6 +298,9 @@ impl Calls {
             } else {
                 match mail {
                     Some(MailOutcome::Received(summary)) => (Some("receive_mail"), Some(summary)),
+                    Some(MailOutcome::Completed(summary)) => {
+                        (Some("complete_agent"), Some(summary))
+                    }
                     Some(MailOutcome::Empty) => (None, Some("team · no updates".into())),
                     None => (None, None),
                 }
@@ -921,6 +927,64 @@ mod tests {
                 error: None,
                 name: Some("receive_mail"),
                 target: Some("supervisor/rani".into()),
+            }
+        );
+
+        // Clean completion from a child rewrites name to "complete_agent".
+        team.root()
+            .call("spawn_agent", &json!({"name": "bima", "task": "finish"}))
+            .unwrap();
+        let bima_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("bima request");
+        bima_req
+            .respond(Response::from_string(
+                json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "SECRET_DONE"}]}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let (events, output) = run_wait(&tools, "{}");
+        assert_eq!(output, "From supervisor/bima · Result · SECRET_DONE");
+        assert_eq!(
+            events[1],
+            Progress::Finished {
+                error: None,
+                name: Some("complete_agent"),
+                target: Some("supervisor/bima".into()),
+            }
+        );
+
+        // Mixed message + completion stays "receive_mail" with "(completed)" on the finisher.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while team.snapshot(0)[2].status != crate::team::Status::Idle {
+            assert!(std::time::Instant::now() < deadline, "bima did not idle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        team.send(Some(0), 2, "finish again").unwrap();
+        let bima_req2 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("bima second request");
+        team.send(Some(1), 0, "still running").unwrap();
+        bima_req2
+            .respond(Response::from_string(
+                json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "done 2"}]}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while team.snapshot(0)[2].status != crate::team::Status::Idle {
+            assert!(std::time::Instant::now() < deadline, "bima did not idle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (events, _) = run_wait(&tools, "{}");
+        assert_eq!(
+            events[1],
+            Progress::Finished {
+                error: None,
+                name: Some("receive_mail"),
+                target: Some("supervisor/rani, supervisor/bima (completed)".into()),
             }
         );
 
