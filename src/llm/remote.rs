@@ -1,0 +1,305 @@
+//! Responses v2 compaction uses a request-only control on the usual endpoint.
+use super::*;
+
+const RETAINED_TOKENS: usize = 64_000;
+
+pub(super) fn enabled(client: &Llm) -> bool {
+    client.api == Api::Responses
+        && client.endpoint.scheme() == "https"
+        && matches!(
+            client.endpoint.host_str(),
+            Some("api.openai.com" | "chatgpt.com")
+        )
+}
+
+pub(super) fn summarize(
+    client: &Llm,
+    tools: &Tools,
+    mut body: Value,
+    prefix: usize,
+) -> Result<(Vec<Value>, Reply)> {
+    ensure!(
+        client.api == Api::Responses,
+        "Remote compaction requires Responses"
+    );
+    let input = body["input"]
+        .as_array_mut()
+        .context("Expected Responses input")?;
+    ensure!(prefix <= input.len(), "Invalid compaction prefix");
+    input.push(json!({"type":"compaction_trigger"}));
+    let session = http::Session::new(&client.runtime, &tools.cancel);
+    let response = session.wait(client.post(&body))??;
+    let status = response.status();
+    if !status.is_success() {
+        let error = session.wait(response.json::<Value>())?.unwrap_or_default();
+        bail!(
+            "HTTP {status}: {}",
+            error["error"]["message"]
+                .as_str()
+                .unwrap_or("Remote compaction failed")
+        );
+    }
+    let result = collect(BufReader::new(session.reader(response)));
+    session.check()?;
+    let (checkpoint, mut reply) = result?;
+    reply.effort = reply.effort.or_else(|| client.effort.clone());
+    let input = body["input"].as_array_mut().unwrap();
+    input.pop(); // The trigger never enters durable history.
+    let mut history = retain(input.drain(prefix..), RETAINED_TOKENS);
+    history.push(checkpoint);
+    Ok((history, reply))
+}
+
+// Unlike a normal turn, a successful compaction needs no text. Never execute
+// tool calls or install assistant messages emitted alongside the checkpoint.
+fn collect(mut reader: impl BufRead) -> Result<(Value, Reply)> {
+    while reader
+        .fill_buf()?
+        .first()
+        .is_some_and(u8::is_ascii_whitespace)
+    {
+        reader.consume(1);
+    }
+    let mut checkpoint = None;
+    let response: Value = if reader.fill_buf()?.first() == Some(&b'{') {
+        serde_json::from_reader(reader)?
+    } else {
+        let mut data = String::new();
+        let mut event = String::new();
+        let mut completed = None;
+        for line in reader.lines().chain(std::iter::once(Ok(String::new()))) {
+            let line = line?;
+            if let Some(value) = line.strip_prefix("data:") {
+                data.push_str(value.trim_start());
+                data.push('\n');
+            } else if let Some(value) = line.strip_prefix("event:") {
+                event = value.trim().to_owned();
+            } else if line.is_empty() && !data.is_empty() {
+                if data.trim() == "[DONE]" {
+                    break;
+                }
+                let mut chunk: Value = serde_json::from_str(&data)?;
+                match chunk["type"].as_str().unwrap_or(&event) {
+                    "response.output_item.done" if chunk["item"]["type"] == "compaction" => {
+                        ensure!(checkpoint.is_none(), "Expected exactly one compaction item");
+                        checkpoint = Some(chunk["item"].take());
+                    }
+                    "response.completed" => {
+                        completed = Some(chunk["response"].take());
+                        break;
+                    }
+                    "response.failed" | "response.incomplete" | "error" => {
+                        let reason = [
+                            &chunk["response"]["error"]["message"],
+                            &chunk["response"]["incomplete_details"]["reason"],
+                            &chunk["error"]["message"],
+                            &chunk["message"],
+                        ]
+                        .into_iter()
+                        .find_map(Value::as_str)
+                        .unwrap_or("Incomplete response");
+                        bail!("Remote compaction failed: {reason}");
+                    }
+                    _ => {}
+                }
+                data.clear();
+                event.clear();
+            }
+        }
+        completed.context("Compaction stream ended before response.completed")?
+    };
+    if let Some(message) = response["error"]["message"].as_str() {
+        bail!("{message}");
+    }
+    ensure!(
+        response.is_object()
+            && response["error"].is_null()
+            && response
+                .get("status")
+                .is_none_or(|status| status == "completed"),
+        "Incomplete compaction response"
+    );
+    // Some servers send only the final output array; others also repeat the
+    // output_item.done snapshot there. Count each checkpoint just once.
+    let mut checkpoints = response["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "compaction");
+    if let Some(item) = checkpoints.next() {
+        ensure!(
+            checkpoints.next().is_none(),
+            "Expected exactly one compaction item"
+        );
+        if let Some(done) = checkpoint.as_ref() {
+            ensure!(
+                done["encrypted_content"] == item["encrypted_content"],
+                "Conflicting compaction items"
+            );
+        }
+        checkpoint = Some(item.clone());
+    }
+    let checkpoint = checkpoint.context("Expected exactly one compaction item")?;
+    ensure!(
+        checkpoint["encrypted_content"]
+            .as_str()
+            .is_some_and(|content| !content.trim().is_empty()),
+        "Missing encrypted compaction content"
+    );
+    Ok((
+        checkpoint,
+        Reply {
+            text: String::new(),
+            estimate: Default::default(),
+            usage: Usage::parse(&response["usage"]),
+            effort: response["reasoning"]["effort"].as_str().map(str::to_owned),
+        },
+    ))
+}
+
+// Spend the carryover budget newest first, then restore chronological order.
+fn retain(input: impl DoubleEndedIterator<Item = Value>, mut remaining: usize) -> Vec<Value> {
+    let mut items = Vec::new();
+    for mut item in input.rev() {
+        if remaining == 0 {
+            break;
+        }
+        if item["role"] != "user" {
+            continue;
+        }
+        let before = remaining;
+        match &mut item["content"] {
+            Value::String(text) => trim_text(text, &mut remaining),
+            Value::Array(parts) => {
+                parts.retain_mut(|part| {
+                    if remaining == 0 {
+                        return false;
+                    }
+                    if let Some(Value::String(text)) = part.get_mut("text") {
+                        trim_text(text, &mut remaining);
+                    } else if part["type"] == "input_image" {
+                        // Match Nexi's projection cost, independent of base64 length.
+                        if remaining < 1024 {
+                            remaining = 0;
+                            return false;
+                        }
+                        remaining -= 1024;
+                    }
+                    true
+                });
+                if parts.is_empty() {
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+        remaining = remaining.min(before - 1);
+        items.push(item);
+    }
+    items.reverse();
+    items
+}
+
+fn trim_text(text: &mut String, remaining: &mut usize) {
+    let tokens = text.len().div_ceil(4);
+    if tokens > *remaining {
+        let half = *remaining * 2;
+        let head = text.floor_char_boundary(half);
+        let tail = text.ceil_char_boundary(text.len() - half);
+        text.replace_range(
+            head..tail,
+            &format!("…{} tokens truncated…", tokens - *remaining),
+        );
+    }
+    *remaining = remaining.saturating_sub(tokens);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(base: &str) -> Llm {
+        let provider: Provider = serde_json::from_value(json!({
+            "api":"responses", "models":["test"], "base_url":base
+        }))
+        .unwrap();
+        Llm::new(&provider, "test").unwrap()
+    }
+
+    #[test]
+    fn refuses_duplicate_or_unfinished_checkpoints() {
+        let item = json!({"type":"compaction","encrypted_content":"checkpoint"});
+        let repeated = json!({"output":[item, item]}).to_string();
+        assert!(collect(repeated.as_bytes()).is_err());
+        let stream =
+            format!("data: {{\"type\":\"response.output_item.done\",\"item\":{item}}}\n\n");
+        assert!(collect(stream.as_bytes()).is_err());
+        let json = json!({"output":[item]}).to_string();
+        assert_eq!(collect(json.as_bytes()).unwrap().0, item);
+    }
+
+    #[test]
+    fn retains_newest_text_first() {
+        let user = |text: &str| json!({"role":"user","content":text});
+        let history = [user("old"), user("middlexxxx"), user("new")];
+        assert_eq!(
+            retain(history.into_iter(), 3),
+            vec![user("midd…1 tokens truncated…xxxx"), user("new")]
+        );
+    }
+
+    #[test]
+    fn official_responses_hosts_only() {
+        let mut client = client("https://api.openai.com/v1");
+        assert!(enabled(&client));
+        client.api = Api::ChatCompletions;
+        assert!(!enabled(&client));
+        client.api = Api::Responses;
+        client.endpoint = Url::parse("https://api.openai.com.example.org/v1/responses").unwrap();
+        assert!(!enabled(&client));
+    }
+
+    #[test]
+    fn sends_full_projection_but_installs_only_users_and_one_checkpoint() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let client = client(&format!("http://{}/v1", server.server_addr()));
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let body = json!({"model":"test","stream":true,"store":false,"tools":[{"type":"function","name":"read"}],"input":[
+            {"role":"user","content":"prefix"}, {"role":"user","content":"first"},
+            {"type":"compaction","encrypted_content":"old"}, {"role":"assistant","content":"answer"},
+            {"type":"function_call","name":"read"}, {"role":"user","content":"last"}
+        ]});
+        let mut expected = body.clone();
+        expected["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"compaction_trigger"}));
+        let worker = std::thread::spawn(move || {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.url(), "/v1/responses");
+            let actual: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            assert_eq!(actual, expected);
+            request.respond(tiny_http::Response::from_string(concat!(
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n\n",
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"new\"}}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"total_tokens\":123}}}\n\n"
+            ))).unwrap();
+        });
+        let (items, reply) = summarize(&client, &tools, body, 1).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            items,
+            vec![
+                json!({"role":"user","content":"first"}),
+                json!({"role":"user","content":"last"}),
+                json!({"type":"compaction","encrypted_content":"new"})
+            ]
+        );
+        assert_eq!(reply.usage.total, Some(123));
+        assert!(reply.text.is_empty());
+    }
+}

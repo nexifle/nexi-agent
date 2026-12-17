@@ -9,6 +9,12 @@ mod retry;
 use calls::Calls;
 pub use calls::Progress;
 use tools::Tools;
+#[path = "llm/compact.rs"]
+mod compact;
+#[path = "llm/local.rs"]
+mod local;
+#[path = "llm/remote.rs"]
+mod remote;
 #[path = "llm/stream.rs"]
 mod stream;
 #[path = "llm/tools.rs"]
@@ -90,6 +96,11 @@ pub enum Message {
         images: Vec<Image>,
     },
     Assistant(String),
+    Checkpoint {
+        endpoint: String,
+        model: String,
+        items: Vec<Value>,
+    },
     /// Completed protocol items between a user prompt and the final answer.
     /// They can contain raw tool data and provider-specific call IDs.
     Exchange {
@@ -382,6 +393,7 @@ pub struct Llm {
     api: Api,
     model: String,
     settings: ModelSettings,
+    policy: compact::Policy,
     pub effort: Option<String>,
 }
 
@@ -437,6 +449,7 @@ impl Llm {
                 Some(effort) => Some(effort.as_str().to_owned()),
                 None => settings.reasoning_effort.clone(),
             },
+            policy: compact::Policy::new(&crate::config::Config::default(), &settings),
             settings,
         })
     }
@@ -488,6 +501,7 @@ impl Llm {
         mut on_intermediate: impl FnMut(Usage, u64) -> Result<()>,
     ) -> Result<Reply> {
         let start = tools.context.borrow().len();
+        let window = tools.context.borrow().window;
         let result = self.run_turn(
             incoming,
             tools,
@@ -499,6 +513,7 @@ impl Llm {
         // complete tool pairs. Partial model output is never ingested.
         if result.is_err() && !tools.cancelled() {
             tools.context.borrow_mut().abort(start)?;
+            tools.context.borrow_mut().window = window;
         }
         tools.context.borrow_mut().persist(start)?;
         result
@@ -512,9 +527,6 @@ impl Llm {
         mut progress: impl FnMut(Progress) -> Result<()>,
         mut on_intermediate: impl FnMut(Usage, u64) -> Result<()>,
     ) -> Result<Reply> {
-        for message in incoming {
-            tools.context.borrow_mut().ingest(message, &[])?;
-        }
         let mode = self
             .settings
             .capabilities
@@ -579,6 +591,17 @@ impl Llm {
             .as_array()
             .context("Expected a message list")?
             .len();
+        let compact = |body: &Value,
+                       progress: &mut dyn FnMut(Progress) -> Result<()>,
+                       usage: &mut dyn FnMut(Usage, u64) -> Result<()>| {
+            self.auto_compact(tools, body, prefix, mode, progress, usage)
+        };
+        if self.policy.due(tools.context.borrow().window, false) {
+            compact(&body, &mut progress, &mut on_intermediate)?;
+        }
+        for message in incoming {
+            tools.context.borrow_mut().ingest(message, &[])?;
+        }
         let archive = |items: Vec<Value>, observations: &[context::Observation]| {
             tools.context.borrow_mut().ingest(
                 &Message::Exchange {
@@ -639,15 +662,20 @@ impl Llm {
         {
             mail_event(mail)?;
         }
+        let mut continuation = false;
         loop {
             if tools.cancelled() {
                 bail!("Stopped by user");
             }
+            body[key].as_array_mut().unwrap().truncate(prefix);
+            if continuation && self.policy.due(tools.context.borrow().window, false) {
+                compact(&body, &mut progress, &mut on_intermediate)?;
+            }
+            continuation = true;
             let initial_steers = tools.take_steers();
             if !initial_steers.is_empty() {
                 deliver_steers(initial_steers, None, false, &mut progress)?;
             }
-            body[key].as_array_mut().unwrap().truncate(prefix);
             tools.context.borrow_mut().project(self, tools, &mut body)?;
             let mut retries = 0;
             let (reply, calls) = loop {
@@ -687,6 +715,8 @@ impl Llm {
             if tools.cancelled() {
                 bail!("Stopped by user");
             }
+            let estimate = tools.context.borrow().estimate.unwrap_or(0);
+            tools.context.borrow_mut().window.observe(&reply, estimate);
             let pending = calls.pending();
             if pending {
                 on_intermediate(reply.usage, reply.text.len() as u64)?;
@@ -699,6 +729,7 @@ impl Llm {
                     parallel,
                     &mut progress,
                 )?;
+                tools.context.borrow_mut().window.add_outputs(&round[key]);
                 archive(
                     std::mem::take(round[key].as_array_mut().unwrap()),
                     &observations,
@@ -761,6 +792,12 @@ impl Llm {
                         .context
                         .borrow_mut()
                         .ingest(&Message::Assistant(reply.text.clone()), &[])?;
+                    if self.policy.due(tools.context.borrow().window, true) {
+                        body[key].as_array_mut().unwrap().truncate(prefix);
+                        // Optional maintenance must not discard the completed answer.
+                        let _ = compact(&body, &mut progress, &mut on_intermediate);
+                        tools.context.borrow_mut().estimate = Some(estimate);
+                    }
                     return Ok(reply);
                 }
             }
@@ -814,6 +851,9 @@ impl Llm {
                 })
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Request failed");
+            if error["error"]["code"] == "context_length_exceeded" {
+                bail!("HTTP {status}: context_length_exceeded: {message}");
+            }
             if retry::status(status.as_u16()) {
                 return Err(retry::failure(
                     format!("HTTP {status}: {message}"),

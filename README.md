@@ -132,6 +132,18 @@ Nexi keeps instructions and tool definitions stable across agents. The first con
 
 #### Context compaction
 
+Automatic compaction defaults to **75% of the active context window** (96,000 tokens when the window is unknown). To override it, place these global options **before any TOML table** in `~/.config/nexi-agent/config.toml`. They apply to every model, provider and subagent, not individual model settings or presets.
+
+```toml
+model_auto_compact_token_limit = 60000
+model_auto_compact_token_limit_scope = "total"
+model_post_turn_compact_threshold_percent = 0
+```
+
+The token limit must be positive; remove it to restore 75%. `total` counts the latest request including output plus new tool results, not cumulative session usage. `body_after_prefix` subtracts the first request's input in each window. A 95% safety cap applies in both modes. A post-turn percentage from 1 to 100 enables optional compaction after an answer at that percentage of the safety cap or when the ordinary trigger fires. Zero leaves it off.
+
+Nexi checks before adding the next prompt and before continuing a tool or steering round. Compaction makes a separate, potentially billable request. First-party OpenAI Responses uses a remote checkpoint; other endpoints generate a handoff with the active model and keep up to approximately 20,000 tokens of recent user text. The checkpoint replaces the active history, not the transcript or archived evidence. Checkpoints and usage baselines survive resume. A failed required compaction stops the turn; a failed optional post-turn compaction preserves the answer.
+
 Run `/compact` between turns to compact the main agent's context immediately. Nexi keeps the latest answer and required context, including your prompts. Older optional details leave the next request but remain available through `context_recall`. The chat transcript stays intact and the compaction boundary survives `/resume`.
 
 Main and every subagent use Reversible Context Projection before each inference, including tool follow-ups. Compaction makes no model requests. Each worker archives the original messages and provider responses with tool calls in a private temporary file and saves its context journal at the end of each turn. Each new tool observation gets its own event ID, including repeated operations on the same entity in one response. The next request acknowledges all pending calls. Historical evidence can be selected individually as complete call/output pairs with their images. When all records fit, Nexi reuses the original provider envelope including reasoning. Older journals keep their original IDs and batch granularity. The archive retains what the tool returned, including any truncation that the tool already applied.

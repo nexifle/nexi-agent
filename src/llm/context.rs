@@ -610,6 +610,8 @@ struct Entry {
 
 #[derive(Serialize, Deserialize)]
 struct SavedEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window: Option<super::compact::Window>,
     // Older journals used one ID for the entire batch. Preserve those IDs.
     #[serde(default)]
     split: bool,
@@ -630,6 +632,7 @@ pub(crate) struct Engine {
     task: String,
     recent: VecDeque<Id>,
     pending: Option<Id>,
+    pub(super) window: super::compact::Window,
     pub(crate) estimate: Option<u64>,
 }
 
@@ -646,6 +649,7 @@ impl Engine {
             task: String::new(),
             recent: VecDeque::new(),
             pending: None,
+            window: Default::default(),
             estimate: None,
         })
     }
@@ -694,6 +698,9 @@ impl Engine {
                     event.aborted,
                     event.compact_before,
                 )?;
+                if let Some(window) = event.window {
+                    self.window = window;
+                }
             }
         }
         Ok(revision)
@@ -719,12 +726,16 @@ impl Engine {
                 self.read(i + 1)?
             };
             turn.push(SavedEvent {
+                window: None,
                 split: entry.batch.is_some(),
                 message,
                 observations,
                 aborted: entry.aborted,
                 compact_before: entry.compact_before,
             });
+        }
+        if let Some(last) = turn.last_mut() {
+            last.window = Some(self.window);
         }
         let mut line = serde_json::to_vec(&turn)?;
         line.push(b'\n');
@@ -868,6 +879,7 @@ impl Engine {
                 Message::Assistant(text) => {
                     items_cost(&[json!({"role":"assistant","content":text})])
                 }
+                Message::Checkpoint { .. } => 0,
                 Message::Exchange { items, .. } => items_cost(items),
             },
         });
@@ -901,6 +913,16 @@ impl Engine {
                     index.record(id, observation);
                     index.revision = index.revision.max(observation.revision);
                 }
+            }
+            Message::Checkpoint { .. } => {
+                self.acknowledge();
+                self.pins.clear();
+                self.pins.push(id);
+                for index in self.scopes.values_mut() {
+                    index.mail.clear();
+                }
+                self.start_checkpoint(id);
+                self.window = Default::default();
             }
             Message::Assistant(_) => {}
         }
@@ -1067,6 +1089,17 @@ impl Engine {
         Ok(match message {
             Message::User { text, images } => vec![client.api.user_message(&text, &images)],
             Message::Assistant(text) => vec![json!({"role":"assistant","content":text})],
+            Message::Checkpoint {
+                endpoint,
+                model,
+                mut items,
+            } => {
+                // Never forward opaque provider state to a different target.
+                if endpoint != client.endpoint.as_str() || model != client.model {
+                    items.retain(|item| item["content"].is_string());
+                }
+                items
+            }
             Message::Exchange { items, .. } => items,
         })
     }
@@ -1080,6 +1113,23 @@ impl Engine {
         Ok(true)
     }
 
+    pub(super) fn user_texts(&self) -> Result<Vec<String>> {
+        let mut texts = Vec::new();
+        for &id in &self.pins {
+            match self.read(id)?.0 {
+                Message::User { text, .. } if !text.is_empty() => texts.push(text),
+                Message::Checkpoint { items, .. } => texts.extend(
+                    items
+                        .iter()
+                        .filter(|item| item["role"] == "user")
+                        .filter_map(|item| item["content"].as_str().map(str::to_owned)),
+                ),
+                _ => {}
+            }
+        }
+        Ok(texts)
+    }
+
     fn start_checkpoint(&mut self, id: Id) {
         self.recent.clear();
         self.checkpoint_at = id;
@@ -1089,6 +1139,7 @@ impl Engine {
     }
 
     fn compact_recent(&mut self) {
+        self.window = Default::default();
         // A failed turn may have reserved IDs after the last valid reply.
         if let Some(&id) = self.recent.back() {
             let first = self.entries[id - 1].batch.map_or(id, |batch| batch.first);
@@ -1305,7 +1356,7 @@ fn state_item(id: Id, rows: &BTreeMap<(String, String), Value>, kind: &str, role
 
 // Use Nexi's UTF-8 proxy, including serialized framing, instructions and schemas.
 // The final rendered body is checked again before any network request.
-fn cost(value: &Value) -> u64 {
+pub(super) fn cost(value: &Value) -> u64 {
     // Account for images as visual input instead of tokenizing base64 transport.
     // Each image reserves 1,024 estimated tokens, independent of the protocol.
     match value {

@@ -9,11 +9,29 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoCompactScope {
+    #[default]
+    Total,
+    BodyAfterPrefix,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    value == &T::default()
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(try_from = "RawConfig")]
 pub struct Config {
     #[serde(default)]
     pub default_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_auto_compact_token_limit: Option<NonZeroU64>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub model_auto_compact_token_limit_scope: AutoCompactScope,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub model_post_turn_compact_threshold_percent: u8,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effort_overrides: BTreeMap<String, Effort>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -37,6 +55,11 @@ pub struct Config {
 impl PartialEq for Config {
     fn eq(&self, other: &Self) -> bool {
         self.default_model == other.default_model
+            && self.model_auto_compact_token_limit == other.model_auto_compact_token_limit
+            && self.model_auto_compact_token_limit_scope
+                == other.model_auto_compact_token_limit_scope
+            && self.model_post_turn_compact_threshold_percent
+                == other.model_post_turn_compact_threshold_percent
             && self.effort_overrides == other.effort_overrides
             && self.presets == other.presets
             && self.providers == other.providers
@@ -54,6 +77,16 @@ pub fn supports_effort(settings: Option<&ModelSettings>, level: Effort) -> bool 
 }
 
 impl Config {
+    /// The global trigger defaults to 75% of the raw window. Explicit limits may
+    /// raise it up to 95%. Use the projection fallback for missing window metadata.
+    pub fn auto_compact_limit(&self, window: Option<u64>) -> u64 {
+        let window = u128::from(window.unwrap_or(128_000));
+        match self.model_auto_compact_token_limit {
+            Some(limit) => limit.get().min((window * 95 / 100) as u64),
+            None => (window * 75 / 100) as u64,
+        }
+    }
+
     /// Expand presets and resolve logical effort overrides without changing provider defaults.
     pub fn with_efforts(&self) -> Self {
         let mut runtime = self.clone();
@@ -799,6 +832,7 @@ impl Config {
     /// verbatim in its status line. Validation itself never writes to disk.
     #[allow(dead_code, reason = "validates a config before the wizard writes it")]
     pub fn validate(&self) -> Result<()> {
+        validate_post_turn_threshold(self.model_post_turn_compact_threshold_percent)?;
         for (name, preset) in &self.presets {
             ensure!(
                 valid_provider_key(name),
@@ -1283,6 +1317,12 @@ struct RawConfig {
     #[serde(default)]
     default_model: String,
     #[serde(default)]
+    model_auto_compact_token_limit: Option<NonZeroU64>,
+    #[serde(default)]
+    model_auto_compact_token_limit_scope: AutoCompactScope,
+    #[serde(default)]
+    model_post_turn_compact_threshold_percent: u8,
+    #[serde(default)]
     effort_overrides: BTreeMap<String, Effort>,
     #[serde(default)]
     presets: BTreeMap<String, ModelSettings>,
@@ -1460,10 +1500,20 @@ impl<'de> Deserialize<'de> for RawSettingsEntry {
     }
 }
 
+fn validate_post_turn_threshold(percent: u8) -> Result<()> {
+    ensure!(
+        percent <= 100,
+        "model_post_turn_compact_threshold_percent must be between 0 and 100"
+    );
+    Ok(())
+}
+
 impl TryFrom<RawConfig> for Config {
     type Error = String;
 
     fn try_from(raw: RawConfig) -> std::result::Result<Self, Self::Error> {
+        validate_post_turn_threshold(raw.model_post_turn_compact_threshold_percent)
+            .map_err(|e| e.to_string())?;
         for (name, preset) in &raw.presets {
             if !valid_provider_key(name) {
                 return Err(format!(
@@ -1564,6 +1614,10 @@ impl TryFrom<RawConfig> for Config {
 
         Ok(Config {
             default_model: raw.default_model,
+            model_auto_compact_token_limit: raw.model_auto_compact_token_limit,
+            model_auto_compact_token_limit_scope: raw.model_auto_compact_token_limit_scope,
+            model_post_turn_compact_threshold_percent: raw
+                .model_post_turn_compact_threshold_percent,
             effort_overrides,
             presets: raw.presets,
             providers,
@@ -2654,12 +2708,40 @@ fn patch_presets(
 }
 
 impl Config {
+    fn patch_compaction(&self, doc: &mut toml_edit::DocumentMut, old: &Self) -> Result<()> {
+        if self.model_auto_compact_token_limit != old.model_auto_compact_token_limit {
+            let key = "model_auto_compact_token_limit";
+            if let Some(limit) = self.model_auto_compact_token_limit {
+                set_value_preserving_decor(&mut doc[key], u64_to_i64(limit.get())?.into());
+            } else {
+                doc.remove(key);
+            }
+        }
+        if self.model_auto_compact_token_limit_scope != old.model_auto_compact_token_limit_scope {
+            let scope = match self.model_auto_compact_token_limit_scope {
+                AutoCompactScope::Total => "total",
+                AutoCompactScope::BodyAfterPrefix => "body_after_prefix",
+            };
+            set_string_preserving_decor(&mut doc["model_auto_compact_token_limit_scope"], scope);
+        }
+        let percent = self.model_post_turn_compact_threshold_percent;
+        if percent != old.model_post_turn_compact_threshold_percent {
+            validate_post_turn_threshold(percent)?;
+            set_value_preserving_decor(
+                &mut doc["model_post_turn_compact_threshold_percent"],
+                i64::from(percent).into(),
+            );
+        }
+        Ok(())
+    }
+
     fn to_document(&self) -> Result<toml_edit::DocumentMut> {
         let mut doc = toml_edit::DocumentMut::new();
         doc.insert(
             "default_model",
             toml_edit::Item::Value(toml_edit::Value::from(self.default_model.as_str())),
         );
+        self.patch_compaction(&mut doc, &Self::default())?;
         if !self.presets.is_empty() {
             doc.insert(
                 "presets",
@@ -2685,6 +2767,7 @@ impl Config {
         if old.default_model != self.default_model {
             set_string_preserving_decor(&mut doc["default_model"], &self.default_model);
         }
+        self.patch_compaction(doc, old)?;
         patch_presets(doc, &old.presets, &self.presets)?;
 
         let legacy_efforts = legacy_effort_keys_in_doc(doc);
@@ -3248,6 +3331,69 @@ mod tests {
 
     fn toml_text(config: &Config) -> String {
         toml::to_string(config).unwrap()
+    }
+
+    #[test]
+    fn auto_compact_limit_uses_global_override_and_window_cap() {
+        let mut config = Config::default();
+        assert_eq!(config.auto_compact_limit(None), 96_000);
+        assert_eq!(config.auto_compact_limit(Some(1_003)), 752);
+        config.model_auto_compact_token_limit = NonZeroU64::new(900);
+        assert_eq!(config.auto_compact_limit(Some(1_000)), 900);
+        assert_eq!(config.auto_compact_limit(Some(503)), 477);
+        assert_eq!(config.auto_compact_limit(None), 900);
+        assert_eq!(config.auto_compact_limit(Some(u64::MAX)), 900);
+    }
+
+    #[test]
+    fn global_compaction_round_trips_and_patches_without_model_settings() {
+        let mut config = valid_config();
+        config.model_auto_compact_token_limit = NonZeroU64::new(40_000);
+        config.model_auto_compact_token_limit_scope = AutoCompactScope::BodyAfterPrefix;
+        config.model_post_turn_compact_threshold_percent = 100;
+        assert_eq!(
+            toml::from_str::<Config>(&toml_text(&config)).unwrap(),
+            config
+        );
+        assert!(config.with_efforts().providers["p"].settings.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap().unwrap(), config);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#"model_auto_compact_token_limit_scope = "body_after_prefix""#));
+        fs::write(&path, text.replace("40000", "40000 # custom limit")).unwrap();
+        config.model_auto_compact_token_limit = NonZeroU64::new(30_000);
+        config.save(&path).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("30000 # custom limit")
+        );
+        let defaults = valid_config();
+        defaults.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap().unwrap(), defaults);
+    }
+
+    #[test]
+    fn compaction_settings_are_global_only_and_validated() {
+        for invalid in [
+            "model_auto_compact_token_limit = 0",
+            "model_post_turn_compact_threshold_percent = 101",
+            r#"model_auto_compact_token_limit_scope = "unknown""#,
+            "[presets.example]\nmodel_auto_compact_token_limit = 100",
+            r#"[providers.p]
+api = "responses"
+base_url = "https://example.com"
+models = [{ id = "m", model_auto_compact_token_limit = 100 }]"#,
+        ] {
+            assert!(toml::from_str::<Config>(invalid).is_err(), "{invalid}");
+        }
+        let config = Config {
+            model_post_turn_compact_threshold_percent: 101,
+            ..Config::default()
+        };
+        assert!(config.validate().is_err());
     }
 
     #[test]

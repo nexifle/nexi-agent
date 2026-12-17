@@ -186,7 +186,7 @@ fn build_client(config: &Config, pinned: Option<&str>) -> Result<Llm> {
     {
         bail!("Model {model} is disabled: enable it in the model detail page first");
     }
-    Llm::new(&provider, &model)
+    Ok(Llm::new(&provider, &model)?.with_compaction(config))
 }
 
 fn selection_label(provider: &Provider, selection: &str, model: &str) -> String {

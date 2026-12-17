@@ -447,6 +447,7 @@ impl Member {
                 },
                 |progress| {
                     self.log(match progress {
+                        Progress::Compaction(message) => message.to_owned(),
                         Progress::Superseded => String::new(),
                         Progress::Steered { .. } => return self.check(),
                         Progress::Commentary(t) | Progress::Retrying(t) => t,
@@ -742,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_child_keeps_the_answer_and_tool_output_after_high_usage() {
+    fn idle_child_compacts_before_new_input_and_can_recall_evidence() {
         let f = Fixture::configured(
             true,
             json!({"context_window":200000,"max_output_tokens":160000}),
@@ -783,10 +784,21 @@ mod tests {
             .unwrap();
         assert!(f.wait().contains("Read complete"));
         f.team.send(Some(0), 1, "Continue").unwrap();
+        let (summary, snapshot) = f.capture("CONTEXT CHECKPOINT COMPACTION");
+        let history = snapshot["messages"].to_string();
+        assert!(history.contains("Read complete") && history.contains("archived observation"));
+        assert!(
+            !snapshot["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["content"] == "Continue")
+        );
+        f.answer(summary, "Reader handoff");
         let (req, body) = f.capture("Continue");
         let messages = body["messages"].to_string();
-        assert!(messages.contains("Keep this requirement") && messages.contains("Read complete"));
-        assert!(messages.contains("archived observation"));
+        assert!(messages.contains("Keep this requirement") && messages.contains("Reader handoff"));
+        assert!(!messages.contains("archived observation"));
         f.calls(req, &[("context_recall", json!({"ref":"event:2"}))]);
         f.answer(f.receive("archived observation"), "Recovered");
         assert!(f.wait().contains("Recovered"));
@@ -833,6 +845,13 @@ mod tests {
                 f.calls(f.receive(task), &[("read", json!({"path":"large"}))]);
                 let (request, body) = f.capture("Archived at event:2");
                 let items = body[key].as_array().unwrap();
+                assert!(
+                    items.last().unwrap()["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("CONTEXT CHECKPOINT COMPACTION")
+                );
+                let items = &items[..items.len() - 1];
                 let tail = items.last().unwrap();
                 assert_eq!(tail["role"], "user");
                 assert!(
@@ -852,8 +871,9 @@ mod tests {
                 );
                 assert!(!body.to_string().contains("private observation line"));
                 assert!(body.to_string().len() <= 20_000);
+                f.answer(request, "Retrieve event:2");
                 f.calls(
-                    request,
+                    f.receive("Retrieve event:2"),
                     &[("context_recall", json!({"ref":"event:2","limit":900}))],
                 );
                 let (request, body) = f.capture("private observation line");

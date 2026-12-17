@@ -828,6 +828,7 @@ impl Chat {
         use crate::llm::Progress;
         self.retry = None;
         match event {
+            Progress::Compaction(message) => self.retry = Some(message.to_owned()),
             Progress::Superseded | Progress::Retrying(_) => {
                 // Only the live tail can be discarded: attachments and activities
                 // refer to earlier messages by index.

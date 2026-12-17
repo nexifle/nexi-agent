@@ -1,0 +1,198 @@
+//! Local compaction uses a normal model request without publishing its output.
+use super::*;
+
+const SUMMARIZATION_PROMPT: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+
+Include:
+- Current progress and key decisions made
+- Important context, constraints, or user preferences
+- What remains to be done (clear next steps)
+- Any critical data, examples, or references needed to continue
+
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+";
+
+pub(super) const SUMMARY_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:";
+const USER_MESSAGE_MAX_TOKENS: usize = 20_000;
+
+pub(super) fn summarize(
+    client: &Llm,
+    tools: &Tools,
+    mut body: Value,
+    mode: Tristate,
+    users: Vec<String>,
+) -> Result<(Vec<Value>, Reply)> {
+    let api = client.api;
+    let key = api.input_key();
+    // Keep the same tool schemas as the original prefix (they may contain
+    // instructions). Never execute calls from a checkpoint request.
+    body[key]
+        .as_array_mut()
+        .context("Expected a message list")?
+        .push(api.user_message(SUMMARIZATION_PROMPT, &[]));
+    let limit = client
+        .settings
+        .advanced
+        .as_ref()
+        .and_then(|a| a.max_retries)
+        .unwrap_or(3);
+    let mut retries = 0;
+    let reply = loop {
+        ensure!(!tools.cancelled(), "Stopped by user");
+        if let Some(member) = &tools.member {
+            member.check()?;
+        }
+        let mut calls = Calls::default();
+        match client.request_once(&mut body, mode, &mut calls, |_, _| Ok(()), &tools.cancel) {
+            Ok(reply) => {
+                ensure!(
+                    !calls.pending(),
+                    "The compaction request returned tool calls"
+                );
+                ensure!(
+                    !reply.text.trim().is_empty(),
+                    "The compaction request returned no summary"
+                );
+                break reply;
+            }
+            Err(error) if super::compact::overflow(&error) => {
+                if !remove_oldest(body[key].as_array_mut().unwrap()) {
+                    return Err(error);
+                }
+                retries = 0;
+            }
+            Err(error) => {
+                let Some(delay) = retry::delay(&error, retries).filter(|_| retries < limit) else {
+                    return Err(error);
+                };
+                retries += 1;
+                let start = std::time::Instant::now();
+                while let Some(left) = delay.checked_sub(start.elapsed()) {
+                    ensure!(!tools.cancelled(), "Stopped by user");
+                    std::thread::sleep(left.min(Duration::from_millis(25)));
+                }
+            }
+        }
+    };
+    let items = replacement(api, users, &reply.text, USER_MESSAGE_MAX_TOKENS);
+    Ok((items, reply))
+}
+
+// Trim only the request copy. Keep the system instructions and final compaction
+// prompt, and never leave a tool result without its corresponding call.
+fn remove_oldest(items: &mut Vec<Value>) -> bool {
+    let first = usize::from(items.first().is_some_and(|item| item["role"] == "system"));
+    if items.len() <= first + 1 {
+        return false;
+    }
+    let item = items.remove(first);
+    if item["tool_calls"].is_array() {
+        while items[first]["role"] == "tool" {
+            items.remove(first);
+        }
+    } else if item["type"] == "function_call"
+        && let Some(index) = items
+            .iter()
+            .position(|v| v["type"] == "function_call_output" && v["call_id"] == item["call_id"])
+    {
+        items.remove(index);
+    }
+    true
+}
+
+fn replacement(api: Api, users: Vec<String>, summary: &str, mut remaining: usize) -> Vec<Value> {
+    let mut items = Vec::new();
+    for mut text in users.into_iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        if text
+            .strip_prefix(SUMMARY_PREFIX)
+            .is_some_and(|tail| tail.starts_with('\n'))
+        {
+            continue;
+        }
+        // Codex estimates each message separately at four bytes per token.
+        // The truncation marker is outside the retained text budget.
+        let tokens = text.len().div_ceil(4);
+        if tokens > remaining {
+            let half = remaining * 2;
+            let removed =
+                text.floor_char_boundary(half)..text.ceil_char_boundary(text.len() - half);
+            text.replace_range(
+                removed,
+                &format!("…{} tokens truncated…", tokens - remaining),
+            );
+        }
+        items.push(api.user_message(&text, &[]));
+        remaining = remaining.saturating_sub(tokens);
+    }
+    items.reverse();
+    items.push(api.user_message(&format!("{SUMMARY_PREFIX}\n{summary}"), &[]));
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_recent_users_in_order_without_old_summaries() {
+        let users = vec![
+            "old".into(),
+            "1234".into(),
+            format!("{SUMMARY_PREFIX}\nprevious"),
+            "a".into(),
+        ];
+        let items = replacement(Api::Responses, users, "new", 2);
+        assert_eq!(
+            items,
+            vec![
+                json!({"role":"user","content":"1234"}),
+                json!({"role":"user","content":"a"}),
+                json!({"role":"user","content":format!("{SUMMARY_PREFIX}\nnew")}),
+            ]
+        );
+    }
+
+    #[test]
+    fn truncates_only_the_boundary_user_at_character_boundaries() {
+        let users = vec!["old".into(), "a日middle本b".into(), "new".into()];
+        let items = replacement(Api::ChatCompletions, users, "summary", 2);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["content"], "a…3 tokens truncated…b");
+        assert_eq!(items[1]["content"], "new");
+    }
+
+    #[test]
+    fn overflow_removes_chat_batch_but_not_system_or_prompt() {
+        let system = json!({"role":"system","content":"instructions"});
+        let prompt = Api::ChatCompletions.user_message(SUMMARIZATION_PROMPT, &[]);
+        let mut items = vec![
+            system.clone(),
+            json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]}),
+            json!({"role":"tool","tool_call_id":"a"}),
+            json!({"role":"tool","tool_call_id":"b"}),
+            prompt.clone(),
+        ];
+        assert!(remove_oldest(&mut items));
+        assert!(!remove_oldest(&mut items));
+        assert_eq!(items, vec![system, prompt]);
+    }
+
+    #[test]
+    fn overflow_removes_only_the_matching_responses_output() {
+        let call = |id| json!({"type":"function_call","call_id":id});
+        let output = |id| json!({"type":"function_call_output","call_id":id});
+        let prompt = Api::Responses.user_message(SUMMARIZATION_PROMPT, &[]);
+        let mut items = vec![
+            call("a"),
+            call("b"),
+            output("a"),
+            output("b"),
+            prompt.clone(),
+        ];
+        assert!(remove_oldest(&mut items));
+        assert_eq!(items, vec![call("b"), output("b"), prompt]);
+    }
+}

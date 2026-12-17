@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 /// Progress is local to the transcript. Never forward file contents or tool output.
 #[derive(Debug, PartialEq)]
 pub enum Progress {
+    Compaction(&'static str),
     Commentary(String),
     Steered {
         reply: Option<String>,
@@ -619,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn high_usage_keeps_tool_history_across_steers() {
+    fn high_usage_compacts_complete_tool_round_before_delivering_steers() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("note"), "hello").unwrap();
         let tools = Tools::new(dir.path()).unwrap();
@@ -672,8 +673,15 @@ mod tests {
             ))
             .unwrap();
 
-        // Queue a steer before delivering the intermediate reply.
-        let req2 = receive();
+        // Queue a steer while the private handoff is being generated.
+        let mut req2 = receive();
+        let snapshot: Value = serde_json::from_reader(req2.as_reader()).unwrap();
+        assert!(snapshot.to_string().contains("hello"));
+        assert!(
+            snapshot
+                .to_string()
+                .contains("CONTEXT CHECKPOINT COMPACTION")
+        );
         steers
             .lock()
             .unwrap()
@@ -698,7 +706,10 @@ mod tests {
         let mut body = String::new();
         request.as_reader().read_to_string(&mut body).unwrap();
         assert!(
-            body.contains("hello") && body.contains("intermediate") && body.contains("follow up")
+            !body.contains("hello")
+                && body.contains("intermediate")
+                && body.contains("follow up")
+                && body.contains("Another language model")
         );
         request
             .respond(Response::from_string(
