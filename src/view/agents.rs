@@ -760,6 +760,23 @@ mod tests {
             "{frame:?}"
         );
 
+        // A short viewport forces the detail log to scroll. At the bottom,
+        // repeated wheel and Page Down inputs must not even clear the screen.
+        let size = (100, 10);
+        let bottom = renderer.render(&mut chat, size).to_owned();
+        assert!(bottom.contains("line two"));
+        chat.input(b"\x1b[<64;80;5M");
+        assert!(!renderer.render(&mut chat, size).is_empty());
+        assert!(chat.panel.as_ref().unwrap().offset > 0);
+        chat.input(b"\x1b[<65;80;5M");
+        assert_eq!(renderer.render(&mut chat, size), bottom);
+        for _ in 0..16 {
+            for input in [b"\x1b[<65;80;5M".as_slice(), b"\x1b[6~"] {
+                chat.input(input);
+                assert!(renderer.render(&mut chat, size).is_empty());
+            }
+        }
+
         // Also smoke-render narrow mode without panicking.
         let _ = renderer.render(&mut chat, (40, 15));
         team.close();

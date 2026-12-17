@@ -935,6 +935,7 @@ pub struct Renderer {
     history: History,
     links: Vec<ImageLink>,
     frame: String,
+    agents_frame: String,
     draft: Vec<usize>,
     size: (usize, usize),
     viewport: Viewport,
@@ -1191,29 +1192,40 @@ impl Renderer {
         frame.clear();
         let inline = chat.picker.as_ref().and_then(|p| p.inline_command());
         let choices_open = inline.is_some();
-        let resized = self.size != size || self.choices_open != choices_open;
+        let mut resized = self.size != size || self.choices_open != choices_open;
         self.choices_open = choices_open;
         self.size = size;
         frame.push_str("\x1b[?25l");
+        let too_small = cols < 8 || rows < 3;
+        let fullscreen_picker = chat.picker.is_some() && !choices_open;
+        if !too_small && !fullscreen_picker && chat.panel.is_some() {
+            self.links.clear();
+            // The agents panel clears the screen. Never replay that clear for
+            // unchanged output, e.g. wheel events at the end of the log.
+            agents::draw(frame, chat, cols, rows);
+            if !resized && *frame == self.agents_frame {
+                return "";
+            }
+            std::mem::swap(frame, &mut self.agents_frame);
+            return &self.agents_frame;
+        }
+        if !self.agents_frame.is_empty() {
+            self.agents_frame.clear();
+            resized = true; // Restore the underlying screen after leaving the panel.
+        }
         if resized {
             self.links.clear();
             frame.push_str(BASE);
             frame.push_str("\x1b[H\x1b[2J");
             frame.push_str(RESET);
         }
-        if cols < 8 || rows < 3 {
+        if too_small {
             return frame;
         }
-        if chat.picker.is_some() && !choices_open {
+        if fullscreen_picker {
             self.size = (0, 0);
             self.links.clear();
             resume::draw(frame, chat, cols, rows);
-            return frame;
-        }
-        if chat.panel.is_some() {
-            self.size = (0, 0);
-            self.links.clear();
-            agents::draw(frame, chat, cols, rows);
             return frame;
         }
         let width = cols - TEXT_COL;
