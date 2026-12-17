@@ -823,7 +823,7 @@ impl Member {
                 Ok(client) => client,
                 Err(err) => {
                     self.team
-                        .finish(self.id, Status::Failed, format!("Failed · {err}"));
+                        .finish(self.id, Status::Failed, format!("Failed · {err:#}"));
                     return Ok(());
                 }
             };
@@ -1027,7 +1027,7 @@ pub fn definitions() -> [Value; 5] {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional registered model ID from config.toml (e.g. 'provider/model' or a unique model ID). Omit or pass null to inherit your current model. Never set this unless explicitly instructed by the user (or relayed by your invoker); call list_models first."
+                    "description": "Optional registered model ID from config.toml (e.g. 'provider/model' or a unique model ID). Omit to inherit your current model. Never set this unless explicitly instructed by the user (or relayed by your invoker); call list_models first."
                 }
             }),
             &["name", "task"],
@@ -2156,9 +2156,11 @@ mod tests {
                 ..Default::default()
             },
         );
+        let mut badhdr = chat_provider(&server1, &["m1"]);
+        badhdr.headers.insert("bad header".into(), "value".into());
         let config = Config {
             default_model: "p1/m1".into(),
-            providers: BTreeMap::from([("p1".into(), p1)]),
+            providers: BTreeMap::from([("p1".into(), p1), ("badhdr".into(), badhdr)]),
             ..Config::default()
         }
         .with_efforts();
@@ -2170,7 +2172,8 @@ mod tests {
             json!([
                 {"name":"supervisor","parent":null,"status":"Running","log":[],"inbox":[],"draft":""},
                 {"name":"gone","parent":0,"status":"Idle","model":"p1/missing","log":[],"inbox":[],"draft":""},
-                {"name":"off","parent":0,"status":"Idle","model":"p1/disabled","log":[],"inbox":[],"draft":""}
+                {"name":"off","parent":0,"status":"Idle","model":"p1/disabled","log":[],"inbox":[],"draft":""},
+                {"name":"badhdr","parent":0,"status":"Idle","model":"badhdr/m1","log":[],"inbox":[],"draft":""}
             ])
             .to_string(),
         )
@@ -2183,6 +2186,7 @@ mod tests {
         let snap = team.snapshot(usize::MAX);
         assert_eq!(snap[1].status, Status::Idle);
         assert_eq!(snap[2].status, Status::Idle);
+        assert_eq!(snap[3].status, Status::Idle);
 
         team.send(None, 1, "wake gone").unwrap();
         let gone_notice = wait_mail(&team);
@@ -2199,6 +2203,16 @@ mod tests {
             "{off_notice}"
         );
         assert_eq!(team.snapshot(2)[2].status, Status::Failed);
+
+        team.send(None, 3, "wake badhdr").unwrap();
+        let badhdr_notice = wait_mail(&team);
+        assert!(
+            badhdr_notice
+                .split_once("From supervisor/badhdr · Failed · Invalid header name: bad header: ")
+                .is_some_and(|(_, cause)| !cause.trim().is_empty()),
+            "{badhdr_notice}"
+        );
+        assert_eq!(team.snapshot(3)[3].status, Status::Failed);
         assert!(server1.try_recv().unwrap().is_none());
         team.close();
     }
@@ -2444,11 +2458,12 @@ mod tests {
         }
         let spawn = &defs[0];
         assert_eq!(spawn["parameters"]["required"], json!(["name", "task"]));
-        assert!(spawn["parameters"]["properties"].get("model").is_some());
+        assert_eq!(spawn["parameters"]["properties"]["model"]["type"], "string");
         let spawn_desc = spawn["description"].as_str().unwrap();
         let model_desc = spawn["parameters"]["properties"]["model"]["description"]
             .as_str()
             .unwrap();
+        assert!(!model_desc.contains("null"), "{model_desc}");
         for text in [spawn_desc, model_desc] {
             assert!(text.contains("explicitly instructed"), "{text}");
             assert!(text.contains("list_models"), "{text}");

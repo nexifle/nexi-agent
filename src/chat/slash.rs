@@ -25,7 +25,7 @@ impl Default for Registry {
             "Start a new session (alias for /new)",
             Chat::new_session,
         );
-        commands.register("/compact", "Compact the main agent's context now", |chat| {
+        commands.register("/compact", "Compact the supervisor's context now", |chat| {
             chat.draft.clear();
             chat.cursor = 0;
             chat.attachments.clear();

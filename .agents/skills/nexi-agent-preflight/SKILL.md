@@ -160,7 +160,7 @@ HOME="$NO_TTY_HOME" ./target/release/nexi < /dev/null; echo "no_tty_exit=$?"
 rm -rf "$NO_TTY_HOME"
 ```
 
-Expected: `Error: Jalankan nexi di terminal interaktif.` and
+Expected: `Error: Run nexi in an interactive terminal.` and
 `no_tty_exit=1`.
 
 ## Step 5: render benchmark still builds (only when `view.rs`/renderer changed)
@@ -184,7 +184,7 @@ step exists so a broken example is noticed even when the gate was skipped.
 | 6 | `cargo test` | exit 0, 0 failed, 0 ignored, count not lower |
 | 7 | no `#[ignore]` | `NO_IGNORED_TESTS` |
 | 8 | `cargo build --release` | exit 0, binary present, SHA recorded |
-| 9 | no-tty refusal | exit 1 with the Indonesian guard message |
+| 9 | no-tty refusal | exit 1 with the English guard message |
 | 10 | tree unchanged by the gate | `git status --short` identical to step 0 |
 
 All ten green is `QA_passed` for the build/gate half only. The behaviour is

@@ -1525,7 +1525,7 @@ mod tests {
         chat.input(b"/");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains("› /agents"));
-        assert!(frame.contains("Compact the main agent's context now"));
+        assert!(frame.contains("Compact the supervisor's context now"));
         assert!(frame.contains("Edit global configuration settings"));
         assert!(frame.contains("Adjust thinking effort for the active model"));
         assert!(frame.contains("Exit Nexi"));
