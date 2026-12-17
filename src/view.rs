@@ -348,7 +348,7 @@ struct History {
 }
 
 fn has_padding(role: char) -> bool {
-    matches!(role, '›' | '●' | '!')
+    matches!(role, '›' | '●' | '!' | '◆')
 }
 
 impl History {
@@ -407,25 +407,34 @@ impl History {
         self.width = width;
         self.padded = padded;
         for (id, (mark, text)) in chat.messages.iter().enumerate().skip(self.parsed) {
+            let pad = padded && has_padding(*mark);
+            // Share padding only on the same background. A user bubble's
+            // tinted padding cannot replace a blank row outside the bubble.
+            if pad && id > 0 {
+                let prev = id - 1;
+                let (role, source) = &chat.messages[prev];
+                if has_padding(*role) && (*role == '›') == (*mark == '›') {
+                    let separator = if *role == '◆' {
+                        usize::MAX
+                    } else {
+                        self.documents
+                            .get(&prev)
+                            .map_or(source.len(), |d| d.text.len())
+                            + 2
+                    };
+                    // A streamed reply may have already consumed the separator.
+                    if self.extra.last() == Some(&(prev, separator)) {
+                        self.extra.pop();
+                    }
+                }
+            }
             if let Some(group) = chat.activities.get(&id) {
-                // Activity blocks carry their own padding rows (the MAX
-                // sentinel) so they never stick to the bubble above them
-                // when no narration precedes the tool calls. In padded
-                // mode the implicit row of this message is the leading
-                // blank row (like a bubble top), and the action rows
-                // shift by one; the trailing sentinel closes the block.
-                // Drop rows an earlier pass left for this id; they can only
-                // sit at the tail here because indexing is in message order.
-                // (Retaining by id would break the ordering start relies on.)
-                while matches!(self.extra.last(), Some(&(msg, _)) if msg == id) {
-                    self.extra.pop();
-                }
-                let shift = usize::from(padded);
-                if group.actions.len() > 1 {
-                    self.extra
-                        .extend((1..=group.actions.len()).map(|row| (id, row + shift)));
-                }
-                if padded {
+                // The implicit row is either the first activity row or top padding.
+                let count = group.actions.len();
+                let rows = count + usize::from(count > 1);
+                self.extra
+                    .extend((1..rows + usize::from(pad)).map(|row| (id, row)));
+                if pad {
                     self.extra.push((id, usize::MAX));
                 }
                 continue;
@@ -444,28 +453,8 @@ impl History {
             let doc = self.documents.get(&id);
             let visible = doc.map_or(text.as_str(), |d| d.text.as_str());
             self.max_width = self.max_width.max(visible.len());
-            let pad = padded && has_padding(*mark);
             if !pad && visible.len() <= width && visible.is_ascii() && !visible.contains('\n') {
                 continue;
-            }
-            // Share the preceding separator only once. Re-indexing a streamed
-            // reply keeps earlier rows, so the separator may already be gone.
-            if pad && id > 0 {
-                let prev = id - 1;
-                let (role, source) = &chat.messages[prev];
-                let separator = if *role == *mark {
-                    let len = self
-                        .documents
-                        .get(&prev)
-                        .map_or(source.len(), |d| d.text.len());
-                    len + 2
-                } else {
-                    // Only activity blocks use this sentinel.
-                    usize::MAX
-                };
-                if self.extra.last() == Some(&(prev, separator)) {
-                    self.extra.pop();
-                }
             }
             let len = visible.len();
             let line = |start| {
@@ -482,11 +471,6 @@ impl History {
                 self.extra.push((id, len + 2));
             }
         }
-        // Virtual rows = one implicit row per message plus the extra
-        // rows. A padded activity block's leading sentinel occupies its
-        // implicit row, so only the trailing sentinel (and any wrapped
-        // action rows) add rows; counting activities.len() here would
-        // invent a phantom row at the tail.
         self.indexed = chat.messages.len();
         self.parsed = chat.messages.len();
         if let Some(anchor) = anchor {
@@ -871,15 +855,9 @@ impl Viewport {
                 }
                 let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
                 if let Some(group) = chat.activities.get(&id) {
-                    // Activity offsets shift by one in padded mode (the
-                    // implicit row is the leading blank row); the trailing
-                    // sentinel draws nothing. Undo the shift here.
-                    let act_row = if start == usize::MAX {
-                        usize::MAX
-                    } else {
-                        start.saturating_sub(usize::from(history.padded))
-                    };
-                    draw_activity(frame, group, act_row, history.width);
+                    if mark == '◆' {
+                        draw_activity(frame, group, offset, history.width);
+                    }
                 } else if mark == '…' {
                     write!(
                         frame,
@@ -2976,6 +2954,44 @@ mod tests {
     }
 
     #[test]
+    fn user_bubble_keeps_a_base_row_between_activity_blocks() {
+        use crate::llm::Progress::*;
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        renderer.set_background([40, 44, 52]);
+        for target in ["first", "second", "third"] {
+            chat.progress(Started {
+                name: "exec".into(),
+                target: target.into(),
+            });
+            chat.progress(Finished { error: None });
+            renderer.render(&mut chat, (80, 24));
+            if target == "second" {
+                chat.messages.push(('›', "adjust".into()));
+                renderer.render(&mut chat, (80, 24));
+            }
+        }
+        for size in [(80, 24), (40, 6), (40, 24)] {
+            let frame = renderer.render(&mut chat, size);
+            if size == (40, 24) {
+                assert_eq!(frame.matches("2 commands").count(), 1);
+                assert_eq!(frame.matches("third").count(), 1);
+            }
+            let history = &renderer.history;
+            let marks: String = (0..renderer.viewport.total)
+                .map(|row| history.line(&chat, row).0)
+                .collect();
+            if size.1 == 6 {
+                assert_eq!(marks, "◆◆◆›◆");
+            } else {
+                assert_eq!(marks, " ◆◆◆  ›  ◆ ");
+                assert_eq!(history.start(4), (0, usize::MAX));
+                assert_eq!(history.start(8), (2, 0));
+            }
+        }
+    }
+
+    #[test]
     fn bubble_after_activity_shares_its_trailing_blank_row() {
         use crate::llm::Progress::*;
         let mut chat = Chat::default();
@@ -3015,13 +3031,11 @@ mod tests {
                 (' ', ""),
                 ('●', "First"),
                 (' ', ""),
-                // Activity implicit row: `line` reports the blank marker,
-                // but the viewport draws the single action here.
-                (' ', ""),
+                ('◆', ""),
                 (' ', ""),
                 ('●', "Second"),
                 (' ', ""),
-                (' ', ""),
+                ('◆', ""),
                 (' ', ""),
                 ('●', "Done"),
                 (' ', ""),
