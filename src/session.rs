@@ -10,7 +10,10 @@ use std::{
     cell::RefCell,
     env, fs,
     path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
     thread,
 };
 
@@ -189,6 +192,30 @@ fn build_client(config: &Config, pinned: Option<&str>) -> Result<Llm> {
     Llm::with_config(&provider, &model, config)
 }
 
+/// Build a client for an explicit `(provider_key, model_id)` pair.
+///
+/// Expects `config` expanded via [`Config::with_efforts`], while still checking
+/// effective settings for `enabled = false` and lazily validating the selected
+/// provider's URL and authentication fields.
+pub(crate) fn build_client_for(config: &Config, provider_key: &str, model_id: &str) -> Result<Llm> {
+    let provider = config
+        .providers
+        .get(provider_key)
+        .with_context(|| format!("Unknown provider: {provider_key}"))?;
+    ensure!(
+        !model_id.is_empty() && provider.models.iter().any(|id| id == model_id),
+        "Unregistered model: {provider_key}/{model_id}"
+    );
+    if config
+        .effective_model_settings(provider_key, model_id)
+        .is_some_and(|settings| settings.enabled == Some(false))
+    {
+        bail!("Model '{provider_key}/{model_id}' is disabled");
+    }
+    provider.validate_connection(provider_key)?;
+    Llm::with_config(provider, model_id, config)
+}
+
 fn selection_label(provider: &Provider, selection: &str, model: &str) -> String {
     let key = selection.split('/').next().unwrap_or(selection);
     let name = provider
@@ -302,6 +329,7 @@ impl Session {
         };
         let client = build_client(&runtime, requested.as_deref())?;
         let (effort, context_window) = selection_values(&provider, &id);
+        let active_canonical = format!("{provider_key}/{id}");
         let cache_target = selection_cache_target(provider_key, &provider, &id);
         let attachments = images.len();
         let mut status = selection_label(
@@ -317,6 +345,7 @@ impl Session {
         }
         let mut tools = Tools::new(&env::current_dir()?)?;
         let team = crate::team::Team::new(client.clone(), tools.root.clone());
+        team.configure_runtime(Arc::new(runtime), active_canonical, client.clone());
         if let Some(directory) = directory
             && let Err(e) = team.attach(directory, &mut tools)
         {
@@ -374,7 +403,6 @@ impl Session {
 
         team.bind_root(&tools);
         tools.member = Some(team.root());
-        let workers = team.clone();
         let cancel = tools.cancel.clone();
         let steers = tools.steers.clone();
         let generation = std::sync::Arc::new(std::sync::Mutex::new(0));
@@ -390,7 +418,6 @@ impl Session {
                     }
                     Command::Client(next) => {
                         client = *next;
-                        workers.configure(client.clone());
                         continue;
                     }
                     Command::Prompt(id, prompt) => (id, prompt),
@@ -564,6 +591,7 @@ impl Session {
         else {
             bail!("There is no active model to switch to");
         };
+        let active_canonical = format!("{provider_key}/{model}");
         let (effort, context_window) = selection_values(&provider, &model);
         let cache_target = selection_cache_target(provider_key, &provider, &model);
         let status = selection_label(
@@ -572,8 +600,10 @@ impl Session {
             &model,
         );
         self.commands
-            .send(Command::Client(Box::new(client)))
+            .send(Command::Client(Box::new(client.clone())))
             .context("Lost connection to the LLM")?;
+        self.team
+            .configure_runtime(Arc::new(runtime), active_canonical, client);
         *self.live.borrow_mut() = Live {
             status,
             effort,
@@ -795,7 +825,8 @@ mod tests {
                         "spawn_agent",
                         "list_agents",
                         "send_message",
-                        "wait_agent"
+                        "wait_agent",
+                        "list_models",
                     ]
                 );
                 let _ = seen.send(request.url().to_owned());
@@ -1193,7 +1224,7 @@ mod tests {
         let (parent_req, child_req) = if body_a.to_string().contains("slow task")
             && body_a["messages"][1]["content"]
                 .as_str()
-                .is_some_and(|s| s.contains("agent #1"))
+                .is_some_and(|s| s.contains("supervisor/worker"))
         {
             (b, a)
         } else {
@@ -1763,6 +1794,254 @@ data: [DONE]
                 .recv_timeout(std::time::Duration::from_millis(100))
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn build_client_for_validates_provider_and_model_lazily() {
+        use crate::config::{Effort, ModelSettings};
+
+        let mut cfg = config("acme/m1", &["m1", "off", "off-preset"]);
+        cfg.request_timeout_secs = 42;
+        cfg.max_retries = 4;
+        cfg.effort_overrides.insert("acme/m1".into(), Effort::High);
+        cfg.model_settings_mut("acme", "off").enabled = Some(false);
+        cfg.presets.insert(
+            "hidden".into(),
+            ModelSettings {
+                enabled: Some(false),
+                ..ModelSettings::default()
+            },
+        );
+        cfg.model_settings_mut("acme", "off-preset").preset = Some("hidden".into());
+
+        // Local provider with slash-containing model ID and no auth.
+        let mut local = provider(&["openai/gpt-4o"]);
+        local.api_key = None;
+        cfg.providers.insert("openrouter".into(), local);
+
+        // Unrelated malformed providers must not block valid providers.
+        let mut both_keys = provider(&["m"]);
+        both_keys.api_key = Some("sk-inline".into());
+        both_keys.api_key_env = Some("NEXI_TEST_SESSION_BOTH_KEYS".into());
+        cfg.providers.insert("both-keys".into(), both_keys);
+
+        let mut bad_url = provider(&["m"]);
+        bad_url.base_url = "https://example.com/v1?key=leak".into();
+        cfg.providers.insert("bad-url".into(), bad_url);
+
+        let mut bad_env = provider(&["m"]);
+        bad_env.api_key = None;
+        bad_env.api_key_env = Some("123BAD".into());
+        cfg.providers.insert("bad-env".into(), bad_env);
+
+        let mut missing_env = provider(&["m"]);
+        missing_env.api_key = None;
+        missing_env.api_key_env = Some("NEXI_TEST_SESSION_MISSING_ENV_9F3A".into());
+        // SAFETY: Unique test-only variable name.
+        unsafe { std::env::remove_var("NEXI_TEST_SESSION_MISSING_ENV_9F3A") };
+        cfg.providers.insert("missing-env".into(), missing_env);
+
+        let runtime = cfg.with_efforts();
+        let client = build_client_for(&runtime, "acme", "m1").expect("valid model builds");
+        assert_eq!(client.timeout_secs(), 42);
+        assert_eq!(client.max_retries(), 4);
+        assert_eq!(client.effort.as_deref(), Some("high"));
+
+        assert!(build_client_for(&runtime, "openrouter", "openai/gpt-4o").is_ok());
+
+        assert!(
+            build_client_for(&runtime, "ghost", "m1")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Unknown provider")
+        );
+        assert!(
+            build_client_for(&runtime, "acme", "missing")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Unregistered model")
+        );
+        assert!(
+            build_client_for(&runtime, "acme", "")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Unregistered model")
+        );
+        assert!(
+            build_client_for(&runtime, "acme", "off")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("disabled")
+        );
+        assert!(
+            build_client_for(&runtime, "acme", "off-preset")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("disabled")
+        );
+        // Even an unexpanded Config still rejects a preset-disabled model.
+        assert!(
+            build_client_for(&cfg, "acme", "off-preset")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("disabled")
+        );
+        assert!(
+            build_client_for(&runtime, "both-keys", "m")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("not both")
+        );
+        assert!(
+            build_client_for(&runtime, "bad-url", "m")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("base_url")
+        );
+        assert!(
+            build_client_for(&runtime, "bad-env", "m")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("api_key_env")
+        );
+        assert!(
+            build_client_for(&runtime, "missing-env", "m")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("NEXI_TEST_SESSION_MISSING_ENV_9F3A")
+        );
+    }
+
+    #[test]
+    fn apply_updates_team_model_catalog_and_active_model_immediately() {
+        use crate::config::Effort;
+        use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", server.server_addr());
+        let make_cfg = |models: &[&str]| {
+            let mut cfg = config("acme/m1", models);
+            cfg.providers.get_mut("acme").unwrap().base_url = base_url.clone();
+            cfg
+        };
+        let list_models = |session: &Session| -> Vec<(String, bool, Option<String>)> {
+            let raw = session.team.root().call("list_models", &json!({})).unwrap();
+            let items: Vec<Value> = serde_json::from_str(&raw).unwrap();
+            items
+                .into_iter()
+                .map(|item| {
+                    (
+                        item["id"].as_str().unwrap().to_owned(),
+                        item["current"].as_bool().unwrap(),
+                        item.get("effort")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    )
+                })
+                .collect()
+        };
+
+        // Start with a bare model pin to confirm Team receives the canonical active ID.
+        let mut session = Session::start(
+            make_cfg(&["m1", "m2"]),
+            PathBuf::new(),
+            Some("m1".into()),
+            Vec::new(),
+        )
+        .unwrap()
+        .session
+        .unwrap();
+        assert_eq!(
+            list_models(&session),
+            [
+                ("acme/m1".into(), true, None),
+                ("acme/m2".into(), false, None),
+            ]
+        );
+
+        // Hold an in-flight request so the worker cannot drain Command::Client yet.
+        session
+            .send(Prompt {
+                text: "hold".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+
+        let mut updated = make_cfg(&["m1", "m2", "m3"]);
+        updated.model_settings_mut("acme", "m2").enabled = Some(false);
+        updated
+            .effort_overrides
+            .insert("acme/m3".into(), Effort::High);
+        session.reconfigure(updated.clone()).unwrap();
+        assert_eq!(
+            list_models(&session),
+            [
+                ("acme/m1".into(), true, None),
+                ("acme/m3".into(), false, Some("high".into())),
+            ]
+        );
+
+        // Switching the active model mid-turn updates Team immediately as well.
+        session.switch_model(updated, "acme/m3").unwrap();
+        assert_eq!(
+            list_models(&session),
+            [
+                ("acme/m1".into(), false, None),
+                ("acme/m3".into(), true, Some("high".into())),
+            ]
+        );
+
+        // A rejected reconfigure leaves Team's live catalog untouched.
+        let mut invalid = make_cfg(&["m1"]);
+        invalid.providers.get_mut("acme").unwrap().base_url = "https://example.com/v1?x=1".into();
+        assert!(session.reconfigure(invalid).is_err());
+        assert_eq!(
+            list_models(&session),
+            [
+                ("acme/m1".into(), false, None),
+                ("acme/m3".into(), true, Some("high".into())),
+            ]
+        );
+
+        req.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+        ))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Finished(Ok(_))) = session.poll().unwrap() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for turn finish"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Wait for the worker to drain both queued Command::Client messages behind the turn.
+        let _ = session.compact().unwrap();
+        assert_eq!(
+            list_models(&session),
+            [
+                ("acme/m1".into(), false, None),
+                ("acme/m3".into(), true, Some("high".into())),
+            ]
         );
     }
 }

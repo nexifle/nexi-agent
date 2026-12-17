@@ -2050,6 +2050,100 @@ impl Provider {
             _ => key,
         }
     }
+
+    /// Validates endpoint URL and authentication fields for this provider.
+    ///
+    /// Shared by [`Config::validate`] and lazy per-provider client construction.
+    pub(crate) fn validate_connection(&self, key: &str) -> Result<()> {
+        // Include the provider key so users can locate the invalid URL.
+        if validate_base_url(&self.base_url).is_err() {
+            bail!(
+                "provider '{key}' base_url '{}' must be an absolute http(s) URL without query or fragment",
+                self.base_url
+            );
+        }
+        ensure!(
+            !(self.api_key.is_some() && self.api_key_env.is_some()),
+            "provider '{key}' must set either api_key or api_key_env, not both"
+        );
+        if let Some(name) = self.api_key_env.as_deref() {
+            ensure!(
+                valid_env_name(name),
+                "provider '{key}' api_key_env '{name}' is not a valid environment variable name"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Canonical provider and model identifier resolved from a requested model name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedModel {
+    pub provider_key: String,
+    pub model_id: String,
+    pub canonical: String,
+}
+
+impl ResolvedModel {
+    fn new(provider_key: &str, model_id: &str) -> Self {
+        Self {
+            provider_key: provider_key.to_owned(),
+            model_id: model_id.to_owned(),
+            canonical: format!("{provider_key}/{model_id}"),
+        }
+    }
+}
+
+/// Public input and output token pricing exposed by [`RegisteredModel`].
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct ModelPricing {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_per_million: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_per_million: Option<f64>,
+}
+
+/// Sanitized catalog entry for an enabled model registered in `config.toml`.
+///
+/// Omits secrets and provider transport details (`api_key`, environment variable
+/// values, `headers`, `base_url`, and `extra_params`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct RegisteredModel {
+    pub id: String,
+    pub provider: String,
+    pub provider_name: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub api: String,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_modalities: Option<Vec<String>>,
+    pub thinking: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub tool_calling: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ModelPricing>,
+}
+
+fn trimmed_non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// Deterministic provider identifier derived from a display name: lowercased,
@@ -2115,23 +2209,7 @@ impl Config {
                 valid_provider_key(key),
                 "provider '{key}' key must be a lowercase slug: letters, digits and dashes without a leading or trailing dash"
             );
-            // Include the provider key so users can locate the invalid URL.
-            if validate_base_url(&provider.base_url).is_err() {
-                bail!(
-                    "provider '{key}' base_url '{}' must be an absolute http(s) URL without query or fragment",
-                    provider.base_url
-                );
-            }
-            ensure!(
-                !(provider.api_key.is_some() && provider.api_key_env.is_some()),
-                "provider '{key}' must set either api_key or api_key_env, not both"
-            );
-            if let Some(name) = provider.api_key_env.as_deref() {
-                ensure!(
-                    valid_env_name(name),
-                    "provider '{key}' api_key_env '{name}' is not a valid environment variable name"
-                );
-            }
+            provider.validate_connection(key)?;
             let mut ids: BTreeSet<&str> = BTreeSet::new();
             for model in &provider.models {
                 ensure!(
@@ -2424,6 +2502,195 @@ impl Config {
             "Unregistered model: {name}"
         );
         Ok((settings, model))
+    }
+
+    fn is_model_disabled(&self, provider: &str, model: &str) -> bool {
+        self.effective_model_settings(provider, model)
+            .is_some_and(|settings| settings.enabled == Some(false))
+    }
+
+    /// Returns sanitized metadata for all enabled registered models, ordered
+    /// alphabetically by provider key and by insertion order within each provider.
+    pub(crate) fn registered_models(&self) -> Vec<RegisteredModel> {
+        let mut models = Vec::new();
+        for (key, provider) in &self.providers {
+            let unavailable_reason = provider.api_key_env.as_deref().and_then(|env| {
+                std::env::var(env)
+                    .ok()
+                    .is_none_or(|value| value.trim().is_empty())
+                    .then(|| format!("Environment variable {env} is not set"))
+            });
+            let available = unavailable_reason.is_none();
+            let provider_name = provider.display(key).to_string();
+            for model_id in &provider.models {
+                let settings = self.effective_model_settings(key, model_id);
+                if settings.as_ref().is_some_and(|s| s.enabled == Some(false)) {
+                    continue;
+                }
+                let id = format!("{key}/{model_id}");
+                let settings_ref = settings.as_ref();
+                let api = settings_ref
+                    .and_then(|s| s.api)
+                    .unwrap_or(provider.api)
+                    .as_str()
+                    .to_owned();
+                let thinking_cfg = settings_ref.and_then(|s| s.thinking.as_ref());
+                let thinking_disabled =
+                    thinking_cfg.is_some_and(|t| t.support == Some(Tristate::Disabled));
+                let override_effort = self
+                    .effort_overrides
+                    .get(&id)
+                    .copied()
+                    .filter(|level| supports_effort(settings_ref, *level));
+                let default_effort = thinking_cfg
+                    .and_then(|t| t.default_effort)
+                    .filter(|level| supports_effort(settings_ref, *level));
+                let legacy_effort = (!thinking_disabled)
+                    .then(|| {
+                        trimmed_non_empty(settings_ref.and_then(|s| s.reasoning_effort.as_deref()))
+                    })
+                    .flatten();
+                let effective_effort = override_effort.or(default_effort);
+                let thinking = match thinking_cfg.and_then(|t| t.support) {
+                    Some(Tristate::Disabled) => false,
+                    Some(Tristate::Enabled) => true,
+                    Some(Tristate::Auto) | None => {
+                        effective_effort.is_some_and(|level| level != Effort::Off)
+                            || thinking_cfg.is_some_and(|t| {
+                                t.efforts.as_ref().is_some_and(|levels| {
+                                    levels.iter().any(|&level| level != Effort::Off)
+                                }) || t.budget.and_then(Budget::tokens).is_some()
+                            })
+                            || legacy_effort
+                                .as_deref()
+                                .is_some_and(|raw| !raw.eq_ignore_ascii_case("off"))
+                    }
+                };
+                let effort = effective_effort
+                    .map(|level| level.as_str().to_owned())
+                    .or(legacy_effort);
+                let tool_calling = settings_ref
+                    .and_then(|s| s.capabilities.as_ref())
+                    .and_then(|c| c.tool_calling)
+                    .is_none_or(Tristate::resolve);
+                let pricing = settings_ref.and_then(|s| s.pricing.as_ref()).and_then(|p| {
+                    if p.input_per_million.is_none() && p.output_per_million.is_none() {
+                        None
+                    } else {
+                        Some(ModelPricing {
+                            input_per_million: p.input_per_million,
+                            output_per_million: p.output_per_million,
+                        })
+                    }
+                });
+                let input_modalities = settings_ref
+                    .and_then(|s| s.input_modalities.as_deref())
+                    .map(|list| {
+                        list.iter()
+                            .copied()
+                            .map(|modality| modality_str(modality).to_owned())
+                            .collect()
+                    });
+                let output_modalities = settings_ref
+                    .and_then(|s| s.output_modalities.as_deref())
+                    .map(|list| {
+                        list.iter()
+                            .copied()
+                            .map(|modality| modality_str(modality).to_owned())
+                            .collect()
+                    });
+                models.push(RegisteredModel {
+                    id,
+                    provider: key.clone(),
+                    provider_name: provider_name.clone(),
+                    model: model_id.clone(),
+                    display_name: trimmed_non_empty(
+                        settings_ref.and_then(|s| s.display_name.as_deref()),
+                    ),
+                    description: trimmed_non_empty(
+                        settings_ref.and_then(|s| s.description.as_deref()),
+                    ),
+                    api,
+                    available,
+                    unavailable_reason: unavailable_reason.clone(),
+                    context_window: settings_ref
+                        .and_then(|s| s.context_window)
+                        .map(NonZeroU64::get),
+                    max_input_tokens: settings_ref
+                        .and_then(|s| s.max_input_tokens)
+                        .map(NonZeroU64::get),
+                    max_output_tokens: settings_ref
+                        .and_then(|s| s.max_output_tokens)
+                        .map(NonZeroU64::get),
+                    input_modalities,
+                    output_modalities,
+                    thinking,
+                    effort,
+                    tool_calling,
+                    pricing,
+                });
+            }
+        }
+        models
+    }
+
+    /// Resolves a requested canonical (`provider/model`) or unique bare model ID
+    /// against enabled registered models.
+    pub(crate) fn resolve_model(&self, requested: &str) -> Result<ResolvedModel> {
+        let trimmed = requested.trim();
+        ensure!(
+            !trimmed.is_empty(),
+            "Model name must not be empty. Call list_models to see available models."
+        );
+        if let Ok((_, model)) = self.select(Some(trimmed))
+            && let Some((key, _)) = trimmed.split_once('/')
+        {
+            ensure!(
+                !self.is_model_disabled(key, model),
+                "Model '{key}/{model}' is disabled"
+            );
+            return Ok(ResolvedModel::new(key, model));
+        }
+        let mut enabled = Vec::new();
+        let mut disabled = Vec::new();
+        for (key, provider) in &self.providers {
+            if provider.models.iter().any(|model| model == trimmed) {
+                if self.is_model_disabled(key, trimmed) {
+                    disabled.push(key.as_str());
+                } else {
+                    enabled.push(key.as_str());
+                }
+            }
+        }
+        if let [key] = enabled.as_slice() {
+            return Ok(ResolvedModel::new(key, trimmed));
+        }
+        if !enabled.is_empty() {
+            let candidates: Vec<String> = enabled
+                .into_iter()
+                .map(|key| format!("{key}/{trimmed}"))
+                .collect();
+            bail!(
+                "Model '{trimmed}' is ambiguous; use one of: {}",
+                candidates.join(", ")
+            );
+        }
+        if let [key] = disabled.as_slice() {
+            bail!("Model '{key}/{trimmed}' is disabled");
+        }
+        if !disabled.is_empty() {
+            let candidates: Vec<String> = disabled
+                .into_iter()
+                .map(|key| format!("{key}/{trimmed}"))
+                .collect();
+            bail!(
+                "Model '{trimmed}' is disabled (matches: {})",
+                candidates.join(", ")
+            );
+        }
+        bail!(
+            "Model '{trimmed}' is not registered in config.toml. Call list_models to see available models."
+        )
     }
 
     /// Lowercase slug of `display`, suffixed with the lowest free `-2`, `-3`, …
@@ -7707,5 +7974,440 @@ models = [\"m1\"]
     fn config_example_toml_parses_and_validates() {
         let example: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
         example.validate().unwrap();
+    }
+
+    struct EnvGuard(&'static str);
+
+    impl EnvGuard {
+        fn set(name: &'static str, value: &str) -> Self {
+            // SAFETY: Each test using EnvGuard passes a unique variable name.
+            unsafe { std::env::set_var(name, value) };
+            Self(name)
+        }
+
+        fn unset(name: &'static str) -> Self {
+            // SAFETY: Each test using EnvGuard passes a unique variable name.
+            unsafe { std::env::remove_var(name) };
+            Self(name)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restores the unique test-only environment variable.
+            unsafe { std::env::remove_var(self.0) };
+        }
+    }
+
+    #[test]
+    fn registered_models_orders_filters_and_redacts_secrets() {
+        assert!(Config::default().registered_models().is_empty());
+
+        const SET_ENV: &str = "NEXI_TEST_REG_MODELS_SET_7A1B";
+        const BLANK_ENV: &str = "NEXI_TEST_REG_MODELS_BLANK_7A1B";
+        const MISSING_ENV: &str = "NEXI_TEST_REG_MODELS_MISSING_7A1B";
+        let _set = EnvGuard::set(SET_ENV, "sk-env-secret-value-999");
+        let _blank = EnvGuard::set(BLANK_ENV, "   \t ");
+        let _missing = EnvGuard::unset(MISSING_ENV);
+
+        let mut alpha = bare_provider();
+        alpha.name = Some("Alpha AI".into());
+        alpha.api = Api::ChatCompletions;
+        alpha.base_url = "https://user:pass@secret-host.example/v1".into();
+        alpha.api_key = Some("sk-super-secret-inline".into());
+        alpha.headers = BTreeMap::from([("X-Secret-Header".into(), "hdr-secret-val".into())]);
+        alpha.models = vec![
+            "second".into(),
+            "first".into(),
+            "off-direct".into(),
+            "off-preset".into(),
+        ];
+        alpha.settings.insert(
+            "second".into(),
+            ModelSettings {
+                display_name: Some("  Second Model  ".into()),
+                description: Some("  Fast helper  ".into()),
+                api: Some(Api::Responses),
+                context_window: NonZeroU64::new(128_000),
+                max_input_tokens: NonZeroU64::new(100_000),
+                max_output_tokens: NonZeroU64::new(8_192),
+                input_modalities: Some(vec![Modality::Text, Modality::Image]),
+                output_modalities: Some(vec![Modality::Text]),
+                capabilities: Some(Capabilities {
+                    tool_calling: Some(Tristate::Disabled),
+                    ..Capabilities::default()
+                }),
+                pricing: Some(Pricing {
+                    input_per_million: Some(0.5),
+                    output_per_million: Some(2.0),
+                    cache_read_per_million: Some(0.1),
+                    cache_write_per_million: None,
+                }),
+                advanced: Some(Advanced {
+                    headers: BTreeMap::from([("X-Model-Secret".into(), "model-hdr-secret".into())]),
+                    extra_params: BTreeMap::from([(
+                        "secret_param".into(),
+                        toml::Value::String("extra-secret".into()),
+                    )]),
+                    ..Advanced::default()
+                }),
+                ..ModelSettings::default()
+            },
+        );
+        alpha.settings.insert(
+            "first".into(),
+            ModelSettings {
+                display_name: Some("   ".into()),
+                description: Some(String::new()),
+                pricing: Some(Pricing {
+                    input_per_million: None,
+                    output_per_million: None,
+                    cache_read_per_million: Some(0.1),
+                    cache_write_per_million: Some(0.2),
+                }),
+                ..ModelSettings::default()
+            },
+        );
+        alpha.settings.insert(
+            "off-direct".into(),
+            ModelSettings {
+                enabled: Some(false),
+                ..ModelSettings::default()
+            },
+        );
+        alpha.settings.insert(
+            "off-preset".into(),
+            ModelSettings {
+                preset: Some("hidden".into()),
+                ..ModelSettings::default()
+            },
+        );
+
+        let mut zeta = bare_provider();
+        zeta.name = Some("   ".into());
+        zeta.api_key_env = Some(SET_ENV.into());
+        zeta.models = vec!["only".into()];
+        zeta.settings.insert(
+            "only".into(),
+            ModelSettings {
+                pricing: Some(Pricing {
+                    input_per_million: Some(1.25),
+                    output_per_million: None,
+                    cache_read_per_million: None,
+                    cache_write_per_million: None,
+                }),
+                ..ModelSettings::default()
+            },
+        );
+
+        let mut local = bare_provider();
+        local.models = vec!["m".into()];
+
+        let mut blank_env = bare_provider();
+        blank_env.api_key_env = Some(BLANK_ENV.into());
+        blank_env.models = vec!["m".into()];
+
+        let mut missing_env = bare_provider();
+        missing_env.api_key_env = Some(MISSING_ENV.into());
+        missing_env.models = vec!["m".into()];
+
+        let mut providers = BTreeMap::new();
+        providers.insert("zeta".into(), zeta);
+        providers.insert("missing-env".into(), missing_env);
+        providers.insert("local".into(), local);
+        providers.insert("blank-env".into(), blank_env);
+        providers.insert("alpha".into(), alpha);
+
+        let config = Config {
+            presets: BTreeMap::from([(
+                "hidden".into(),
+                ModelSettings {
+                    enabled: Some(false),
+                    ..ModelSettings::default()
+                },
+            )]),
+            providers,
+            ..Config::default()
+        };
+
+        let models = config.registered_models();
+        let ids: Vec<&str> = models.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "alpha/second",
+                "alpha/first",
+                "blank-env/m",
+                "local/m",
+                "missing-env/m",
+                "zeta/only",
+            ]
+        );
+
+        assert_eq!(models[0].provider, "alpha");
+        assert_eq!(models[0].provider_name, "Alpha AI");
+        assert_eq!(models[0].model, "second");
+        assert_eq!(models[0].display_name.as_deref(), Some("Second Model"));
+        assert_eq!(models[0].description.as_deref(), Some("Fast helper"));
+        assert_eq!(models[0].api, "responses");
+        assert!(models[0].available);
+        assert_eq!(models[0].unavailable_reason, None);
+        assert_eq!(models[0].context_window, Some(128_000));
+        assert_eq!(models[0].max_input_tokens, Some(100_000));
+        assert_eq!(models[0].max_output_tokens, Some(8_192));
+        assert_eq!(
+            models[0].input_modalities,
+            Some(vec!["text".into(), "image".into()])
+        );
+        assert_eq!(models[0].output_modalities, Some(vec!["text".into()]));
+        assert!(!models[0].thinking);
+        assert_eq!(models[0].effort, None);
+        assert!(!models[0].tool_calling);
+        assert_eq!(
+            models[0].pricing,
+            Some(ModelPricing {
+                input_per_million: Some(0.5),
+                output_per_million: Some(2.0),
+            })
+        );
+
+        assert_eq!(models[1].display_name, None);
+        assert_eq!(models[1].description, None);
+        assert_eq!(models[1].api, "chat-completions");
+        assert!(models[1].tool_calling);
+        assert_eq!(models[1].pricing, None);
+
+        assert!(!models[2].available);
+        assert_eq!(
+            models[2].unavailable_reason.as_deref(),
+            Some("Environment variable NEXI_TEST_REG_MODELS_BLANK_7A1B is not set")
+        );
+        assert!(models[3].available);
+        assert_eq!(models[3].unavailable_reason, None);
+        assert!(!models[4].available);
+        assert_eq!(
+            models[4].unavailable_reason.as_deref(),
+            Some("Environment variable NEXI_TEST_REG_MODELS_MISSING_7A1B is not set")
+        );
+        assert!(models[5].available);
+        assert_eq!(models[5].provider_name, "zeta");
+
+        let serialized = serde_json::to_string(&models).unwrap();
+        for forbidden in [
+            "sk-super-secret-inline",
+            "sk-env-secret-value-999",
+            "secret-host.example",
+            "user:pass",
+            "X-Secret-Header",
+            "hdr-secret-val",
+            "X-Model-Secret",
+            "model-hdr-secret",
+            "secret_param",
+            "extra-secret",
+            "api_key",
+            "base_url",
+            "headers",
+            "extra_params",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "serialized registered_models leaked {forbidden:?}: {serialized}"
+            );
+        }
+
+        let json_models: Vec<serde_json::Value> = serde_json::from_str(&serialized).unwrap();
+        let first_obj = json_models[1].as_object().unwrap();
+        for omitted in [
+            "display_name",
+            "description",
+            "unavailable_reason",
+            "context_window",
+            "max_input_tokens",
+            "max_output_tokens",
+            "input_modalities",
+            "output_modalities",
+            "effort",
+            "pricing",
+        ] {
+            assert!(!first_obj.contains_key(omitted), "{first_obj:?}");
+        }
+        let zeta_pricing = json_models[5]["pricing"].as_object().unwrap();
+        assert_eq!(
+            zeta_pricing.get("input_per_million"),
+            Some(&serde_json::json!(1.25))
+        );
+        assert!(!zeta_pricing.contains_key("output_per_million"));
+    }
+
+    #[test]
+    fn registered_models_resolves_thinking_and_effort_consistently() {
+        let config: Config = toml::from_str(
+            r#"
+            [presets.reasoner]
+            thinking.default_effort = "low"
+            thinking.efforts = ["low", "high"]
+            [presets.disabled-think]
+            thinking.support = "disabled"
+            [providers.alpha]
+            api = "responses"
+            base_url = "https://example.com/v1"
+            models = [
+                "plain",
+                { id = "smart", preset = "reasoner", effort = "high" },
+                { id = "bad-override", preset = "reasoner", effort = "medium" },
+                { id = "no-think", preset = "disabled-think", effort = "low" },
+                { id = "enabled-only", thinking.support = "enabled" },
+                { id = "legacy", reasoning_effort = "medium" },
+                { id = "explicit-off", effort = "off" },
+                { id = "enabled-off", thinking.support = "enabled", effort = "off" },
+                { id = "budget-only", thinking.budget = 4096 },
+            ]
+            "#,
+        )
+        .unwrap();
+
+        let raw = config.registered_models();
+        let expanded = config.with_efforts().registered_models();
+        assert_eq!(raw, expanded);
+
+        let summary: Vec<(&str, bool, Option<&str>)> = raw
+            .iter()
+            .map(|entry| {
+                (
+                    entry.model.as_str(),
+                    entry.thinking,
+                    entry.effort.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("plain", false, None),
+                ("smart", true, Some("high")),
+                ("bad-override", true, Some("low")),
+                ("no-think", false, None),
+                ("enabled-only", true, None),
+                ("legacy", true, Some("medium")),
+                ("explicit-off", false, Some("off")),
+                ("enabled-off", true, Some("off")),
+                ("budget-only", true, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_model_handles_canonical_slashes_ambiguity_and_errors() {
+        let config: Config = toml::from_str(
+            r#"
+            [presets.hidden]
+            enabled = false
+            [providers.openai]
+            api = "responses"
+            base_url = "https://api.openai.com/v1"
+            models = [
+                "gpt-4.1",
+                "unique-a",
+                { id = "disabled-a", enabled = false },
+                { id = "both-off", enabled = false },
+                "partial",
+            ]
+            [providers.openai-chat]
+            api = "chat-completions"
+            base_url = "https://api.openai.com/v1"
+            models = [
+                "gpt-4.1",
+                { id = "both-off", enabled = false },
+                { id = "partial", preset = "hidden" },
+            ]
+            [providers.openrouter]
+            api = "chat-completions"
+            base_url = "https://openrouter.ai/api/v1"
+            models = ["openai/gpt-4o", "anthropic/claude-sonnet"]
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.resolve_model("  openai/gpt-4.1 \n").unwrap(),
+            ResolvedModel {
+                provider_key: "openai".into(),
+                model_id: "gpt-4.1".into(),
+                canonical: "openai/gpt-4.1".into(),
+            }
+        );
+        assert_eq!(
+            config.resolve_model("openrouter/openai/gpt-4o").unwrap(),
+            ResolvedModel {
+                provider_key: "openrouter".into(),
+                model_id: "openai/gpt-4o".into(),
+                canonical: "openrouter/openai/gpt-4o".into(),
+            }
+        );
+        assert_eq!(
+            config.resolve_model("anthropic/claude-sonnet").unwrap(),
+            ResolvedModel {
+                provider_key: "openrouter".into(),
+                model_id: "anthropic/claude-sonnet".into(),
+                canonical: "openrouter/anthropic/claude-sonnet".into(),
+            }
+        );
+        assert_eq!(
+            config.resolve_model("unique-a").unwrap(),
+            ResolvedModel {
+                provider_key: "openai".into(),
+                model_id: "unique-a".into(),
+                canonical: "openai/unique-a".into(),
+            }
+        );
+        // Only one matching provider is enabled, so the bare ID resolves unambiguously.
+        assert_eq!(
+            config.resolve_model("partial").unwrap(),
+            ResolvedModel {
+                provider_key: "openai".into(),
+                model_id: "partial".into(),
+                canonical: "openai/partial".into(),
+            }
+        );
+
+        let ambiguous = config.resolve_model("gpt-4.1").unwrap_err().to_string();
+        assert_eq!(
+            ambiguous,
+            "Model 'gpt-4.1' is ambiguous; use one of: openai/gpt-4.1, openai-chat/gpt-4.1"
+        );
+
+        assert_eq!(
+            config
+                .resolve_model("openai/disabled-a")
+                .unwrap_err()
+                .to_string(),
+            "Model 'openai/disabled-a' is disabled"
+        );
+        assert_eq!(
+            config
+                .resolve_model("openai-chat/partial")
+                .unwrap_err()
+                .to_string(),
+            "Model 'openai-chat/partial' is disabled"
+        );
+        assert_eq!(
+            config.resolve_model("disabled-a").unwrap_err().to_string(),
+            "Model 'openai/disabled-a' is disabled"
+        );
+        let both_off = config.resolve_model("both-off").unwrap_err().to_string();
+        assert!(both_off.contains("disabled"), "{both_off}");
+        assert!(both_off.contains("openai/both-off"), "{both_off}");
+        assert!(both_off.contains("openai-chat/both-off"), "{both_off}");
+
+        for unknown in ["nope", "openai/nope", "ghost/gpt-4.1"] {
+            assert_eq!(
+                config.resolve_model(unknown).unwrap_err().to_string(),
+                format!(
+                    "Model '{unknown}' is not registered in config.toml. Call list_models to see available models."
+                )
+            );
+        }
+        assert!(config.resolve_model("").is_err());
+        assert!(config.resolve_model("   ").is_err());
     }
 }
