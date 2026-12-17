@@ -202,7 +202,42 @@ fn format_header(
     }
 }
 
-pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize) {
+#[derive(Default, PartialEq)]
+pub(super) struct PanelFrame {
+    chrome: String,
+    detail: Vec<String>,
+    cursor: String,
+}
+
+impl PanelFrame {
+    pub(super) fn paint(&self, frame: &mut String, previous: Option<&Self>) {
+        if previous == Some(self) {
+            frame.clear();
+            return;
+        }
+        // Terminal scroll regions span the sidebar too. Keep it and the footer
+        // in place by overwriting only changed, absolutely positioned log rows.
+        let previous = previous
+            .filter(|old| old.chrome == self.chrome && old.detail.len() == self.detail.len());
+        if previous.is_none() {
+            frame.push_str("\x1b[0m\x1b[H\x1b[2J");
+            frame.push_str(&self.chrome);
+        }
+        for (i, line) in self.detail.iter().enumerate() {
+            if previous.is_some_and(|old| old.detail[i] == *line) {
+                continue;
+            }
+            frame.push_str(line);
+            if previous.is_some() {
+                // Erase a longer previous line's tail only after writing.
+                frame.push_str("\x1b[K");
+            }
+        }
+        frame.push_str(&self.cursor);
+    }
+}
+
+pub(super) fn draw(chat: &mut Chat, cols: usize, rows: usize) -> PanelFrame {
     let agents = {
         let p = chat.panel.as_mut().unwrap();
         p.sync_team(chat.team.as_ref());
@@ -211,17 +246,17 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
             .map(|t| t.snapshot(p.selected))
             .unwrap_or_default()
     };
-    draw_snapshot(frame, chat, agents, cols, rows);
+    draw_snapshot(chat, agents, cols, rows)
 }
 
 fn draw_snapshot(
-    frame: &mut String,
     chat: &mut Chat,
     mut agents: Vec<AgentView>,
     cols: usize,
     rows: usize,
-) {
-    frame.push_str("\x1b[0m\x1b[H\x1b[2J");
+) -> PanelFrame {
+    let mut panel = PanelFrame::default();
+    let frame = &mut panel.chrome;
     let p = chat.panel.as_mut().unwrap();
     let mut order = tree_order(&agents);
     let resolved = resolve_selected(p.selected, &order);
@@ -266,7 +301,7 @@ fn draw_snapshot(
         p.roster = RosterLayout::default();
         put(2, 2, BASE, "Resize to view agents");
         put(rows, 2, MUTED, "Esc back");
-        return;
+        return panel;
     }
     let wide = cols >= 76;
     let left = if wide { (cols / 3).min(40) } else { width };
@@ -373,22 +408,19 @@ fn draw_snapshot(
             &scroll,
             w,
         );
-        put(top, x, "\x1b[1m", &header);
+        let mut title = String::new();
+        put_raw(&mut title, top, x, "\x1b[1m", &header);
+        panel.detail.push(title);
         for (i, line) in lines[end.saturating_sub(p.page)..end].iter().enumerate() {
             let row = top + i + 1;
             if row <= rows && x < cols {
-                write!(
-                    frame,
+                panel.detail.push(format!(
                     "\x1b[{row};{x}H{}",
                     format_styled_line(line, cols - x)
-                )
-                .unwrap();
+                ));
             }
         }
     }
-    let mut put = |row: usize, col: usize, style: &str, text: &str| {
-        put_raw(frame, row, col, style, text);
-    };
     let selected_path = selected_agent.map_or("", |a| a.path.as_str());
     if p.mode == Mode::Message {
         let path_max = width.saturating_sub(12).min((width / 2).max(20));
@@ -412,7 +444,7 @@ fn draw_snapshot(
             put(rows, 2, "\x1b[31m", &p.error);
         }
         write!(
-            frame,
+            panel.cursor,
             "\x1b[{};{}H\x1b[?25h",
             rows - 1,
             col + before.width()
@@ -439,6 +471,7 @@ fn draw_snapshot(
         };
         put(rows, 2, BASE, hints);
     }
+    panel
 }
 
 #[cfg(test)]
@@ -765,11 +798,22 @@ mod tests {
         let size = (100, 10);
         let bottom = renderer.render(&mut chat, size).to_owned();
         assert!(bottom.contains("line two"));
-        chat.input(b"\x1b[<64;80;5M");
-        assert!(!renderer.render(&mut chat, size).is_empty());
-        assert!(chat.panel.as_ref().unwrap().offset > 0);
-        chat.input(b"\x1b[<65;80;5M");
-        assert_eq!(renderer.render(&mut chat, size), bottom);
+        for _ in 0..16 {
+            for (up, input) in [(true, b"\x1b[<64;80;5M"), (false, b"\x1b[<65;80;5M")] {
+                chat.input(input);
+                let update = renderer.render(&mut chat, size);
+                assert!(!update.contains("\x1b[2J"), "scroll cleared the screen");
+                assert!(!update.contains("PgUp/Dn") && !update.contains("› rani"));
+                assert!(update.contains("\x1b[3;37H"));
+                assert!(update.contains("\x1b[K"));
+                if up {
+                    assert!(chat.panel.as_ref().unwrap().offset > 0);
+                } else {
+                    assert!(update.contains("line two"));
+                    assert_eq!(chat.panel.as_ref().unwrap().offset, 0);
+                }
+            }
+        }
         for _ in 0..16 {
             for input in [b"\x1b[<65;80;5M".as_slice(), b"\x1b[6~"] {
                 chat.input(input);
@@ -777,8 +821,16 @@ mod tests {
             }
         }
 
-        // Also smoke-render narrow mode without panicking.
-        let _ = renderer.render(&mut chat, (40, 15));
+        // A resize invalidates the wide layout. Keyboard paging then updates
+        // only the log below the roster in the narrow layout.
+        let narrow = (40, 15);
+        assert!(renderer.render(&mut chat, narrow).contains("\x1b[2J"));
+        for input in [b"\x1b[5~", b"\x1b[6~"] {
+            chat.input(input);
+            let update = renderer.render(&mut chat, narrow);
+            assert!(update.contains("\x1b[6;2H"));
+            assert!(!update.contains("\x1b[2J") && !update.contains("› rani"));
+        }
         team.close();
 
         // Wrapped styled prefix retains prefix color across wrapped rows when w < prefix.width().
@@ -986,8 +1038,7 @@ mod tests {
             let selections: &[usize] = if cols == 20 { &[1, 3, 5] } else { &[1] };
             for &selected in selections {
                 chat.panel.as_mut().unwrap().selected = selected;
-                let mut frame = String::new();
-                draw_snapshot(&mut frame, &mut chat, agents.clone(), cols, rows);
+                let frame = draw_snapshot(&mut chat, agents.clone(), cols, rows).chrome;
                 let roster = chat.panel.as_ref().unwrap().roster;
                 assert_eq!(roster.left, left, "{cols}x{rows}");
                 assert_eq!(roster.stride, stride, "{cols}x{rows}");

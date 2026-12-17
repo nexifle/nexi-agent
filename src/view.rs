@@ -935,7 +935,7 @@ pub struct Renderer {
     history: History,
     links: Vec<ImageLink>,
     frame: String,
-    agents_frame: String,
+    agents_frame: Option<agents::PanelFrame>,
     draft: Vec<usize>,
     size: (usize, usize),
     viewport: Viewport,
@@ -1200,17 +1200,12 @@ impl Renderer {
         let fullscreen_picker = chat.picker.is_some() && !choices_open;
         if !too_small && !fullscreen_picker && chat.panel.is_some() {
             self.links.clear();
-            // The agents panel clears the screen. Never replay that clear for
-            // unchanged output, e.g. wheel events at the end of the log.
-            agents::draw(frame, chat, cols, rows);
-            if !resized && *frame == self.agents_frame {
-                return "";
-            }
-            std::mem::swap(frame, &mut self.agents_frame);
-            return &self.agents_frame;
+            let next = agents::draw(chat, cols, rows);
+            next.paint(frame, self.agents_frame.as_ref().filter(|_| !resized));
+            self.agents_frame = Some(next);
+            return frame;
         }
-        if !self.agents_frame.is_empty() {
-            self.agents_frame.clear();
+        if self.agents_frame.take().is_some() {
             resized = true; // Restore the underlying screen after leaving the panel.
         }
         if resized {
