@@ -18,6 +18,7 @@ pub enum Key {
     Left,
     Right,
     Enter,
+    CtrlJ,
     Esc,
     Backspace,
     Delete,
@@ -30,6 +31,7 @@ pub enum Key {
     CtrlA,
     CtrlC,
     CtrlD,
+    CtrlW,
     Char(char),
     MouseWheelUp,
     MouseWheelDown,
@@ -37,32 +39,50 @@ pub enum Key {
 }
 
 const ESC: u8 = 0x1b;
+const PASTE_END: &[u8] = b"\x1b[201~";
+const MAX_CSI_LEN: usize = 64;
+const MAX_OSC_LEN: usize = 512;
 
 /// Incremental decoder for raw terminal input.
 ///
-/// Reads can split escape sequences and UTF-8 characters, so bytes that cannot
-/// be decoded yet stay in `partial` until a later `push` completes them. A
-/// trailing lone `ESC` is ambiguous (it may be the start of a sequence); call
-/// `flush` when the terminal has been idle for a moment and it is emitted as
-/// `Key::Esc`. `flush` always clears the buffer, so nothing can get stuck.
+/// Reads can split escape sequences, OSC replies, bracketed pastes and UTF-8
+/// characters, so bytes that cannot be decoded yet stay in `partial` until a
+/// later `push` completes them. A trailing lone `ESC` is ambiguous (it may be
+/// the start of a sequence); call `flush` when the terminal has been idle for a
+/// moment and it is emitted as `Key::Esc`. `flush` clears the partial buffer
+/// (leaving an active bracketed paste intact), so nothing can get stuck.
 #[derive(Clone, Debug, Default)]
 pub struct KeyParser {
     partial: Vec<u8>,
+    paste: Option<Vec<u8>>,
+    backspace_is_bs: bool,
 }
 
 enum Step {
     Emit(Key, usize),
     /// Two keys completed by one prefix (the `ESC ESC` double tap).
     EmitPair(Key, usize),
+    /// Enter bracketed-paste mode after consuming `ESC [ 2 0 0 ~`.
+    StartPaste(usize),
     Skip(usize),
     More,
 }
 
 impl KeyParser {
     pub fn new() -> Self {
-        Self {
-            partial: Vec::new(),
-        }
+        Self::default()
+    }
+
+    /// Match the terminal's `VERASE` setting: when `true`, raw `0x08` decodes
+    /// as `Key::Backspace`; when `false` (the default on modern terminals),
+    /// raw `0x08` decodes as `Key::CtrlW` (delete word), matching the composer.
+    pub fn set_backspace_is_bs(&mut self, value: bool) {
+        self.backspace_is_bs = value;
+    }
+
+    /// Whether a lone `ESC` is buffered waiting for a follow-up byte or timeout.
+    pub fn escape_pending(&self) -> bool {
+        self.paste.is_none() && self.partial == [ESC]
     }
 
     /// Feed raw bytes; returns every key completed by this input.
@@ -70,7 +90,30 @@ impl KeyParser {
         self.partial.extend_from_slice(bytes);
         let mut keys = Vec::new();
         loop {
-            match step(&self.partial) {
+            if let Some(paste) = &mut self.paste {
+                if self.partial.is_empty() {
+                    break;
+                }
+                let mut finished = false;
+                let mut consumed = 0;
+                for &byte in &self.partial {
+                    paste.push(byte);
+                    consumed += 1;
+                    if paste.ends_with(PASTE_END) {
+                        finished = true;
+                        break;
+                    }
+                }
+                self.partial.drain(..consumed);
+                if finished {
+                    let mut data = self.paste.take().unwrap();
+                    data.truncate(data.len() - PASTE_END.len());
+                    emit_paste(&data, &mut keys);
+                    continue;
+                }
+                break;
+            }
+            match step(&self.partial, self.backspace_is_bs) {
                 Step::More => break,
                 Step::Emit(key, used) => {
                     keys.push(key);
@@ -80,6 +123,10 @@ impl KeyParser {
                     keys.push(key);
                     keys.push(key);
                     self.partial.drain(..used);
+                }
+                Step::StartPaste(used) => {
+                    self.partial.drain(..used);
+                    self.paste = Some(Vec::new());
                 }
                 Step::Skip(used) => {
                     if used == 0 || used > self.partial.len() {
@@ -94,8 +141,12 @@ impl KeyParser {
     }
 
     /// Resolve a pending ambiguous prefix. A single `ESC` becomes `Key::Esc`;
-    /// any other incomplete sequence is discarded.
+    /// any other incomplete sequence is discarded. Active bracketed pastes are
+    /// left untouched.
     pub fn flush(&mut self) -> Vec<Key> {
+        if self.paste.is_some() {
+            return Vec::new();
+        }
         let partial = std::mem::take(&mut self.partial);
         if partial == [ESC] {
             vec![Key::Esc]
@@ -105,21 +156,45 @@ impl KeyParser {
     }
 }
 
-fn step(buf: &[u8]) -> Step {
+/// Emit printable characters from a bracketed paste. Control bytes (including
+/// `\r` and `\n`) are dropped so pasting text can never trigger `Key::Enter` or
+/// control shortcuts in single-line inputs.
+fn emit_paste(data: &[u8], keys: &mut Vec<Key>) {
+    let text = String::from_utf8_lossy(data);
+    for ch in text.chars() {
+        if ch == ' ' {
+            keys.push(Key::Space);
+        } else if !ch.is_control() {
+            keys.push(Key::Char(ch));
+        }
+    }
+}
+
+fn step(buf: &[u8], backspace_is_bs: bool) -> Step {
     let Some(&first) = buf.first() else {
         return Step::More;
     };
     if first == ESC {
-        return escape(buf);
+        return escape(buf, backspace_is_bs);
     }
     match first {
         9 => Step::Emit(Key::Tab, 1),
-        10 | 13 => Step::Emit(Key::Enter, 1),
-        8 | 127 => Step::Emit(Key::Backspace, 1),
+        10 => Step::Emit(Key::CtrlJ, 1),
+        13 => Step::Emit(Key::Enter, 1),
+        8 => Step::Emit(
+            if backspace_is_bs {
+                Key::Backspace
+            } else {
+                Key::CtrlW
+            },
+            1,
+        ),
+        127 => Step::Emit(Key::Backspace, 1),
         32 => Step::Emit(Key::Space, 1),
         1 => Step::Emit(Key::CtrlA, 1),
         3 => Step::Emit(Key::CtrlC, 1),
         4 => Step::Emit(Key::CtrlD, 1),
+        23 => Step::Emit(Key::CtrlW, 1),
         0..=31 => Step::Skip(1),
         _ => utf8(buf),
     }
@@ -149,10 +224,11 @@ fn utf8(buf: &[u8]) -> Step {
     }
 }
 
-fn escape(buf: &[u8]) -> Step {
+fn escape(buf: &[u8], backspace_is_bs: bool) -> Step {
     match buf.get(1) {
         None => Step::More,
-        Some(b'[') => csi(buf),
+        Some(b'[') => csi(buf, backspace_is_bs),
+        Some(b']') => osc(buf),
         Some(b'O') => match buf.get(2) {
             None => Step::More,
             Some(&byte) => match ss3(byte) {
@@ -161,19 +237,41 @@ fn escape(buf: &[u8]) -> Step {
             },
         },
         // `ESC ESC` is a rapid double tap or a coalesced burst of two Esc
-        // presses. When the second ESC introduces a CSI/SS3 sequence it is
+        // presses. When the second ESC introduces a CSI/SS3/OSC sequence it is
         // kept as the introducer (so `ESC ESC [` + `B` still resolves to a
         // Down and nothing is eaten); otherwise both bytes are two Esc.
         Some(&ESC) => match buf.get(2) {
-            Some(b'[') | Some(b'O') => Step::Emit(Key::Esc, 1),
+            Some(b'[') | Some(b'O') | Some(b']') => Step::Emit(Key::Esc, 1),
             _ => Step::EmitPair(Key::Esc, 2),
         },
-        // ESC followed by a control byte: drop the ESC and let the control
-        // byte be decoded on its own.
+        // Legacy Alt+Backspace (`ESC BS` / `ESC DEL`) deletes a word.
+        Some(0x08 | 0x7f) => Step::Emit(Key::CtrlW, 2),
+        // ESC followed by another control byte: drop the ESC and let the
+        // control byte be decoded on its own.
         Some(&byte) if byte < 0x20 => Step::Skip(1),
         // Alt + key, or an unknown two byte sequence.
         Some(_) => Step::Skip(2),
     }
+}
+
+/// Consume an OSC sequence (`ESC ] ... BEL` or `ESC ] ... ESC \`) so terminal
+/// replies such as OSC 11 background queries never leak into text inputs.
+fn osc(buf: &[u8]) -> Step {
+    let mut i = 2;
+    while i < buf.len() {
+        let byte = buf[i];
+        if byte == 0x07 || (byte == b'\\' && buf[i - 1] == ESC) {
+            return Step::Skip(i + 1);
+        }
+        if byte < 0x20 && byte != ESC {
+            return Step::Skip(i);
+        }
+        if i >= MAX_OSC_LEN {
+            return Step::Skip(i + 1);
+        }
+        i += 1;
+    }
+    Step::More
 }
 
 fn ss3(byte: u8) -> Option<Key> {
@@ -188,7 +286,22 @@ fn ss3(byte: u8) -> Option<Key> {
     }
 }
 
-fn csi(buf: &[u8]) -> Step {
+fn is_release(params: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(params) else {
+        return false;
+    };
+    text.split(';')
+        .nth(1)
+        .and_then(|mods| mods.split(':').nth(1))
+        == Some("3")
+}
+
+fn parse_modifiers(raw: &str) -> Option<u16> {
+    let mods = raw.split(':').next()?.parse::<u16>().ok()?;
+    Some(mods.checked_sub(1)? & !(64 | 128))
+}
+
+fn csi(buf: &[u8], backspace_is_bs: bool) -> Step {
     let mut end = None;
     for (index, &byte) in buf.iter().enumerate().skip(2) {
         if (0x40..=0x7e).contains(&byte) {
@@ -199,12 +312,26 @@ fn csi(buf: &[u8]) -> Step {
             // Malformed: drop the ESC[ prefix and reprocess the stray byte.
             return Step::Skip(index);
         }
+        if index >= MAX_CSI_LEN {
+            return Step::Skip(index + 1);
+        }
     }
     let Some(end) = end else {
         return Step::More;
     };
     let used = end + 1;
     let params = &buf[2..end];
+    if !matches!(buf[end], b'M' | b'm') && is_release(params) {
+        return Step::Skip(used);
+    }
+    if buf[end] == b'~' {
+        if params == b"200" {
+            return Step::StartPaste(used);
+        }
+        if params == b"201" {
+            return Step::Skip(used);
+        }
+    }
     let key = match buf[end] {
         b'A' => Some(Key::Up),
         b'B' => Some(Key::Down),
@@ -212,8 +339,8 @@ fn csi(buf: &[u8]) -> Step {
         b'D' => Some(Key::Left),
         b'H' => Some(Key::Home),
         b'F' => Some(Key::End),
-        b'~' => tilde(params),
-        b'u' => kitty(params),
+        b'~' => tilde(params, backspace_is_bs),
+        b'u' => kitty(params, backspace_is_bs),
         b'M' => mouse(params, true),
         b'm' => mouse(params, false),
         _ => None,
@@ -224,8 +351,14 @@ fn csi(buf: &[u8]) -> Step {
     }
 }
 
-fn tilde(params: &[u8]) -> Option<Key> {
+fn tilde(params: &[u8], backspace_is_bs: bool) -> Option<Key> {
     let params = std::str::from_utf8(params).ok()?;
+    if let Some(rest) = params.strip_prefix("27;") {
+        let (mods_str, code_str) = rest.split_once(';')?;
+        let code = code_str.split(':').next()?.parse::<u32>().ok()?;
+        let modifiers = parse_modifiers(mods_str)?;
+        return decode_modified(code, None, modifiers, backspace_is_bs);
+    }
     let code = params.split(';').next()?.split(':').next()?;
     match code {
         "1" | "7" => Some(Key::Home),
@@ -238,57 +371,86 @@ fn tilde(params: &[u8]) -> Option<Key> {
     }
 }
 
-fn kitty(params: &[u8]) -> Option<Key> {
+fn kitty(params: &[u8], backspace_is_bs: bool) -> Option<Key> {
     let params = std::str::from_utf8(params).ok()?;
     let mut fields = params.split(';');
-    let code = fields.next()?.split(':').next()?.parse::<u32>().ok()?;
-    let mods = fields
+    let mut code_parts = fields.next()?.split(':');
+    let code = code_parts.next()?.parse::<u32>().ok()?;
+    let shifted = code_parts
         .next()
-        .unwrap_or("1")
-        .split(':')
-        .next()?
-        .parse::<u16>()
-        .ok()?;
-    let modifiers = (mods.max(1) - 1) & !(64 | 128);
-    let key = match code {
-        57349 => Key::Delete,
-        57350 => Key::Left,
-        57351 => Key::Right,
-        57352 => Key::Up,
-        57353 => Key::Down,
-        57354 => Key::PageUp,
-        57355 => Key::PageDown,
-        57356 => Key::Home,
-        57357 => Key::End,
-        code if modifiers & 4 != 0 && code < 0x80 && (code as u8).is_ascii_alphabetic() => {
-            control(code as u8 & 0x1f)?
-        }
-        code if code < 0x80 => basic(code as u8)?,
-        _ => return None,
-    };
-    Some(key)
+        .filter(|part| !part.is_empty())
+        .and_then(|part| part.parse::<u32>().ok());
+    let modifiers = parse_modifiers(fields.next().unwrap_or("1"))?;
+    decode_modified(code, shifted, modifiers, backspace_is_bs)
 }
 
-fn basic(byte: u8) -> Option<Key> {
-    match byte {
-        9 => Some(Key::Tab),
-        10 | 13 => Some(Key::Enter),
-        27 => Some(Key::Esc),
-        32 => Some(Key::Space),
-        8 | 127 => Some(Key::Backspace),
-        1 => Some(Key::CtrlA),
-        3 => Some(Key::CtrlC),
-        4 => Some(Key::CtrlD),
-        33..=126 => Some(Key::Char(byte as char)),
+fn decode_modified(
+    code: u32,
+    shifted: Option<u32>,
+    modifiers: u16,
+    backspace_is_bs: bool,
+) -> Option<Key> {
+    match code {
+        57349 => return Some(Key::Delete),
+        57350 => return Some(Key::Left),
+        57351 => return Some(Key::Right),
+        57352 => return Some(Key::Up),
+        57353 => return Some(Key::Down),
+        57354 => return Some(Key::PageUp),
+        57355 => return Some(Key::PageDown),
+        57356 => return Some(Key::Home),
+        57357 => return Some(Key::End),
+        _ => {}
+    }
+    match (code, modifiers) {
+        (9, 0) => Some(Key::Tab),
+        (13, 0) => Some(Key::Enter),
+        (13, 1) | (10, 0) => Some(Key::CtrlJ),
+        (27, 0) => Some(Key::Esc),
+        (32, 0 | 1) => Some(Key::Space),
+        (8 | 127, 0) => Some(Key::Backspace),
+        (8 | 127, 2 | 4) => Some(Key::CtrlW),
+        (c, 4) if c < 0x80 && (c as u8).is_ascii_alphabetic() => {
+            control(c as u8 & 0x1f, backspace_is_bs)
+        }
+        (1 | 3 | 4 | 10 | 23, 4) => control(code as u8, backspace_is_bs),
+        (33..=126, 0 | 1) => {
+            let resolved = if modifiers == 1 {
+                shifted.unwrap_or_else(|| (code as u8).to_ascii_uppercase() as u32)
+            } else {
+                code
+            };
+            char::from_u32(resolved)
+                .filter(|ch| !ch.is_control())
+                .map(Key::Char)
+        }
+        (c, 0 | 1) if c >= 0x80 && !(57344..=63743).contains(&c) => {
+            let resolved = if modifiers == 1 {
+                shifted.unwrap_or(c)
+            } else {
+                c
+            };
+            char::from_u32(resolved)
+                .filter(|ch| !ch.is_control())
+                .map(Key::Char)
+        }
         _ => None,
     }
 }
 
-fn control(byte: u8) -> Option<Key> {
+fn control(byte: u8, backspace_is_bs: bool) -> Option<Key> {
     match byte {
         1 => Some(Key::CtrlA),
         3 => Some(Key::CtrlC),
         4 => Some(Key::CtrlD),
+        8 => Some(if backspace_is_bs {
+            Key::Backspace
+        } else {
+            Key::CtrlW
+        }),
+        10 => Some(Key::CtrlJ),
+        13 => Some(Key::Enter),
+        23 => Some(Key::CtrlW),
         _ => None,
     }
 }
@@ -1057,6 +1219,17 @@ impl TextInput {
         }
     }
 
+    pub fn delete_word(&mut self) {
+        let start = self.value[..self.cursor]
+            .unicode_word_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        if start < self.cursor {
+            self.value.replace_range(start..self.cursor, "");
+            self.cursor = start;
+        }
+    }
+
     pub fn delete(&mut self) {
         if let Some((_, end)) = self.next() {
             self.value.replace_range(self.cursor..end, "");
@@ -1130,6 +1303,10 @@ impl SecretInput {
 
     pub fn backspace(&mut self) {
         self.input.backspace();
+    }
+
+    pub fn delete_word(&mut self) {
+        self.input.delete_word();
     }
 
     pub fn delete(&mut self) {
@@ -1407,20 +1584,120 @@ mod tests {
     fn parses_plain_and_control_keys() {
         let mut parser = KeyParser::new();
         assert_eq!(
-            keys(&mut parser, b"\r\n\t \x7f\x08\x01\x03\x04"),
+            keys(&mut parser, b"\r\n\t \x7f\x08\x01\x03\x04\x17"),
             vec![
                 Key::Enter,
-                Key::Enter,
+                Key::CtrlJ,
                 Key::Tab,
                 Key::Space,
                 Key::Backspace,
-                Key::Backspace,
+                Key::CtrlW,
                 Key::CtrlA,
                 Key::CtrlC,
                 Key::CtrlD,
+                Key::CtrlW,
             ]
         );
         assert_eq!(keys(&mut parser, b"q"), vec![Key::Char('q')]);
+
+        // When VERASE is BS (0x08), raw 0x08 decodes as Backspace while
+        // explicit Ctrl+W and Alt+Backspace still delete a word.
+        parser.set_backspace_is_bs(true);
+        assert_eq!(
+            keys(&mut parser, b"\x08\x7f\x17\x1b\x08\x1b\x7f"),
+            vec![
+                Key::Backspace,
+                Key::Backspace,
+                Key::CtrlW,
+                Key::CtrlW,
+                Key::CtrlW,
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_modify_other_keys_and_skips_kitty_releases() {
+        let mut parser = KeyParser::new();
+        for (sequence, expected) in [
+            (&b"\x1b[27;1;13~"[..], Key::Enter),
+            (&b"\x1b[27;2;13~"[..], Key::CtrlJ),
+            (&b"\x1b[27;1;10~"[..], Key::CtrlJ),
+            (&b"\x1b[27;5;106~"[..], Key::CtrlJ),
+            (&b"\x1b[27;1;27~"[..], Key::Esc),
+            (&b"\x1b[27;1;9~"[..], Key::Tab),
+            (&b"\x1b[27;1;32~"[..], Key::Space),
+            (&b"\x1b[27;1;127~"[..], Key::Backspace),
+            (&b"\x1b[27;5;127~"[..], Key::CtrlW),
+            (&b"\x1b[27;3;8~"[..], Key::CtrlW),
+            (&b"\x1b[27;5;99~"[..], Key::CtrlC),
+            (&b"\x1b[27;5;100~"[..], Key::CtrlD),
+            (&b"\x1b[27;2;37~"[..], Key::Char('%')),
+            (&b"\x1b[13;2u"[..], Key::CtrlJ),
+            (&b"\x1b[10u"[..], Key::CtrlJ),
+            (&b"\x1b[106;5u"[..], Key::CtrlJ),
+            (&b"\x1b[119;5u"[..], Key::CtrlW),
+            (&b"\x1b[127;5u"[..], Key::CtrlW),
+            (&b"\x1b[97:65;2u"[..], Key::Char('A')),
+            (&b"\x1b[233u"[..], Key::Char('é')),
+            (&b"\x1b[13;1:1u"[..], Key::Enter),
+        ] {
+            assert_eq!(keys(&mut parser, sequence), vec![expected], "{sequence:?}");
+        }
+
+        // Key-release events (`:3`) are ignored across CSI-u, arrows, and tilde.
+        for release in [
+            &b"\x1b[13;1:3u"[..],
+            &b"\x1b[27;1:3u"[..],
+            &b"\x1b[1;1:3A"[..],
+            &b"\x1b[1;5:3B"[..],
+            &b"\x1b[3;1:3~"[..],
+            &b"\x1b[27;1:3;13~"[..],
+        ] {
+            assert!(keys(&mut parser, release).is_empty(), "{release:?}");
+        }
+        assert_eq!(keys(&mut parser, b"x"), vec![Key::Char('x')]);
+    }
+
+    #[test]
+    fn bracketed_paste_drops_newlines_and_survives_splits() {
+        let mut parser = KeyParser::new();
+        assert_eq!(
+            keys(&mut parser, b"\x1b[200~64k\r\n\x1b[201~"),
+            vec![Key::Char('6'), Key::Char('4'), Key::Char('k')]
+        );
+        assert!(!parser.escape_pending());
+
+        // Split across reads including inside start/end markers, with Enter after.
+        assert!(keys(&mut parser, b"\x1b[20").is_empty());
+        assert!(keys(&mut parser, b"0~12\n3").is_empty());
+        assert!(keys(&mut parser, b"\x03\x1b[20").is_empty());
+        assert!(
+            parser.flush().is_empty(),
+            "flush does not abort an active paste"
+        );
+        assert_eq!(
+            keys(&mut parser, b"1~\r"),
+            vec![Key::Char('1'), Key::Char('2'), Key::Char('3'), Key::Enter]
+        );
+    }
+
+    #[test]
+    fn osc_replies_are_stripped_including_split_st_and_bel() {
+        let mut parser = KeyParser::new();
+        assert!(keys(&mut parser, b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\").is_empty());
+        assert_eq!(
+            keys(&mut parser, b"\x1b]11;rgb:0000/0000/0000\x07k"),
+            vec![Key::Char('k')]
+        );
+
+        // Split right between ESC and backslash of ST.
+        assert!(keys(&mut parser, b"\x1b]11;rgb:ffff/ffff/ffff\x1b").is_empty());
+        assert!(!parser.escape_pending());
+        assert_eq!(keys(&mut parser, b"\\a"), vec![Key::Char('a')]);
+
+        // Ctrl+C interrupts an unterminated OSC sequence.
+        assert!(keys(&mut parser, b"\x1b]11;partial").is_empty());
+        assert_eq!(keys(&mut parser, b"\x03"), vec![Key::CtrlC]);
     }
 
     #[test]

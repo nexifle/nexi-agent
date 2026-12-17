@@ -71,9 +71,9 @@ fn plain_text(bytes: &[u8]) -> bool {
 // Older terminals can send an unmarked paste over multiple reads. Only
 // coalesce plain-text bursts, never wait on ordinary single key presses.
 fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> io::Result<bool> {
-    // While the wizard owns the composer every byte is a key press: never
+    // While a panel owns the composer every byte is a key press: never
     // coalesce a burst into a composer paste.
-    if chat.wizard.is_some() {
+    if chat.has_composer_panel() {
         return Ok(chat.input(bytes));
     }
     if bytes.len() < 2 || !chat.idle_input() || !plain_text(bytes) {
@@ -356,10 +356,7 @@ fn main() -> anyhow::Result<()> {
             stdout().flush()?;
             previous_size = Some(dimensions);
         }
-        let count = if chat.waiting
-            || chat.picker_escape_pending()
-            || chat.wizard.as_ref().is_some_and(|wizard| wizard.busy())
-        {
+        let count = if chat.waiting || chat.escape_pending() || chat.composer_panel_busy() {
             wait_input(&stdin(), &mut buffer[..])?.unwrap_or_default()
         } else {
             rustix::io::read(stdin(), &mut buffer[..])?

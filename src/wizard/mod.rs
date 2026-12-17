@@ -39,8 +39,9 @@ use crate::view::{ACCENT, MUTED};
 // Restore foreground and intensity without clearing the composer's tint.
 const RESET: &str = "\x1b[22;39m";
 
-/// Raw `ESC` byte; used to resolve a lone escape press that arrived as its own
-/// read (no continuation can follow inside the same `input` call).
+/// Raw `ESC` byte; used by standalone test helper [`Wizard::input`] to resolve
+/// a lone escape press without waiting on an idle timeout.
+#[cfg(test)]
 const ESC_BYTE: u8 = 0x1b;
 
 /// Root menu row budget. The root never scrolls, so every row is visible.
@@ -193,6 +194,16 @@ pub struct Wizard {
     tick: u64,
     /// Terminal height the renderer last reported, used to clamp `lines`.
     rows: usize,
+    /// Exact height budget reported by the renderer (accounts for footer and
+    /// padding rows). Overrides `rows * 3 / 5` when set.
+    max_height: Option<usize>,
+    /// Zero-based divider row immediately above the rendered composer block,
+    /// subtracted from 1-based terminal SGR mouse click rows.
+    top: usize,
+    /// Rendered block height in rows; clicks below this row are ignored.
+    viewport_height: usize,
+    /// First unclamped content row shown at the top of the viewport.
+    scroll_offset: usize,
     /// Set once a page two levels below a root action was pushed (a provider
     /// detail's own sub-page, a model page, …): the root then reopens at the top
     /// of the menu instead of restoring the last action.
@@ -215,25 +226,56 @@ impl Wizard {
             status: None,
             tick: 0,
             rows: UNBOUNDED_ROWS,
+            max_height: None,
+            top: 0,
+            viewport_height: usize::MAX,
+            scroll_offset: 0,
             root_deep: false,
         };
         wizard.rebuild_root();
         wizard
     }
 
-    /// Feed raw terminal bytes (possibly a fragment of an escape sequence).
-    /// Returns `false` when the wizard wants to close.
+    pub(crate) fn set_backspace_is_bs(&mut self, value: bool) {
+        self.parser.set_backspace_is_bs(value);
+    }
+
+    /// Feed raw terminal bytes, flushing a lone `ESC` immediately for
+    /// standalone unit tests. The live TUI host calls [`Self::input_deferred`]
+    /// plus [`Self::expire_escape`].
+    #[cfg(test)]
     pub fn input(&mut self, bytes: &[u8]) -> bool {
         self.tick = self.tick.wrapping_add(1);
         let mut keys = self.parser.push(bytes);
-        // A lone ESC arrives as its own read: resolve it so "esc" works
-        // without waiting for a sequence that will never come. Anything
-        // longer stays buffered, so `\x1b[` + `A` split across reads and
-        // byte-at-a-time SGR mouse input still decode.
+        // A lone ESC arrives as its own read: resolve it so standalone direct
+        // callers do not wait on a follow-up flush. The live TUI host calls
+        // `input_deferred` + `expire_escape` so split sequences over SSH/tmux
+        // never close prematurely.
         if keys.is_empty() && bytes == [ESC_BYTE] {
             keys = self.parser.flush();
         }
-        self.handle(&keys)
+        self.handle_with_offset(&keys)
+    }
+
+    /// Feed raw terminal bytes without flushing a trailing lone `ESC`. Call
+    /// [`Self::expire_escape`] once stdin stays idle to emit `Key::Esc`.
+    pub(crate) fn input_deferred(&mut self, bytes: &[u8]) -> bool {
+        self.tick = self.tick.wrapping_add(1);
+        let keys = self.parser.push(bytes);
+        self.handle_with_offset(&keys)
+    }
+
+    pub(crate) fn escape_pending(&self) -> bool {
+        self.parser.escape_pending()
+    }
+
+    /// Flush a pending standalone `ESC`. Returns `(keep_open, handled)`.
+    pub(crate) fn expire_escape(&mut self) -> (bool, bool) {
+        if !self.parser.escape_pending() {
+            return (true, false);
+        }
+        let keys = self.parser.flush();
+        (self.handle_with_offset(&keys), !keys.is_empty())
     }
 
     /// Styled ANSI content lines, already truncated to `width` display cells.
@@ -249,11 +291,29 @@ impl Wizard {
     /// before asking for `lines`/`desired_height`.
     pub fn set_rows(&mut self, rows: usize) {
         self.rows = rows.max(1);
+        self.max_height = None;
     }
 
-    /// Number of content lines the renderer may show: `min(content, rows*3/5)`.
+    /// Clamp the scrollable window to the exact row budget left after the
+    /// footer, padding rows, and divider.
+    pub(crate) fn set_max_height(&mut self, max_height: usize) {
+        self.max_height = Some(max_height.max(1));
+    }
+
+    /// Record the rendered viewport position so SGR mouse clicks map into
+    /// block-relative content rows.
+    pub(crate) fn set_bounds(&mut self, top: usize, height: usize, scroll: usize) {
+        self.top = top;
+        self.viewport_height = height;
+        self.scroll_offset = scroll;
+    }
+
+    /// Number of content lines the renderer may show.
     fn window_limit(&self) -> usize {
-        self.rows.saturating_mul(3) / 5
+        match self.max_height {
+            Some(limit) => limit.max(1),
+            None => self.rows.saturating_mul(3) / 5,
+        }
     }
 
     /// First content line shown by [`Self::lines`] when a page is taller than
@@ -324,15 +384,21 @@ impl Wizard {
         lines
     }
 
-    /// Natural height = rendered line count; the renderer sizes the composer.
+    /// Natural height at width 80 (kept for standalone wizard callers).
+    #[cfg(test)]
     pub fn desired_height(&self) -> usize {
-        self.lines(80).len()
+        self.desired_height_at(80)
     }
 
-    /// Unclamped line count of the current page. The renderer uses it to draw
-    /// the scrollbar thumb of a page taller than the visible window.
-    pub fn content_height(&self) -> usize {
-        self.content(80).len()
+    /// Natural height = rendered line count at `width`.
+    pub(crate) fn desired_height_at(&self, width: usize) -> usize {
+        self.lines(width).len()
+    }
+
+    /// Unclamped line count of the current page at `width`. The renderer uses
+    /// it to draw the scrollbar thumb of a page taller than the visible window.
+    pub(crate) fn content_height_at(&self, width: usize) -> usize {
+        self.content(width).len()
     }
 
     /// Breadcrumb of the current page, e.g. `Providers / Add`.
@@ -485,9 +551,24 @@ impl Wizard {
 
     // -- input ------------------------------------------------------------
 
-    fn handle(&mut self, keys: &[Key]) -> bool {
-        for key in keys {
-            if !self.handle_key(*key) {
+    fn handle_with_offset(&mut self, keys: &[Key]) -> bool {
+        for &key in keys {
+            let key = match key {
+                Key::Click { col, row } => {
+                    let Some(local) = row.checked_sub(self.top) else {
+                        continue;
+                    };
+                    if local == 0 || local > self.viewport_height {
+                        continue;
+                    }
+                    Key::Click {
+                        col,
+                        row: local.saturating_add(self.scroll_offset),
+                    }
+                }
+                other => other,
+            };
+            if !self.handle_key(key) {
                 return false;
             }
         }
@@ -607,6 +688,139 @@ impl fmt::Debug for Wizard {
             .field("pages", &self.pages.len())
             .field("breadcrumb", &self.breadcrumb())
             .finish_non_exhaustive()
+    }
+}
+
+/// Configuration saved by a composer-swapping panel.
+pub(crate) struct PanelSave {
+    pub(crate) config: Config,
+    pub(crate) affects_client: bool,
+}
+
+/// Outcome of routing input through a composer-swapping panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanelOutcome {
+    Open,
+    Close,
+}
+
+/// Active section replacing the composer block in-place. Using one enum ensures
+/// mutually exclusive ownership of the composer area.
+#[derive(Debug)]
+pub enum ComposerPanel {
+    Provider(Box<Wizard>),
+}
+
+impl ComposerPanel {
+    pub fn provider(config: Config, path: PathBuf) -> Self {
+        Self::Provider(Box::new(Wizard::new(config, path)))
+    }
+
+    pub(crate) fn set_backspace_is_bs(&mut self, value: bool) {
+        match self {
+            Self::Provider(wizard) => wizard.set_backspace_is_bs(value),
+        }
+    }
+
+    pub(crate) fn set_rows(&mut self, rows: usize) {
+        match self {
+            Self::Provider(wizard) => wizard.set_rows(rows),
+        }
+    }
+
+    pub(crate) fn set_max_height(&mut self, max_height: usize) {
+        match self {
+            Self::Provider(wizard) => wizard.set_max_height(max_height),
+        }
+    }
+
+    pub(crate) fn set_bounds(&mut self, top: usize, height: usize, scroll: usize) {
+        match self {
+            Self::Provider(wizard) => wizard.set_bounds(top, height, scroll),
+        }
+    }
+
+    pub(crate) fn desired_height_at(&self, width: usize) -> usize {
+        match self {
+            Self::Provider(wizard) => wizard.desired_height_at(width),
+        }
+    }
+
+    pub(crate) fn content_height_at(&self, width: usize) -> usize {
+        match self {
+            Self::Provider(wizard) => wizard.content_height_at(width),
+        }
+    }
+
+    pub(crate) fn window_start(&self, width: usize) -> usize {
+        match self {
+            Self::Provider(wizard) => wizard.window_start(width),
+        }
+    }
+
+    pub(crate) fn lines(&self, width: usize) -> Vec<String> {
+        match self {
+            Self::Provider(wizard) => wizard.lines(width),
+        }
+    }
+
+    pub(crate) fn input_deferred(&mut self, bytes: &[u8]) -> PanelOutcome {
+        match self {
+            Self::Provider(wizard) => {
+                if wizard.input_deferred(bytes) {
+                    PanelOutcome::Open
+                } else {
+                    PanelOutcome::Close
+                }
+            }
+        }
+    }
+
+    pub(crate) fn escape_pending(&self) -> bool {
+        match self {
+            Self::Provider(wizard) => wizard.escape_pending(),
+        }
+    }
+
+    pub(crate) fn expire_escape(&mut self) -> (PanelOutcome, bool) {
+        match self {
+            Self::Provider(wizard) => {
+                let (keep_open, handled) = wizard.expire_escape();
+                let outcome = if keep_open {
+                    PanelOutcome::Open
+                } else {
+                    PanelOutcome::Close
+                };
+                (outcome, handled)
+            }
+        }
+    }
+
+    pub(crate) fn poll(&mut self) -> bool {
+        match self {
+            Self::Provider(wizard) => wizard.poll(),
+        }
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        match self {
+            Self::Provider(wizard) => wizard.busy(),
+        }
+    }
+
+    pub(crate) fn take_saved(&mut self) -> Option<PanelSave> {
+        match self {
+            Self::Provider(wizard) => wizard.take_saved().map(|config| PanelSave {
+                config,
+                affects_client: true,
+            }),
+        }
+    }
+
+    pub(crate) fn restores_draft(&self) -> bool {
+        match self {
+            Self::Provider(_) => true,
+        }
     }
 }
 

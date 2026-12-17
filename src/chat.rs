@@ -9,7 +9,7 @@ mod slash;
 use crate::config::Config;
 use crate::storage::{Paste, SessionDir};
 use crate::usage::{Estimate, Reply, SessionUsage, Usage};
-use crate::wizard::Wizard;
+use crate::wizard::{ComposerPanel, PanelOutcome, PanelSave};
 use std::path::{Path, PathBuf};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -529,9 +529,9 @@ pub struct Chat {
     saved_config: Option<Config>,
     /// Where `config` is loaded from and saved to.
     pub config_path: PathBuf,
-    /// The `/provider` wizard while it owns the composer.
-    pub wizard: Option<Wizard>,
-    /// Draft line that opened the wizard, restored when it closes.
+    /// Active section (such as `/provider`) while it owns the composer block.
+    pub composer_panel: Option<ComposerPanel>,
+    /// Draft line that opened a draft-restoring panel, restored when it closes.
     pub stash: Option<String>,
     pub backspace_is_bs: bool,
     pending: Vec<u8>,
@@ -1172,28 +1172,71 @@ impl Chat {
         self.cursor = 0;
     }
 
-    /// Poll the wizard. Returns `true` when the frame must be redrawn.
+    fn apply_panel_save(&mut self, save: PanelSave) {
+        self.config = save.config.clone();
+        if save.affects_client {
+            self.saved_config = Some(save.config);
+        }
+    }
+
+    fn close_composer_panel(&mut self, mut panel: ComposerPanel) {
+        if let Some(save) = panel.take_saved() {
+            self.apply_panel_save(save);
+        }
+        if panel.restores_draft() {
+            self.draft = self.stash.take().unwrap_or_default();
+            self.cursor = self.draft.len();
+        } else {
+            self.stash = None;
+            self.draft.clear();
+            self.cursor = 0;
+            self.attachments.clear();
+        }
+        self.composer.manual = false;
+    }
+
+    /// Poll the active composer panel. Returns `true` when the frame must be redrawn.
     pub fn tick(&mut self) -> bool {
-        let Some(wizard) = &mut self.wizard else {
+        let Some(panel) = &mut self.composer_panel else {
             return false;
         };
-        let mut redraw = wizard.poll();
-        if let Some(config) = wizard.take_saved() {
-            self.saved_config = Some(config.clone());
-            self.config = config;
+        let mut redraw = panel.poll();
+        if let Some(save) = panel.take_saved() {
+            self.apply_panel_save(save);
             redraw = true;
         }
         redraw
     }
 
-    /// Take the configuration the wizard saved, exactly once. `main` uses it to
-    /// reconfigure the running session instead of requiring a restart.
+    /// Take the configuration the panel saved when it affects the LLM client,
+    /// exactly once. `main` uses it to reconfigure the running session instead
+    /// of requiring a restart.
     pub fn take_config_change(&mut self) -> Option<Config> {
         self.saved_config.take()
     }
 
+    pub fn has_composer_panel(&self) -> bool {
+        self.composer_panel.is_some()
+    }
+
+    pub fn composer_panel_busy(&self) -> bool {
+        self.composer_panel
+            .as_ref()
+            .is_some_and(ComposerPanel::busy)
+    }
+
     pub fn picker_escape_pending(&self) -> bool {
         self.picker.is_some() && matches!(self.pending.as_slice(), [27] | [27, 27])
+    }
+
+    /// Whether a buffered standalone `ESC` is waiting on a short timeout in a
+    /// picker or composer-swapping panel.
+    pub fn escape_pending(&self) -> bool {
+        self.picker_escape_pending()
+            || self
+                .composer_panel
+                .as_ref()
+                .is_some_and(ComposerPanel::escape_pending)
     }
 
     fn escape(&mut self) -> bool {
@@ -1214,6 +1257,14 @@ impl Chat {
     }
 
     pub fn expire_escape(&mut self) -> bool {
+        if let Some(mut panel) = self.composer_panel.take() {
+            let (outcome, handled) = panel.expire_escape();
+            match outcome {
+                PanelOutcome::Open => self.composer_panel = Some(panel),
+                PanelOutcome::Close => self.close_composer_panel(panel),
+            }
+            return handled;
+        }
         let standalone = matches!(self.pending.as_slice(), [27] | [27, 27]);
         if self.pending.first() == Some(&27) {
             self.pending.clear();
@@ -1223,21 +1274,20 @@ impl Chat {
 
     // Reads can split both UTF-8 characters and terminal escape sequences.
     pub fn input(&mut self, bytes: &[u8]) -> bool {
-        if let Some(mut wizard) = self.wizard.take() {
-            if wizard.input(bytes) {
-                self.wizard = Some(wizard);
-                return true;
+        if let Some(mut panel) = self.composer_panel.take() {
+            panel.set_backspace_is_bs(self.backspace_is_bs);
+            match panel.input_deferred(bytes) {
+                PanelOutcome::Open => {
+                    self.composer_panel = Some(panel);
+                }
+                PanelOutcome::Close => {
+                    // `Save provider` closes the wizard while it writes the
+                    // config, so drain the saved config inside
+                    // `close_composer_panel`: `tick` runs before the read and
+                    // would never see it.
+                    self.close_composer_panel(panel);
+                }
             }
-            // `Save provider` closes the wizard while it writes the config, so
-            // drain the saved config here: `tick` runs before the read and
-            // would never see it, and the new config must apply immediately.
-            if let Some(config) = wizard.take_saved() {
-                self.saved_config = Some(config.clone());
-                self.config = config;
-            }
-            self.draft = self.stash.take().unwrap_or_default();
-            self.cursor = self.draft.len();
-            self.composer.manual = false;
             return true;
         }
         for mut byte in bytes.iter().copied() {
@@ -2370,14 +2420,20 @@ mod tests {
         chat.input(b"/provider");
         assert_eq!(chat.cursor, "/provider".len());
         assert!(chat.input(b"\r"), "opening the wizard never quits");
-        assert!(chat.wizard.is_some(), "enter on /provider opens the wizard");
+        assert!(
+            chat.composer_panel.is_some(),
+            "enter on /provider opens the wizard"
+        );
         assert!(chat.messages.len() == 1, "no message is pushed");
         assert_eq!(chat.messages[0].1, "existing history");
         assert!(chat.draft.is_empty(), "the composer is cleared while open");
         assert_eq!(chat.stash.as_deref(), Some("/provider"));
         assert!(chat.submission.is_none(), "nothing is sent to the model");
-        assert!(chat.input(b"\x1b"), "esc is handled by the wizard");
-        assert!(chat.wizard.is_none());
+        assert!(chat.input(b"\x1b"), "lone esc stays buffered until timeout");
+        assert!(chat.escape_pending());
+        assert!(chat.composer_panel.is_some());
+        assert!(chat.expire_escape(), "esc closes once the timeout expires");
+        assert!(chat.composer_panel.is_none());
         assert_eq!(chat.draft, "/provider", "draft restored verbatim");
         assert_eq!(chat.cursor, chat.draft.len(), "cursor at the end");
         assert_eq!(chat.messages.len(), 1, "history stayed untouched");
@@ -2390,7 +2446,7 @@ mod tests {
         chat.input(b"/foo bar");
         assert!(chat.input(b"\r"));
         assert!(
-            chat.wizard.is_none(),
+            chat.composer_panel.is_none(),
             "unknown commands never open the wizard"
         );
         assert_eq!(chat.messages.len(), 2);
@@ -2403,7 +2459,7 @@ mod tests {
     fn wizard_swallows_enter_and_text_and_never_quits() {
         let mut chat = wizard_chat();
         chat.input(b"/provider\r");
-        assert!(chat.wizard.is_some());
+        assert!(chat.composer_panel.is_some());
         let history = chat.messages.clone();
         assert!(chat.input(b"\r"), "enter inside the wizard never quits");
         assert_eq!(chat.messages, history, "enter never appends a message");
@@ -2414,11 +2470,11 @@ mod tests {
         );
         assert!(chat.input(&[4]), "ctrl+d inside the wizard never quits");
         assert!(
-            chat.wizard.is_some(),
+            chat.composer_panel.is_some(),
             "ctrl+d only clears a wizard selection"
         );
         assert!(chat.input(&[3]), "ctrl+c on empty wizard input closes it");
-        assert!(chat.wizard.is_none());
+        assert!(chat.composer_panel.is_none());
         assert_eq!(chat.draft, "/provider", "the stashed draft comes back");
         assert_eq!(chat.messages, history);
     }
@@ -2430,7 +2486,10 @@ mod tests {
         chat.input(b"/provider\r");
         let config = chat.config.clone();
         assert!(!chat.tick(), "the root menu has no asynchronous work");
-        assert!(chat.wizard.is_some(), "tick never closes the wizard");
+        assert!(
+            chat.composer_panel.is_some(),
+            "tick never closes the wizard"
+        );
         assert_eq!(chat.config, config, "config is only replaced by a save");
         // `take_saved` is only reachable through the provider flow's save step
         // (B4); `Wizard` exposes no way to fake a saved config from here.
@@ -2447,7 +2506,7 @@ mod tests {
         };
         chat.input(b"/provider");
         assert!(chat.input(b"\r"), "opening the wizard never quits");
-        assert!(chat.wizard.is_some());
+        assert!(chat.composer_panel.is_some());
 
         // Add flow: protocol -> name -> URL -> API key -> add manually -> review.
         for bytes in [
@@ -2463,14 +2522,14 @@ mod tests {
             b"\r",                             // continue to review
         ] {
             assert!(chat.input(bytes), "wizard stays open for {bytes:?}");
-            assert!(chat.wizard.is_some());
+            assert!(chat.composer_panel.is_some());
         }
 
         // `main` polls before each read, so the save and the close arrive in
         // the same call; the saved config must be applied right there.
         assert!(!chat.tick(), "nothing is saved before the review page");
         assert!(chat.input(b"\r"), "Save provider never quits the app");
-        assert!(chat.wizard.is_none(), "saving closes the wizard");
+        assert!(chat.composer_panel.is_none(), "saving closes the wizard");
         assert_eq!(chat.draft, "/provider", "the stashed draft comes back");
 
         assert!(
@@ -2517,17 +2576,37 @@ mod tests {
         chat.input(b"/provider\r");
         // Manage -> the only provider -> Name.
         chat.input(b"\x1b[B\r"); // Manage
-        assert!(chat.wizard.is_some());
+        assert!(chat.composer_panel.is_some());
         chat.input(b"\r"); // open the provider detail
         chat.input(b"\r"); // open the Name editor
         chat.input(b"\x03"); // clear the field
         chat.input(b"Renamed\r"); // commit; the wizard stays open
-        assert!(chat.wizard.is_some(), "a manage edit keeps the wizard open");
+        assert!(
+            chat.composer_panel.is_some(),
+            "a manage edit keeps the wizard open"
+        );
         assert!(chat.tick(), "the pending save is drained by tick");
         assert_eq!(
             chat.config.providers["acme"].name.as_deref(),
             Some("Renamed")
         );
-        assert!(chat.wizard.is_some());
+        assert!(chat.composer_panel.is_some());
+    }
+
+    #[test]
+    fn split_escape_sequence_does_not_close_composer_panel() {
+        let mut chat = wizard_chat();
+        chat.input(b"/provider\r");
+        assert!(chat.composer_panel.is_some());
+        // Deliver ESC and `[B` in separate reads (as happens over SSH/tmux).
+        assert!(chat.input(b"\x1b"));
+        assert!(chat.escape_pending());
+        assert!(chat.composer_panel.is_some());
+        assert!(chat.input(b"[B"));
+        assert!(!chat.escape_pending());
+        assert!(chat.composer_panel.is_some());
+        // Kitty CSI-u Escape closes immediately without waiting for timeout.
+        assert!(chat.input(b"\x1b[27u"));
+        assert!(chat.composer_panel.is_none());
     }
 }

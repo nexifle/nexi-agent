@@ -546,7 +546,9 @@ impl History {
             }
             top = match action {
                 Scroll::Lines(n) | Scroll::Wheel { delta: n, .. } => top.saturating_add_signed(n),
-                Scroll::Page(n) => top.saturating_add_signed(n * (height - 1).max(1) as isize),
+                Scroll::Page(n) => {
+                    top.saturating_add_signed(n * height.saturating_sub(1).max(1) as isize)
+                }
                 Scroll::Top => 0,
                 Scroll::Bottom => max,
                 Scroll::Release => continue,
@@ -698,7 +700,7 @@ fn scroll_target(row: usize, offset: usize, height: usize, size: usize, max: usi
 }
 
 fn thumb(top: usize, total: usize, height: usize) -> std::ops::Range<usize> {
-    if total <= height {
+    if height == 0 || total <= height {
         return 0..0;
     }
     let size = (height * height / total).max(1);
@@ -1242,28 +1244,30 @@ impl Renderer {
             self.status.clone_from(&chat.status);
             self.context_window = chat.context_window;
         }
-        // The wizard clamps an over-tall page to a scrollable window sized from
-        // the terminal height; report it before asking for the frame.
-        let wizard = chat.wizard.as_mut().map(|w| {
-            w.set_rows(rows);
-            w.desired_height()
-        });
         let pad = usize::from(rows >= 12);
-        let height = match wizard {
-            Some(desired) => {
-                // At most 60% of the terminal, and always leave the divider,
-                // the pad row and one history row above the footer.
-                let cap = (rows * 6 / 10).max(1);
-                let available = rows.saturating_sub(self.footer_lines + 2 * pad + 1);
-                desired.min(cap).min(available).max(1)
-            }
+        let panel_cap = {
+            // At most 60% of the terminal, and always leave the divider,
+            // the pad rows and one history row above the footer.
+            let cap = (rows * 6 / 10).max(1);
+            let available = rows.saturating_sub(self.footer_lines + 2 * pad + 1);
+            cap.min(available).max(1)
+        };
+        // The panel clamps an over-tall page to a scrollable window sized from
+        // the exact remaining budget; report it before asking for the frame.
+        let panel_height = chat.composer_panel.as_mut().map(|panel| {
+            panel.set_rows(rows);
+            panel.set_max_height(panel_cap);
+            panel.desired_height_at(width)
+        });
+        let height = match panel_height {
+            Some(desired) => desired.min(panel_cap).max(1),
             None => draft.len().min(composer_limit(rows)),
         };
         let divider = rows - self.footer_lines - height - pad;
         let composer = &mut chat.composer;
         composer.area = divider..divider + height;
         composer.padding = pad;
-        composer.max_top = match wizard {
+        composer.max_top = match panel_height {
             Some(desired) => desired.saturating_sub(height),
             None => draft.len() - height,
         };
@@ -1271,8 +1275,8 @@ impl Renderer {
         if resized {
             composer.manual = false;
         }
-        if wizard.is_some() {
-            // The wizard owns its own scroll offset; never follow the caret.
+        if panel_height.is_some() {
+            // The panel owns its own scroll offset; never follow the caret.
             composer.manual = false;
             composer.top = 0;
         } else if !composer.manual {
@@ -1286,7 +1290,8 @@ impl Renderer {
         } else {
             (count.min(6) + 5).min(available)
         };
-        let steer_height = if wizard.is_none() && menu_height == 0 && !chat.steers.is_empty() {
+        let steer_height = if panel_height.is_none() && menu_height == 0 && !chat.steers.is_empty()
+        {
             let budget = available.saturating_sub(1);
             if budget == 0 {
                 0
@@ -1351,8 +1356,8 @@ impl Renderer {
         if layout_changed && pad > 0 {
             write!(frame, "\x1b[{sep_row};1H{BASE}\x1b[K{RESET}").unwrap();
         }
-        let hidden = if wizard.is_some() {
-            // The wizard renders its own headers and hints: no draft markers.
+        let hidden = if panel_height.is_some() {
+            // The panel renders its own headers and hints: no draft markers.
             (0, 0)
         } else {
             (first, chat.composer.max_top - first)
@@ -1396,28 +1401,16 @@ impl Renderer {
         if menu_height > 0 {
             draw_suggestions(frame, chat, visible + 1, menu_height, cols, count);
         }
-        if wizard.is_some() {
-            // The wizard replaces the whole composer block: background and
+        if let Some(panel) = &mut chat.composer_panel {
+            // The panel replaces the whole composer block: background and
             // erase-to-eol per row, no prompt gutter, no placeholder, no
-            // caret. Its own lines already carry breadcrumb/hints/status.
-            let lines = chat
-                .wizard
-                .as_ref()
-                .map(|w| w.lines(width))
-                .unwrap_or_default();
+            // caret. Its own lines already carry header/hints/status.
+            let lines = panel.lines(width);
             // A page clamped to the window still has hidden lines: keep the
             // scrollbar thumb so the overflow stays visible.
-            let total = chat
-                .wizard
-                .as_ref()
-                .map(|w| w.content_height())
-                .unwrap_or(lines.len())
-                .max(lines.len());
-            let top = chat
-                .wizard
-                .as_ref()
-                .map(|w| w.window_start(width))
-                .unwrap_or(0);
+            let total = panel.content_height_at(width).max(lines.len());
+            let top = panel.window_start(width);
+            panel.set_bounds(divider, height, top);
             let bar = thumb(top, total, height);
             for row in 0..height {
                 write!(frame, "\x1b[{};1H{surface}\x1b[K", divider + 1 + row).unwrap();
@@ -2812,7 +2805,7 @@ mod tests {
 
     fn open_wizard(chat: &mut Chat) {
         chat.input(b"/provider\r");
-        assert!(chat.wizard.is_some());
+        assert!(chat.composer_panel.is_some());
     }
 
     /// Byte prefix of `frame` before the composer's first row write.
@@ -2933,14 +2926,14 @@ mod tests {
         let frame = r.render(&mut chat, (60, 10)).to_owned();
         assert_eq!(chat.composer.area.len(), 6, "clamped to rows*3/5");
         assert!(frame.contains("› Save provider"), "selected row visible");
-        let start_before = chat.wizard.as_ref().unwrap().window_start(60);
+        let start_before = chat.composer_panel.as_ref().unwrap().window_start(60);
         chat.input(b"\x1b[B\x1b[B");
         let frame = r.render(&mut chat, (60, 10)).to_owned();
         assert!(
             frame.contains("› Discard"),
             "scrolling follows the selection: {frame:?}"
         );
-        let start_after = chat.wizard.as_ref().unwrap().window_start(60);
+        let start_after = chat.composer_panel.as_ref().unwrap().window_start(60);
         assert!(
             start_after > start_before,
             "window scroll offset advances with selection ({start_before} -> {start_after})"
@@ -2951,6 +2944,46 @@ mod tests {
         for needle in ["Save provider", "Edit configuration", "Discard"] {
             assert!(frame.contains(needle), "missing {needle}: {frame:?}");
         }
+    }
+
+    #[test]
+    fn wizard_click_rows_offset_by_divider_and_clamp_to_available_height() {
+        let mut chat = history_chat();
+        for (index, name) in ["OpenAI", "OpenRouter", "Local"].iter().enumerate() {
+            chat.config
+                .providers
+                .insert(format!("provider-{index}"), provider(name));
+        }
+        // Long footer wraps on a narrow 28-col screen so `available` is tighter
+        // than `rows * 6 / 10`.
+        chat.workdir = "/very/long/project/path/that/wraps".into();
+        chat.status = Some("(OpenRouter) long-model-name".into());
+        open_wizard(&mut chat);
+        let mut r = Renderer::default();
+        let frame = r.render(&mut chat, (28, 12)).to_owned();
+        let area = chat.composer.area.clone();
+        let expected_available =
+            12usize.saturating_sub(r.footer_lines + 2 * chat.composer.padding + 1);
+        assert!(area.len() <= expected_available);
+        assert!(frame.contains("Add provider"), "frame: {frame:?}");
+
+        // On a taller screen the full root renders starting at `divider + 1`.
+        let _ = r.render(&mut chat, (60, 24));
+        let divider = chat.composer.area.start;
+        assert!(divider > 5, "composer sits near the bottom: {divider}");
+        // Click in chat history above the panel: ignored.
+        chat.input(format!("\x1b[<0;3;{divider}M").as_bytes());
+        let frame = r.render(&mut chat, (60, 24)).to_owned();
+        assert!(frame.contains("› Add provider"));
+        // Click on the third item (title=+1, blank=+2, add=+3, manage=+4, delete=+5).
+        let delete_row = divider + 5;
+        chat.input(format!("\x1b[<0;3;{delete_row}M").as_bytes());
+        let frame = r.render(&mut chat, (60, 24)).to_owned();
+        assert!(frame.contains("› Delete provider"), "frame: {frame:?}");
+        // Click below the panel (in the footer): ignored.
+        chat.input(b"\x1b[<0;3;24M");
+        let frame = r.render(&mut chat, (60, 24)).to_owned();
+        assert!(frame.contains("› Delete provider"));
     }
 
     #[test]

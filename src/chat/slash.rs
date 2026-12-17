@@ -1,5 +1,5 @@
 //! One registry for command discovery, completion, highlighting and dispatch.
-use super::{Chat, SessionAction, Wizard};
+use super::{Chat, ComposerPanel, SessionAction};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -46,7 +46,9 @@ impl Default for Registry {
             chat.open_agents();
         });
         commands.register("/provider", "Manage providers and models", |chat| {
-            chat.wizard = Some(Wizard::new(chat.config.clone(), chat.config_path.clone()));
+            let mut panel = ComposerPanel::provider(chat.config.clone(), chat.config_path.clone());
+            panel.set_backspace_is_bs(chat.backspace_is_bs);
+            chat.composer_panel = Some(panel);
             chat.stash = Some(std::mem::take(&mut chat.draft));
             chat.cursor = 0;
         });
@@ -100,7 +102,7 @@ impl Chat {
     pub fn suggestions(&self) -> impl Iterator<Item = (&str, &str)> {
         let prefix = self.draft.trim_start();
         let active = !self.menu.dismissed
-            && self.wizard.is_none()
+            && self.composer_panel.is_none()
             && self.cursor == self.draft.len()
             && prefix.starts_with('/');
         self.commands
@@ -266,9 +268,11 @@ mod tests {
             assert_eq!(chat.draft, "/p");
             chat.input(down.as_bytes());
             chat.input(b"\r");
-            assert!(chat.wizard.is_some());
+            assert!(chat.composer_panel.is_some());
             assert_eq!(chat.stash.as_deref(), Some("/provider"));
             chat.input(b"\x1b");
+            chat.expire_escape();
+            assert!(chat.composer_panel.is_none());
             assert_eq!(chat.suggestions().count(), 0);
         }
     }

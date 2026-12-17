@@ -2163,6 +2163,10 @@ fn text_edit(input: &mut TextInput, key: Key) -> Option<bool> {
             input.backspace();
             Some(true)
         }
+        Key::CtrlW => {
+            input.delete_word();
+            Some(true)
+        }
         Key::Delete => {
             input.delete();
             Some(true)
@@ -2200,6 +2204,10 @@ fn secret_edit(secret: &mut SecretInput, key: Key) -> Option<bool> {
         }
         Key::Backspace => {
             secret.backspace();
+            Some(true)
+        }
+        Key::CtrlW => {
+            secret.delete_word();
             Some(true)
         }
         Key::Delete => {
