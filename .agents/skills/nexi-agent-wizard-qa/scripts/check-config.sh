@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Assert what the app wrote: private mode, atomic write (no .tmp leftover) and
-# that specific fields survived the round trip through the wizard's save path.
+# Assert what the app wrote: private mode, atomic write (no .tmp leftover),
+# strict TOML 1.0 syntax (when python3 with tomllib is available), and that
+# specific fields survived the round trip through the wizard's save path.
 #
 # usage: check-config.sh CONFIG [REQUIRED_LITERAL...]
 #
@@ -32,6 +33,15 @@ if [ -z "$leftovers" ]; then
 else
 	echo "FAIL temp leftovers: $leftovers"
 	fail=1
+fi
+
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import tomllib' 2>/dev/null; then
+	if python3 -c 'import pathlib, sys, tomllib; tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))' "$CONFIG" 2>/dev/null; then
+		echo "PASS valid TOML 1.0"
+	else
+		echo "FAIL invalid TOML 1.0"
+		fail=1
+	fi
 fi
 
 for want in "$@"; do

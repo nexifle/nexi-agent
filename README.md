@@ -34,12 +34,19 @@ The selection takes effect on the next message and keeps the current conversatio
 
 Open `/effort` to choose the active model's thinking level. Type to filter the list, or start with `/effort high`. Press Enter to apply the highlighted choice or Esc to cancel. Select **Default** to restore the model's configured behavior. Nexi remembers the level separately for each provider/model across restarts and applies the current provider mapping. **Default** removes that saved level.
 
-Nexi saves effort choices in `config.toml` without changing `thinking.default_effort` or the provider mapping. Unsupported levels are ignored.
+Nexi saves effort choices inline as `effort` on the model entry in `config.toml` (inside its inline table in `models`, or inside `providers.<provider>.settings."<model-id>"` when the model uses a settings table), without changing `thinking.default_effort` or the provider mapping. Choosing **Default** removes `effort` (collapsing `{ id = "model-a" }` back to `"model-a"`, or dropping an otherwise-empty `settings` table). Unsupported levels are ignored.
 
 ```toml
-[effort_overrides]
-"acme/model-a" = "high"
+[providers.acme]
+api = "chat-completions"
+base_url = "https://api.example.com/v1"
+models = [
+  { id = "model-a", effort = "high" },
+  "model-b",
+]
 ```
+
+Legacy top-level `[effort_overrides]` tables remain supported on load (specifying `effort` in both places for the same model is rejected) and migrate inline when that provider or model effort is saved. Orphan entries for deleted or unregistered models are dropped on save and when deleting a model or provider.
 
 The panel previews the value sent to the provider, including mapped strings, booleans, token budgets, and custom fields. **Omit** sends no thinking parameter. Levels marked `unsupported` or excluded by `thinking.efforts` are hidden. Without an explicit list, Nexi offers the standard levels unless thinking is disabled. Check the provider's accepted levels before using an unconfigured model.
 
@@ -82,6 +89,8 @@ cargo run
 ```
 
 Nexi reads `$XDG_CONFIG_HOME/nexi-agent/config.toml`. If the variable is unset or relative, it uses `~/.config/nexi-agent/config.toml`. Nexi automatically migrates the legacy file at `~/.local/nexi-agent/config.toml` once. If migration fails, for example on a read-only directory or across filesystems, Nexi reads the original file in place without modifying it.
+
+Nexi writes strict TOML 1.0 using a mixed `models` array, inline/dotted sub-tables, inline `effort`, and optional top-level `[presets]`. Legacy `models` + `settings` + `[effort_overrides]` files remain supported on load. See [Model settings](#model-settings).
 
 Session folders and images stay in `~/.nexi-agent/sessions/`.
 
@@ -127,7 +136,7 @@ Run `/compact` between turns to compact the main agent's context immediately, ev
 
 Main and every subagent use Reversible Context Projection before each inference, including tool follow-ups. Compaction makes no model requests. Each worker archives the original messages and provider responses with tool calls in a private temporary file and saves its context journal at the end of each turn. Each new tool observation gets its own event ID, including repeated operations on the same entity in one response. The next request acknowledges all pending calls. Historical evidence can be selected individually as complete call/output pairs with their images. When all records fit, Nexi reuses the original provider envelope including reasoning. Older journals keep their original IDs and batch granularity. The archive retains what the tool returned, including any truncation that the tool already applied.
 
-Set these optional global keys at the top of `config.toml`, before the first provider table. They apply to every model, including overrides selected with `--model`, and to all agents.
+Set these optional global keys at the top of `config.toml`, before the first `[presets]` or `[providers.*]` table. They apply to every model, including overrides selected with `--model`, and to all agents.
 
 ```toml
 model_auto_compact_token_limit = 160000
@@ -192,7 +201,7 @@ base_url = "http://127.0.0.1:8080/v1"
 models = ["model-a", "model-b"]
 ```
 
-Start with `--model local/model-a` or change `default_model` at the top of the file. Nexi appends `/chat/completions` to `base_url` for `chat-completions` and `/responses` for `responses`. For Bearer authentication, set `api_key_env` to the name of the environment variable holding the key. Use HTTPS for remote servers.
+Start with `--model local/model-a` or change `default_model` at the top of the file. `models` preserves order and can also mix bare IDs with single-line inline tables for short per-model settings (see [Model settings](#model-settings)). Nexi appends `/chat/completions` to `base_url` for `chat-completions` and `/responses` for `responses`. For Bearer authentication, set `api_key_env` to the name of the environment variable holding the key. Use HTTPS for remote servers.
 
 ## Slash commands
 
@@ -211,10 +220,10 @@ Open `Models` in the provider details to see five actions followed by the regist
 | `View models` | Browse a read-only list showing the display name or ID, context size when known (`1M`, `200K`, `2,048`), and `IMG` for image input. Unknown fields are omitted. The active model is marked and the footer shows the model count. |
 | `Fetch available models` | Fetch `GET {base_url}/models` in the background and search the results. Existing models are marked `Added` and cannot be selected again. The footer shows `{count} selected · {new} new · {existing} existing`. Enter adds selected IDs and metadata. On failure, choose `Retry`, `Edit API key`, `Edit base URL`, `Add manually`, or `Back`. |
 | `Add model manually` | Separate IDs with commas or spaces. Empty input, duplicates, and existing IDs trigger a status message and leave the file unchanged. |
-| `Remove models` | Select models and confirm `Delete model(s)?`. The default is `Cancel`. Removal updates `default_model` using the same rules as provider deletion. |
-| `Refresh metadata` | Select registered models with available server metadata. Enter fills only missing values for `context_window`, `max_input_tokens`, `max_output_tokens`, `input_modalities`, `output_modalities`, and `pricing`. The status reads `Updated N models` or `No metadata changes`. |
+| `Remove models` | Select models and confirm `Delete model(s)?`. The default is `Cancel`. Removal also drops any saved `effort` override and updates `default_model` using the same rules as provider deletion. |
+| `Refresh metadata` | Select registered models with available server metadata. Enter fills only missing values for `context_window`, `max_input_tokens`, `max_output_tokens`, `input_modalities`, `output_modalities`, and `pricing`. Fields already inherited from a preset are treated as set and stay on the preset instead of being copied onto the model. The status reads `Updated N models` or `No metadata changes`. |
 
-Nexi accepts OpenAI-style `{"data":[{"id": …}]}` responses from `/models` and reads OpenRouter fields including `context_length`, `top_provider.context_length`, `max_context_length`, `pricing.prompt`, `pricing.completion`, `architecture.input_modalities`, and `architecture.output_modalities`. It converts USD per token to USD per million tokens. In `supported_parameters`, `tools` maps to `capabilities.tool_calling` and `reasoning` sets `thinking.support = "auto"`. Missing fields remain unset and malformed entries are skipped.
+Nexi accepts OpenAI-style `{"data":[{"id": …}]}` responses from `/models` and reads OpenRouter fields including `context_length`, `top_provider.context_length`, `max_context_length`, `pricing.prompt`, `pricing.completion`, `architecture.input_modalities`, and `architecture.output_modalities`. It converts USD per token to USD per million tokens. In `supported_parameters`, `tools` maps to `capabilities.tool_calling` (while `reasoning` leaves `thinking.support` omitted, since `auto` is the default and is pruned on save). Missing fields remain unset and malformed entries are skipped.
 
 ### Live configuration updates
 
@@ -308,23 +317,31 @@ A `~` marks estimates based on roughly four UTF-8 bytes per token. Input estimat
 
 Nexi abbreviates large counts (for example, `125.4K` for 125,400 tokens) and hides the cache rate when it is zero. Statistics appear next to the model and thinking effort and wrap when space runs out. The footer hides below 28 columns or 8 rows.
 
-Replace `MODEL-ID` with a registered model ID and adjust the capacity to match your endpoint. Set `reasoning_effort` only for models that support it. Nexi sends the value to the API.
+Replace `MODEL-ID` with your model ID and adjust the capacity to match your endpoint. Set `reasoning_effort` only for models that support it. Nexi sends the value to the API.
 
 ```toml
-[providers.openai.settings."MODEL-ID"]
-context_window = 128000
-reasoning_effort = "medium"
+models = [
+  { id = "MODEL-ID", context_window = 128000, reasoning_effort = "medium" },
+]
 ```
 
 ## Model settings
 
-Each model can define metadata and request options in `providers.<provider>.settings."<model ID>"`. All keys are optional. Models without a settings table inherit provider defaults. Nexi writes only configured settings, preserving compatibility with older TOML files. See the [full example](config.example.toml).
+`config.toml` uses strict TOML 1.0 (compatible with Python `tomllib` and standard TOML 1.0 tools). Each provider's `models` array preserves insertion order and mixes bare model IDs (`"gpt-4.1"`) with single-line inline tables (`{ id = "gpt-4.1-mini", preset = "gpt-4-1-mini" }`):
+
+- An all-bare `models` array stays on one line up to 120 characters; once it exceeds 120 characters or contains any inline table, it expands to multiple lines with 2-space indentation and trailing commas.
+- Entries that fit within 120 characters (including the 2-space indent and trailing comma) stay inline in `models`. Entries that exceed 120 characters remain bare IDs in `models` and overflow to `[providers.<provider>.settings."<model-id>"]` tables emitted in `models` order (not alphabetically).
+- Do not combine extra inline keys (such as `preset`, `effort`, or other settings) with a `settings."<model-id>"` table for the same model; specify one or the other.
+- Inside `settings."<model-id>"` and expanded `[presets.<name>]` tables, Nexi avoids deeply nested `.thinking`, `.pricing`, or `.advanced` headers. Fixed-schema sub-structs (`thinking`, `capabilities`, `pricing`, `advanced`, `compatibility`) collapse a single key to dotted syntax (such as `thinking.support = "enabled"`), stay inline when the line is 120 characters or shorter, or expand to dotted keys. Free-form maps (`headers`, `extra_params`, `mapping`) keep braces when 120 characters or shorter (such as `advanced.headers = { X-Title = "Nexi Agent" }`) and expand to dotted keys when longer than 120 characters. Provider-level `headers` follow the same rule.
+
+All keys below are optional. Models without settings inherit provider and built-in defaults. See the [full example](config.example.toml).
 
 | Key | Meaning |
 | --- | --- |
+| `preset` | Name of a top-level preset in `[presets]` to inherit unset fields from. |
 | `display_name` | Label in the model list. Defaults to the model ID. |
 | `description` | Short note about the model, excluded from API requests. |
-| `enabled` | Set to `false` to hide the model. Defaults to enabled. |
+| `enabled` | Set to `false` to hide the model. Omitted means enabled; redundant `enabled = true` is pruned on wizard save unless overriding `enabled = false` from a preset. |
 | `api` | Protocol override for this model, either `responses` or `chat-completions`. Defaults to the provider protocol. |
 | `context_window` | Total context capacity used for projection and the footer’s `ctx` indicator. |
 | `max_input_tokens`, `max_output_tokens` | Input and output limits. Neither may exceed `context_window`. |
@@ -332,32 +349,55 @@ Each model can define metadata and request options in `providers.<provider>.sett
 | `reasoning_effort` | Legacy effort setting such as `medium`. Still supported. |
 | `input_modalities`, `output_modalities` | Lists of `text`, `image`, `audio`, `video`, or `file`. Unspecified by default. |
 | `thinking` | Reasoning settings described below. |
-| `capabilities` | Set `parallel_tool_calls`, `streaming`, `structured_output`, `system_message`, and `prompt_caching` individually to `auto`, `enabled`, or `disabled`. |
+| `capabilities` | Set `tool_calling`, `parallel_tool_calls`, `streaming`, `structured_output`, `system_message`, and `prompt_caching` individually to `auto`, `enabled`, or `disabled`. |
 | `pricing` | `input_per_million`, `output_per_million`, `cache_read_per_million`, and `cache_write_per_million` in USD per million tokens. Values must be finite and nonnegative. |
 | `advanced` | `temperature` (0.0–2.0), `top_p` (0.0–1.0), `max_retries`, `request_timeout_secs` (default 120 seconds), `headers`, `extra_params`, and `compatibility`. |
+| `effort` | Saved `/effort` override for this model, kept distinct from `thinking.default_effort` and emitted last. Not allowed inside `[presets]`. |
 
 Model-specific `advanced.headers` override matching provider headers. Nexi merges `advanced.extra_params` into the JSON request body. Custom values override defaults except for the protected fields `messages`, `input`, `model`, `stream`, and `tools`. Nexi treats `tool_choice = "none"` as `"auto"` and keeps `capabilities.tool_calling` as provider metadata only. Chat Completions uses `max_tokens` for the output limit. Responses uses `max_output_tokens` even when `compatibility.max_tokens_field = "enabled"`, because Responses has no `max_tokens` field.
 
-For reasoning models, describe the payload the provider accepts in the `thinking` table.
+For reasoning models, describe the payload the provider accepts under `thinking`.
 
 ```toml
-[providers.openai.settings."MODEL-ID".thinking]
-support = "enabled"
-default_effort = "medium"
-efforts = ["minimal", "low", "medium", "high"]
-format = "thinking-budget"
-budget = 4096
-
-[providers.openai.settings."MODEL-ID".thinking.mapping]
-low = "low"
-medium = 4096
-high = "omit"
-xhigh = "unsupported"
+[providers.openai.settings."MODEL-ID"]
+thinking.support = "enabled"
+thinking.default_effort = "medium"
+thinking.efforts = ["minimal", "low", "medium", "high", "xhigh"]
+thinking.format = "thinking-budget"
+thinking.budget = 4096
+thinking.mapping = { low = "low", medium = 4096, high = "omit", xhigh = "unsupported" }
 ```
 
-Set `format` to `auto` for protocol defaults, `reasoning-effort` for root-level `reasoning_effort`, `reasoning-effort-nested` for `reasoning.effort`, `thinking-budget` for `thinking.budget_tokens`, or `custom:dotted.path` for another field. The `budget` accepts `auto` or a token count. Each `mapping` value may be a string, integer, boolean, `omit` to skip the thinking payload for that effort, or `unsupported`. Without a `thinking` block, Responses uses `reasoning.effort` and Chat Completions uses root-level `reasoning_effort`.
+Set `format` to `auto` for protocol defaults, `reasoning-effort` for root-level `reasoning_effort`, `reasoning-effort-nested` for `reasoning.effort`, `thinking-budget` for `thinking.budget_tokens`, or `custom:dotted.path` for another field. The `budget` accepts `auto` or a token count. Each `mapping` value may be a string, integer, boolean, `omit` to skip the thinking payload for that effort, or `unsupported`. When `thinking.efforts` is set, every key in `thinking.mapping` must be listed in `thinking.efforts`. Without a `thinking` block, Responses uses `reasoning.effort` and Chat Completions uses root-level `reasoning_effort`.
 
-Nexi validates lowercase provider slugs, `base_url`, the `api_key` and `api_key_env` options, environment variable names, empty or duplicate model IDs, settings for unregistered models, conflicting token limits, allowed efforts, `temperature` and `top_p` ranges, and pricing. The default model must reference a registered provider and model. Nexi never writes invalid configurations to disk.
+### Presets
+
+Use the optional top-level `[presets]` table to share common model settings across models and providers without copying fields or applying defaults implicitly to unrelated models.
+
+```toml
+[presets]
+gpt-4-1-mini = { display_name = "GPT-4.1 mini", context_window = 1047576 }
+
+[providers.openai-chat]
+api = "chat-completions"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+models = [
+  { id = "gpt-4.1-mini", preset = "gpt-4-1-mini" },
+  "gpt-4.1",
+]
+```
+
+- Presets are opt-in and flat: a preset cannot reference another preset, and `effort` is not allowed inside a preset.
+- Preset keys must be lowercase slugs matching `[a-z0-9-]+` with no leading or trailing dash. Presets up to 120 characters stay inline under `[presets]`; longer presets expand to `[presets.<name>]`. Unused presets remain valid (and are still validated on save).
+- When a model sets `preset`, its scalars and lists (`input_modalities`, `output_modalities`, `thinking.efforts`) replace the preset's when set, nested sub-structs merge recursively, and free-form maps (`headers`, `extra_params`, `mapping`) merge by key with the model overriding matching keys.
+- In v1, edit presets directly in `config.toml`; the `/provider` wizard has no preset editor yet. Because TOML has no `null`, clearing an inherited field in `/provider` reverts it to the preset value, and removing an inherited key from `headers`, `extra_params`, or `mapping` is a no-op (override it on the model or edit the preset in `config.toml`).
+
+### Pruning, compatibility, and validation
+
+- **Auto-pruning**: When saving from `/provider`, Nexi removes empty sub-tables (and empty model settings entries) unconditionally, and drops `enabled = true` and redundant `auto` values (`thinking.support`, `thinking.format`, `thinking.budget`, `capabilities.*`, and `advanced.compatibility.*`) relative to the model's preset or built-in defaults. Explicit overrides that differ from a preset (such as `enabled = true` over a preset's `enabled = false`, or `thinking.budget = "auto"` over a fixed preset budget) are kept. `capabilities.tool_calling = "auto"` is always kept unpruned so hand-edited pins are not overwritten by metadata refresh.
+- **Backward-compatible load and saving**: Legacy files using separate `models` arrays, `settings` tables (including nested `.thinking`, `.capabilities`, `.pricing`, `.advanced` headers), and `[effort_overrides]` continue to load and migrate as entries are saved (orphan `effort_overrides` keys for deleted or unregistered models are dropped on save). Nexi updates existing valid files in place with `toml_edit`, preserving comments and formatting on unchanged sections, using a directory lock and atomic `0600` writes. It does not perform a 3-way merge of concurrent external edits made after `/provider` opened.
+- **Validation**: Nexi validates lowercase provider and preset slugs, forbids preset chaining and `effort` inside presets, rejects unknown presets, rejects models that mix inline settings/`effort` with a `settings` table or duplicate `effort` with `[effort_overrides]`, and checks `base_url`, `api_key` and `api_key_env` options, environment variable names, empty or duplicate model IDs, settings for unregistered models, conflicting token limits, allowed efforts, `temperature` and `top_p` ranges, and pricing (for both standalone presets and merged effective model settings). The default model must reference a registered provider and model. Nexi never writes invalid configurations to disk.
 
 ## Renderer benchmarks
 

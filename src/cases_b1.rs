@@ -36,6 +36,7 @@ fn nz(value: u64) -> NonZeroU64 {
 /// Settings that populate every field of the B1 schema.
 fn full_settings(name: &str, budget: Budget, format: RequestFormat) -> ModelSettings {
     ModelSettings {
+        preset: None,
         display_name: Some(name.to_owned()),
         description: Some("Fast, cheap and widely supported".to_owned()),
         enabled: Some(true),
@@ -457,8 +458,9 @@ fn b1_example_config_parses_selects_and_validates() {
         assert!(!provider.models.is_empty(), "{key} has no models");
         assert!(!provider.base_url.is_empty(), "{key} has no base_url");
     }
-    let window = config.providers["openai"].settings["gpt-4.1-mini"]
-        .context_window
+    let window = config
+        .effective_model_settings("openai", "gpt-4.1-mini")
+        .and_then(|settings| settings.context_window)
         .expect("the example records a context window");
     assert_eq!(window.get(), 1_047_576);
     config

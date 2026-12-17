@@ -172,12 +172,13 @@ impl Chat {
         let mut models = Vec::new();
         for (key, provider) in &self.config.providers {
             for model in &provider.models {
-                let settings = provider.settings.get(model);
-                if settings.is_some_and(|s| s.enabled == Some(false)) {
+                let settings = self.config.effective_model_settings(key, model);
+                if settings.as_ref().is_some_and(|s| s.enabled == Some(false)) {
                     continue;
                 }
                 let id = format!("{key}/{model}");
                 let name = settings
+                    .as_ref()
                     .and_then(|s| s.display_name.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -214,7 +215,8 @@ impl Chat {
         let id = self.active_model_id()?;
         let (key, model) = id.split_once('/')?;
         let level = *self.config.effort_overrides.get(&id)?;
-        supports_effort(self.config.model_settings(key, model), level).then_some(level)
+        let settings = self.config.effective_model_settings(key, model);
+        supports_effort(settings.as_ref(), level).then_some(level)
     }
 
     pub(super) fn open_effort(&mut self) {
@@ -222,8 +224,12 @@ impl Chat {
             self.open_picker(Source::Efforts(Vec::new()));
             return;
         };
-        let (provider, model) = self.config.select(Some(&id)).unwrap();
-        let mut settings = provider.settings.get(model).cloned().unwrap_or_default();
+        let (key, model) = id.split_once('/').unwrap();
+        let (provider, _) = self.config.select(Some(&id)).unwrap();
+        let mut settings = self
+            .config
+            .effective_model_settings(key, model)
+            .unwrap_or_default();
         let active = self.active_effort_override();
         let api = settings.api.unwrap_or(provider.api);
         let mut items = Vec::new();
@@ -532,5 +538,74 @@ mod tests {
         assert!(chat.picker.is_none());
         chat.input(b"/models\r");
         assert!(!chat.input(&[4]));
+    }
+
+    #[test]
+    fn pickers_read_effective_settings_from_presets() {
+        let config = toml::from_str(
+            r#"
+            default_model = "alpha/smart"
+            [presets.hidden]
+            enabled = false
+            [presets.reasoner]
+            display_name = "Smart Preset"
+            thinking.default_effort = "low"
+            thinking.efforts = ["low", "high"]
+            [presets.disabled-think]
+            thinking.support = "disabled"
+            [providers.alpha]
+            api = "responses"
+            base_url = "https://example.com"
+            models = [
+                { id = "secret", preset = "hidden" },
+                { id = "smart", preset = "reasoner", effort = "high" },
+                { id = "bad-override", preset = "reasoner", effort = "medium" },
+                { id = "no-think", preset = "disabled-think", effort = "low" },
+            ]
+        "#,
+        )
+        .unwrap();
+        let mut chat = Chat {
+            config,
+            ..Default::default()
+        };
+        chat.input(b"/models\r");
+        let p = chat.picker.as_ref().unwrap();
+        let names: Vec<_> = (0..p.matches.len())
+            .map(|i| p.choice(i).unwrap().name.as_str())
+            .collect();
+        assert_eq!(names, ["Smart Preset", "Smart Preset", "no-think"]);
+        assert_eq!(
+            p.choice(0).unwrap().selection,
+            Selection::Model("alpha/smart".into())
+        );
+        assert_eq!(chat.active_effort_override(), Some(Effort::High));
+
+        chat.input(b"\x1b[27u/effort\r");
+        let p = chat.picker.as_ref().unwrap();
+        let details: Vec<_> = (0..p.matches.len())
+            .map(|i| {
+                let item = p.choice(i).unwrap();
+                (item.name.as_str(), item.detail.as_str(), item.active)
+            })
+            .collect();
+        assert_eq!(
+            details,
+            [
+                ("Default", "reasoning.effort = \"low\"", false),
+                ("Low", "reasoning.effort = \"low\"", false),
+                ("High", "reasoning.effort = \"high\"", true),
+            ]
+        );
+
+        chat.model_override = Some("alpha/bad-override".into());
+        assert_eq!(chat.active_effort_override(), None);
+
+        chat.model_override = Some("alpha/no-think".into());
+        assert_eq!(chat.active_effort_override(), None);
+        chat.input(b"\x1b[27u/effort\r");
+        let p = chat.picker.as_ref().unwrap();
+        assert_eq!(p.matches.len(), 1);
+        assert!(p.error.contains("No selectable efforts"), "{}", p.error);
     }
 }

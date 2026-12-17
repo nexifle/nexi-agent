@@ -1,7 +1,9 @@
+# Canonical strict TOML 1.0 configuration for Nexi Agent.
+# Copy to ~/.config/nexi-agent/config.toml (or $XDG_CONFIG_HOME/nexi-agent/config.toml).
 default_model = "openai/gpt-4.1-mini"
 
-# Optional global compaction settings for every model, main agent and subagent.
-# "total" counts input and output. "input" counts only input.
+# Optional global compaction settings for every model, main agent, and subagent.
+# "total" counts input and output; "input" counts only input.
 # At 80%, a 160,000-token limit triggers post-turn compaction at 128,000.
 # Omit both limit and percent to default to 80% post-turn. With a limit set,
 # percent = 0 disables only the lower post-turn threshold; omit the limit and
@@ -10,99 +12,91 @@ model_auto_compact_token_limit = 160000
 model_auto_compact_token_limit_scope = "total"
 model_post_turn_compact_threshold_percent = 80
 
+# Optional flat presets shared across providers (no preset chaining, no `effort`).
+# Keys must be lowercase slugs matching [a-z0-9-]+ without leading or trailing dashes.
+# Presets fitting within 120 chars stay inline; longer ones expand to [presets.<name>].
+# Edit presets directly in config.toml (the /provider wizard has no preset editor yet).
+[presets]
+gpt-4-1-mini = { display_name = "GPT-4.1 mini", context_window = 1047576 }
+
 [providers.openai]
 api = "responses"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
+# `models` preserves order and mixes bare IDs with single-line inline tables
+# (up to 120 chars including 2-space indent and trailing comma). Longer entries
+# stay bare here and overflow to [providers.<id>.settings."<model-id>"] below.
 models = ["gpt-4.1-mini", "gpt-4.1"]
+
+# Optional per-model settings (emitted in `models` order, not alphabetically).
+# Every key is optional; omitted fields inherit from `preset`, then provider or
+# built-in defaults. On wizard save, empty sub-tables and redundant `auto` or
+# `enabled = true` values are pruned relative to the preset/default (except
+# `capabilities.tool_calling = "auto"`).
+[providers.openai.settings."gpt-4.1-mini"]
+# Inherits `display_name` and `context_window` from [presets].
+preset = "gpt-4-1-mini"
+description = "Small and fast"
+# Set `enabled = false` to hide the model from the picker (omitted means enabled).
+# Explicit protocol pin: "responses" or "chat-completions". Omit to inherit provider `api`.
+api = "responses"
+# Per-request input and output ceilings (must not exceed `context_window`).
+max_input_tokens = 1047576
+max_output_tokens = 32768
+# Output limit sent with every request. Omit for `auto` (provider default).
+default_output_tokens = 4096
+# "text", "image", "audio", "video", and "file". Omit when unspecified.
+input_modalities = ["text", "image"]
+output_modalities = ["text"]
+# Fixed-schema sub-structs use dotted syntax for a single key
+# (e.g. `thinking.support = "enabled"`), stay inline when <= 120 chars, or expand
+# to dotted keys. `capabilities` keys: tool_calling, parallel_tool_calls,
+# streaming, structured_output, system_message, prompt_caching
+# ("auto", "enabled", or "disabled"; `prompt_caching = "enabled"` adds a shared
+# `prompt_cache_key`).
+capabilities = { structured_output = "enabled", system_message = "enabled" }
+# Published prices in USD per million tokens. Also supports
+# `cache_read_per_million` and `cache_write_per_million`.
+pricing = { input_per_million = 0.4, output_per_million = 1.6 }
+# Per-model request tuning (built-in defaults: 120 s timeout, 3 retries).
+# Expanded to dotted keys here because the inline table would exceed 120 chars.
+advanced.temperature = 0.7
+advanced.top_p = 1.0
+advanced.max_retries = 2
+advanced.request_timeout_secs = 120
+# Free-form maps (`headers`, `extra_params`, `mapping`) keep braces when <= 120 chars
+# and expand to dotted keys when > 120 chars.
+advanced.headers = { X-Title = "Nexi Agent" }
 
 [providers.openai-chat]
 api = "chat-completions"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
-models = ["gpt-4.1-mini", "gpt-4.1"]
+# Mixed `models` array: short overrides stay inline. `/effort` writes `effort = "<level>"`
+# directly on the model entry (or last in its `settings` table), kept distinct from
+# `thinking.default_effort`, e.g. `{ id = "gpt-4.1", effort = "high" }`.
+models = [
+  { id = "gpt-4.1-mini", preset = "gpt-4-1-mini" },
+  "gpt-4.1",
+]
 
-# Optional per model settings. Match the capacities of your endpoint.
-# Every key below is optional; a model without a settings table simply inherits
-# the provider defaults.
-[providers.openai.settings."gpt-4.1-mini"]
-# Label shown by the UI. Defaults to the model id.
-display_name = "GPT-4.1 mini"
-description = "Small and fast"
-# false hides the model from the picker. Omitted means enabled.
-enabled = true
-# Protocol override: "responses" or "chat-completions". Omitted inherits `api`.
-api = "responses"
-# Total context, then the per-request input and output ceilings.
-context_window = 1047576
-max_input_tokens = 1047576
-max_output_tokens = 32768
-# Output limit sent with every request. Omitted means `auto` (provider default).
-default_output_tokens = 4096
-# "text", "image", "audio", "video" and "file". Omitted means unspecified.
-input_modalities = ["text", "image"]
-output_modalities = ["text"]
-
-# Model features: "auto" (provider decides), "enabled" or "disabled".
-[providers.openai.settings."gpt-4.1-mini".capabilities]
-parallel_tool_calls = "auto"
-streaming = "auto"
-structured_output = "enabled"
-system_message = "enabled"
-# "enabled" adds a shared prompt_cache_key. "auto" uses provider defaults.
-prompt_caching = "auto"
-
-# Published prices in USD per million tokens.
-[providers.openai.settings."gpt-4.1-mini".pricing]
-input_per_million = 0.4
-output_per_million = 1.6
-# cache_read_per_million = 0.1
-# cache_write_per_million = 0.4
-
-# Per model request tuning. Every key is optional; omitted keys keep the
-# dated default (120 s timeout, no extra parameters, no extra headers).
-[providers.openai.settings."gpt-4.1-mini".advanced]
-temperature = 0.7
-top_p = 1.0
-max_retries = 2
-request_timeout_secs = 120
-
-[providers.openai.settings."gpt-4.1-mini".advanced.headers]
-X-Title = "Nexi Agent"
-
-# [providers.openai.settings."gpt-4.1-mini".advanced.extra_params]
-# verbosity = "low"
-# seed = 7
-# Optional overrides for endpoints that accept these fields.
-# prompt_cache_key = "nexi-v1"
-# prompt_cache_retention = "in-memory"
-
-# [providers.openai.settings."gpt-4.1-mini".advanced.compatibility]
-# max_tokens_field = "enabled"
-# json_mode = "auto"
-# omit_empty_system = "disabled"
-
-[providers.openai-chat.settings."gpt-4.1-mini"]
-display_name = "GPT-4.1 mini"
-context_window = 1047576
-
-# Reasoning models: describe how thinking is exposed by the provider.
-# [providers.openai.settings."MODEL-ID".thinking]
-# support = "enabled"
-# default_effort = "medium"                      # off … max
-# efforts = ["minimal", "low", "medium", "high"] # efforts the model accepts
-# format = "thinking-budget"                     # auto, reasoning-effort,
-#                                                # reasoning-effort-nested,
-#                                                # thinking-budget or
-#                                                # custom:thinking.budget_tokens
-# budget = 4096                                  # "auto" or a token count
-#
-# [providers.openai.settings."MODEL-ID".thinking.mapping]
-# low = "low"            # a provider specific string
-# medium = 4096          # a token count
-# high = "omit"          # send no thinking payload for this effort
-# xhigh = "unsupported"  # the provider has no equivalent
-
-# For a reasoning model listed in models:
-# [providers.openai.settings."MODEL-ID"]
-# reasoning_effort = "medium"
+# Reasoning, extra request parameters, and compatibility example.
+# To enable, also add "o3-example" to providers.openai.models above.
+# When `thinking.efforts` is set, every key in `thinking.mapping` must be listed in it.
+# Valid `thinking.format` values: auto, reasoning-effort, reasoning-effort-nested,
+# thinking-budget, or custom:dotted.path. `thinking.budget`: "auto" or a token count.
+# Mapping values: string, token count, boolean, "omit", or "unsupported".
+# `advanced.compatibility` also accepts `json_mode` (omitted when "auto").
+# [providers.openai.settings."o3-example"]
+# thinking.support = "enabled"
+# thinking.default_effort = "medium"
+# thinking.efforts = ["minimal", "low", "medium", "high", "xhigh"]
+# thinking.format = "thinking-budget"
+# thinking.budget = 4096
+# thinking.mapping = { low = "low", medium = 4096, high = "omit", xhigh = "unsupported" }
+# advanced.extra_params.prompt_cache_key = "nexi-v1"
+# advanced.extra_params.prompt_cache_retention = "in-memory"
+# advanced.extra_params.seed = 7
+# advanced.extra_params.verbosity = "low"
+# advanced.compatibility = { max_tokens_field = "enabled", omit_empty_system = "disabled" }
+# Legacy `reasoning_effort = "medium"` on a model is also still accepted.

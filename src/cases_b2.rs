@@ -566,7 +566,12 @@ fn b2_display_name_enabled_and_description_edits_persist() {
     assert_eq!(session.settings().enabled, Some(false));
     assert!(session.raw().contains("enabled = false"));
     session.open("Enabled");
-    assert_eq!(session.settings().enabled, Some(true));
+    assert_eq!(session.settings().enabled, None);
+    assert!(
+        session.row("Enabled").trim_end().ends_with("Enabled"),
+        "pruned enabled flag renders as Enabled: {:?}",
+        session.row("Enabled")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -921,10 +926,7 @@ fn b2_thinking_support_tristate_cycles() {
     assert!(session.raw().contains("support = \"disabled\""));
 
     session.open("Thinking support");
-    assert_eq!(
-        session.settings().thinking.and_then(|t| t.support),
-        Some(Tristate::Auto)
-    );
+    assert_eq!(session.settings().thinking.and_then(|t| t.support), None);
     assert!(
         session.row("Thinking support").trim_end().ends_with("Auto"),
         "{:?}",
@@ -1130,8 +1132,8 @@ fn b2_thinking_budget_number_or_auto() {
             .settings()
             .thinking
             .and_then(|thinking| thinking.budget),
-        Some(Budget::Auto),
-        "an empty budget means Auto"
+        None,
+        "an empty budget prunes back to Auto (None)"
     );
 }
 
@@ -1267,10 +1269,10 @@ fn b2_capabilities_cycle_writes_enabled_disabled_auto() {
 
     session.feed(ENTER);
     let auto = capability_states(&session.settings());
-    assert_eq!(auto[index], Some(Tristate::Auto));
+    assert_eq!(auto[index], None);
     assert!(
-        session.raw().contains(" = \"auto\""),
-        "Auto is written explicitly: {}",
+        !session.raw().contains(" = \"auto\""),
+        "Auto is pruned when it matches the default: {}",
         session.raw()
     );
 
@@ -1506,10 +1508,10 @@ fn b2_advanced_headers_editor() {
     // `del` removes the selected header.
     session.select("X-Trace-Id");
     session.feed(DELETE_KEY);
-    let headers = session.settings().advanced.expect("advanced table").headers;
+    let advanced = session.settings().advanced;
     assert!(
-        headers.is_empty(),
-        "`del remove` deletes the header: {headers:?}"
+        advanced.is_none(),
+        "`del remove` deletes the header and prunes the empty advanced table: {advanced:?}"
     );
 }
 
@@ -1591,7 +1593,7 @@ fn b2_advanced_compatibility_tristate_rows() {
         .and_then(|advanced| advanced.compatibility)
         .expect("compatibility table");
     assert!(compatibility.max_tokens_field.is_some());
-    assert!(compatibility.json_mode.is_some());
+    assert_eq!(compatibility.json_mode, None);
     assert!(compatibility.omit_empty_system.is_some());
 }
 

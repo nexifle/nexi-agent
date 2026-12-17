@@ -10,7 +10,7 @@ use std::{
 };
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawConfig")]
 pub struct Config {
     #[serde(default)]
     pub default_model: String,
@@ -22,6 +22,8 @@ pub struct Config {
     pub model_auto_compact_token_limit_scope: Option<CompactScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_post_turn_compact_threshold_percent: Option<CompactPercent>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presets: BTreeMap<String, ModelSettings>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, Provider>,
     /// Scratch slot used by [`Config::model_settings_mut`] when the caller asks
@@ -42,6 +44,7 @@ impl PartialEq for Config {
     fn eq(&self, other: &Self) -> bool {
         self.default_model == other.default_model
             && self.effort_overrides == other.effort_overrides
+            && self.presets == other.presets
             && self.providers == other.providers
             && self.model_auto_compact_token_limit == other.model_auto_compact_token_limit
             && self.model_auto_compact_token_limit_scope
@@ -94,13 +97,24 @@ pub fn supports_effort(settings: Option<&ModelSettings>, level: Effort) -> bool 
 }
 
 impl Config {
-    /// Resolve logical levels against the current mapping without changing provider defaults.
+    /// Expand presets and resolve logical effort overrides without changing provider defaults.
     pub fn with_efforts(&self) -> Self {
         let mut runtime = self.clone();
+        for provider in runtime.providers.values_mut() {
+            for settings in provider.settings.values_mut() {
+                if let Some(base) = settings
+                    .preset
+                    .as_deref()
+                    .and_then(|name| self.presets.get(name))
+                {
+                    *settings = settings.merge_over(base);
+                }
+            }
+        }
         for (id, level) in &self.effort_overrides {
             if let Some((key, model)) = id.split_once('/')
                 && self.select(Some(id)).is_ok()
-                && supports_effort(self.model_settings(key, model), *level)
+                && supports_effort(runtime.model_settings(key, model), *level)
             {
                 runtime
                     .model_settings_mut(key, model)
@@ -114,7 +128,7 @@ impl Config {
 
     /// Edit only the selected key in the latest file, preserving comments and other CLI edits.
     pub fn save_choice(&self, path: &Path, effort_model: Option<&str>) -> Result<()> {
-        use toml_edit::{DocumentMut, Item, Table, Value};
+        use toml_edit::{DocumentMut, Item};
         let resolved = path.canonicalize()?;
         let path = resolved.as_path();
         let directory = fs::File::open(path.parent().context("Missing config directory")?)?;
@@ -122,27 +136,26 @@ impl Config {
         let mut doc = fs::read_to_string(path)?
             .parse::<DocumentMut>()
             .map_err(|_| anyhow::anyhow!("Invalid TOML in configuration"))?;
-        let set = |slot: &mut Item, value: &str| {
-            let mut next = Value::from(value);
-            if let Some(previous) = slot.as_value() {
-                *next.decor_mut() = previous.decor().clone();
-            }
-            *slot = Item::Value(next);
-        };
         if let Some(id) = effort_model {
-            let item = doc
-                .entry("effort_overrides")
-                .or_insert(Item::Table(Table::new()));
-            let table = item
-                .as_table_like_mut()
-                .context("Expected an effort_overrides table")?;
-            if let Some(level) = self.effort_overrides.get(id) {
-                set(table.entry(id).or_insert(Item::None), level.as_str());
-            } else {
-                table.remove(id);
+            let (provider_key, model_id) = id
+                .split_once('/')
+                .context("Use the provider/model format")?;
+            let target = self.effort_overrides.get(id).copied();
+            if let Some(provider_item) = doc
+                .get_mut("providers")
+                .and_then(Item::as_table_like_mut)
+                .and_then(|providers| providers.get_mut(provider_key))
+            {
+                let provider_table = provider_item
+                    .as_table_like_mut()
+                    .with_context(|| format!("Expected a table for provider '{provider_key}'"))?;
+                patch_model_effort(provider_table, id, model_id, target)?;
+            } else if target.is_some() {
+                bail!("Unknown provider: {provider_key}");
             }
+            remove_legacy_effort_key(&mut doc, id);
         } else {
-            set(&mut doc["default_model"], &self.default_model);
+            set_string_preserving_decor(&mut doc["default_model"], &self.default_model);
         }
         let text = doc.to_string();
         let updated: Config =
@@ -202,6 +215,9 @@ pub struct Provider {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSettings {
+    /// Optional top-level preset name from `[presets]` to inherit unset fields from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     /// Label shown in the UI. `None` (or blank) means "use the model id".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -691,21 +707,20 @@ fn valid_env_name(name: &str) -> bool {
     characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
-/// Cross-field rules for one model's settings. Every message starts with the
-/// provider and model it refers to so the wizard can show it unchanged.
-#[allow(dead_code, reason = "called from Config::validate and its tests")]
-fn validate_settings(provider: &str, model: &str, settings: &ModelSettings) -> Result<()> {
+/// Cross-field rules for one model's settings or a preset. Every message starts
+/// with `label` so the wizard can show it unchanged.
+fn validate_settings_labeled(label: &str, settings: &ModelSettings) -> Result<()> {
     if let (Some(max_input), Some(window)) = (settings.max_input_tokens, settings.context_window) {
         ensure!(
             max_input <= window,
-            "provider '{provider}' model '{model}': max_input_tokens must not exceed context_window"
+            "{label}: max_input_tokens must not exceed context_window"
         );
     }
     if let (Some(max_output), Some(window)) = (settings.max_output_tokens, settings.context_window)
     {
         ensure!(
             max_output <= window,
-            "provider '{provider}' model '{model}': max_output_tokens must not exceed context_window"
+            "{label}: max_output_tokens must not exceed context_window"
         );
     }
     if let (Some(default_output), Some(max_output)) =
@@ -713,7 +728,7 @@ fn validate_settings(provider: &str, model: &str, settings: &ModelSettings) -> R
     {
         ensure!(
             default_output <= max_output,
-            "provider '{provider}' model '{model}': default_output_tokens must not exceed max_output_tokens"
+            "{label}: default_output_tokens must not exceed max_output_tokens"
         );
     }
     if let Some(thinking) = &settings.thinking
@@ -722,14 +737,14 @@ fn validate_settings(provider: &str, model: &str, settings: &ModelSettings) -> R
         if let Some(default_effort) = thinking.default_effort {
             ensure!(
                 efforts.contains(&default_effort),
-                "provider '{provider}' model '{model}': default_effort '{}' is not one of the supported efforts",
+                "{label}: default_effort '{}' is not one of the supported efforts",
                 default_effort.as_str()
             );
         }
         for effort in thinking.mapping.keys() {
             ensure!(
                 efforts.contains(effort),
-                "provider '{provider}' model '{model}': thinking mapping for '{}' has no supported effort",
+                "{label}: thinking mapping for '{}' has no supported effort",
                 effort.as_str()
             );
         }
@@ -738,13 +753,13 @@ fn validate_settings(provider: &str, model: &str, settings: &ModelSettings) -> R
         if let Some(temperature) = advanced.temperature {
             ensure!(
                 (0.0..=2.0).contains(&temperature),
-                "provider '{provider}' model '{model}': temperature must be between 0.0 and 2.0"
+                "{label}: temperature must be between 0.0 and 2.0"
             );
         }
         if let Some(top_p) = advanced.top_p {
             ensure!(
                 (0.0..=1.0).contains(&top_p),
-                "provider '{provider}' model '{model}': top_p must be between 0.0 and 1.0"
+                "{label}: top_p must be between 0.0 and 1.0"
             );
         }
     }
@@ -758,12 +773,17 @@ fn validate_settings(provider: &str, model: &str, settings: &ModelSettings) -> R
             if let Some(value) = value {
                 ensure!(
                     value.is_finite() && value >= 0.0,
-                    "provider '{provider}' model '{model}': pricing {field} must be a finite non-negative number"
+                    "{label}: pricing {field} must be a finite non-negative number"
                 );
             }
         }
     }
     Ok(())
+}
+
+/// Cross-field rules for one model's settings.
+fn validate_settings(provider: &str, model: &str, settings: &ModelSettings) -> Result<()> {
+    validate_settings_labeled(&format!("provider '{provider}' model '{model}'"), settings)
 }
 
 impl std::fmt::Debug for Provider {
@@ -839,6 +859,17 @@ impl Config {
     /// verbatim in its status line. Validation itself never writes to disk.
     #[allow(dead_code, reason = "validates a config before the wizard writes it")]
     pub fn validate(&self) -> Result<()> {
+        for (name, preset) in &self.presets {
+            ensure!(
+                valid_provider_key(name),
+                "preset '{name}' key must be a lowercase slug: letters, digits and dashes without a leading or trailing dash"
+            );
+            ensure!(
+                preset.preset.is_none(),
+                "preset '{name}' must not reference another preset"
+            );
+            validate_settings_labeled(&format!("preset '{name}'"), preset)?;
+        }
         for (key, provider) in &self.providers {
             ensure!(
                 valid_provider_key(key),
@@ -883,7 +914,16 @@ impl Config {
                 );
             }
             for (model, settings) in &provider.settings {
-                validate_settings(key, model, settings)?;
+                if let Some(preset_name) = settings.preset.as_deref() {
+                    ensure!(
+                        self.presets.contains_key(preset_name),
+                        "provider '{key}' model '{model}': unknown preset '{preset_name}'"
+                    );
+                }
+                let effective = self
+                    .effective_model_settings(key, model)
+                    .unwrap_or_else(|| settings.clone());
+                validate_settings(key, model, &effective)?;
             }
         }
         // An empty `default_model` is valid in every situation: the app then
@@ -905,6 +945,63 @@ impl Config {
         self.providers.get(provider)?.settings.get(model)
     }
 
+    /// Preset inherited by `model`, when it references one that exists.
+    #[allow(dead_code, reason = "used by wizard metadata refresh and detail views")]
+    pub fn preset_settings(&self, provider: &str, model: &str) -> Option<&ModelSettings> {
+        let name = self.model_settings(provider, model)?.preset.as_deref()?;
+        self.presets.get(name)
+    }
+
+    /// Effective settings for `model` after merging its referenced preset (if any).
+    /// Returns `None` when the model has no recorded settings entry.
+    pub fn effective_model_settings(&self, provider: &str, model: &str) -> Option<ModelSettings> {
+        let raw = self.model_settings(provider, model)?;
+        Some(
+            match raw
+                .preset
+                .as_deref()
+                .and_then(|name| self.presets.get(name))
+            {
+                Some(base) => raw.merge_over(base),
+                None => raw.clone(),
+            },
+        )
+    }
+
+    /// Prune default-equivalent `auto` / `enabled = true` fields (relative to
+    /// the model's preset when set, or global defaults otherwise), empty
+    /// sub-tables, empty `ModelSettings` entries, and orphan `effort_overrides`
+    /// keys for unregistered models. Keeps `capabilities.tool_calling = "auto"`
+    /// unpruned so hand-edited pins stay intact during metadata refresh.
+    #[allow(
+        dead_code,
+        reason = "called before saving from the wizard and in tests"
+    )]
+    pub fn normalize(&mut self) {
+        for preset in self.presets.values_mut() {
+            prune_model_settings(preset, None);
+        }
+        let presets = &self.presets;
+        for provider in self.providers.values_mut() {
+            for settings in provider.settings.values_mut() {
+                let base = settings
+                    .preset
+                    .as_deref()
+                    .and_then(|name| presets.get(name));
+                prune_model_settings(settings, base);
+            }
+            provider.settings.retain(|_, settings| !settings.is_empty());
+        }
+        let providers = &self.providers;
+        self.effort_overrides.retain(|id, _| {
+            id.split_once('/').is_some_and(|(key, model)| {
+                providers
+                    .get(key)
+                    .is_some_and(|provider| provider.models.iter().any(|entry| entry == model))
+            })
+        });
+    }
+
     /// Settings recorded for `model`, inserting an empty entry when there is
     /// none. An unknown provider has no slot to insert into, so the returned
     /// settings live in the module private scratch slot and are not stored:
@@ -923,11 +1020,11 @@ impl Config {
             .or_default()
     }
 
-    /// Label to show for a model: the display name when it carries one,
-    /// otherwise the id itself.
+    /// Label to show for a model: the effective display name when it carries
+    /// one (including from its preset), otherwise the id itself.
     #[allow(dead_code, reason = "labels the model lists")]
     pub fn model_label(&self, provider: &str, model: &str) -> String {
-        match self.model_settings(provider, model) {
+        match self.effective_model_settings(provider, model) {
             Some(settings) => match settings.display_name.as_deref() {
                 Some(name) if !name.trim().is_empty() => name.to_owned(),
                 _ => model.to_owned(),
@@ -942,14 +1039,16 @@ impl Config {
         self.default_model = format!("{provider}/{model}");
     }
 
-    /// Removes a model id and its settings entry, then repairs `default_model`
-    /// with the same rule the wizard uses after deleting a provider.
+    /// Removes a model id, its settings entry, and any saved effort override,
+    /// then repairs `default_model` with the same rule the wizard uses after
+    /// deleting a provider.
     #[allow(dead_code, reason = "backs the `Delete model` action")]
     pub fn remove_model(&mut self, provider: &str, model: &str) {
         if let Some(entry) = self.providers.get_mut(provider) {
             entry.models.retain(|id| id != model);
             entry.settings.remove(model);
         }
+        self.effort_overrides.remove(&format!("{provider}/{model}"));
         self.repair_default_model();
     }
 
@@ -982,18 +1081,44 @@ impl Config {
         Ok(Some(toml::from_str(&contents)?))
     }
 
-    /// Writes the configuration atomically: the TOML text is serialized into a
-    /// temporary file in the same directory as `path`, then renamed over it. The
-    /// file is created with mode `0o600` on unix.
+    /// Writes the configuration atomically in the compact strict TOML 1.0
+    /// layout, locking the parent directory, preserving comments and formatting
+    /// on unchanged sections when an existing valid file is present, and
+    /// creating the file with mode `0o600` on unix.
+    ///
+    /// Call [`Config::normalize`] beforehand when redundant defaults should be
+    /// pruned; `save` preserves `self` faithfully (except dropping orphan
+    /// `effort_overrides` entries for unregistered models, which have no model
+    /// entry to attach to).
     pub fn save(&self, path: &Path) -> Result<()> {
-        Self::save_text(path, &toml::to_string(self)?)
+        let parent = non_empty_parent(path);
+        fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
+        let resolved = if path.exists() {
+            path.canonicalize()?
+        } else {
+            path.to_path_buf()
+        };
+        let target = resolved.as_path();
+        let lock_dir = non_empty_parent(target);
+        let directory = fs::File::open(lock_dir).with_context(|| lock_dir.display().to_string())?;
+        directory
+            .lock()
+            .with_context(|| lock_dir.display().to_string())?;
+        let doc = if let Ok(existing) = fs::read_to_string(target)
+            && let (Ok(mut doc), Ok(old)) = (
+                existing.parse::<toml_edit::DocumentMut>(),
+                toml::from_str::<Config>(&existing),
+            ) {
+            self.patch_document(&mut doc, &old)?;
+            doc
+        } else {
+            self.to_document()?
+        };
+        Self::save_text(target, &doc.to_string())
     }
 
     fn save_text(path: &Path, text: &str) -> Result<()> {
-        let parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
+        let parent = non_empty_parent(path);
         fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
         let name = path
             .file_name()
@@ -1201,6 +1326,2008 @@ fn write_temp(temp: &Path, path: &Path, text: &str) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
+fn non_empty_parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire-format deserialization (strict TOML 1.0 + legacy compatibility)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[serde(default)]
+    default_model: String,
+    #[serde(default)]
+    effort_overrides: BTreeMap<String, Effort>,
+    #[serde(default)]
+    model_auto_compact_token_limit: Option<NonZeroU64>,
+    #[serde(default)]
+    model_auto_compact_token_limit_scope: Option<CompactScope>,
+    #[serde(default)]
+    model_post_turn_compact_threshold_percent: Option<CompactPercent>,
+    #[serde(default)]
+    presets: BTreeMap<String, ModelSettings>,
+    #[serde(default)]
+    providers: BTreeMap<String, RawProvider>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProvider {
+    #[serde(default)]
+    name: Option<String>,
+    api: Api,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    models: Vec<RawModelEntry>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    settings: BTreeMap<String, RawSettingsEntry>,
+}
+
+enum RawModelEntry {
+    Id(String),
+    Inline {
+        id: String,
+        effort: Option<Effort>,
+        settings: Box<ModelSettings>,
+        has_extra_keys: bool,
+        has_settings_keys: bool,
+    },
+}
+
+struct RawSettingsEntry {
+    effort: Option<Effort>,
+    settings: ModelSettings,
+    has_settings_keys: bool,
+}
+
+/// Filters `id` (for inline model entries) and `effort` out of a TOML map so
+/// the remaining entries can delegate directly to `ModelSettings::deserialize`
+/// with full `#[serde(deny_unknown_fields)]` diagnostics.
+struct FilteredModelMap<A> {
+    inner: A,
+    allow_id: bool,
+    id: Option<String>,
+    effort: Option<Effort>,
+    has_extra_keys: bool,
+    has_settings_keys: bool,
+}
+
+impl<'de, A: de::MapAccess<'de>> de::MapAccess<'de> for &mut FilteredModelMap<A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> std::result::Result<Option<K::Value>, Self::Error> {
+        while let Some(key) = self.inner.next_key::<String>()? {
+            if self.allow_id && key == "id" {
+                if self.id.is_some() {
+                    return Err(de::Error::duplicate_field("id"));
+                }
+                self.id = Some(self.inner.next_value()?);
+                continue;
+            }
+            if key == "effort" {
+                if self.effort.is_some() {
+                    return Err(de::Error::duplicate_field("effort"));
+                }
+                self.effort = Some(self.inner.next_value()?);
+                self.has_extra_keys = true;
+                continue;
+            }
+            self.has_extra_keys = true;
+            self.has_settings_keys = true;
+            return seed
+                .deserialize(de::value::StringDeserializer::<A::Error>::new(key))
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.next_value_seed(seed)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawModelEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct EntryVisitor;
+
+        impl<'de> de::Visitor<'de> for EntryVisitor {
+            type Value = RawModelEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a model id string or an inline model table")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(RawModelEntry::Id(value.to_owned()))
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut filtered = FilteredModelMap {
+                    inner: map,
+                    allow_id: true,
+                    id: None,
+                    effort: None,
+                    has_extra_keys: false,
+                    has_settings_keys: false,
+                };
+                let settings = ModelSettings::deserialize(de::value::MapAccessDeserializer::new(
+                    &mut filtered,
+                ))?;
+                let id = filtered.id.ok_or_else(|| de::Error::missing_field("id"))?;
+                Ok(RawModelEntry::Inline {
+                    id,
+                    effort: filtered.effort,
+                    settings: Box::new(settings),
+                    has_extra_keys: filtered.has_extra_keys,
+                    has_settings_keys: filtered.has_settings_keys,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(EntryVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawSettingsEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct SettingsVisitor;
+
+        impl<'de> de::Visitor<'de> for SettingsVisitor {
+            type Value = RawSettingsEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a model settings table")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut filtered = FilteredModelMap {
+                    inner: map,
+                    allow_id: false,
+                    id: None,
+                    effort: None,
+                    has_extra_keys: false,
+                    has_settings_keys: false,
+                };
+                let settings = ModelSettings::deserialize(de::value::MapAccessDeserializer::new(
+                    &mut filtered,
+                ))?;
+                Ok(RawSettingsEntry {
+                    effort: filtered.effort,
+                    settings,
+                    has_settings_keys: filtered.has_settings_keys,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(SettingsVisitor)
+    }
+}
+
+impl TryFrom<RawConfig> for Config {
+    type Error = String;
+
+    fn try_from(raw: RawConfig) -> std::result::Result<Self, Self::Error> {
+        for (name, preset) in &raw.presets {
+            if !valid_provider_key(name) {
+                return Err(format!(
+                    "preset '{name}' key must be a lowercase slug: letters, digits and dashes without a leading or trailing dash"
+                ));
+            }
+            if preset.preset.is_some() {
+                return Err(format!("preset '{name}' must not reference another preset"));
+            }
+        }
+
+        let mut effort_overrides = raw.effort_overrides;
+        let mut providers = BTreeMap::new();
+
+        for (provider_key, raw_provider) in raw.providers {
+            let mut models = Vec::with_capacity(raw_provider.models.len());
+            let mut settings = BTreeMap::new();
+
+            for entry in raw_provider.models {
+                match entry {
+                    RawModelEntry::Id(id) => models.push(id),
+                    RawModelEntry::Inline {
+                        id,
+                        effort,
+                        settings: inline_settings,
+                        has_extra_keys,
+                        has_settings_keys,
+                    } => {
+                        if has_extra_keys && raw_provider.settings.contains_key(&id) {
+                            return Err(format!(
+                                "provider '{provider_key}' model '{id}' must configure settings either inline in 'models' or in 'settings', not both"
+                            ));
+                        }
+                        if let Some(preset_name) = inline_settings.preset.as_deref()
+                            && !raw.presets.contains_key(preset_name)
+                        {
+                            return Err(format!(
+                                "provider '{provider_key}' model '{id}': unknown preset '{preset_name}'"
+                            ));
+                        }
+                        if let Some(level) = effort {
+                            let full_id = format!("{provider_key}/{id}");
+                            if effort_overrides.contains_key(&full_id) {
+                                return Err(format!(
+                                    "provider '{provider_key}' model '{id}' sets 'effort' more than once"
+                                ));
+                            }
+                            effort_overrides.insert(full_id, level);
+                        }
+                        if has_settings_keys {
+                            settings.insert(id.clone(), *inline_settings);
+                        }
+                        models.push(id);
+                    }
+                }
+            }
+
+            let model_set: BTreeSet<&str> = models.iter().map(String::as_str).collect();
+            for (model_id, entry) in raw_provider.settings {
+                if let Some(preset_name) = entry.settings.preset.as_deref()
+                    && !raw.presets.contains_key(preset_name)
+                {
+                    return Err(format!(
+                        "provider '{provider_key}' model '{model_id}': unknown preset '{preset_name}'"
+                    ));
+                }
+                if let Some(level) = entry.effort {
+                    let full_id = format!("{provider_key}/{model_id}");
+                    if effort_overrides.contains_key(&full_id) {
+                        return Err(format!(
+                            "provider '{provider_key}' model '{model_id}' sets 'effort' more than once"
+                        ));
+                    }
+                    effort_overrides.insert(full_id, level);
+                }
+                if entry.has_settings_keys
+                    || entry.effort.is_none()
+                    || !model_set.contains(model_id.as_str())
+                {
+                    settings.insert(model_id, entry.settings);
+                }
+            }
+
+            providers.insert(
+                provider_key,
+                Provider {
+                    name: raw_provider.name,
+                    api: raw_provider.api,
+                    base_url: raw_provider.base_url,
+                    api_key: raw_provider.api_key,
+                    api_key_env: raw_provider.api_key_env,
+                    models,
+                    headers: raw_provider.headers,
+                    settings,
+                },
+            );
+        }
+
+        Ok(Config {
+            default_model: raw.default_model,
+            effort_overrides,
+            model_auto_compact_token_limit: raw.model_auto_compact_token_limit,
+            model_auto_compact_token_limit_scope: raw.model_auto_compact_token_limit_scope,
+            model_post_turn_compact_threshold_percent: raw
+                .model_post_turn_compact_threshold_percent,
+            presets: raw.presets,
+            providers,
+            scratch: ModelSettings::default(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preset merging, emptiness checks, and normalization
+// ---------------------------------------------------------------------------
+
+impl Compatibility {
+    fn is_empty(&self) -> bool {
+        self.max_tokens_field.is_none()
+            && self.json_mode.is_none()
+            && self.omit_empty_system.is_none()
+    }
+}
+
+impl Advanced {
+    fn is_empty(&self) -> bool {
+        self.temperature.is_none()
+            && self.top_p.is_none()
+            && self.max_retries.is_none()
+            && self.request_timeout_secs.is_none()
+            && self.headers.is_empty()
+            && self.extra_params.is_empty()
+            && self
+                .compatibility
+                .as_ref()
+                .is_none_or(Compatibility::is_empty)
+    }
+}
+
+impl Pricing {
+    fn is_empty(&self) -> bool {
+        self.input_per_million.is_none()
+            && self.output_per_million.is_none()
+            && self.cache_read_per_million.is_none()
+            && self.cache_write_per_million.is_none()
+    }
+}
+
+impl Capabilities {
+    fn is_empty(&self) -> bool {
+        self.tool_calling.is_none()
+            && self.parallel_tool_calls.is_none()
+            && self.streaming.is_none()
+            && self.structured_output.is_none()
+            && self.system_message.is_none()
+            && self.prompt_caching.is_none()
+    }
+}
+
+impl Thinking {
+    fn is_empty(&self) -> bool {
+        self.support.is_none()
+            && self.default_effort.is_none()
+            && self.efforts.is_none()
+            && self.format.is_none()
+            && self.budget.is_none()
+            && self.mapping.is_empty()
+    }
+}
+
+impl ModelSettings {
+    /// Whether no preset or field is configured on this entry.
+    pub fn is_empty(&self) -> bool {
+        self.preset.is_none()
+            && self.display_name.is_none()
+            && self.description.is_none()
+            && self.enabled.is_none()
+            && self.api.is_none()
+            && self.max_input_tokens.is_none()
+            && self.max_output_tokens.is_none()
+            && self.default_output_tokens.is_none()
+            && self.context_window.is_none()
+            && self.reasoning_effort.is_none()
+            && self.input_modalities.is_none()
+            && self.output_modalities.is_none()
+            && self.thinking.as_ref().is_none_or(Thinking::is_empty)
+            && self
+                .capabilities
+                .as_ref()
+                .is_none_or(Capabilities::is_empty)
+            && self.pricing.as_ref().is_none_or(Pricing::is_empty)
+            && self.advanced.as_ref().is_none_or(Advanced::is_empty)
+    }
+
+    /// Overlay `self` onto `base` (a preset): `self` wins for scalars and
+    /// vectors, nested structs merge field-by-field, and nested maps merge by
+    /// key. The returned value has `preset` cleared.
+    pub fn merge_over(&self, base: &Self) -> Self {
+        Self {
+            preset: None,
+            display_name: self
+                .display_name
+                .clone()
+                .or_else(|| base.display_name.clone()),
+            description: self
+                .description
+                .clone()
+                .or_else(|| base.description.clone()),
+            enabled: self.enabled.or(base.enabled),
+            api: self.api.or(base.api),
+            max_input_tokens: self.max_input_tokens.or(base.max_input_tokens),
+            max_output_tokens: self.max_output_tokens.or(base.max_output_tokens),
+            default_output_tokens: self.default_output_tokens.or(base.default_output_tokens),
+            context_window: self.context_window.or(base.context_window),
+            reasoning_effort: self
+                .reasoning_effort
+                .clone()
+                .or_else(|| base.reasoning_effort.clone()),
+            input_modalities: self
+                .input_modalities
+                .clone()
+                .or_else(|| base.input_modalities.clone()),
+            output_modalities: self
+                .output_modalities
+                .clone()
+                .or_else(|| base.output_modalities.clone()),
+            thinking: match (&base.thinking, &self.thinking) {
+                (None, other) | (other, None) => other.clone(),
+                (Some(b), Some(c)) => Some(Thinking {
+                    support: c.support.or(b.support),
+                    default_effort: c.default_effort.or(b.default_effort),
+                    efforts: c.efforts.clone().or_else(|| b.efforts.clone()),
+                    format: c.format.clone().or_else(|| b.format.clone()),
+                    budget: c.budget.or(b.budget),
+                    mapping: merge_maps(&b.mapping, &c.mapping),
+                }),
+            },
+            capabilities: match (&base.capabilities, &self.capabilities) {
+                (None, other) | (other, None) => other.clone(),
+                (Some(b), Some(c)) => Some(Capabilities {
+                    tool_calling: c.tool_calling.or(b.tool_calling),
+                    parallel_tool_calls: c.parallel_tool_calls.or(b.parallel_tool_calls),
+                    streaming: c.streaming.or(b.streaming),
+                    structured_output: c.structured_output.or(b.structured_output),
+                    system_message: c.system_message.or(b.system_message),
+                    prompt_caching: c.prompt_caching.or(b.prompt_caching),
+                }),
+            },
+            pricing: match (&base.pricing, &self.pricing) {
+                (None, other) | (other, None) => other.clone(),
+                (Some(b), Some(c)) => Some(Pricing {
+                    input_per_million: c.input_per_million.or(b.input_per_million),
+                    output_per_million: c.output_per_million.or(b.output_per_million),
+                    cache_read_per_million: c.cache_read_per_million.or(b.cache_read_per_million),
+                    cache_write_per_million: c
+                        .cache_write_per_million
+                        .or(b.cache_write_per_million),
+                }),
+            },
+            advanced: match (&base.advanced, &self.advanced) {
+                (None, other) | (other, None) => other.clone(),
+                (Some(b), Some(c)) => Some(Advanced {
+                    temperature: c.temperature.or(b.temperature),
+                    top_p: c.top_p.or(b.top_p),
+                    max_retries: c.max_retries.or(b.max_retries),
+                    request_timeout_secs: c.request_timeout_secs.or(b.request_timeout_secs),
+                    headers: merge_maps(&b.headers, &c.headers),
+                    extra_params: merge_maps(&b.extra_params, &c.extra_params),
+                    compatibility: match (&b.compatibility, &c.compatibility) {
+                        (None, other) | (other, None) => other.clone(),
+                        (Some(bc), Some(cc)) => Some(Compatibility {
+                            max_tokens_field: cc.max_tokens_field.or(bc.max_tokens_field),
+                            json_mode: cc.json_mode.or(bc.json_mode),
+                            omit_empty_system: cc.omit_empty_system.or(bc.omit_empty_system),
+                        }),
+                    },
+                }),
+            },
+        }
+    }
+}
+
+fn merge_maps<K: Clone + Ord, V: Clone>(
+    base: &BTreeMap<K, V>,
+    child: &BTreeMap<K, V>,
+) -> BTreeMap<K, V> {
+    let mut merged = base.clone();
+    merged.extend(child.iter().map(|(k, v)| (k.clone(), v.clone())));
+    merged
+}
+
+fn prune_default<T: PartialEq>(slot: &mut Option<T>, inherited: Option<&T>, default: &T) {
+    if slot.as_ref() == Some(default) && inherited.is_none_or(|value| value == default) {
+        *slot = None;
+    }
+}
+
+fn prune_tristate(slot: &mut Option<Tristate>, inherited: Option<Tristate>) {
+    prune_default(slot, inherited.as_ref(), &Tristate::Auto);
+}
+
+fn prune_model_settings(settings: &mut ModelSettings, base: Option<&ModelSettings>) {
+    prune_default(
+        &mut settings.enabled,
+        base.and_then(|b| b.enabled.as_ref()),
+        &true,
+    );
+    if let Some(thinking) = settings.thinking.as_mut() {
+        let bt = base.and_then(|b| b.thinking.as_ref());
+        prune_tristate(&mut thinking.support, bt.and_then(|b| b.support));
+        prune_default(
+            &mut thinking.format,
+            bt.and_then(|b| b.format.as_ref()),
+            &RequestFormat::Auto,
+        );
+        prune_default(
+            &mut thinking.budget,
+            bt.and_then(|b| b.budget.as_ref()),
+            &Budget::Auto,
+        );
+        if thinking.is_empty() {
+            settings.thinking = None;
+        }
+    }
+    if let Some(capabilities) = settings.capabilities.as_mut() {
+        let bc = base.and_then(|b| b.capabilities.as_ref());
+        // `tool_calling = "auto"` stays unpruned so hand-edited pins are not
+        // overwritten by metadata refresh.
+        prune_tristate(
+            &mut capabilities.parallel_tool_calls,
+            bc.and_then(|b| b.parallel_tool_calls),
+        );
+        prune_tristate(&mut capabilities.streaming, bc.and_then(|b| b.streaming));
+        prune_tristate(
+            &mut capabilities.structured_output,
+            bc.and_then(|b| b.structured_output),
+        );
+        prune_tristate(
+            &mut capabilities.system_message,
+            bc.and_then(|b| b.system_message),
+        );
+        prune_tristate(
+            &mut capabilities.prompt_caching,
+            bc.and_then(|b| b.prompt_caching),
+        );
+        if capabilities.is_empty() {
+            settings.capabilities = None;
+        }
+    }
+    if settings.pricing.as_ref().is_some_and(Pricing::is_empty) {
+        settings.pricing = None;
+    }
+    if let Some(advanced) = settings.advanced.as_mut() {
+        let bcm = base
+            .and_then(|b| b.advanced.as_ref())
+            .and_then(|a| a.compatibility.as_ref());
+        if let Some(compatibility) = advanced.compatibility.as_mut() {
+            prune_tristate(
+                &mut compatibility.max_tokens_field,
+                bcm.and_then(|b| b.max_tokens_field),
+            );
+            prune_tristate(&mut compatibility.json_mode, bcm.and_then(|b| b.json_mode));
+            prune_tristate(
+                &mut compatibility.omit_empty_system,
+                bcm.and_then(|b| b.omit_empty_system),
+            );
+            if compatibility.is_empty() {
+                advanced.compatibility = None;
+            }
+        }
+        if advanced.is_empty() {
+            settings.advanced = None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict TOML 1.0 emission and in-place patching via `toml_edit`
+// ---------------------------------------------------------------------------
+
+const MAX_INLINE_WIDTH: usize = 120;
+
+fn compact_scope_str(scope: CompactScope) -> &'static str {
+    match scope {
+        CompactScope::Total => "total",
+        CompactScope::Input => "input",
+    }
+}
+
+fn modality_str(modality: Modality) -> &'static str {
+    match modality {
+        Modality::Text => "text",
+        Modality::Image => "image",
+        Modality::Audio => "audio",
+        Modality::Video => "video",
+        Modality::File => "file",
+    }
+}
+
+fn tristate_str(state: Tristate) -> &'static str {
+    match state {
+        Tristate::Auto => "auto",
+        Tristate::Enabled => "enabled",
+        Tristate::Disabled => "disabled",
+    }
+}
+
+fn u64_to_i64(value: u64) -> Result<i64> {
+    i64::try_from(value).with_context(|| format!("integer {value} exceeds TOML i64 range"))
+}
+
+/// Format an `f32` using its shortest decimal representation instead of
+/// widening to `f64` (which would turn `0.3_f32` into `0.30000001192092896`).
+fn f32_to_value(value: f32) -> toml_edit::Value {
+    if value.is_finite() {
+        let mut repr = value.to_string();
+        if !repr.contains(['.', 'e', 'E']) {
+            repr.push_str(".0");
+        }
+        if let Ok(parsed) = repr.parse::<toml_edit::Value>() {
+            return parsed;
+        }
+    }
+    toml_edit::Value::from(f64::from(value))
+}
+
+fn request_format_value(format: &RequestFormat) -> toml_edit::Value {
+    match format {
+        RequestFormat::Custom(path) => toml_edit::Value::from(format!("custom:{path}")),
+        other => toml_edit::Value::from(other.as_str()),
+    }
+}
+
+fn budget_value(budget: Budget) -> Result<toml_edit::Value> {
+    Ok(match budget {
+        Budget::Auto => toml_edit::Value::from("auto"),
+        Budget::Fixed(tokens) => toml_edit::Value::from(u64_to_i64(tokens.get())?),
+    })
+}
+
+fn effort_value_to_toml(value: &EffortValue) -> Result<toml_edit::Value> {
+    Ok(match value {
+        EffortValue::String(text) => toml_edit::Value::from(text.as_str()),
+        EffortValue::Tokens(tokens) => toml_edit::Value::from(u64_to_i64(*tokens)?),
+        EffortValue::Bool(flag) => toml_edit::Value::from(*flag),
+        EffortValue::Omit => toml_edit::Value::from("omit"),
+        EffortValue::Unsupported => toml_edit::Value::from("unsupported"),
+    })
+}
+
+/// Ordered intermediate TOML representation used to decide cleanly between
+/// single-key dotted entries, inline tables, and expanded dotted sub-tables.
+enum TomlNode {
+    Scalar(toml_edit::Value),
+    Array(Vec<TomlNode>),
+    Map {
+        entries: Vec<(String, TomlNode)>,
+        /// Fixed-schema structs collapse a single entry into a dotted key
+        /// (`thinking.support = "enabled"`), while free-form dicts keep braces
+        /// when short (`advanced.headers = { X-Title = "Nexi Agent" }`).
+        dotted_single: bool,
+    },
+}
+
+impl TomlNode {
+    fn from_toml_value(value: &toml::Value) -> Result<Self> {
+        Ok(match value {
+            toml::Value::String(s) => Self::Scalar(toml_edit::Value::from(s.as_str())),
+            toml::Value::Integer(i) => Self::Scalar(toml_edit::Value::from(*i)),
+            toml::Value::Float(f) => Self::Scalar(toml_edit::Value::from(*f)),
+            toml::Value::Boolean(b) => Self::Scalar(toml_edit::Value::from(*b)),
+            toml::Value::Datetime(dt) => Self::Scalar(
+                dt.to_string()
+                    .parse::<toml_edit::Value>()
+                    .with_context(|| format!("invalid TOML datetime {dt}"))?,
+            ),
+            toml::Value::Array(items) => Self::Array(
+                items
+                    .iter()
+                    .map(Self::from_toml_value)
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            toml::Value::Table(table) => Self::Map {
+                entries: table
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), Self::from_toml_value(v)?)))
+                    .collect::<Result<Vec<_>>>()?,
+                dotted_single: false,
+            },
+        })
+    }
+
+    fn to_inline_value(&self) -> toml_edit::Value {
+        match self {
+            Self::Scalar(value) => value.clone(),
+            Self::Array(items) => toml_edit::Value::Array(build_inline_array(items)),
+            Self::Map { entries, .. } => {
+                let mut inline = toml_edit::InlineTable::new();
+                for (key, child) in entries {
+                    let value = match child {
+                        Self::Map {
+                            entries: sub,
+                            dotted_single: true,
+                        } if sub.len() == 1 => {
+                            let mut sub_inline = match child.to_inline_value() {
+                                toml_edit::Value::InlineTable(table) => table,
+                                _ => unreachable!("map converts to inline table"),
+                            };
+                            sub_inline.set_dotted(true);
+                            toml_edit::Value::InlineTable(sub_inline)
+                        }
+                        _ => child.to_inline_value(),
+                    };
+                    inline.insert(key, value);
+                }
+                inline.fmt();
+                toml_edit::Value::InlineTable(inline)
+            }
+        }
+    }
+}
+
+fn build_inline_array(items: &[TomlNode]) -> toml_edit::Array {
+    let mut array = toml_edit::Array::new();
+    for item in items {
+        array.push_formatted(item.to_inline_value());
+    }
+    array.fmt();
+    array
+}
+
+fn build_multiline_array(items: &[TomlNode]) -> toml_edit::Array {
+    let mut array = toml_edit::Array::new();
+    for item in items {
+        let mut value = item.to_inline_value();
+        value.decor_mut().set_prefix("\n  ");
+        value.decor_mut().set_suffix("");
+        array.push_formatted(value);
+    }
+    array.set_trailing_comma(true);
+    array.set_trailing("\n");
+    array
+}
+
+fn format_key_path(path: &[&str]) -> String {
+    path.iter()
+        .map(|segment| toml_edit::Key::new(*segment).to_string())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn insert_dotted_value(table: &mut toml_edit::Table, path: &[&str], value: toml_edit::Value) {
+    let mut current = table;
+    for segment in &path[..path.len() - 1] {
+        let entry = current.entry(segment).or_insert_with(|| {
+            let mut sub = toml_edit::Table::new();
+            sub.set_dotted(true);
+            toml_edit::Item::Table(sub)
+        });
+        current = entry.as_table_mut().expect("dotted intermediate table");
+    }
+    current.insert(path[path.len() - 1], toml_edit::Item::Value(value));
+}
+
+fn insert_node_into_table(table: &mut toml_edit::Table, path: &[&str], node: &TomlNode) {
+    match node {
+        TomlNode::Scalar(value) => insert_dotted_value(table, path, value.clone()),
+        TomlNode::Array(items) => {
+            let inline = build_inline_array(items);
+            let width = format_key_path(path).len() + 3 + inline.to_string().len();
+            let array = if width <= MAX_INLINE_WIDTH || items.is_empty() {
+                inline
+            } else {
+                build_multiline_array(items)
+            };
+            insert_dotted_value(table, path, toml_edit::Value::Array(array));
+        }
+        TomlNode::Map {
+            entries,
+            dotted_single,
+        } => {
+            if entries.is_empty() {
+                insert_dotted_value(
+                    table,
+                    path,
+                    toml_edit::Value::InlineTable(toml_edit::InlineTable::new()),
+                );
+                return;
+            }
+            if *dotted_single && entries.len() == 1 {
+                let (key, child) = &entries[0];
+                let mut next = path.to_vec();
+                next.push(key.as_str());
+                insert_node_into_table(table, &next, child);
+                return;
+            }
+            let inline = node.to_inline_value();
+            let width = format_key_path(path).len() + 3 + inline.to_string().len();
+            if width <= MAX_INLINE_WIDTH {
+                insert_dotted_value(table, path, inline);
+            } else {
+                for (key, child) in entries {
+                    let mut next = path.to_vec();
+                    next.push(key.as_str());
+                    insert_node_into_table(table, &next, child);
+                }
+            }
+        }
+    }
+}
+
+fn string_array_node(values: impl IntoIterator<Item = &'static str>) -> TomlNode {
+    TomlNode::Array(
+        values
+            .into_iter()
+            .map(|value| TomlNode::Scalar(toml_edit::Value::from(value)))
+            .collect(),
+    )
+}
+
+fn settings_entries(settings: &ModelSettings) -> Result<Vec<(String, TomlNode)>> {
+    let mut entries = Vec::new();
+    let push_str = |entries: &mut Vec<(String, TomlNode)>, key: &str, value: &Option<String>| {
+        if let Some(text) = value {
+            entries.push((
+                key.to_owned(),
+                TomlNode::Scalar(toml_edit::Value::from(text.as_str())),
+            ));
+        }
+    };
+    let push_nz = |entries: &mut Vec<(String, TomlNode)>,
+                   key: &str,
+                   value: Option<NonZeroU64>|
+     -> Result<()> {
+        if let Some(number) = value {
+            entries.push((
+                key.to_owned(),
+                TomlNode::Scalar(toml_edit::Value::from(u64_to_i64(number.get())?)),
+            ));
+        }
+        Ok(())
+    };
+
+    push_str(&mut entries, "preset", &settings.preset);
+    push_str(&mut entries, "display_name", &settings.display_name);
+    push_str(&mut entries, "description", &settings.description);
+    if let Some(enabled) = settings.enabled {
+        entries.push((
+            "enabled".to_owned(),
+            TomlNode::Scalar(toml_edit::Value::from(enabled)),
+        ));
+    }
+    if let Some(api) = settings.api {
+        entries.push((
+            "api".to_owned(),
+            TomlNode::Scalar(toml_edit::Value::from(api.as_str())),
+        ));
+    }
+    push_nz(&mut entries, "context_window", settings.context_window)?;
+    push_nz(&mut entries, "max_input_tokens", settings.max_input_tokens)?;
+    push_nz(
+        &mut entries,
+        "max_output_tokens",
+        settings.max_output_tokens,
+    )?;
+    push_nz(
+        &mut entries,
+        "default_output_tokens",
+        settings.default_output_tokens,
+    )?;
+    push_str(&mut entries, "reasoning_effort", &settings.reasoning_effort);
+    if let Some(modalities) = &settings.input_modalities {
+        entries.push((
+            "input_modalities".to_owned(),
+            string_array_node(modalities.iter().copied().map(modality_str)),
+        ));
+    }
+    if let Some(modalities) = &settings.output_modalities {
+        entries.push((
+            "output_modalities".to_owned(),
+            string_array_node(modalities.iter().copied().map(modality_str)),
+        ));
+    }
+    if let Some(thinking) = &settings.thinking {
+        let mut fields = Vec::new();
+        if let Some(support) = thinking.support {
+            fields.push((
+                "support".to_owned(),
+                TomlNode::Scalar(toml_edit::Value::from(tristate_str(support))),
+            ));
+        }
+        if let Some(default_effort) = thinking.default_effort {
+            fields.push((
+                "default_effort".to_owned(),
+                TomlNode::Scalar(toml_edit::Value::from(default_effort.as_str())),
+            ));
+        }
+        if let Some(efforts) = &thinking.efforts {
+            fields.push((
+                "efforts".to_owned(),
+                string_array_node(efforts.iter().copied().map(Effort::as_str)),
+            ));
+        }
+        if let Some(format) = &thinking.format {
+            fields.push((
+                "format".to_owned(),
+                TomlNode::Scalar(request_format_value(format)),
+            ));
+        }
+        if let Some(budget) = thinking.budget {
+            fields.push(("budget".to_owned(), TomlNode::Scalar(budget_value(budget)?)));
+        }
+        if !thinking.mapping.is_empty() {
+            let mapping = thinking
+                .mapping
+                .iter()
+                .map(|(effort, value)| {
+                    Ok((
+                        effort.as_str().to_owned(),
+                        TomlNode::Scalar(effort_value_to_toml(value)?),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            fields.push((
+                "mapping".to_owned(),
+                TomlNode::Map {
+                    entries: mapping,
+                    dotted_single: false,
+                },
+            ));
+        }
+        entries.push((
+            "thinking".to_owned(),
+            TomlNode::Map {
+                entries: fields,
+                dotted_single: true,
+            },
+        ));
+    }
+    if let Some(capabilities) = &settings.capabilities {
+        let mut fields = Vec::new();
+        for (key, value) in [
+            ("tool_calling", capabilities.tool_calling),
+            ("parallel_tool_calls", capabilities.parallel_tool_calls),
+            ("streaming", capabilities.streaming),
+            ("structured_output", capabilities.structured_output),
+            ("system_message", capabilities.system_message),
+            ("prompt_caching", capabilities.prompt_caching),
+        ] {
+            if let Some(state) = value {
+                fields.push((
+                    key.to_owned(),
+                    TomlNode::Scalar(toml_edit::Value::from(tristate_str(state))),
+                ));
+            }
+        }
+        entries.push((
+            "capabilities".to_owned(),
+            TomlNode::Map {
+                entries: fields,
+                dotted_single: true,
+            },
+        ));
+    }
+    if let Some(pricing) = &settings.pricing {
+        let mut fields = Vec::new();
+        for (key, value) in [
+            ("input_per_million", pricing.input_per_million),
+            ("output_per_million", pricing.output_per_million),
+            ("cache_read_per_million", pricing.cache_read_per_million),
+            ("cache_write_per_million", pricing.cache_write_per_million),
+        ] {
+            if let Some(price) = value {
+                fields.push((
+                    key.to_owned(),
+                    TomlNode::Scalar(toml_edit::Value::from(price)),
+                ));
+            }
+        }
+        entries.push((
+            "pricing".to_owned(),
+            TomlNode::Map {
+                entries: fields,
+                dotted_single: true,
+            },
+        ));
+    }
+    if let Some(advanced) = &settings.advanced {
+        let mut fields = Vec::new();
+        if let Some(temperature) = advanced.temperature {
+            fields.push((
+                "temperature".to_owned(),
+                TomlNode::Scalar(f32_to_value(temperature)),
+            ));
+        }
+        if let Some(top_p) = advanced.top_p {
+            fields.push(("top_p".to_owned(), TomlNode::Scalar(f32_to_value(top_p))));
+        }
+        if let Some(max_retries) = advanced.max_retries {
+            fields.push((
+                "max_retries".to_owned(),
+                TomlNode::Scalar(toml_edit::Value::from(i64::from(max_retries))),
+            ));
+        }
+        if let Some(timeout) = advanced.request_timeout_secs {
+            fields.push((
+                "request_timeout_secs".to_owned(),
+                TomlNode::Scalar(toml_edit::Value::from(u64_to_i64(timeout)?)),
+            ));
+        }
+        if !advanced.headers.is_empty() {
+            fields.push(("headers".to_owned(), headers_node(&advanced.headers)));
+        }
+        if !advanced.extra_params.is_empty() {
+            let params = advanced
+                .extra_params
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), TomlNode::from_toml_value(v)?)))
+                .collect::<Result<Vec<_>>>()?;
+            fields.push((
+                "extra_params".to_owned(),
+                TomlNode::Map {
+                    entries: params,
+                    dotted_single: false,
+                },
+            ));
+        }
+        if let Some(compatibility) = &advanced.compatibility {
+            let mut compat_fields = Vec::new();
+            for (key, value) in [
+                ("max_tokens_field", compatibility.max_tokens_field),
+                ("json_mode", compatibility.json_mode),
+                ("omit_empty_system", compatibility.omit_empty_system),
+            ] {
+                if let Some(state) = value {
+                    compat_fields.push((
+                        key.to_owned(),
+                        TomlNode::Scalar(toml_edit::Value::from(tristate_str(state))),
+                    ));
+                }
+            }
+            fields.push((
+                "compatibility".to_owned(),
+                TomlNode::Map {
+                    entries: compat_fields,
+                    dotted_single: true,
+                },
+            ));
+        }
+        entries.push((
+            "advanced".to_owned(),
+            TomlNode::Map {
+                entries: fields,
+                dotted_single: true,
+            },
+        ));
+    }
+    Ok(entries)
+}
+
+fn headers_node(headers: &BTreeMap<String, String>) -> TomlNode {
+    TomlNode::Map {
+        entries: headers
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    TomlNode::Scalar(toml_edit::Value::from(v.as_str())),
+                )
+            })
+            .collect(),
+        dotted_single: false,
+    }
+}
+
+fn build_inline_model(
+    model_id: &str,
+    settings: Option<&ModelSettings>,
+    effort: Option<Effort>,
+) -> Result<toml_edit::Value> {
+    let mut entries = vec![(
+        "id".to_owned(),
+        TomlNode::Scalar(toml_edit::Value::from(model_id)),
+    )];
+    if let Some(settings) = settings {
+        entries.extend(settings_entries(settings)?);
+    }
+    if let Some(level) = effort {
+        entries.push((
+            "effort".to_owned(),
+            TomlNode::Scalar(toml_edit::Value::from(level.as_str())),
+        ));
+    }
+    let node = TomlNode::Map {
+        entries,
+        dotted_single: false,
+    };
+    Ok(node.to_inline_value())
+}
+
+fn build_settings_table(
+    settings: Option<&ModelSettings>,
+    effort: Option<Effort>,
+) -> Result<toml_edit::Table> {
+    let mut table = toml_edit::Table::new();
+    if let Some(settings) = settings {
+        for (key, node) in settings_entries(settings)? {
+            insert_node_into_table(&mut table, &[key.as_str()], &node);
+        }
+    }
+    if let Some(level) = effort {
+        table.insert(
+            "effort",
+            toml_edit::Item::Value(toml_edit::Value::from(level.as_str())),
+        );
+    }
+    Ok(table)
+}
+
+fn build_preset_item(name: &str, preset: &ModelSettings) -> Result<(toml_edit::Item, bool)> {
+    let node = TomlNode::Map {
+        entries: settings_entries(preset)?,
+        dotted_single: false,
+    };
+    let inline = node.to_inline_value();
+    let width = toml_edit::Key::new(name).to_string().len() + 3 + inline.to_string().len();
+    if width <= MAX_INLINE_WIDTH {
+        Ok((toml_edit::Item::Value(inline), true))
+    } else {
+        Ok((
+            toml_edit::Item::Table(build_settings_table(Some(preset), None)?),
+            false,
+        ))
+    }
+}
+
+fn build_presets_table(presets: &BTreeMap<String, ModelSettings>) -> Result<toml_edit::Table> {
+    let mut table = toml_edit::Table::new();
+    let mut has_inline = false;
+    let mut expanded = Vec::new();
+    for (name, preset) in presets {
+        let (item, is_inline) = build_preset_item(name, preset)?;
+        if is_inline {
+            has_inline = true;
+            table.insert(name, item);
+        } else {
+            expanded.push((name.as_str(), item));
+        }
+    }
+    for (name, item) in expanded {
+        table.insert(name, item);
+    }
+    if !has_inline {
+        table.set_implicit(true);
+    }
+    Ok(table)
+}
+
+fn provider_efforts<'a>(config: &'a Config, provider_key: &str) -> BTreeMap<&'a str, Effort> {
+    let Some(provider) = config.providers.get(provider_key) else {
+        return BTreeMap::new();
+    };
+    let prefix = format!("{provider_key}/");
+    config
+        .effort_overrides
+        .iter()
+        .filter_map(|(id, level)| id.strip_prefix(&prefix).map(|model| (model, *level)))
+        .filter(|(model, _)| provider.models.iter().any(|entry| entry == model))
+        .collect()
+}
+
+fn format_models_array(values: Vec<toml_edit::Value>, has_inline: bool) -> toml_edit::Array {
+    if !has_inline {
+        let mut single = toml_edit::Array::new();
+        for value in &values {
+            single.push_formatted(value.clone());
+        }
+        single.fmt();
+        if "models = ".len() + single.to_string().len() <= MAX_INLINE_WIDTH || values.is_empty() {
+            return single;
+        }
+    }
+    let mut array = toml_edit::Array::new();
+    for mut value in values {
+        value.decor_mut().set_prefix("\n  ");
+        value.decor_mut().set_suffix("");
+        array.push_formatted(value);
+    }
+    array.set_trailing_comma(true);
+    array.set_trailing("\n");
+    array
+}
+
+fn build_models_and_settings<'a>(
+    provider: &'a Provider,
+    efforts: &BTreeMap<&'a str, Effort>,
+) -> Result<(toml_edit::Array, Option<toml_edit::Table>)> {
+    let mut slots = Vec::with_capacity(provider.models.len());
+    let mut has_inline = false;
+    let mut expanded: Vec<(&str, Option<&ModelSettings>, Option<Effort>)> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+
+    for model_id in &provider.models {
+        seen.insert(model_id.as_str());
+        let settings = provider.settings.get(model_id);
+        let effort = efforts.get(model_id.as_str()).copied();
+        if settings.is_none() && effort.is_none() {
+            slots.push(toml_edit::Value::from(model_id.as_str()));
+            continue;
+        }
+        let inline = build_inline_model(model_id, settings, effort)?;
+        // 2-space indent + inline table + trailing comma.
+        if inline.to_string().len() + 3 <= MAX_INLINE_WIDTH {
+            has_inline = true;
+            slots.push(inline);
+        } else {
+            slots.push(toml_edit::Value::from(model_id.as_str()));
+            expanded.push((model_id.as_str(), settings, effort));
+        }
+    }
+    // Preserve any unregistered settings entries on unvalidated saves so callers
+    // still see them on reload instead of silently dropping them.
+    for (model_id, settings) in &provider.settings {
+        if !seen.contains(model_id.as_str()) {
+            expanded.push((model_id.as_str(), Some(settings), None));
+        }
+    }
+
+    let array = format_models_array(slots, has_inline);
+    let settings_table = if expanded.is_empty() {
+        None
+    } else {
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(true);
+        for (model_id, settings, effort) in expanded {
+            table.insert(
+                model_id,
+                toml_edit::Item::Table(build_settings_table(settings, effort)?),
+            );
+        }
+        Some(table)
+    };
+    Ok((array, settings_table))
+}
+
+fn build_provider_table(
+    provider: &Provider,
+    efforts: &BTreeMap<&str, Effort>,
+) -> Result<toml_edit::Table> {
+    let mut table = toml_edit::Table::new();
+    if let Some(name) = &provider.name {
+        table.insert(
+            "name",
+            toml_edit::Item::Value(toml_edit::Value::from(name.as_str())),
+        );
+    }
+    table.insert(
+        "api",
+        toml_edit::Item::Value(toml_edit::Value::from(provider.api.as_str())),
+    );
+    table.insert(
+        "base_url",
+        toml_edit::Item::Value(toml_edit::Value::from(provider.base_url.as_str())),
+    );
+    if let Some(api_key) = &provider.api_key {
+        table.insert(
+            "api_key",
+            toml_edit::Item::Value(toml_edit::Value::from(api_key.as_str())),
+        );
+    }
+    if let Some(api_key_env) = &provider.api_key_env {
+        table.insert(
+            "api_key_env",
+            toml_edit::Item::Value(toml_edit::Value::from(api_key_env.as_str())),
+        );
+    }
+    let (models_array, settings_table) = build_models_and_settings(provider, efforts)?;
+    table.insert(
+        "models",
+        toml_edit::Item::Value(toml_edit::Value::Array(models_array)),
+    );
+    if !provider.headers.is_empty() {
+        insert_node_into_table(&mut table, &["headers"], &headers_node(&provider.headers));
+    }
+    if let Some(settings) = settings_table {
+        table.insert("settings", toml_edit::Item::Table(settings));
+    }
+    Ok(table)
+}
+
+fn set_value_preserving_decor(slot: &mut toml_edit::Item, mut next: toml_edit::Value) {
+    if let Some(previous) = slot.as_value() {
+        *next.decor_mut() = previous.decor().clone();
+    }
+    *slot = toml_edit::Item::Value(next);
+}
+
+fn set_string_preserving_decor(slot: &mut toml_edit::Item, value: &str) {
+    set_value_preserving_decor(slot, toml_edit::Value::from(value));
+}
+
+fn patch_optional_str(
+    table: &mut toml_edit::Table,
+    key: &str,
+    old: &Option<String>,
+    new: &Option<String>,
+) {
+    if old == new {
+        return;
+    }
+    match new {
+        Some(value) => {
+            set_string_preserving_decor(table.entry(key).or_insert(toml_edit::Item::None), value)
+        }
+        None => {
+            table.remove(key);
+        }
+    }
+}
+
+fn update_table_implicit(table: &mut toml_edit::Table) {
+    let has_direct_values = table.iter().any(|(_, item)| {
+        item.is_value()
+            || item.is_inline_table()
+            || item.as_table().is_some_and(toml_edit::Table::is_dotted)
+    });
+    table.set_implicit(!has_direct_values);
+}
+
+fn legacy_effort_keys_in_doc(doc: &toml_edit::DocumentMut) -> BTreeSet<String> {
+    doc.get("effort_overrides")
+        .and_then(toml_edit::Item::as_table_like)
+        .map(|table| table.iter().map(|(k, _)| k.to_owned()).collect())
+        .unwrap_or_default()
+}
+
+fn min_table_position(table: &toml_edit::Table) -> Option<isize> {
+    let mut best: Option<isize> = None;
+    for (_, item) in table.iter() {
+        if let Some(sub) = item.as_table() {
+            if !sub.is_implicit()
+                && !sub.is_dotted()
+                && let Some(pos) = sub.position()
+            {
+                best = Some(best.map_or(pos, |cur| cur.min(pos)));
+            }
+            if let Some(nested) = min_table_position(sub) {
+                best = Some(best.map_or(nested, |cur| cur.min(nested)));
+            }
+        }
+    }
+    best
+}
+
+fn patch_presets(
+    doc: &mut toml_edit::DocumentMut,
+    old: &BTreeMap<String, ModelSettings>,
+    new: &BTreeMap<String, ModelSettings>,
+) -> Result<()> {
+    if old == new {
+        return Ok(());
+    }
+    if new.is_empty() {
+        doc.remove("presets");
+        return Ok(());
+    }
+    let can_patch = doc.get("presets").is_some_and(toml_edit::Item::is_table);
+    if !can_patch {
+        let mut table = build_presets_table(new)?;
+        if let Some(providers_pos) = doc
+            .get("providers")
+            .and_then(toml_edit::Item::as_table)
+            .and_then(min_table_position)
+        {
+            table.set_position(Some(providers_pos.saturating_sub(1)));
+        }
+        doc.insert("presets", toml_edit::Item::Table(table));
+        return Ok(());
+    }
+    let table = doc
+        .get_mut("presets")
+        .and_then(toml_edit::Item::as_table_mut)
+        .expect("checked table above");
+    for name in old.keys() {
+        if !new.contains_key(name) {
+            table.remove(name);
+        }
+    }
+    for (name, preset) in new {
+        if old.get(name) == Some(preset) {
+            continue;
+        }
+        table.remove(name);
+        let (item, _) = build_preset_item(name, preset)?;
+        table.insert(name, item);
+    }
+    update_table_implicit(table);
+    Ok(())
+}
+
+impl Config {
+    fn to_document(&self) -> Result<toml_edit::DocumentMut> {
+        let mut doc = toml_edit::DocumentMut::new();
+        doc.insert(
+            "default_model",
+            toml_edit::Item::Value(toml_edit::Value::from(self.default_model.as_str())),
+        );
+        if let Some(limit) = self.model_auto_compact_token_limit {
+            doc.insert(
+                "model_auto_compact_token_limit",
+                toml_edit::Item::Value(toml_edit::Value::from(u64_to_i64(limit.get())?)),
+            );
+        }
+        if let Some(scope) = self.model_auto_compact_token_limit_scope {
+            doc.insert(
+                "model_auto_compact_token_limit_scope",
+                toml_edit::Item::Value(toml_edit::Value::from(compact_scope_str(scope))),
+            );
+        }
+        if let Some(percent) = self.model_post_turn_compact_threshold_percent {
+            doc.insert(
+                "model_post_turn_compact_threshold_percent",
+                toml_edit::Item::Value(toml_edit::Value::from(i64::from(percent.0))),
+            );
+        }
+        if !self.presets.is_empty() {
+            doc.insert(
+                "presets",
+                toml_edit::Item::Table(build_presets_table(&self.presets)?),
+            );
+        }
+        if !self.providers.is_empty() {
+            let mut providers = toml_edit::Table::new();
+            providers.set_implicit(true);
+            for (provider_key, provider) in &self.providers {
+                let efforts = provider_efforts(self, provider_key);
+                providers.insert(
+                    provider_key,
+                    toml_edit::Item::Table(build_provider_table(provider, &efforts)?),
+                );
+            }
+            doc.insert("providers", toml_edit::Item::Table(providers));
+        }
+        Ok(doc)
+    }
+
+    fn patch_document(&self, doc: &mut toml_edit::DocumentMut, old: &Self) -> Result<()> {
+        if old.default_model != self.default_model {
+            set_string_preserving_decor(&mut doc["default_model"], &self.default_model);
+        }
+        if old.model_auto_compact_token_limit != self.model_auto_compact_token_limit {
+            match self.model_auto_compact_token_limit {
+                Some(limit) => set_value_preserving_decor(
+                    &mut doc["model_auto_compact_token_limit"],
+                    toml_edit::Value::from(u64_to_i64(limit.get())?),
+                ),
+                None => {
+                    doc.remove("model_auto_compact_token_limit");
+                }
+            }
+        }
+        if old.model_auto_compact_token_limit_scope != self.model_auto_compact_token_limit_scope {
+            match self.model_auto_compact_token_limit_scope {
+                Some(scope) => set_string_preserving_decor(
+                    &mut doc["model_auto_compact_token_limit_scope"],
+                    compact_scope_str(scope),
+                ),
+                None => {
+                    doc.remove("model_auto_compact_token_limit_scope");
+                }
+            }
+        }
+        if old.model_post_turn_compact_threshold_percent
+            != self.model_post_turn_compact_threshold_percent
+        {
+            match self.model_post_turn_compact_threshold_percent {
+                Some(percent) => set_value_preserving_decor(
+                    &mut doc["model_post_turn_compact_threshold_percent"],
+                    toml_edit::Value::from(i64::from(percent.0)),
+                ),
+                None => {
+                    doc.remove("model_post_turn_compact_threshold_percent");
+                }
+            }
+        }
+
+        patch_presets(doc, &old.presets, &self.presets)?;
+
+        let legacy_efforts = legacy_effort_keys_in_doc(doc);
+        let mut migrated_efforts: BTreeSet<String> = BTreeSet::new();
+
+        if self.providers.is_empty() {
+            doc.remove("providers");
+        } else {
+            let any_provider_changed = old.providers != self.providers
+                || self
+                    .providers
+                    .keys()
+                    .any(|key| provider_efforts(old, key) != provider_efforts(self, key));
+            let providers_is_table = doc.get("providers").is_some_and(toml_edit::Item::is_table);
+            if any_provider_changed || providers_is_table {
+                if !providers_is_table {
+                    let mut providers = toml_edit::Table::new();
+                    providers.set_implicit(true);
+                    doc.insert("providers", toml_edit::Item::Table(providers));
+                }
+                let providers_table = doc
+                    .get_mut("providers")
+                    .and_then(toml_edit::Item::as_table_mut)
+                    .expect("checked table above");
+
+                for key in old.providers.keys() {
+                    if !self.providers.contains_key(key) {
+                        providers_table.remove(key);
+                    }
+                }
+
+                for (provider_key, provider) in &self.providers {
+                    let old_efforts = provider_efforts(old, provider_key);
+                    let new_efforts = provider_efforts(self, provider_key);
+                    let old_provider = old.providers.get(provider_key);
+                    if providers_table.contains_key(provider_key)
+                        && old_provider == Some(provider)
+                        && old_efforts == new_efforts
+                    {
+                        continue;
+                    }
+                    let can_patch = old_provider.is_some()
+                        && providers_table
+                            .get(provider_key)
+                            .is_some_and(|item| item.as_table().is_some_and(|t| !t.is_dotted()));
+                    if let (Some(old_provider), true) = (old_provider, can_patch) {
+                        let ptable = providers_table
+                            .get_mut(provider_key)
+                            .and_then(toml_edit::Item::as_table_mut)
+                            .expect("checked table above");
+                        patch_optional_str(ptable, "name", &old_provider.name, &provider.name);
+                        if old_provider.api != provider.api {
+                            set_string_preserving_decor(
+                                ptable.entry("api").or_insert(toml_edit::Item::None),
+                                provider.api.as_str(),
+                            );
+                        }
+                        if old_provider.base_url != provider.base_url {
+                            set_string_preserving_decor(
+                                ptable.entry("base_url").or_insert(toml_edit::Item::None),
+                                &provider.base_url,
+                            );
+                        }
+                        patch_optional_str(
+                            ptable,
+                            "api_key",
+                            &old_provider.api_key,
+                            &provider.api_key,
+                        );
+                        patch_optional_str(
+                            ptable,
+                            "api_key_env",
+                            &old_provider.api_key_env,
+                            &provider.api_key_env,
+                        );
+                        if old_provider.headers != provider.headers {
+                            ptable.remove("headers");
+                            if !provider.headers.is_empty() {
+                                insert_node_into_table(
+                                    ptable,
+                                    &["headers"],
+                                    &headers_node(&provider.headers),
+                                );
+                            }
+                        }
+                        if old_provider.models != provider.models
+                            || old_provider.settings != provider.settings
+                            || old_efforts != new_efforts
+                        {
+                            let mut old_settings = ptable
+                                .remove("settings")
+                                .and_then(|item| item.into_table().ok())
+                                .unwrap_or_else(|| {
+                                    let mut t = toml_edit::Table::new();
+                                    t.set_implicit(true);
+                                    t
+                                });
+                            let mut slots = Vec::with_capacity(provider.models.len());
+                            let mut has_inline = false;
+                            let mut new_settings_table = toml_edit::Table::new();
+                            new_settings_table.set_implicit(true);
+                            let mut seen: BTreeSet<&str> = BTreeSet::new();
+
+                            for model_id in &provider.models {
+                                seen.insert(model_id.as_str());
+                                let full_id = format!("{provider_key}/{model_id}");
+                                let settings = provider.settings.get(model_id);
+                                let effort = new_efforts.get(model_id.as_str()).copied();
+                                let unchanged_model = old_provider.settings.get(model_id)
+                                    == settings
+                                    && old_efforts.get(model_id.as_str()).copied() == effort
+                                    && !legacy_efforts.contains(&full_id);
+                                if unchanged_model
+                                    && settings.is_some()
+                                    && let Some(existing_entry) = old_settings.remove(model_id)
+                                {
+                                    slots.push(toml_edit::Value::from(model_id.as_str()));
+                                    new_settings_table.insert(model_id, existing_entry);
+                                    continue;
+                                }
+                                if settings.is_none() && effort.is_none() {
+                                    slots.push(toml_edit::Value::from(model_id.as_str()));
+                                    continue;
+                                }
+                                let inline = build_inline_model(model_id, settings, effort)?;
+                                if inline.to_string().len() + 3 <= MAX_INLINE_WIDTH {
+                                    has_inline = true;
+                                    slots.push(inline);
+                                } else {
+                                    slots.push(toml_edit::Value::from(model_id.as_str()));
+                                    new_settings_table.insert(
+                                        model_id,
+                                        toml_edit::Item::Table(build_settings_table(
+                                            settings, effort,
+                                        )?),
+                                    );
+                                }
+                                if effort.is_some() {
+                                    migrated_efforts.insert(full_id);
+                                }
+                            }
+                            for (model_id, settings) in &provider.settings {
+                                if !seen.contains(model_id.as_str()) {
+                                    new_settings_table.insert(
+                                        model_id,
+                                        toml_edit::Item::Table(build_settings_table(
+                                            Some(settings),
+                                            None,
+                                        )?),
+                                    );
+                                }
+                            }
+                            ptable.insert(
+                                "models",
+                                toml_edit::Item::Value(toml_edit::Value::Array(
+                                    format_models_array(slots, has_inline),
+                                )),
+                            );
+                            if !new_settings_table.is_empty() {
+                                update_table_implicit(&mut new_settings_table);
+                                ptable
+                                    .insert("settings", toml_edit::Item::Table(new_settings_table));
+                            }
+                        }
+                    } else {
+                        let old_meta = providers_table
+                            .remove(provider_key)
+                            .and_then(|item| item.into_table().ok())
+                            .map(|t| (t.decor().clone(), t.position()));
+                        let mut table = build_provider_table(provider, &new_efforts)?;
+                        if let Some((decor, position)) = old_meta {
+                            if decor
+                                .prefix()
+                                .and_then(toml_edit::RawString::as_str)
+                                .is_some_and(|s| s.contains('#'))
+                            {
+                                *table.decor_mut() = decor;
+                            }
+                            if let Some(pos) = position {
+                                table.set_position(Some(pos));
+                            }
+                        }
+                        providers_table.insert(provider_key, toml_edit::Item::Table(table));
+                        for model_id in new_efforts.keys() {
+                            migrated_efforts.insert(format!("{provider_key}/{model_id}"));
+                        }
+                    }
+                }
+                update_table_implicit(providers_table);
+            }
+        }
+
+        // Remove migrated, deleted, or orphan keys from legacy `[effort_overrides]`,
+        // leaving still-active keys for untouched providers intact.
+        if let Some(item) = doc.get_mut("effort_overrides")
+            && let Some(table) = item.as_table_like_mut()
+        {
+            let to_remove: Vec<String> = table
+                .iter()
+                .map(|(k, _)| k.to_owned())
+                .filter(|key| {
+                    migrated_efforts.contains(key)
+                        || !self.effort_overrides.contains_key(key)
+                        || key.split_once('/').is_none_or(|(pid, mid)| {
+                            !self
+                                .providers
+                                .get(pid)
+                                .is_some_and(|p| p.models.iter().any(|m| m == mid))
+                        })
+                })
+                .collect();
+            for key in to_remove {
+                table.remove(&key);
+            }
+            if table.is_empty() {
+                doc.remove("effort_overrides");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn remove_legacy_effort_key(doc: &mut toml_edit::DocumentMut, id: &str) {
+    let empty = if let Some(table) = doc
+        .get_mut("effort_overrides")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        table.remove(id);
+        table.is_empty()
+    } else {
+        false
+    };
+    if empty {
+        doc.remove("effort_overrides");
+    }
+}
+
+fn expand_array_multiline(array: &mut toml_edit::Array) {
+    for value in array.iter_mut() {
+        let prefix = value
+            .decor()
+            .prefix()
+            .and_then(toml_edit::RawString::as_str)
+            .unwrap_or("");
+        let next_prefix = if prefix.contains('#') {
+            format!("{}\n  ", prefix.trim_end())
+        } else {
+            "\n  ".to_owned()
+        };
+        value.decor_mut().set_prefix(next_prefix);
+    }
+    array.set_trailing_comma(true);
+    let trailing = array.trailing().as_str().unwrap_or("");
+    if !trailing.contains('\n') {
+        if trailing.contains('#') {
+            array.set_trailing(format!("{trailing}\n"));
+        } else {
+            array.set_trailing("\n");
+        }
+    }
+}
+
+fn maybe_collapse_bare_array(array: &mut toml_edit::Array) {
+    if array.is_empty() {
+        array.set_trailing_comma(false);
+        array.set_trailing("");
+        return;
+    }
+    let has_inline_or_comment = array.iter().any(|value| {
+        value.as_str().is_none()
+            || value
+                .decor()
+                .prefix()
+                .and_then(toml_edit::RawString::as_str)
+                .is_some_and(|s| s.contains('#'))
+            || value
+                .decor()
+                .suffix()
+                .and_then(toml_edit::RawString::as_str)
+                .is_some_and(|s| s.contains('#'))
+    }) || array.trailing().as_str().is_some_and(|s| s.contains('#'));
+    if has_inline_or_comment {
+        return;
+    }
+    let mut single = toml_edit::Array::new();
+    for value in array.iter() {
+        if let Some(text) = value.as_str() {
+            single.push(text);
+        }
+    }
+    single.fmt();
+    if "models = ".len() + single.to_string().len() <= MAX_INLINE_WIDTH {
+        let outer = array.decor().clone();
+        *array = single;
+        *array.decor_mut() = outer;
+    }
+}
+
+fn normalize_inline_table_decor(inline: &mut toml_edit::InlineTable) {
+    fn clear_nested_dotted_suffix(table: &mut toml_edit::InlineTable) {
+        let is_dotted = table.is_dotted();
+        for (_, value) in table.iter_mut() {
+            if let Some(sub) = value.as_inline_table_mut()
+                && sub.is_dotted()
+            {
+                clear_nested_dotted_suffix(sub);
+            } else if is_dotted
+                && value
+                    .decor()
+                    .suffix()
+                    .and_then(toml_edit::RawString::as_str)
+                    .is_some_and(|s| s.chars().all(char::is_whitespace))
+            {
+                value.decor_mut().set_suffix("");
+            }
+        }
+    }
+    let outer = inline.decor().clone();
+    clear_nested_dotted_suffix(inline);
+    inline.fmt();
+    if inline.iter().last().is_some_and(|(_, v)| {
+        v.as_inline_table()
+            .is_some_and(toml_edit::InlineTable::is_dotted)
+    }) && !inline.to_string().ends_with(" }")
+    {
+        inline.set_trailing(" ");
+    }
+    *inline.decor_mut() = outer;
+}
+
+fn patch_model_effort(
+    provider_table: &mut dyn toml_edit::TableLike,
+    full_id: &str,
+    model_id: &str,
+    target: Option<Effort>,
+) -> Result<()> {
+    let has_settings_entry = provider_table
+        .get("settings")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|settings| settings.get(model_id))
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some();
+
+    if has_settings_entry {
+        let mut remove_settings_table = false;
+        if let Some(settings_item) = provider_table.get_mut("settings") {
+            let mut remove_model_entry = false;
+            if let Some(settings_like) = settings_item.as_table_like_mut() {
+                if let Some(model_item) = settings_like.get_mut(model_id) {
+                    match target {
+                        Some(level) => {
+                            if let Some(table) = model_item.as_table_mut()
+                                && !table.is_dotted()
+                            {
+                                table.set_implicit(false);
+                            }
+                            let mut inserted = false;
+                            if let Some(model_like) = model_item.as_table_like_mut() {
+                                if let Some(existing) = model_like.get_mut("effort") {
+                                    set_string_preserving_decor(existing, level.as_str());
+                                } else {
+                                    model_like.insert(
+                                        "effort",
+                                        toml_edit::Item::Value(toml_edit::Value::from(
+                                            level.as_str(),
+                                        )),
+                                    );
+                                    inserted = true;
+                                }
+                            }
+                            if inserted && let Some(inline) = model_item.as_inline_table_mut() {
+                                normalize_inline_table_decor(inline);
+                            }
+                        }
+                        None => {
+                            if let Some(model_like) = model_item.as_table_like_mut() {
+                                model_like.remove("effort");
+                            }
+                            if let Some(table) = model_item.as_table_mut() {
+                                if table.is_empty() && table.iter().next().is_none() {
+                                    remove_model_entry = true;
+                                } else if !table.is_dotted() {
+                                    update_table_implicit(table);
+                                }
+                            } else if let Some(inline) = model_item.as_inline_table_mut() {
+                                if inline.is_empty() {
+                                    remove_model_entry = true;
+                                } else {
+                                    normalize_inline_table_decor(inline);
+                                }
+                            }
+                        }
+                    }
+                }
+                if remove_model_entry {
+                    settings_like.remove(model_id);
+                }
+            }
+            if let Some(settings_table) = settings_item.as_table_mut() {
+                if settings_table.is_empty() && settings_table.iter().next().is_none() {
+                    remove_settings_table = true;
+                } else if !settings_table.is_dotted() {
+                    update_table_implicit(settings_table);
+                }
+            } else if let Some(inline) = settings_item.as_inline_table()
+                && inline.is_empty()
+            {
+                remove_settings_table = true;
+            }
+        }
+        if remove_settings_table {
+            provider_table.remove("settings");
+        }
+        return Ok(());
+    }
+
+    let Some(models_array) = provider_table
+        .get_mut("models")
+        .and_then(toml_edit::Item::as_array_mut)
+    else {
+        if target.is_some() {
+            bail!("Unregistered model: {full_id}");
+        }
+        return Ok(());
+    };
+
+    let index = models_array.iter().position(|value| {
+        value.as_str() == Some(model_id)
+            || value
+                .as_inline_table()
+                .and_then(|table| table.get("id"))
+                .and_then(toml_edit::Value::as_str)
+                == Some(model_id)
+    });
+    let Some(index) = index else {
+        if target.is_some() {
+            bail!("Unregistered model: {full_id}");
+        }
+        return Ok(());
+    };
+
+    match target {
+        Some(level) => {
+            if let Some(inline) = models_array
+                .get_mut(index)
+                .and_then(|v| v.as_inline_table_mut())
+            {
+                if let Some(existing) = inline.get_mut("effort") {
+                    let mut next = toml_edit::Value::from(level.as_str());
+                    *next.decor_mut() = existing.decor().clone();
+                    *existing = next;
+                } else {
+                    inline.insert("effort", toml_edit::Value::from(level.as_str()));
+                    normalize_inline_table_decor(inline);
+                }
+            } else {
+                let outer = models_array
+                    .get(index)
+                    .map(|v| v.decor().clone())
+                    .unwrap_or_default();
+                let mut inline = toml_edit::InlineTable::new();
+                inline.insert("id", toml_edit::Value::from(model_id));
+                inline.insert("effort", toml_edit::Value::from(level.as_str()));
+                inline.fmt();
+                *inline.decor_mut() = outer;
+                models_array.replace(index, toml_edit::Value::InlineTable(inline));
+                let is_multiline = models_array
+                    .trailing()
+                    .as_str()
+                    .unwrap_or("")
+                    .contains('\n')
+                    || models_array.iter().any(|v| {
+                        v.decor()
+                            .prefix()
+                            .and_then(toml_edit::RawString::as_str)
+                            .is_some_and(|s| s.contains('\n'))
+                    });
+                if !is_multiline {
+                    expand_array_multiline(models_array);
+                }
+            }
+        }
+        None => {
+            let collapse_to_string = if let Some(inline) = models_array
+                .get_mut(index)
+                .and_then(|v| v.as_inline_table_mut())
+            {
+                inline.remove("effort");
+                if inline.len() == 1 && inline.contains_key("id") {
+                    true
+                } else {
+                    normalize_inline_table_decor(inline);
+                    false
+                }
+            } else {
+                false
+            };
+            if collapse_to_string {
+                let outer = models_array
+                    .get(index)
+                    .map(|v| v.decor().clone())
+                    .unwrap_or_default();
+                let mut text = toml_edit::Value::from(model_id);
+                *text.decor_mut() = outer;
+                models_array.replace(index, text);
+                maybe_collapse_bare_array(models_array);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1288,7 +3415,9 @@ mod tests {
             config.providers["openai-chat"].api,
             Api::ChatCompletions
         ));
-        let settings = &openai.settings["gpt-4.1-mini"];
+        let settings = config
+            .effective_model_settings("openai", "gpt-4.1-mini")
+            .unwrap();
         assert_eq!(settings.context_window, NonZeroU64::new(1_047_576));
         assert_eq!(settings.reasoning_effort, None);
         assert_eq!(openai.models, vec!["gpt-4.1-mini", "gpt-4.1"]);
@@ -1468,7 +3597,13 @@ high = 8192 # custom budget
             .insert("demo/lab/b".into(), Effort::High);
         second.save_choice(&path, Some("demo/lab/b")).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains(&original.replace("demo/a", "demo/lab/b")));
+        assert!(
+            text.contains("default_model = \"demo/lab/b\" # active"),
+            "{text}"
+        );
+        assert!(text.contains("effort = \"high\""), "{text}");
+        assert!(text.contains("high = 8192 # custom budget"), "{text}");
+        assert!(!text.contains("[effort_overrides]"), "{text}");
         let mut saved = Config::load(&path).unwrap().unwrap();
         let level = |c: &Config| {
             c.model_settings("demo", "lab/b")
@@ -1490,6 +3625,25 @@ high = 8192 # custom budget
         assert_eq!(level(&saved.with_efforts()), Some(Effort::Low));
         saved.effort_overrides.clear();
         saved.save_choice(&path, Some("demo/lab/b")).unwrap();
+        let cleared_text = fs::read_to_string(&path).unwrap();
+        assert!(
+            cleared_text.contains("[providers.demo.settings.\"lab/b\".thinking]"),
+            "{cleared_text}"
+        );
+        assert!(
+            cleared_text.contains("high = 8192 # custom budget"),
+            "{cleared_text}"
+        );
+        assert!(
+            !cleared_text
+                .lines()
+                .any(|line| line.trim_start().starts_with("effort =")),
+            "{cleared_text}"
+        );
+        assert!(
+            !cleared_text.contains("[providers.demo.settings.\"lab/b\"]\n"),
+            "{cleared_text}"
+        );
         let reloaded = Config::load(&path).unwrap().unwrap();
         assert!(reloaded.effort_overrides.is_empty());
         assert_eq!(level(&reloaded.with_efforts()), Some(Effort::Low));
@@ -1741,6 +3895,7 @@ high = 8192 # custom budget
     /// sub-tables. A round trip through TOML proves the whole schema.
     fn full_settings() -> ModelSettings {
         ModelSettings {
+            preset: None,
             display_name: Some("GPT-4.1 mini".into()),
             description: Some("Small, fast and cheap".into()),
             enabled: Some(false),
@@ -2103,7 +4258,7 @@ high = 8192 # custom budget
         assert_eq!(config.model_label("openai", "gpt-4.1-mini"), "GPT-4.1 mini");
         assert_eq!(
             config
-                .model_settings("openai", "gpt-4.1-mini")
+                .effective_model_settings("openai", "gpt-4.1-mini")
                 .unwrap()
                 .context_window,
             NonZeroU64::new(1_047_576)
@@ -2580,6 +4735,725 @@ high = 8192 # custom budget
         assert!(
             !preferred.exists(),
             "nothing is created before the first save"
+        );
+    }
+
+    const LEGACY_RIKSA_TOML: &str = r#"default_model = "riksa/meta/muse-ember-1.1"
+
+[effort_overrides]
+"riksa/meta/muse-ember-1.1" = "high"
+"riksa/openai/gpt-6.1-terra" = "low"
+"riksa/openai/gpt-6.3-astra" = "medium"
+
+[providers.riksa]
+name = "Riksa"
+api = "responses"
+base_url = "https://riksa-router.nexifle.com/v1"
+api_key = "xxxxxxxxxxxxxxxxxxxxxxxxxxx"
+models = ["deepseek-ai/deepseek-v4.1-flash-1017", "meta/muse-ember-1.1", "openai/gpt-6.3-astra", "openai/gpt-6.2-sol", "openai/gpt-6.1-terra"]
+
+[providers.riksa.settings."deepseek-ai/deepseek-v4.1-flash-1017"]
+input_modalities = ["text", "image"]
+
+[providers.riksa.settings."deepseek-ai/deepseek-v4.1-flash-1017".thinking]
+support = "enabled"
+budget = "auto"
+
+[providers.riksa.settings."meta/muse-ember-1.1"]
+max_output_tokens = 128000
+context_window = 200000
+
+[providers.riksa.settings."meta/muse-ember-1.1".thinking]
+support = "enabled"
+default_effort = "high"
+format = "auto"
+
+[providers.riksa.settings."openai/gpt-6.1-terra"]
+max_output_tokens = 128000
+context_window = 200000
+input_modalities = ["text", "image"]
+
+[providers.riksa.settings."openai/gpt-6.2-sol"]
+max_output_tokens = 128000
+context_window = 200000
+input_modalities = ["text", "image"]
+
+[providers.riksa.settings."openai/gpt-6.3-astra"]
+max_output_tokens = 128000
+context_window = 200000
+input_modalities = ["text", "image"]
+"#;
+
+    #[test]
+    fn riksa_legacy_config_migrates_with_preset_to_exact_layout() {
+        let mut config: Config = toml::from_str(LEGACY_RIKSA_TOML).unwrap();
+        config.presets.insert(
+            "gpt-6".into(),
+            ModelSettings {
+                context_window: NonZeroU64::new(200_000),
+                max_output_tokens: NonZeroU64::new(128_000),
+                input_modalities: Some(vec![Modality::Text, Modality::Image]),
+                ..ModelSettings::default()
+            },
+        );
+        for model in [
+            "openai/gpt-6.1-terra",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-6.3-astra",
+        ] {
+            let entry = config.model_settings_mut("riksa", model);
+            entry.preset = Some("gpt-6".into());
+            entry.context_window = None;
+            entry.max_output_tokens = None;
+            entry.input_modalities = None;
+        }
+        config.normalize();
+        config.validate().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        config.save(&path).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let rendered = fs::read_to_string(&path).unwrap();
+        let expected = r#"default_model = "riksa/meta/muse-ember-1.1"
+
+[presets]
+gpt-6 = { context_window = 200000, max_output_tokens = 128000, input_modalities = ["text", "image"] }
+
+[providers.riksa]
+name = "Riksa"
+api = "responses"
+base_url = "https://riksa-router.nexifle.com/v1"
+api_key = "xxxxxxxxxxxxxxxxxxxxxxxxxxx"
+models = [
+  { id = "deepseek-ai/deepseek-v4.1-flash-1017", input_modalities = ["text", "image"], thinking.support = "enabled" },
+  "meta/muse-ember-1.1",
+  { id = "openai/gpt-6.3-astra", preset = "gpt-6", effort = "medium" },
+  { id = "openai/gpt-6.2-sol", preset = "gpt-6" },
+  { id = "openai/gpt-6.1-terra", preset = "gpt-6", effort = "low" },
+]
+
+[providers.riksa.settings."meta/muse-ember-1.1"]
+context_window = 200000
+max_output_tokens = 128000
+thinking = { support = "enabled", default_effort = "high" }
+effort = "high"
+"#;
+        assert_eq!(rendered, expected);
+
+        let reloaded = Config::load(&path).unwrap().unwrap();
+        assert_eq!(reloaded, config);
+
+        let runtime = reloaded.with_efforts();
+        let deepseek = runtime
+            .model_settings("riksa", "deepseek-ai/deepseek-v4.1-flash-1017")
+            .unwrap();
+        assert_eq!(deepseek.context_window, None);
+        assert_eq!(deepseek.max_output_tokens, None);
+        assert_eq!(
+            deepseek.input_modalities,
+            Some(vec![Modality::Text, Modality::Image])
+        );
+        assert_eq!(
+            deepseek.thinking.as_ref().unwrap().support,
+            Some(Tristate::Enabled)
+        );
+        assert_eq!(deepseek.thinking.as_ref().unwrap().budget, None);
+
+        let meta = runtime
+            .model_settings("riksa", "meta/muse-ember-1.1")
+            .unwrap();
+        assert_eq!(meta.context_window, NonZeroU64::new(200_000));
+        assert_eq!(meta.max_output_tokens, NonZeroU64::new(128_000));
+        assert_eq!(meta.input_modalities, None);
+        assert_eq!(
+            meta.thinking.as_ref().unwrap().default_effort,
+            Some(Effort::High)
+        );
+        assert_eq!(meta.thinking.as_ref().unwrap().format, None);
+
+        for (model, expected_effort) in [
+            ("openai/gpt-6.3-astra", Some(Effort::Medium)),
+            ("openai/gpt-6.2-sol", None),
+            ("openai/gpt-6.1-terra", Some(Effort::Low)),
+        ] {
+            let entry = runtime.model_settings("riksa", model).unwrap();
+            assert_eq!(entry.preset, None);
+            assert_eq!(entry.context_window, NonZeroU64::new(200_000));
+            assert_eq!(entry.max_output_tokens, NonZeroU64::new(128_000));
+            assert_eq!(
+                entry.input_modalities,
+                Some(vec![Modality::Text, Modality::Image])
+            );
+            assert_eq!(
+                entry.thinking.as_ref().and_then(|t| t.default_effort),
+                expected_effort
+            );
+        }
+        assert_eq!(
+            reloaded.providers["riksa"].models,
+            vec![
+                "deepseek-ai/deepseek-v4.1-flash-1017",
+                "meta/muse-ember-1.1",
+                "openai/gpt-6.3-astra",
+                "openai/gpt-6.2-sol",
+                "openai/gpt-6.1-terra",
+            ]
+        );
+    }
+
+    #[test]
+    fn riksa_legacy_config_migrates_without_preset() {
+        let mut config: Config = toml::from_str(LEGACY_RIKSA_TOML).unwrap();
+        config.normalize();
+        let dir = tempfile::tempdir().unwrap();
+        let fresh_path = dir.path().join("fresh.toml");
+        config.save(&fresh_path).unwrap();
+        let fresh = fs::read_to_string(&fresh_path).unwrap();
+        assert!(!fresh.contains("[effort_overrides]"), "{fresh}");
+        assert!(!fresh.contains("budget = \"auto\""), "{fresh}");
+        assert!(!fresh.contains("format = \"auto\""), "{fresh}");
+        for line in fresh.lines() {
+            assert!(
+                line.len() <= MAX_INLINE_WIDTH,
+                "line too long ({}): {line}",
+                line.len()
+            );
+        }
+        // Expanded settings tables follow `provider.models` order (6.3 before 6.1).
+        let pos_63 = fresh
+            .find("[providers.riksa.settings.\"openai/gpt-6.3-astra\"]")
+            .unwrap();
+        let pos_62 = fresh
+            .find("[providers.riksa.settings.\"openai/gpt-6.2-sol\"]")
+            .unwrap();
+        let pos_61 = fresh
+            .find("[providers.riksa.settings.\"openai/gpt-6.1-terra\"]")
+            .unwrap();
+        assert!(pos_63 < pos_62 && pos_62 < pos_61, "{fresh}");
+        assert_eq!(Config::load(&fresh_path).unwrap(), Some(config.clone()));
+
+        // Rewriting over the existing legacy file preserves active efforts and removes `[effort_overrides]`.
+        let legacy_path = dir.path().join("legacy.toml");
+        fs::write(&legacy_path, LEGACY_RIKSA_TOML).unwrap();
+        config.save(&legacy_path).unwrap();
+        let patched = fs::read_to_string(&legacy_path).unwrap();
+        assert!(!patched.contains("[effort_overrides]"), "{patched}");
+        assert_eq!(Config::load(&legacy_path).unwrap(), Some(config));
+    }
+
+    #[test]
+    fn complex_config_renders_inline_and_dotted_subtables_within_width() {
+        let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        config.presets.insert(
+            "gpt-4-1-mini".into(),
+            ModelSettings {
+                display_name: Some("GPT-4.1 mini".into()),
+                context_window: NonZeroU64::new(1_047_576),
+                ..ModelSettings::default()
+            },
+        );
+        for provider in ["openai", "openai-chat"] {
+            let entry = config.model_settings_mut(provider, "gpt-4.1-mini");
+            entry.preset = Some("gpt-4-1-mini".into());
+            entry.display_name = None;
+            entry.context_window = None;
+        }
+        // Add a reasoning model with mapping, overflow extra_params, and dotted key.
+        config
+            .providers
+            .get_mut("openai")
+            .unwrap()
+            .models
+            .push("o3-example".into());
+        *config.model_settings_mut("openai", "o3-example") = ModelSettings {
+            thinking: Some(Thinking {
+                support: Some(Tristate::Enabled),
+                default_effort: Some(Effort::Medium),
+                efforts: Some(vec![
+                    Effort::Minimal,
+                    Effort::Low,
+                    Effort::Medium,
+                    Effort::High,
+                ]),
+                format: Some(RequestFormat::ThinkingBudget),
+                budget: Some(Budget::Fixed(NonZeroU64::new(4096).unwrap())),
+                mapping: BTreeMap::from([
+                    (Effort::Low, EffortValue::String("low".into())),
+                    (Effort::Medium, EffortValue::Tokens(4096)),
+                    (Effort::High, EffortValue::Omit),
+                    (Effort::XHigh, EffortValue::Unsupported),
+                ]),
+            }),
+            advanced: Some(Advanced {
+                extra_params: BTreeMap::from([
+                    ("verbosity".into(), toml::Value::String("low".into())),
+                    ("seed".into(), toml::Value::Integer(7)),
+                    (
+                        "prompt_cache_key".into(),
+                        toml::Value::String("nexi-v1".into()),
+                    ),
+                    (
+                        "prompt_cache_retention".into(),
+                        toml::Value::String("in-memory".into()),
+                    ),
+                    ("foo.bar".into(), toml::Value::Integer(1)),
+                ]),
+                compatibility: Some(Compatibility {
+                    max_tokens_field: Some(Tristate::Enabled),
+                    json_mode: Some(Tristate::Auto),
+                    omit_empty_system: Some(Tristate::Disabled),
+                }),
+                ..Advanced::default()
+            }),
+            ..ModelSettings::default()
+        };
+        config.normalize();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        config.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        for expected in [
+            "temperature = 0.7",
+            "top_p = 1.0",
+            "advanced.headers = { X-Title = \"Nexi Agent\" }",
+            "capabilities = { structured_output = \"enabled\", system_message = \"enabled\" }",
+            "pricing = { input_per_million = 0.4, output_per_million = 1.6 }",
+            "thinking.mapping = { low = \"low\", medium = 4096, high = \"omit\", xhigh = \"unsupported\" }",
+            "advanced.extra_params.\"foo.bar\" = 1",
+            "advanced.compatibility = { max_tokens_field = \"enabled\", omit_empty_system = \"disabled\" }",
+            "{ id = \"gpt-4.1-mini\", preset = \"gpt-4-1-mini\" },",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+        }
+        for line in text.lines() {
+            assert!(line.len() <= MAX_INLINE_WIDTH, "too long: {line}");
+        }
+        assert_eq!(Config::load(&path).unwrap(), Some(config));
+    }
+
+    #[test]
+    fn preset_validation_merging_and_normalization_rules() {
+        // Invalid preset slug rejected on parse.
+        let bad_slug = "[presets.Bad]\ncontext_window = 100\n";
+        assert!(
+            toml::from_str::<Config>(bad_slug)
+                .unwrap_err()
+                .to_string()
+                .contains("lowercase slug")
+        );
+        // Chained preset rejected on parse.
+        let chained = "[presets]\na = { context_window = 100 }\nb = { preset = \"a\" }\n";
+        assert!(
+            toml::from_str::<Config>(chained)
+                .unwrap_err()
+                .to_string()
+                .contains("must not reference another preset")
+        );
+        // `effort` inside preset rejected.
+        let preset_effort = "[presets]\na = { effort = \"high\" }\n";
+        assert!(
+            toml::from_str::<Config>(preset_effort)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field")
+        );
+        // Unknown preset reference rejected on parse.
+        let unknown_preset = "[providers.p]\napi = \"responses\"\nbase_url = \"https://x\"\nmodels = [{ id = \"m\", preset = \"nope\" }]\n";
+        assert!(
+            toml::from_str::<Config>(unknown_preset)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown preset 'nope'")
+        );
+        // Unknown field inside inline model gives exact diagnostic.
+        let unknown_inline = "[providers.p]\napi = \"responses\"\nbase_url = \"https://x\"\nmodels = [{ id = \"m\", bogus = 1 }]\n";
+        assert!(
+            toml::from_str::<Config>(unknown_inline)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field `bogus`")
+        );
+        // Missing `id` inside inline model rejected.
+        let missing_id = "[providers.p]\napi = \"responses\"\nbase_url = \"https://x\"\nmodels = [{ context_window = 100 }]\n";
+        assert!(
+            toml::from_str::<Config>(missing_id)
+                .unwrap_err()
+                .to_string()
+                .contains("missing field `id`")
+        );
+        // Any inline key besides `id` alongside `settings.<id>` rejected.
+        for extra in ["effort = \"high\"", "preset = \"a\"", "context_window = 10"] {
+            let doc = format!(
+                "[presets]\na = {{ context_window = 100 }}\n[providers.p]\napi = \"responses\"\nbase_url = \"https://x\"\nmodels = [{{ id = \"m\", {extra} }}]\n[providers.p.settings.m]\ndescription = \"hi\"\n"
+            );
+            assert!(
+                toml::from_str::<Config>(&doc)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not both"),
+                "{extra}"
+            );
+        }
+        // Duplicate effort (even same value) rejected.
+        let dup_inline = "[effort_overrides]\n\"p/m\" = \"high\"\n[providers.p]\napi = \"responses\"\nbase_url = \"https://x\"\nmodels = [{ id = \"m\", effort = \"high\" }]\n";
+        assert!(
+            toml::from_str::<Config>(dup_inline)
+                .unwrap_err()
+                .to_string()
+                .contains("more than once")
+        );
+        let dup_settings = "[effort_overrides]\n\"p/m\" = \"high\"\n[providers.p]\napi = \"responses\"\nbase_url = \"https://x\"\nmodels = [\"m\"]\n[providers.p.settings.m]\neffort = \"high\"\n";
+        assert!(
+            toml::from_str::<Config>(dup_settings)
+                .unwrap_err()
+                .to_string()
+                .contains("more than once")
+        );
+
+        // Merged validation catches preset/model contradiction, unused valid preset ok, unused invalid rejected.
+        let mut cfg: Config = toml::from_str(
+            "[presets]\nbase = { context_window = 1000, enabled = false, thinking = { support = \"disabled\", budget = 4096 } }\nunused-ok = { context_window = 500 }\n[providers.p]\napi = \"responses\"\nbase_url = \"https://x\"\nmodels = [{ id = \"m\", preset = \"base\", enabled = true, thinking = { support = \"auto\", budget = \"auto\" }, capabilities = { tool_calling = \"auto\", streaming = \"auto\" } }, { id = \"only-effort\", effort = \"low\" }]\n",
+        )
+        .unwrap();
+        // Model with only `effort` has no `Provider.settings` entry.
+        assert!(cfg.model_settings("p", "only-effort").is_none());
+        assert_eq!(
+            cfg.effort_overrides.get("p/only-effort"),
+            Some(&Effort::Low)
+        );
+        // `with_efforts` expands preset before checking `supports_effort`.
+        cfg.effort_overrides.insert("p/m".into(), Effort::High);
+        let runtime = cfg.with_efforts();
+        assert_eq!(
+            runtime
+                .model_settings("p", "m")
+                .unwrap()
+                .thinking
+                .as_ref()
+                .unwrap()
+                .default_effort,
+            Some(Effort::High)
+        );
+        // Now test preset `support = "disabled"` suppressing override on a model without inline override.
+        cfg.providers
+            .get_mut("p")
+            .unwrap()
+            .models
+            .push("no-think".into());
+        cfg.model_settings_mut("p", "no-think").preset = Some("base".into());
+        cfg.effort_overrides
+            .insert("p/no-think".into(), Effort::High);
+        let runtime = cfg.with_efforts();
+        assert_eq!(
+            runtime
+                .model_settings("p", "no-think")
+                .unwrap()
+                .thinking
+                .as_ref()
+                .unwrap()
+                .default_effort,
+            None
+        );
+
+        // Normalize preserves `enabled = true`, `support = "auto"`, `budget = "auto"` when overriding non-default preset,
+        // keeps `tool_calling = "auto"`, prunes `streaming = "auto"`, and removes orphan efforts.
+        cfg.effort_overrides.insert("ghost/x".into(), Effort::Max);
+        cfg.normalize();
+        let m = cfg.model_settings("p", "m").unwrap();
+        assert_eq!(m.enabled, Some(true));
+        assert_eq!(m.thinking.as_ref().unwrap().support, Some(Tristate::Auto));
+        assert_eq!(m.thinking.as_ref().unwrap().budget, Some(Budget::Auto));
+        assert_eq!(
+            m.capabilities.as_ref().unwrap().tool_calling,
+            Some(Tristate::Auto)
+        );
+        assert_eq!(m.capabilities.as_ref().unwrap().streaming, None);
+        assert!(!cfg.effort_overrides.contains_key("ghost/x"));
+
+        // `PartialEq` compares presets.
+        let mut other = cfg.clone();
+        other.presets.get_mut("unused-ok").unwrap().context_window = NonZeroU64::new(600);
+        assert_ne!(cfg, other);
+
+        // Merged token limit contradiction.
+        cfg.model_settings_mut("p", "m").max_output_tokens = NonZeroU64::new(2000);
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("must not exceed")
+        );
+        cfg.model_settings_mut("p", "m").max_output_tokens = None;
+
+        // Unused invalid preset rejected by `validate`.
+        cfg.presets.insert(
+            "bad-temp".into(),
+            ModelSettings {
+                advanced: Some(Advanced {
+                    temperature: Some(5.0),
+                    ..Advanced::default()
+                }),
+                ..ModelSettings::default()
+            },
+        );
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("preset 'bad-temp': temperature")
+        );
+
+        // `remove_model` also removes `effort_overrides`.
+        cfg.remove_model("p", "only-effort");
+        assert!(!cfg.effort_overrides.contains_key("p/only-effort"));
+
+        // `preset_settings` and `model_label` reflect the referenced preset.
+        cfg.presets.get_mut("base").unwrap().display_name = Some("Base Label".into());
+        assert_eq!(
+            cfg.preset_settings("p", "no-think")
+                .and_then(|p| p.display_name.as_deref()),
+            Some("Base Label")
+        );
+        assert_eq!(cfg.model_label("p", "no-think"), "Base Label");
+        assert!(cfg.preset_settings("p", "ghost").is_none());
+
+        // Large preset (> 120 chars) expands to `[presets.<name>]` alongside inline presets.
+        let mut big = Config::default();
+        big.presets.insert(
+            "small".into(),
+            ModelSettings {
+                context_window: NonZeroU64::new(128_000),
+                ..ModelSettings::default()
+            },
+        );
+        big.presets.insert(
+            "large".into(),
+            ModelSettings {
+                display_name: Some("Very Long Preset Display Name".into()),
+                description: Some(
+                    "A preset that exceeds the 120-character single-line threshold".into(),
+                ),
+                context_window: NonZeroU64::new(200_000),
+                max_output_tokens: NonZeroU64::new(128_000),
+                ..ModelSettings::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("presets.toml");
+        big.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("[presets]\nsmall = { context_window = 128000 }"),
+            "{text}"
+        );
+        assert!(text.contains("[presets.large]\n"), "{text}");
+        assert_eq!(Config::load(&path).unwrap(), Some(big));
+
+        // Preset-only large config sets `[presets]` implicit (no empty `[presets]` header).
+        let mut only_big = Config::default();
+        only_big.presets.insert(
+            "large".into(),
+            ModelSettings {
+                description: Some("x".repeat(120)),
+                ..ModelSettings::default()
+            },
+        );
+        let path2 = dir.path().join("presets2.toml");
+        only_big.save(&path2).unwrap();
+        let text2 = fs::read_to_string(&path2).unwrap();
+        assert!(!text2.contains("[presets]\n"), "{text2}");
+        assert!(text2.contains("[presets.large]\n"), "{text2}");
+        assert_eq!(Config::load(&path2).unwrap(), Some(only_big));
+    }
+
+    #[test]
+    fn save_choice_promotes_and_demotes_bare_and_inline_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let initial = "default_model = \"p/a\"\n\n[effort_overrides]\n\"p/a\" = \"low\"\n\"p/b\" = \"medium\"\n\n[providers.p]\napi = \"responses\"\nbase_url = \"https://x\"\nmodels = [\"a\", \"b\"]\n";
+        fs::write(&path, initial).unwrap();
+
+        let mut cfg = Config::load(&path).unwrap().unwrap();
+        cfg.effort_overrides.insert("p/a".into(), Effort::High);
+        cfg.save_choice(&path, Some("p/a")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("{ id = \"a\", effort = \"high\" },"),
+            "{text}"
+        );
+        assert!(!text.contains("\"p/a\" ="), "{text}");
+        // Unrelated legacy entry stays untouched.
+        assert!(text.contains("\"p/b\" = \"medium\""), "{text}");
+
+        // Clear `p/a` collapses back to single-line array.
+        cfg.effort_overrides.remove("p/a");
+        cfg.save_choice(&path, Some("p/a")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("models = [\"a\", \"b\"]"), "{text}");
+        assert!(text.contains("\"p/b\" = \"medium\""), "{text}");
+
+        // Clear `p/b` removes legacy entry and drops empty `[effort_overrides]`.
+        cfg.effort_overrides.remove("p/b");
+        cfg.save_choice(&path, Some("p/b")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("[effort_overrides]"), "{text}");
+
+        // Inline table with `preset` and dotted `thinking.support` preserves both on toggle.
+        let inline_doc = "default_model = \"p/a\"\n\n[presets]\nbase = { context_window = 1000 }\n\n[providers.p]\napi = \"responses\"\nbase_url = \"https://x\"\nmodels = [\n  { id = \"a\", preset = \"base\", thinking.support = \"enabled\" },\n  \"b\",\n]\n\n[providers.p.settings.b]\neffort = \"low\"\n";
+        fs::write(&path, inline_doc).unwrap();
+        let mut cfg = Config::load(&path).unwrap().unwrap();
+        // `b` had only `effort` in `settings.b`, so `model_settings` is `None`.
+        assert!(cfg.model_settings("p", "b").is_none());
+        cfg.effort_overrides.insert("p/a".into(), Effort::High);
+        cfg.save_choice(&path, Some("p/a")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("{ id = \"a\", preset = \"base\", thinking.support = \"enabled\", effort = \"high\" },"),
+            "{text}"
+        );
+        // Clear `p/a` keeps `preset` and `thinking.support`.
+        cfg.effort_overrides.remove("p/a");
+        cfg.save_choice(&path, Some("p/a")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("{ id = \"a\", preset = \"base\", thinking.support = \"enabled\" },"),
+            "{text}"
+        );
+        // Clear `p/b` removes empty `settings.b` and `settings`.
+        cfg.effort_overrides.remove("p/b");
+        cfg.save_choice(&path, Some("p/b")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("settings"), "{text}");
+    }
+
+    #[test]
+    fn save_preserves_comments_and_untouched_legacy_effort_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let initial = r#"default_model = "a/m1" # primary
+
+[effort_overrides]
+"a/m1" = "low"
+"b/m2" = "high"
+"ghost/old" = "max"
+
+[providers.a]
+api = "responses"
+base_url = "https://a.example/v1"
+models = ["m1"]
+
+[providers.a.settings.m1.thinking]
+support = "enabled"
+
+# Keep provider B intact!
+[providers.b]
+name = "Beta" # inline comment
+api = "chat-completions"
+base_url = "https://b.example/v1"
+models = ["m2"]
+"#;
+        fs::write(&path, initial).unwrap();
+        let mut cfg = Config::load(&path).unwrap().unwrap();
+        // Change provider A's model effort; leave B untouched.
+        cfg.effort_overrides.insert("a/m1".into(), Effort::Medium);
+        cfg.save(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# primary"), "{text}");
+        assert!(text.contains("# Keep provider B intact!"), "{text}");
+        assert!(text.contains("name = \"Beta\" # inline comment"), "{text}");
+        // Provider A migrated inline; orphan dropped; untouched B's legacy effort preserved!
+        assert!(!text.contains("\"a/m1\" ="), "{text}");
+        assert!(!text.contains("\"ghost/old\" ="), "{text}");
+        assert!(text.contains("\"b/m2\" = \"high\""), "{text}");
+        assert!(
+            text.contains("{ id = \"m1\", thinking.support = \"enabled\", effort = \"medium\" }"),
+            "{text}"
+        );
+        let reloaded = Config::load(&path).unwrap().unwrap();
+        assert_eq!(reloaded.effort_overrides.get("a/m1"), Some(&Effort::Medium));
+        assert_eq!(reloaded.effort_overrides.get("b/m2"), Some(&Effort::High));
+        assert!(!reloaded.effort_overrides.contains_key("ghost/old"));
+
+        // Editing only provider B's name does not drop B's legacy effort either.
+        let mut cfg2 = reloaded;
+        cfg2.providers.get_mut("b").unwrap().name = Some("Beta 2".into());
+        cfg2.save(&path).unwrap();
+        let reloaded2 = Config::load(&path).unwrap().unwrap();
+        assert_eq!(reloaded2.providers["b"].name.as_deref(), Some("Beta 2"));
+        assert_eq!(reloaded2.effort_overrides.get("b/m2"), Some(&Effort::High));
+    }
+
+    #[test]
+    fn save_preserves_all_providers_when_providers_is_an_inline_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let initial = r#"default_model = "a/m1"
+providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1", models = ["m1"] }, b = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1", models = ["m2"] } }
+
+[effort_overrides]
+"a/m1" = "low"
+"ghost/x" = "max"
+"#;
+        // 1. Changing only `default_model` preserves the inline `providers` table and `a/m1` legacy effort.
+        fs::write(&path, initial).unwrap();
+        let mut cfg = Config::load(&path).unwrap().unwrap();
+        cfg.default_model = "b/m2".into();
+        cfg.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("providers = {"), "{text}");
+        assert!(text.contains("\"a/m1\" = \"low\""), "{text}");
+        assert!(!text.contains("\"ghost/x\""), "{text}");
+        let reloaded = Config::load(&path).unwrap().unwrap();
+        assert!(reloaded.providers.contains_key("a"));
+        assert!(reloaded.providers.contains_key("b"));
+        assert_eq!(reloaded.default_model, "b/m2");
+        assert_eq!(reloaded.effort_overrides.get("a/m1"), Some(&Effort::Low));
+        reloaded.validate().unwrap();
+
+        // 2. Editing provider `b` re-emits unchanged provider `a` (no data loss) and migrates `a/m1` inline.
+        fs::write(&path, initial).unwrap();
+        let mut cfg = Config::load(&path).unwrap().unwrap();
+        cfg.providers.get_mut("b").unwrap().name = Some("Beta".into());
+        cfg.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("[effort_overrides]"), "{text}");
+        assert!(text.contains("[providers.a]"), "{text}");
+        assert!(text.contains("[providers.b]"), "{text}");
+        let reloaded = Config::load(&path).unwrap().unwrap();
+        assert_eq!(reloaded.default_model, "a/m1");
+        assert!(reloaded.providers.contains_key("a"));
+        assert_eq!(reloaded.providers["b"].name.as_deref(), Some("Beta"));
+        assert_eq!(reloaded.effort_overrides.get("a/m1"), Some(&Effort::Low));
+        assert!(!reloaded.effort_overrides.contains_key("ghost/x"));
+        reloaded.validate().unwrap();
+    }
+
+    #[test]
+    fn save_choice_keeps_clean_spacing_on_inline_settings_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let initial = "default_model = \"demo/m1\"\n\n[providers.demo]\napi = \"responses\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [\"m1\"]\n\n[providers.demo.settings]\nm1 = { thinking.support = \"enabled\" }\n";
+        fs::write(&path, initial).unwrap();
+
+        let mut cfg = Config::load(&path).unwrap().unwrap();
+        cfg.effort_overrides.insert("demo/m1".into(), Effort::High);
+        cfg.save_choice(&path, Some("demo/m1")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("m1 = { thinking.support = \"enabled\", effort = \"high\" }\n"),
+            "{text}"
+        );
+
+        cfg.effort_overrides.remove("demo/m1");
+        cfg.save_choice(&path, Some("demo/m1")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("m1 = { thinking.support = \"enabled\" }\n"),
+            "{text}"
         );
     }
 }

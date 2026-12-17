@@ -570,67 +570,85 @@ impl ModelMetadata {
         labels
     }
 
-    /// Fill a settings clone with whatever this metadata offers **and** the
-    /// user has not set yet.
+    /// Fill a settings clone with whatever this metadata offers **and** neither
+    /// the user nor an inherited preset has set yet.
     ///
     /// The rule, shared by `Fetch available models` and `Refresh metadata`:
-    /// only `None` fields are written. A value that is already present is user
-    /// intent (or an earlier refresh) and is never overwritten, so refreshing
-    /// can never lose an edit made in the model detail pages.
-    pub(crate) fn apply_unset(&self, settings: &mut ModelSettings) -> bool {
+    /// only fields that are `None` on both `raw` and `inherited` are written,
+    /// and writes go strictly to `raw` so refreshing never overwrites user
+    /// intent or flattens preset fields onto a model.
+    pub(crate) fn apply_unset(
+        &self,
+        raw: &mut ModelSettings,
+        inherited: Option<&ModelSettings>,
+    ) -> bool {
         let mut changed = false;
-        let mut set = |slot: &mut Option<NonZeroU64>, value: Option<u64>| {
-            if let (Some(value), None) = (value, slot.as_ref()) {
-                let value = NonZeroU64::new(value);
-                if value.is_some() {
-                    *slot = value;
+        let mut set =
+            |slot: &mut Option<NonZeroU64>, base: Option<NonZeroU64>, value: Option<u64>| {
+                if let (Some(value), None, None) = (value, *slot, base)
+                    && let Some(value) = NonZeroU64::new(value)
+                {
+                    *slot = Some(value);
                     changed = true;
                 }
-            }
-        };
-        set(&mut settings.context_window, self.context_window);
-        set(&mut settings.max_input_tokens, self.max_input_tokens);
-        set(&mut settings.max_output_tokens, self.max_output_tokens);
-        if settings.input_modalities.is_none()
+            };
+        set(
+            &mut raw.context_window,
+            inherited.and_then(|base| base.context_window),
+            self.context_window,
+        );
+        set(
+            &mut raw.max_input_tokens,
+            inherited.and_then(|base| base.max_input_tokens),
+            self.max_input_tokens,
+        );
+        set(
+            &mut raw.max_output_tokens,
+            inherited.and_then(|base| base.max_output_tokens),
+            self.max_output_tokens,
+        );
+        if raw.input_modalities.is_none()
+            && inherited.is_none_or(|base| base.input_modalities.is_none())
             && let Some(modalities) = &self.input_modalities
         {
-            settings.input_modalities = Some(modalities.clone());
+            raw.input_modalities = Some(modalities.clone());
             changed = true;
         }
-        if settings.output_modalities.is_none()
+        if raw.output_modalities.is_none()
+            && inherited.is_none_or(|base| base.output_modalities.is_none())
             && let Some(modalities) = &self.output_modalities
         {
-            settings.output_modalities = Some(modalities.clone());
+            raw.output_modalities = Some(modalities.clone());
             changed = true;
         }
-        if settings.pricing.is_none()
+        if raw.pricing.is_none()
+            && inherited.is_none_or(|base| base.pricing.is_none())
             && let Some(pricing) = &self.pricing
         {
-            settings.pricing = Some(pricing.clone());
+            raw.pricing = Some(pricing.clone());
             changed = true;
         }
-        if let Some(tool_calling) = self.tool_calling {
-            let capabilities = settings
+        if let Some(tool_calling) = self.tool_calling
+            && raw
                 .capabilities
-                .get_or_insert_with(Capabilities::default);
-            if capabilities.tool_calling.is_none() {
-                capabilities.tool_calling = Some(if tool_calling {
-                    Tristate::Enabled
-                } else {
-                    Tristate::Disabled
-                });
-                changed = true;
-            }
+                .as_ref()
+                .is_none_or(|capabilities| capabilities.tool_calling.is_none())
+            && inherited
+                .and_then(|base| base.capabilities.as_ref())
+                .is_none_or(|capabilities| capabilities.tool_calling.is_none())
+        {
+            raw.capabilities
+                .get_or_insert_with(Capabilities::default)
+                .tool_calling = Some(if tool_calling {
+                Tristate::Enabled
+            } else {
+                Tristate::Disabled
+            });
+            changed = true;
         }
-        if self.reasoning {
-            let thinking = settings.thinking.get_or_insert_with(Thinking::default);
-            if thinking.support.is_none() {
-                // `Auto` keeps the decision with the request builder instead of
-                // claiming a format we do not know.
-                thinking.support = Some(Tristate::Auto);
-                changed = true;
-            }
-        }
+        // Do not write `thinking.support = Some(Tristate::Auto)` for
+        // `self.reasoning`: `Config::normalize` prunes `Auto` back to `None`,
+        // which would otherwise offer the same model on every metadata refresh.
         changed
     }
 }
@@ -642,7 +660,7 @@ impl ModelMetadata {
 /// overwritten, and a metadata value that would not change anything is not
 /// counted. Returns whether anything changed.
 pub(crate) fn apply(settings: &mut ModelSettings, meta: &ModelMetadata) -> bool {
-    meta.apply_unset(settings)
+    meta.apply_unset(settings, None)
 }
 
 /// Status of a refresh run: `Updated N models`, or `No metadata changes`.
@@ -1723,10 +1741,6 @@ impl ManageFlow {
         for entry in models {
             // A registered model without a settings entry is still a candidate:
             // every field is unset, so every reported field can be filled.
-            let settings = config
-                .model_settings(&id, &entry.id)
-                .cloned()
-                .unwrap_or_default();
             if !config
                 .providers
                 .get(&id)
@@ -1737,12 +1751,19 @@ impl ManageFlow {
             if entry.meta.is_empty() {
                 continue;
             }
+            let inherited = config.preset_settings(&id, &entry.id);
+            let mut probe = config
+                .model_settings(&id, &entry.id)
+                .cloned()
+                .unwrap_or_default();
             // Only offer a model when applying the metadata would change it.
-            let mut probe = settings.clone();
-            if !apply(&mut probe, &entry.meta) {
+            if !entry.meta.apply_unset(&mut probe, inherited) {
                 continue;
             }
-            let note = entry.meta.labels(&settings).join(" · ");
+            let effective = config
+                .effective_model_settings(&id, &entry.id)
+                .unwrap_or_default();
+            let note = entry.meta.labels(&effective).join(" · ");
             rows.push(MultiRow::new(entry.id.clone()).with_note(note));
             meta.push(entry.meta);
         }
@@ -1824,15 +1845,19 @@ fn is_default(config: &Config, id: &str, model: &str) -> bool {
 /// the formatted context, then `IMG` for an image-capable model. Unknown
 /// columns are omitted entirely instead of being shown as a placeholder.
 fn model_note(config: &Config, id: &str, model: &str) -> String {
-    let settings = config.model_settings(id, model);
+    let settings = config.effective_model_settings(id, model);
     let mut parts = Vec::new();
     if display(config, id, model) != model {
         parts.push(model.to_owned());
     }
-    if let Some(context) = settings.and_then(|settings| settings.context_window) {
+    if let Some(context) = settings
+        .as_ref()
+        .and_then(|settings| settings.context_window)
+    {
         parts.push(format_context(context.get()));
     }
     if settings
+        .as_ref()
         .and_then(|settings| settings.input_modalities.as_ref())
         .is_some_and(|modalities| modalities.contains(&Modality::Image))
     {
@@ -2882,8 +2907,7 @@ impl Wizard {
     /// configuration.
     fn model_settings_of(&self, id: &str, model: &str) -> ModelSettings {
         self.config
-            .model_settings(id, model)
-            .cloned()
+            .effective_model_settings(id, model)
             .unwrap_or_default()
     }
 
@@ -2894,14 +2918,16 @@ impl Wizard {
         }
     }
 
-    /// The single write path of the wizard: validate the candidate, then save it
-    /// atomically and publish it to the host. Nothing reaches the disk when
-    /// validation fails; the status line carries the English error.
-    fn commit_config(&mut self, next: Config, message: &str) -> bool {
+    /// The single write path of the wizard: validate and normalize the
+    /// candidate, then save it atomically and publish it to the host. Nothing
+    /// reaches the disk when validation fails; the status line carries the
+    /// English error.
+    fn commit_config(&mut self, mut next: Config, message: &str) -> bool {
         if let Err(error) = next.validate() {
             self.set_status(Some(error.to_string()));
             return false;
         }
+        next.normalize();
         match next.save(&self.path) {
             Ok(()) => {
                 self.set_status((!message.is_empty()).then(|| message.to_owned()));
@@ -3308,9 +3334,19 @@ impl Wizard {
             Key::Space | Key::Tab => self.model.modalities.toggle(),
             Key::Enter => {
                 let (input, output) = self.model.modalities.selection();
+                let inherited = self.config.preset_settings(id, model);
+                let (inherited_input, inherited_output) = ModalityPicker::from_modalities(
+                    inherited.and_then(|base| base.input_modalities.as_deref()),
+                    inherited.and_then(|base| base.output_modalities.as_deref()),
+                )
+                .selection();
                 self.edit_settings(id, model, "Modalities saved", |settings| {
-                    settings.input_modalities = input;
-                    settings.output_modalities = output;
+                    if settings.input_modalities.is_some() || input != inherited_input {
+                        settings.input_modalities = input;
+                    }
+                    if settings.output_modalities.is_some() || output != inherited_output {
+                        settings.output_modalities = output;
+                    }
                 });
                 self.pop();
                 self.rebuild_model_pages();
@@ -4114,6 +4150,9 @@ impl Wizard {
             .unwrap_or_else(|| id.to_owned());
         let mut next = self.config.clone();
         next.providers.remove(id);
+        let prefix = format!("{id}/");
+        next.effort_overrides
+            .retain(|key, _| !key.starts_with(&prefix));
         // `default_model` must always name an existing provider/model: keep
         // it when it still resolves, otherwise move to the first remaining
         // model or clear it when nothing valid is left.
@@ -4720,8 +4759,14 @@ impl Wizard {
                 provider.models.push(entry.id.clone());
                 added += 1;
                 if !entry.meta.is_empty() {
-                    let settings = provider.settings.entry(entry.id.clone()).or_default();
-                    apply(settings, &entry.meta);
+                    let mut settings = provider
+                        .settings
+                        .get(&entry.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    if apply(&mut settings, &entry.meta) && !settings.is_empty() {
+                        provider.settings.insert(entry.id.clone(), settings);
+                    }
                 }
             }
         }
@@ -4758,27 +4803,28 @@ impl Wizard {
         }
         let mut next = self.config.clone();
         let mut updated = 0;
-        {
-            let Some(provider) = next.providers.get_mut(id) else {
-                return;
+        if !next.providers.contains_key(id) {
+            return;
+        }
+        for index in chosen {
+            let Some(model) = self
+                .manage
+                .refresh
+                .rows
+                .get(index)
+                .map(|row| row.label.clone())
+            else {
+                continue;
             };
-            for index in chosen {
-                let Some(model) = self
-                    .manage
-                    .refresh
-                    .rows
-                    .get(index)
-                    .map(|row| row.label.clone())
-                else {
-                    continue;
-                };
-                let Some(meta) = self.manage.refresh_meta.get(index) else {
-                    continue;
-                };
-                let settings = provider.settings.entry(model).or_default();
-                if apply(settings, meta) {
-                    updated += 1;
-                }
+            let Some(meta) = self.manage.refresh_meta.get(index) else {
+                continue;
+            };
+            let inherited = self.config.preset_settings(id, &model);
+            let provider = next.providers.get_mut(id).expect("provider checked above");
+            let mut settings = provider.settings.get(&model).cloned().unwrap_or_default();
+            if meta.apply_unset(&mut settings, inherited) {
+                provider.settings.insert(model, settings);
+                updated += 1;
             }
         }
         let message = refresh_status(updated);
@@ -5619,8 +5665,7 @@ impl ModelFlow {
     /// Rebuild every list from the live configuration, keeping each cursor.
     fn rebuild(&mut self, config: &Config, id: &str, model: &str) {
         let settings = config
-            .model_settings(id, model)
-            .cloned()
+            .effective_model_settings(id, model)
             .unwrap_or_default();
         let thinking = settings.thinking.clone().unwrap_or_default();
         let advanced = settings.advanced.clone().unwrap_or_default();
@@ -9257,5 +9302,201 @@ mod tests {
             map_lines.join("\n")
         );
         assert!(off_col < 20, "effort mapping stays compact: col={off_col}");
+    }
+
+    #[test]
+    fn refresh_metadata_respects_preset_and_skips_reasoning_only_loop() {
+        let body = serde_json::json!({"data": [
+            {
+                "id": "gpt-6",
+                "context_length": 200000,
+                "architecture": {"input_modalities": ["text", "image"]},
+                "pricing": {"prompt": "0.000002", "completion": "0.000008"},
+                "supported_parameters": ["reasoning"]
+            },
+            {
+                "id": "reason-only",
+                "supported_parameters": ["reasoning"]
+            }
+        ]})
+        .to_string();
+        let mock = mock(vec![(200, body.clone()), (200, body)]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(&dir);
+        let config: Config = toml::from_str(&format!(
+            r#"
+            default_model = "acme/gpt-6"
+            [presets]
+            shared = {{ context_window = 200000, input_modalities = ["text", "image"] }}
+            [providers.acme]
+            name = "Acme"
+            api = "responses"
+            base_url = "{}"
+            models = [
+                {{ id = "gpt-6", preset = "shared" }},
+                {{ id = "reason-only", capabilities.tool_calling = "disabled" }},
+            ]
+            "#,
+            mock.url
+        ))
+        .unwrap();
+        config.save(&path).unwrap();
+        let mut wizard = Wizard::new(config.clone(), path.clone());
+        open_models_menu(&mut wizard);
+        enter_detail_row(&mut wizard, 4); // Refresh metadata
+        wait(&mut wizard, |w| {
+            matches!(w.manage.fetch_state, FetchState::Ready)
+        });
+        assert_eq!(wizard.manage.refresh.len(), 1);
+        assert_eq!(wizard.manage.refresh.rows[0].label, "gpt-6");
+        let note = &wizard.manage.refresh.rows[0].note;
+        assert!(note.contains("pricing"), "{note:?}");
+        assert!(!note.contains("context"), "{note:?}");
+        assert!(!note.contains("input modalities"), "{note:?}");
+
+        feed(&mut wizard, b" \r");
+        let saved = wizard.take_saved().expect("refresh publishes the config");
+        let raw = &saved.providers["acme"].settings["gpt-6"];
+        assert_eq!(raw.preset.as_deref(), Some("shared"));
+        assert_eq!(raw.context_window, None, "inherited field stays off raw");
+        assert_eq!(raw.input_modalities, None, "inherited field stays off raw");
+        assert_eq!(raw.thinking, None, "reasoning does not persist Auto");
+        assert_eq!(
+            raw.pricing.as_ref().and_then(|p| p.input_per_million),
+            Some(2.0)
+        );
+        assert_eq!(
+            saved.providers["acme"].settings["reason-only"].thinking,
+            None
+        );
+        assert_eq!(
+            raw.capabilities.as_ref().and_then(|c| c.tool_calling),
+            Some(Tristate::Disabled)
+        );
+        assert_eq!(Config::load(&path).unwrap(), Some(saved));
+
+        // Re-running refresh offers nothing (no infinite loop on `reasoning`).
+        enter_detail_row(&mut wizard, 4); // Refresh metadata
+        wait(&mut wizard, |w| {
+            matches!(w.manage.fetch_state, FetchState::Ready)
+        });
+        assert!(wizard.manage.refresh.is_empty());
+        feed(&mut wizard, b"\r");
+        assert_eq!(wizard.status(), Some("No metadata changes"));
+    }
+
+    #[test]
+    fn manage_fetch_skips_empty_settings_when_metadata_applies_nothing() {
+        // `context_length: 0` makes `ModelMetadata::is_empty()` false while
+        // `NonZeroU64::new(0)` leaves `apply_unset` a no-op. `supported_parameters:
+        // ["reasoning"]` also sets `tool_calling = Some(false)` per `parse_metadata`
+        // (non-empty list without `"tools"`), so it keeps only `tool_calling`
+        // without creating a `thinking` block.
+        let body = serde_json::json!({"data": [
+            {"id": "zero-ctx", "context_length": 0},
+            {"id": "reason-only", "supported_parameters": ["reasoning"]}
+        ]})
+        .to_string();
+        let mock = mock(vec![(200, body)]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(&dir);
+        let mut entry = seeded("Acme", &["a"], None, 0);
+        entry.base_url = mock.url.clone();
+        let config = seeded_config(&path, vec![("acme", entry)]);
+        let mut wizard = Wizard::new(config, path.clone());
+        open_models_menu(&mut wizard);
+        enter_detail_row(&mut wizard, 1); // Fetch available models
+        wait(&mut wizard, |w| {
+            matches!(w.manage.fetch_state, FetchState::Ready)
+        });
+        feed(&mut wizard, b" \x1b[B \r");
+        let saved = wizard.take_saved().expect("fetch publishes the config");
+        assert_eq!(
+            saved.providers["acme"].models,
+            vec!["a", "zero-ctx", "reason-only"]
+        );
+        assert!(
+            !saved.providers["acme"].settings.contains_key("zero-ctx"),
+            "no empty settings entry created: {:?}",
+            saved.providers["acme"].settings
+        );
+        let reason_only = &saved.providers["acme"].settings["reason-only"];
+        assert_eq!(reason_only.thinking, None);
+        assert_eq!(
+            reason_only
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.tool_calling),
+            Some(Tristate::Disabled)
+        );
+        assert_eq!(Config::load(&path).unwrap(), Some(saved));
+
+        // Pure `reasoning: true` metadata (no `tool_calling`) is also a no-op.
+        let mut raw = ModelSettings::default();
+        let reasoning_only = ModelMetadata {
+            reasoning: true,
+            ..ModelMetadata::default()
+        };
+        assert!(!reasoning_only.is_empty());
+        assert!(!reasoning_only.apply_unset(&mut raw, None));
+        assert!(raw.is_empty());
+    }
+
+    #[test]
+    fn preset_model_note_unchanged_modalities_disabled_override_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(&dir);
+        let config: Config = toml::from_str(
+            r#"
+            default_model = "acme/m1"
+            [presets]
+            off-vision = { display_name = "Vision Off", enabled = false, context_window = 200000, input_modalities = ["image", "text"] }
+            [providers.acme]
+            name = "Acme"
+            api = "responses"
+            base_url = "https://api.example.com/v1"
+            models = [{ id = "m1", preset = "off-vision", effort = "high" }]
+            "#,
+        )
+        .unwrap();
+        config.save(&path).unwrap();
+        assert_eq!(model_note(&config, "acme", "m1"), "m1 · 200K · IMG");
+
+        let mut wizard = Wizard::new(config, path.clone());
+        open_models_menu(&mut wizard);
+        feed(&mut wizard, b"\r"); // View models
+        let view = plain(&wizard.lines(100).join("\n"));
+        assert!(view.contains("Vision Off"), "{view:?}");
+        assert!(view.contains("200K · IMG"), "{view:?}");
+
+        feed(&mut wizard, b"\r"); // ModelDetail
+        // Save Modalities unchanged (preset order differs from picker order).
+        enter_detail_row(&mut wizard, 7); // Modalities
+        feed(&mut wizard, b"\r");
+        let raw_after_modalities = &wizard.config.providers["acme"].settings["m1"];
+        assert_eq!(raw_after_modalities.input_modalities, None);
+        assert_eq!(raw_after_modalities.output_modalities, None);
+
+        // Toggle Enabled from inherited `false` -> explicit `Some(true)`.
+        enter_detail_row(&mut wizard, 3); // Enabled
+        let saved = wizard.take_saved().expect("toggle publishes config");
+        assert_eq!(saved.providers["acme"].settings["m1"].enabled, Some(true));
+        let reloaded = Config::load(&path).unwrap().expect("config on disk");
+        assert_eq!(reloaded, saved);
+        assert_eq!(
+            reloaded.providers["acme"].settings["m1"].enabled,
+            Some(true)
+        );
+
+        // Deleting provider prunes its effort overrides.
+        wizard.delete_provider("acme");
+        assert!(wizard.config.effort_overrides.is_empty());
+        assert!(
+            Config::load(&path)
+                .unwrap()
+                .unwrap()
+                .effort_overrides
+                .is_empty()
+        );
     }
 }

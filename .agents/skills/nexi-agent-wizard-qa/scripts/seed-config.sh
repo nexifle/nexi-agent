@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # Seed a scratch config.toml that exercises every B1 model-settings field.
 #
+# Intentionally uses the legacy nested-header format (plus redundant
+# `enabled = true`) so QA step 4 verifies backward-compatible load and step 6
+# verifies pruning of `enabled = true` and migration of the changed model to the
+# canonical strict TOML 1.0 inline/dotted layout on save. (Step 10a seeds the
+# canonical mixed-`models` layout directly.)
+#
 # usage: seed-config.sh CONFIG_PATH BASE_URL [PROVIDER] [MODEL]
 #
 #   CONFIG_PATH  where to write, e.g. "$NEXI_QA_HOME/.config/nexi-agent/config.toml"

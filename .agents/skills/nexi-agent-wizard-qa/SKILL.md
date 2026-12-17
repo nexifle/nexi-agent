@@ -188,6 +188,7 @@ Expected:
 ```
 PASS mode 600
 PASS no .tmp leftovers
+PASS valid TOML 1.0
 PASS field: default_model = "qa-mock-provider/mock-model-1"
 CONFIG_OK
 ```
@@ -214,7 +215,11 @@ per line).
 ## Step 4: seed a full-schema config and reload (flow B)
 
 The wizard only writes the fields it edits, so seed a config that carries
-every `ModelSettings` field, then prove the binary accepts it:
+every `ModelSettings` field, then prove the binary accepts it. `seed-config.sh`
+intentionally stays in the **legacy nested-header format** (with redundant
+`enabled = true`) so step 4 exercises backward-compatible load and step 6
+exercises pruning and migration on save; step 10a seeds the new canonical
+mixed-`models` layout directly.
 
 ```sh
 "$SKILL_DIR/scripts/seed-config.sh" "$CONFIG" "$BASE"
@@ -222,7 +227,8 @@ every `ModelSettings` field, then prove the binary accepts it:
   'default_output_tokens = 512' 'high = 2048' 'flag = true' 'temperature = 0.7'
 ```
 
-Expected: `seeded <path>` then four `PASS` lines and `CONFIG_OK`.
+Expected: `seeded <path>` then `PASS mode 600`, `PASS no .tmp leftovers`,
+`PASS valid TOML 1.0`, four `PASS field:` lines, and `CONFIG_OK`.
 
 Reload and use it — this is also the request-wiring assertion:
 
@@ -275,7 +281,12 @@ python3 -c 'import json,sys; print(json.dumps(json.loads(open(sys.argv[1]).read(
 ## Step 6: round-trip through the app's own save path (flow C)
 
 The strongest schema check: edit one field in the wizard and prove the app's
-re-serialisation preserves every other new field.
+save path preserves every other field while normalizing and migrating the
+changed model to canonical strict TOML 1.0. Because `seed-config.sh` includes
+`enabled = true`, `Config::normalize` drops it before `Config::save`, which
+marks `mock-model-2` changed and re-emits it with dotted/inline sub-tables
+(unchanged providers and unchanged model settings stay untouched via
+`toml_edit`).
 
 ```sh
 $D stop
@@ -291,11 +302,12 @@ $D wait "Providers / QA Mock Provider" 10
 $D submit                 # row 0: Name
 $D wait "Provider name" 10
 $D type " X"
-$D submit                 # save: writes the whole config again
+$D submit                 # save: normalizes and patches config.toml
 $D send Escape Escape Escape   # detail -> manage -> root -> close wizard
 ```
 
-Assert the new fields survived and the write stayed private:
+Assert the fields survived in canonical strict TOML 1.0 form, the redundant
+default and legacy nested headers were removed, and the write stayed private:
 
 ```sh
 "$SKILL_DIR/scripts/check-config.sh" "$CONFIG" \
@@ -307,23 +319,28 @@ Assert the new fields survived and the write stayed private:
   'default_output_tokens = 512' \
   'input_modalities = ["text", "image"]' \
   'output_modalities = ["text"]' \
-  'input_per_million = 1.5' \
-  'support = "enabled"' \
-  'default_effort = "high"' \
-  'format = "thinking-budget"' \
-  'high = 2048' \
-  'tool_calling = "enabled"' \
-  'temperature = 0.7' \
-  'flag = true'
+  'thinking.support = "enabled"' \
+  'thinking.default_effort = "high"' \
+  'thinking.efforts = ["off", "low", "medium", "high"]' \
+  'thinking.format = "thinking-budget"' \
+  'thinking.mapping = { high = 2048 }' \
+  'capabilities.tool_calling = "enabled"' \
+  'pricing = { input_per_million = 1.5, output_per_million = 3.0, cache_read_per_million = 0.15 }' \
+  'advanced = { temperature = 0.7, extra_params = { flag = true } }'
+! grep -qE '^[[:space:]]*enabled = true$|\.(thinking|mapping|capabilities|advanced|extra_params)\]' "$CONFIG" \
+  && echo "LEGACY_AND_DEFAULTS_PRUNED"
 ```
 
-Expected: sixteen `PASS field:` lines, `PASS mode 600`, `PASS no .tmp
-leftovers`, `CONFIG_OK`. Only key order may change — the app writes scalars
-before sub-tables.
+Expected: `PASS mode 600`, `PASS no .tmp leftovers`, `PASS valid TOML 1.0`,
+sixteen `PASS field:` lines, `CONFIG_OK`, and `LEGACY_AND_DEFAULTS_PRUNED`.
+When also testing `/effort`, verify `effort = "<level>"` is written inline on
+the model entry in `models` (or last inside its `settings` table) instead of a
+top-level `[effort_overrides]` table, and that any legacy `[effort_overrides]`
+entry for that model is removed (dropping the empty header).
 
-If a field is missing, the loss is real: the wizard re-serialises the whole
-`Config`, so a missing field means the schema dropped it, not that the edit
-removed it.
+If a field is missing (other than pruned `enabled = true` or redundant `auto`),
+the loss is real: the schema or serializer dropped it rather than the edit
+removing it.
 
 ## Step 7: keybinding and terminal hygiene (AGENTS.md)
 
@@ -519,16 +536,19 @@ $D wait "Token limits" 10; $D frame "$QA/frame-detail.txt"
 Expected breadcrumb `Providers / <provider name> / <model id>` with the rows
 above; `Esc` returns to `View models` and the cursor returns to the row the
 sub-page was opened from. Every group below saves on `Enter` and writes the
-file immediately — `cat "$CONFIG"` after each one.
+file immediately — `cat "$CONFIG"` after each one. Entries fitting within 120
+chars (including 2-space indent and trailing comma) stay inline in `models`;
+once longer, they overflow to `[providers.<id>.settings.<model>]` with dotted
+or inline sub-tables (no nested `.thinking`/`.mapping`/`.capabilities`/`.pricing`/`.advanced`/`.headers` headers).
 
 | group | keys from the detail page | frame you must see | TOML it writes |
 | --- | --- | --- | --- |
-| Token limits | `Down`×5 `Enter`, then `Enter` `type 200k` `submit`, `Down Down` `Enter` `type 128k` `submit`, `Down` `Enter` `type 16k` `submit` | `204,800` / `131,072` / `16,384`, status `… saved` | `context_window = 204800`, `max_output_tokens = 131072`, `default_output_tokens = 16384` |
-| Thinking | `Down`×6 `Enter`, `Enter` (Auto→Enabled), `Down` `Enter` `Down`×5 `Enter` (High), `Down` `Enter` `Down`×4 `Space` `submit` (efforts), `Down` `Enter` `Enter` `type 4096` `submit` (mapping), `Down` `Enter` `Down`×3 `Enter` (Thinking budget) | `Thinking support Enabled`, `Default effort High`, `Supported efforts 1`, `High 4096`, `Request format Thinking budget` | `support = "enabled"`, `default_effort = "high"`, `efforts = ["high"]`, `format = "thinking-budget"`, `[….thinking.mapping] high = 4096` |
+| Token limits | `Down`×5 `Enter`, then `Enter` `type 200k` `submit`, `Down Down` `Enter` `type 128k` `submit`, `Down` `Enter` `type 16k` `submit` | `204,800` / `131,072` / `16,384`, status `… saved` | Inline in `models` (110 chars `<= 120`): `{ id = "mock-model-1", context_window = 204800, max_output_tokens = 131072, default_output_tokens = 16384 }` |
+| Thinking | `Down`×6 `Enter`, `Enter` (Auto→Enabled), `Down` `Enter` `Down`×5 `Enter` (High), `Down` `Enter` `Down`×4 `Space` `submit` (efforts), `Down` `Enter` `Enter` `type 4096` `submit` (mapping), `Down` `Enter` `Down`×3 `Enter` (Thinking budget) | `Thinking support Enabled`, `Default effort High`, `Supported efforts 1`, `High 4096`, `Request format Thinking budget` | Overflows to `[providers.<id>.settings.mock-model-1]` with `thinking.support = "enabled"`, `thinking.default_effort = "high"`, `thinking.efforts = ["high"]`, `thinking.format = "thinking-budget"`, `thinking.mapping = { high = 4096 }` |
 | Modalities | `Down`×7 `Enter`, `Space` `Down` `Space`, `submit` | `Input` section with `Text`+`Image` checked, `Output` empty | `input_modalities = ["text", "image"]` and **no** `output_modalities` (an empty section is `None`, not `[]`) |
-| Pricing | `Down`×9 `Enter`, `Enter` `type $2.00` `submit` | title `Cost per 1M tokens · USD`, `Input $2.00` | `input_per_million = 2.0` |
-| Advanced | `Down`×10 `Enter`, `Enter` `type 0.7` `submit`, `Down`×4 `Enter` `Enter` `type X-QA-Header` `submit` `type qa-value` `submit` | `Temperature 0.7`, `Custom headers 1`, header row `X-QA-Header … qa-value` | `[….advanced] temperature = 0.7` and `[….advanced.headers] X-QA-Header = "qa-value"` |
-| Capabilities | `Down`×8 `Enter`, `Enter` | `Tool calling Enabled` | `[….capabilities] tool_calling = "enabled"` |
+| Pricing | `Down`×9 `Enter`, `Enter` `type $2.00` `submit` | title `Cost per 1M tokens · USD`, `Input $2.00` | `pricing.input_per_million = 2.0` (single-key dotted syntax) |
+| Advanced | `Down`×10 `Enter`, `Enter` `type 0.7` `submit`, `Down`×4 `Enter` `Enter` `type X-QA-Header` `submit` `type qa-value` `submit` | `Temperature 0.7`, `Custom headers 1`, header row `X-QA-Header … qa-value` | `advanced.temperature = 0.7`, then `advanced = { temperature = 0.7, headers = { X-QA-Header = "qa-value" } }` once the header is added |
+| Capabilities | `Down`×8 `Enter`, `Enter` | `Parallel tool calls Enabled` | `capabilities.parallel_tool_calls = "enabled"` (cycling back to `Auto` prunes the key and drops empty `capabilities`; `tool_calling` is only set via metadata fetch or manual edit) |
 
 A rejected cross-field edit must leave the file byte-identical — prove it with
 a hash, never by eyeball:
@@ -546,15 +566,17 @@ Expected status (English, truncated to the line width):
 and the row still shows the old value.
 
 `Duplicate model` (row 12) appends `-copy`, then `-copy-2`, … to `models` and
-copies the whole settings table; `Set as default` (row 11) rewrites
+copies its settings (inline or `settings` table, excluding any saved `effort`
+override); `Set as default` (row 11) rewrites
 `default_model`; `Delete model` (row 13) opens a confirmation whose default is
 **Cancel** — press `submit` first and check the file sha is unchanged and the
 model still listed, then `submit` `Down` `submit` to really delete and confirm
-`check-config.sh` still passes and `default_model` was repaired:
+`check-config.sh` still passes and `default_model` was repaired (with any saved
+`effort` for that model removed):
 
 ```sh
 $D send Down Down Down Down      # from Capabilities back to Duplicate model
-$D submit; grep -n '^models' "$CONFIG"        # …"mock-model-1-copy"]
+$D submit; awk '/^models = /{print; f=!/\]$/; next} f{print; if (/^\]$/) f=0}' "$CONFIG"
 $D send Up; $D submit; grep -n '^default_model' "$CONFIG"
 $D send Down Down; $D submit; $D frame "$QA/frame-delete-confirm.txt"
 # `› Cancel` is selected here
@@ -634,18 +656,13 @@ name = "QA B3 Provider"
 api = "chat-completions"
 base_url = "$BASE_A"
 api_key_env = "NEXI_QA_KEY"
-models = ["million", "two-hundred", "img-model", "bare-model", "mock-model-1"]
-
-[providers.qa-b3.settings.million]
-display_name = "Million Model"
-context_window = 1000000
-
-[providers.qa-b3.settings.two-hundred]
-context_window = 200000
-
-[providers.qa-b3.settings.img-model]
-context_window = 2048
-input_modalities = ["text", "image"]
+models = [
+  { id = "million", display_name = "Million Model", context_window = 1000000 },
+  { id = "two-hundred", context_window = 200000 },
+  { id = "img-model", context_window = 2048, input_modalities = ["text", "image"] },
+  "bare-model",
+  "mock-model-1",
+]
 EOF
 chmod 600 "$CONFIG"
 echo "QA=$QA PORT_A=$PORT_A"
@@ -701,22 +718,19 @@ $D frame "$QA/frame-fetch.txt"
 $D send Space; $D frame "$QA/frame-fetch-added.txt"
 $D send Down Space Down Space; $D frame "$QA/frame-fetch-selected.txt"
 $D submit; $D wait "Added 2 models" 10
-grep -n '^models' "$CONFIG"
+awk '/^models = /{print; f=!/\]$/; next} f{print; if (/^\]$/) f=0}' "$CONFIG"
 ```
 
 Expected: `mock-model-1` is marked `Added` and `Space` on it leaves
 `0 selected · 2 new · 1 existing` unchanged; after selecting `new-a`/`new-b`
 the footer reads `2 selected · 2 new · 1 existing`; `enter` lands back on the
-submenu with `Added 2 models` and
-`models = [… "mock-model-1", "new-a", "new-b"]`. The response metadata
-(`context_length`) must land in the settings table:
+submenu with `Added 2 models`. Because `new-a` and `new-b` fit well within 120
+chars, their response metadata (`context_length`) lands **inline** inside the
+multiline `models` array (not under `[providers.qa-b3.settings.*]`):
 
 ```toml
-[providers.qa-b3.settings.new-a]
-context_window = 32000
-
-[providers.qa-b3.settings.new-b]
-context_window = 64000
+  { id = "new-a", context_window = 32000 },
+  { id = "new-b", context_window = 64000 },
 ```
 
 ### 10d: `Add model manually` validation
@@ -726,7 +740,7 @@ $D send Down; $D submit; $D wait "Add manually" 10
 $D submit; $D frame "$QA/frame-manual-empty.txt"
 $D type "million"; $D submit; $D frame "$QA/frame-manual-duplicate.txt"
 $D send C-c; $D type "gamma,delta epsilon"; $D submit; $D wait "Added 3 models" 10
-grep -n '^models' "$CONFIG"
+awk '/^models = /{print; f=!/\]$/; next} f{print; if (/^\]$/) f=0}' "$CONFIG"
 ```
 
 Expected statuses, all English: `Enter at least one model id`,
@@ -772,7 +786,8 @@ sleep 1
 $D send Down; $D submit; $D wait "with new metadata" 20
 $D frame "$QA/frame-refresh.txt"
 $D send Space Down Space; $D submit; $D wait "Updated 2 models" 10
-sed -n '/settings.two-hundred/,/^$/p' "$CONFIG"
+grep -F 'id = "two-hundred"' "$CONFIG"
+sed -n '/settings\.bare-model/,/^$/p' "$CONFIG"
 $D submit; $D wait "No models available" 20
 $D submit; $D wait "No metadata changes" 10
 $D frame "$QA/frame-refresh-second.txt"
@@ -783,15 +798,22 @@ The empty list still needs an `enter` to publish the status: the page opens on
 `No metadata changes`. Waiting for that text after a single `enter` hangs.
 
 The server reports `context_length: 5000` for `two-hundred`, whose
-`context_window` is `200000`. Only the pricing may land:
+`context_window` is `200000`. Only the pricing may land; at 115 chars (`<= 120`),
+`two-hundred` stays inline in `models`:
 
 ```toml
-[providers.qa-b3.settings.two-hundred]
-context_window = 200000
+  { id = "two-hundred", context_window = 200000, pricing = { input_per_million = 1.0, output_per_million = 2.0 } },
+```
 
-[providers.qa-b3.settings.two-hundred.pricing]
-input_per_million = 1.0
-output_per_million = 2.0
+Meanwhile `bare-model` exceeds 120 chars inline and overflows to a `settings`
+table:
+
+```toml
+[providers.qa-b3.settings.bare-model]
+context_window = 65536
+input_modalities = ["text", "image"]
+output_modalities = ["text"]
+pricing = { input_per_million = 3.0, output_per_million = 15.0 }
 ```
 
 A refreshed model whose every reported field is already set is not even
@@ -809,35 +831,30 @@ sleep 1
 $D send Escape; $D send Up Up Up; $D submit; $D wait "Search models" 20
 $D frame "$QA/frame-openrouter.txt"
 $D send Space; $D submit; $D wait "Added 1 models" 10
-sed -n '/settings.or-model/,/^$/p' "$CONFIG"
+sed -n '/settings\.or-model/,/^$/p' "$CONFIG"
+! grep -q 'thinking' "$CONFIG" && echo "NO_STALE_THINKING_AUTO"
 ```
 
 `{"garbage": true}` is skipped, the bare string renders as an id, and the
-fetch still succeeds. Metadata must land converted:
+fetch still succeeds. Metadata must land converted (with dotted/inline
+sub-tables and **no** `thinking.support = "auto"`):
 
 ```toml
 [providers.qa-b3.settings.or-model]
 context_window = 1000000
 input_modalities = ["text", "image", "file"]
 output_modalities = ["text"]
-
-[providers.qa-b3.settings.or-model.thinking]
-support = "auto"
-
-[providers.qa-b3.settings.or-model.capabilities]
-tool_calling = "enabled"
-
-[providers.qa-b3.settings.or-model.pricing]
-input_per_million = 2.0
-output_per_million = 4.0
-cache_read_per_million = 0.5
+capabilities.tool_calling = "enabled"
+pricing = { input_per_million = 2.0, output_per_million = 4.0, cache_read_per_million = 0.5 }
 ```
 
 That single snippet proves per-token → per-million (`0.000002` → `2.0`,
-`0.0000005` → `0.5`), `architecture.*` → modalities and
-`supported_parameters` → `tool_calling` / `thinking.support = "auto"`.
-`or-top` (context only through `top_provider` / `max_context_length`) must
-show `128K` in the fetch row.
+`0.0000005` → `0.5`), `architecture.*` → modalities, and
+`supported_parameters` (`tools`) → `capabilities.tool_calling = "enabled"`.
+`reasoning` is intentionally not persisted because `thinking.support = "auto"`
+is the implicit default and is pruned on save (avoiding a `Refresh metadata`
+loop). `or-top` (context only through `top_provider` / `max_context_length`)
+must show `128K` in the fetch row.
 
 ### 10h: the model-fetch failure page
 
@@ -932,7 +949,8 @@ $D send C-c; $D type "second prompt after refusal"; $D submit; $D wait "MOCK_REP
 cat "$QA/mockB/bodies.jsonl"
 ```
 
-Expected: `Enabled` flips to `Disabled` and `enabled = false` is written; the
+Expected: `Enabled` flips to `Disabled` and `enabled = false` is written inline
+on `img-model` in `models` (`{ id = "img-model", enabled = false, context_window = 2048, input_modalities = ["text", "image"] }`); the
 `Set as default` save pushes a chat error
 `! Model img-model is disabled: enable it in the model detail page first` while
 the footer keeps `qa-b3/or-model`; the next prompt still lands on B with
