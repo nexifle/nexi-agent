@@ -68,6 +68,12 @@ pub(crate) fn workspace_guide(root: &Path) -> String {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MailOutcome {
+    Received(String),
+    Empty,
+}
+
 pub(crate) struct Steer {
     pub(crate) id: u64,
     pub(crate) prompt: crate::chat::Prompt,
@@ -260,16 +266,16 @@ impl Tools {
         name: &str,
         args: &str,
         position: usize,
-    ) -> (ToolOutput, Option<i32>) {
+    ) -> (ToolOutput, Option<i32>, Option<MailOutcome>) {
         let Ok(input) = serde_json::from_str(args) else {
-            return (ToolOutput::error_text("Invalid JSON arguments"), None);
+            return (ToolOutput::error_text("Invalid JSON arguments"), None, None);
         };
         if name == "exec" {
             return match futures_executor::block_on(
                 self.exec.execute(&CallContext::with_call_id(id), input),
             ) {
-                Ok(result) => (result.to_output(), result.exit_code()),
-                Err(error) => (ToolOutput::error_text(error.to_string()), None),
+                Ok(result) => (result.to_output(), result.exit_code(), None),
+                Err(error) => (ToolOutput::error_text(error.to_string()), None, None),
             };
         }
         if matches!(name, "context_recall" | "context_record") {
@@ -279,9 +285,28 @@ impl Tools {
                     .map(ToolOutput::text)
                     .unwrap_or_else(|e| ToolOutput::error_text(e.to_string())),
                 None,
+                None,
             );
         }
-        (self.workspace_call(id, name, input), None)
+        if name == "wait_agent" {
+            return match &self.member {
+                Some(member) => match member.mail(true, false) {
+                    Ok(Some(mail)) => (
+                        ToolOutput::text(mail.text),
+                        None,
+                        Some(MailOutcome::Received(mail.summary)),
+                    ),
+                    Ok(None) => (
+                        ToolOutput::text(crate::team::NO_MAIL_UPDATES),
+                        None,
+                        Some(MailOutcome::Empty),
+                    ),
+                    Err(err) => (ToolOutput::error_text(err.to_string()), None, None),
+                },
+                None => (ToolOutput::error_text("Unknown tool"), None, None),
+            };
+        }
+        (self.workspace_call(id, name, input), None, None)
     }
 
     #[cfg(test)]

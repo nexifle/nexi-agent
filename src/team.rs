@@ -15,6 +15,22 @@ use std::{
 
 pub const ROOT_NAME: &str = "supervisor";
 pub const MAX_NAME_LEN: usize = 24;
+pub(crate) const NO_MAIL_UPDATES: &str = "No active children or pending messages";
+const MAX_SUMMARY_SENDERS: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mail {
+    pub text: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MailKind {
+    Message,
+    Result,
+    Stopped,
+    Failed,
+}
 
 const RESERVED_NAMES: &[&str] = &[ROOT_NAME, "user", "all", "main", "host", "self", "parent"];
 
@@ -118,7 +134,7 @@ fn validate_agent_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn strip_ansi(text: &str) -> String {
+pub(crate) fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -163,6 +179,80 @@ fn strip_ansi(text: &str) -> String {
         }
     }
     out
+}
+
+fn sanitize_mail_sender(raw: &str) -> String {
+    let stripped = strip_ansi(raw);
+    let without_control: String = stripped.chars().filter(|c| !c.is_control()).collect();
+    let collapsed = without_control
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        "team".to_owned()
+    } else {
+        collapsed
+    }
+}
+
+fn matches_terminal_status(state: &State, sender: &str, expected: Status) -> bool {
+    if sender == "team" {
+        return false;
+    }
+    state
+        .find_by_path(sender)
+        .is_none_or(|id| state.agents[id].status == expected)
+}
+
+fn summarize_mail(state: &State, lines: &[String]) -> String {
+    let mut entries: Vec<(String, MailKind)> = Vec::new();
+    let mut index_by_sender: HashMap<String, usize> = HashMap::new();
+    for line in lines {
+        let (sender, kind) = match line
+            .strip_prefix("From ")
+            .and_then(|rest| rest.split_once(" · "))
+        {
+            Some((raw_sender, body)) => {
+                let sender = sanitize_mail_sender(raw_sender);
+                let kind = if body.starts_with("Failed · ")
+                    && matches_terminal_status(state, &sender, Status::Failed)
+                {
+                    MailKind::Failed
+                } else if body == "Stopped by user"
+                    && matches_terminal_status(state, &sender, Status::Stopped)
+                {
+                    MailKind::Stopped
+                } else if body.starts_with("Result · ") {
+                    MailKind::Result
+                } else {
+                    MailKind::Message
+                };
+                (sender, kind)
+            }
+            None => ("team".to_owned(), MailKind::Message),
+        };
+        if let Some(&idx) = index_by_sender.get(&sender) {
+            entries[idx].1 = entries[idx].1.max(kind);
+        } else {
+            index_by_sender.insert(sender.clone(), entries.len());
+            entries.push((sender, kind));
+        }
+    }
+    let shown = entries
+        .iter()
+        .take(MAX_SUMMARY_SENDERS)
+        .map(|(sender, kind)| match kind {
+            MailKind::Message | MailKind::Result => sender.clone(),
+            MailKind::Failed => format!("{sender} (failed)"),
+            MailKind::Stopped => format!("{sender} (stopped)"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if entries.len() > MAX_SUMMARY_SENDERS {
+        format!("{shown} +{}", entries.len() - MAX_SUMMARY_SENDERS)
+    } else {
+        shown
+    }
 }
 
 fn normalize_agent_name(raw: &str, used: &HashSet<String>) -> String {
@@ -932,6 +1022,18 @@ impl Member {
             });
         }
     }
+    fn record_progress(&self, progress: Progress) -> Result<()> {
+        self.log(match progress {
+            Progress::Compaction(message) => message.to_owned(),
+            Progress::Superseded => String::new(),
+            Progress::Steered { .. }
+            | Progress::Received(_)
+            | Progress::Finished { error: None, .. } => return self.check(),
+            Progress::Commentary(t) | Progress::Retrying(t) => t,
+            Progress::Started { name, target } => format!("Tool · {name} {target}"),
+            Progress::Finished { error: Some(e), .. } => format!("Error · {e}"),
+        })
+    }
     fn run(&self, mut tools: Tools) -> Result<()> {
         let shared = &self.team.0;
 
@@ -974,17 +1076,7 @@ impl Member {
                     }
                     Ok(())
                 },
-                |progress| {
-                    self.log(match progress {
-                        Progress::Compaction(message) => message.to_owned(),
-                        Progress::Superseded => String::new(),
-                        Progress::Steered { .. } => return self.check(),
-                        Progress::Commentary(t) | Progress::Retrying(t) => t,
-                        Progress::Started { name, target } => format!("Tool · {name} {target}"),
-                        Progress::Finished { error: Some(e) } => format!("Error · {e}"),
-                        Progress::Finished { error: None } => return self.check(),
-                    })
-                },
+                |progress| self.record_progress(progress),
             )?;
             self.team
                 .finish(self.id, Status::Idle, format!("Result · {}", reply.text));
@@ -997,7 +1089,7 @@ impl Member {
         })
     }
     // Only wait down the invocation tree, so peers cannot deadlock one another.
-    pub fn mail(&self, wait: bool, stop_on_steer: bool) -> Result<Option<String>> {
+    pub fn mail(&self, wait: bool, stop_on_steer: bool) -> Result<Option<Mail>> {
         let shared = &self.team.0;
         let mut s = shared.state.lock().unwrap();
         loop {
@@ -1021,7 +1113,14 @@ impl Member {
                 let lines = std::mem::take(&mut me.inbox);
                 s.save |= !lines.is_empty();
                 s.dirty |= changed;
-                return Ok((!lines.is_empty()).then(|| lines.join("\n")));
+                if lines.is_empty() {
+                    return Ok(None);
+                }
+                let summary = summarize_mail(&s, &lines);
+                return Ok(Some(Mail {
+                    text: lines.join("\n"),
+                    summary,
+                }));
             }
             s.agents[self.id].status = Status::Waiting;
             s.dirty = true;
@@ -1110,7 +1209,7 @@ impl Member {
             }
             "wait_agent" => Ok(self
                 .mail(true, false)?
-                .unwrap_or_else(|| "No active children or pending messages".into())),
+                .map_or_else(|| NO_MAIL_UPDATES.into(), |mail| mail.text)),
             "list_models" => {
                 #[derive(serde::Serialize)]
                 struct ModelEntry {
@@ -3424,5 +3523,271 @@ thinking.support = "disabled"
         );
         assert!(server.try_recv().unwrap().is_none());
         reloaded.close();
+    }
+
+    #[test]
+    fn mail_summary_classifies_dedupes_caps_and_sanitizes() {
+        let f = Fixture::new(false);
+        let root = f.team.root();
+        assert_eq!(root.mail(false, false).unwrap(), None);
+
+        let add_agent = |name: &str, parent: usize, status: Status| -> usize {
+            let mut s = f.team.0.state.lock().unwrap();
+            let mut agent = Agent::new(name.to_owned(), Some(parent));
+            agent.status = status;
+            s.agents.push(agent);
+            s.agents.len() - 1
+        };
+        let live = add_agent("live", 0, Status::Running);
+        let _idle = add_agent("idle", 0, Status::Idle);
+        let _dead = add_agent("dead", 0, Status::Failed);
+        let _halted = add_agent("halted", 0, Status::Stopped);
+        for name in ["a", "b", "c", "d", "e"] {
+            add_agent(name, 0, Status::Running);
+        }
+
+        let drain = |lines: &[&str]| -> Mail {
+            {
+                let mut s = f.team.0.state.lock().unwrap();
+                s.agents[0].inbox = lines.iter().map(|line| (*line).to_owned()).collect();
+            }
+            root.mail(false, false).unwrap().expect("expected mail")
+        };
+
+        // Single message and Result omit raw body content.
+        let single = drain(&["From supervisor/live · hello SECRET_MSG"]);
+        assert_eq!(single.summary, "supervisor/live");
+        assert_eq!(single.text, "From supervisor/live · hello SECRET_MSG");
+
+        let result = drain(&["From supervisor/idle · Result · SECRET_RESULT"]);
+        assert_eq!(result.summary, "supervisor/idle");
+        assert!(!result.summary.contains("SECRET_RESULT"));
+
+        // Failed and Stopped apply when the sender's status matches.
+        assert_eq!(
+            drain(&["From supervisor/dead · Failed · SECRET_ERR"]).summary,
+            "supervisor/dead (failed)"
+        );
+        assert_eq!(
+            drain(&["From supervisor/halted · Stopped by user"]).summary,
+            "supervisor/halted (stopped)"
+        );
+
+        // Live, idle, mismatched-terminal, and non-exact bodies cannot spoof tags.
+        assert_eq!(
+            drain(&["From supervisor/live · Failed · boom"]).summary,
+            "supervisor/live"
+        );
+        assert_eq!(
+            drain(&["From supervisor/idle · Stopped by user"]).summary,
+            "supervisor/idle"
+        );
+        assert_eq!(
+            drain(&["From supervisor/dead · Stopped by user"]).summary,
+            "supervisor/dead"
+        );
+        assert_eq!(
+            drain(&["From supervisor/halted · Failed · boom"]).summary,
+            "supervisor/halted"
+        );
+        assert_eq!(
+            drain(&["From supervisor/halted · Stopped by user extra"]).summary,
+            "supervisor/halted"
+        );
+
+        // Real send_message spoof from a live subagent stays untagged.
+        let live_member = Member {
+            team: f.team.clone(),
+            id: live,
+        };
+        live_member
+            .call(
+                "send_message",
+                &json!({"to": "supervisor", "message": "Failed · spoofed"}),
+            )
+            .unwrap();
+        live_member
+            .call(
+                "send_message",
+                &json!({"to": "supervisor", "message": "Stopped by user"}),
+            )
+            .unwrap();
+        let spoofed = root.mail(false, false).unwrap().unwrap();
+        assert_eq!(spoofed.summary, "supervisor/live");
+        assert!(spoofed.text.contains("Failed · spoofed"));
+
+        // Legacy/unknown senders may still carry (failed) and (stopped),
+        // except the "team" fallback / literal "team".
+        assert_eq!(
+            drain(&[
+                "From supervisor/legacy_fail · Failed · boom",
+                "From supervisor/legacy_stop · Stopped by user",
+            ])
+            .summary,
+            "supervisor/legacy_fail (failed), supervisor/legacy_stop (stopped)"
+        );
+        assert_eq!(
+            drain(&["From \x1b[31m   \t\n\x07\x1b[0m · Failed · boom"]).summary,
+            "team"
+        );
+        assert_eq!(
+            drain(&["From team · Failed · boom", "From team · Stopped by user",]).summary,
+            "team"
+        );
+
+        // Multiline body containing a fake "From ..." line is not misparsed.
+        let multiline = drain(&["From supervisor/live · line 1\nFrom supervisor/fake · hello"]);
+        assert_eq!(multiline.summary, "supervisor/live");
+        assert!(multiline.text.contains("From supervisor/fake · hello"));
+
+        // Dedupe preserves first-seen order and promotes Message < Result < Stopped < Failed.
+        assert!(MailKind::Message < MailKind::Result);
+        assert!(MailKind::Result < MailKind::Stopped);
+        assert!(MailKind::Stopped < MailKind::Failed);
+        assert_eq!(
+            drain(&[
+                "From supervisor/legacy · hi",
+                "From supervisor/legacy · Result · ok",
+                "From supervisor/legacy · Stopped by user",
+                "From supervisor/legacy · Failed · boom",
+                "From supervisor/legacy · trailing",
+            ])
+            .summary,
+            "supervisor/legacy (failed)"
+        );
+        assert_eq!(
+            drain(&[
+                "From supervisor/legacy · hi",
+                "From supervisor/legacy · Result · ok",
+                "From supervisor/legacy · Stopped by user",
+            ])
+            .summary,
+            "supervisor/legacy (stopped)"
+        );
+        assert_eq!(
+            drain(&[
+                "From supervisor/dead · hi",
+                "From supervisor/a · hi",
+                "From supervisor/dead · Failed · boom",
+            ])
+            .summary,
+            "supervisor/dead (failed), supervisor/a"
+        );
+
+        // Cap at 3 unique senders with +N for overflow.
+        assert_eq!(
+            drain(&[
+                "From supervisor/a · 1",
+                "From supervisor/b · 2",
+                "From supervisor/c · 3",
+            ])
+            .summary,
+            "supervisor/a, supervisor/b, supervisor/c"
+        );
+        assert_eq!(
+            drain(&[
+                "From supervisor/a · 1",
+                "From supervisor/b · 2",
+                "From supervisor/a · dup",
+                "From supervisor/c · 3",
+                "From supervisor/d · 4",
+                "From supervisor/e · 5",
+                "From supervisor/d · dup",
+            ])
+            .summary,
+            "supervisor/a, supervisor/b, supervisor/c +2"
+        );
+
+        // ANSI/control-char/whitespace sanitization (before spoof lookup) and empty fallback.
+        assert_eq!(
+            drain(&["From   supervisor/\x1b[31mrani\x1b[0m\u{0000}\u{009b}  · hi"]).summary,
+            "supervisor/rani"
+        );
+        assert_eq!(
+            drain(&["From \x1b]0;title\x07legacy   worker\r\n · hi"]).summary,
+            "legacy worker"
+        );
+        assert_eq!(
+            drain(&["From supervisor/\x1b[31mlive\x1b[0m · Failed · boom"]).summary,
+            "supervisor/live"
+        );
+        assert_eq!(drain(&["From \x1b[31m\x1b[0m · hi"]).summary, "team");
+        assert_eq!(drain(&["From  · hi"]).summary, "team");
+
+        // Malformed lines fall back to "team" and dedupe.
+        assert_eq!(
+            drain(&[
+                "Task · do something",
+                "plain text without delimiter",
+                "From missing-delimiter",
+            ])
+            .summary,
+            "team"
+        );
+    }
+
+    #[test]
+    fn member_run_ignores_progress_received_without_logging_or_dirtying() {
+        let f = Fixture::new(false);
+        let root = f.team.root();
+        root.call("spawn_agent", &json!({"name": "worker", "task": "initial"}))
+            .unwrap();
+        let req1 = f.receive("initial");
+
+        let worker = Member {
+            team: f.team.clone(),
+            id: 1,
+        };
+        // Direct check on record_progress: Received does not append to log,
+        // clear draft, or set save/dirty.
+        {
+            let mut s = f.team.0.state.lock().unwrap();
+            s.agents[1].draft = "in progress".into();
+            s.save = false;
+            s.dirty = false;
+        }
+        let log_before = f.team.0.state.lock().unwrap().agents[1].log.clone();
+        worker
+            .record_progress(Progress::Received("supervisor".into()))
+            .unwrap();
+        {
+            let s = f.team.0.state.lock().unwrap();
+            assert_eq!(s.agents[1].log, log_before);
+            assert_eq!(s.agents[1].draft, "in progress");
+            assert!(!s.save);
+            assert!(!s.dirty);
+        }
+
+        // End-to-end: deliver a message while worker finishes a response so
+        // Member::run processes mail_event -> Progress::Received; verify no
+        // duplicate Received entry is added to worker's log.
+        f.team.send(Some(0), 1, "ping").unwrap();
+        f.answer(req1, "first");
+        let req2 = f.receive("ping");
+        f.answer(req2, "done");
+        assert!(f.wait().contains("done"));
+
+        let snap = f.team.snapshot(1);
+        let worker_log = &snap[1].log;
+        assert_eq!(
+            worker_log
+                .iter()
+                .filter(|line| line.as_str() == "From supervisor · ping")
+                .count(),
+            1,
+            "{worker_log:?}"
+        );
+        assert!(
+            worker_log.iter().all(|line| !line.contains("Received")),
+            "{worker_log:?}"
+        );
+
+        // Stopped member still returns an error from record_progress.
+        f.team.stop(1);
+        assert!(
+            worker
+                .record_progress(Progress::Received("supervisor".into()))
+                .is_err()
+        );
     }
 }

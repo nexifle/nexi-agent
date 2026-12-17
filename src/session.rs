@@ -490,6 +490,7 @@ impl Session {
                                 | crate::llm::Progress::Steered { .. }
                                 | crate::llm::Progress::Retrying(_)
                                 | crate::llm::Progress::Started { .. }
+                                | crate::llm::Progress::Received(_)
                         ) {
                             first.set(None);
                             bytes.set(0);
@@ -915,7 +916,12 @@ mod tests {
             assert!(session.cancel_steer(3));
             assert!(!session.cancel_steer(3));
 
-            until(&|event| matches!(event, Event::Progress(Progress::Finished { error: None })));
+            until(&|event| {
+                matches!(
+                    event,
+                    Event::Progress(Progress::Finished { error: None, .. })
+                )
+            });
             let steered =
                 until(&|event| matches!(event, Event::Progress(Progress::Steered { .. })));
             assert!(matches!(

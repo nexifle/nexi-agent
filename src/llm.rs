@@ -644,11 +644,14 @@ impl Llm {
                 observations,
             )
         };
-        let mail_event = |mail: String| {
+        let mail_event = |mail: crate::team::Mail,
+                          progress: &mut dyn FnMut(Progress) -> Result<()>|
+         -> Result<()> {
             archive(
-                vec![json!({"role":"user","content":format!("Team updates\n{mail}")})],
+                vec![json!({"role":"user","content":format!("Team updates\n{}", mail.text)})],
                 &[],
-            )
+            )?;
+            progress(Progress::Received(mail.summary))
         };
         let deliver_steers = |steers: Vec<tools::Steer>,
                               reply: Option<&Reply>,
@@ -692,7 +695,7 @@ impl Llm {
         if let Some(member) = &tools.member
             && let Some(mail) = member.mail(false, false)?
         {
-            mail_event(mail)?;
+            mail_event(mail, &mut progress)?;
         }
         let mut continuation = false;
         loop {
@@ -769,7 +772,7 @@ impl Llm {
                 if let Some(member) = &tools.member
                     && let Some(mail) = member.mail(false, false)?
                 {
-                    mail_event(mail)?;
+                    mail_event(mail, &mut progress)?;
                 }
                 steered.extend(tools.take_steers());
                 if !steered.is_empty() {
@@ -803,7 +806,7 @@ impl Llm {
             if let Some(mail) = mail {
                 on_intermediate(reply.usage, reply.text.len() as u64)?;
                 progress(Progress::Superseded)?;
-                mail_event(mail)?;
+                mail_event(mail, &mut progress)?;
                 steered.extend(tools.take_steers());
                 if !steered.is_empty() {
                     deliver_steers(steered, None, false, &mut progress)?;
@@ -2531,5 +2534,165 @@ thinking.mapping = {{ off = "omit", high = "deep" }}
         );
         let resp_off = resp.clone().with_effort(Effort::Off);
         assert_eq!(payload_of(&resp_off), json!({}));
+    }
+
+    #[test]
+    fn mail_event_emits_received_at_all_three_sites_without_body() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = bare_provider();
+        provider.base_url = format!("http://{}/v1", server.server_addr());
+        let client = Llm::new(&provider, "test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let team = crate::team::Team::new(client.clone(), dir.path().into());
+
+        // Spawn a child and hold its HTTP request open so it stays active.
+        team.root()
+            .call("spawn_agent", &json!({"name": "alpha", "task": "hold"}))
+            .unwrap();
+        let child_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("child request");
+
+        // Site 1: mail queued before turn starts.
+        team.send(Some(1), 0, "SECRET_START").unwrap();
+
+        let worker_team = team.clone();
+        let worker_dir = dir.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let mut tools = Tools::new(&worker_dir).unwrap();
+            tools.member = Some(worker_team.root());
+            let mut events = Vec::new();
+            let mut deltas = String::new();
+            let reply = client
+                .turn(
+                    &[Message::User {
+                        text: "coordinate".into(),
+                        images: vec![],
+                    }],
+                    &tools,
+                    |delta, _| {
+                        deltas.push_str(delta);
+                        Ok(())
+                    },
+                    |event| {
+                        // Site 2: inject mail during the tool round so it is
+                        // drained immediately after calls.run finishes.
+                        if matches!(
+                            &event,
+                            Progress::Started { name, .. } if name == "list_agents"
+                        ) {
+                            worker_team.send(Some(1), 0, "SECRET_TOOL")?;
+                        }
+                        events.push(event);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            (reply, events, deltas)
+        });
+
+        let receive = || {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .expect("supervisor request");
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            (req, body)
+        };
+
+        // Round 1 sees SECRET_START; respond with a tool call to trigger site 2.
+        let (req1, body1) = receive();
+        assert!(body1.to_string().contains("SECRET_START"), "{body1}");
+        req1.respond(Response::from_string(
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "list_agents", "arguments": "{}"}
+                        }]
+                    }
+                }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+        // Round 2 sees SECRET_TOOL; stream a premature reply so supervisor
+        // enters the end-of-turn auto-wait loop (site 3).
+        let (req2, body2) = receive();
+        assert!(body2.to_string().contains("SECRET_TOOL"), "{body2}");
+        let sse = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"content": "premature"}}]})
+        );
+        req2.respond(Response::from_string(sse).with_header(
+            tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+        ))
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while team.snapshot(0)[0].status != crate::team::Status::Waiting {
+            assert!(std::time::Instant::now() < deadline, "expected auto-wait");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Site 3: complete the child with SECRET_END to wake auto-wait.
+        child_req
+            .respond(Response::from_string(
+                json!({"choices": [{"message": {"content": "SECRET_END"}}]}).to_string(),
+            ))
+            .unwrap();
+
+        // Round 3 sees SECRET_END; finish cleanly.
+        let (req3, body3) = receive();
+        assert!(body3.to_string().contains("SECRET_END"), "{body3}");
+        req3.respond(Response::from_string(
+            json!({"choices": [{"message": {"content": "final"}}]}).to_string(),
+        ))
+        .unwrap();
+
+        let (reply, events, deltas) = worker.join().unwrap();
+        team.close();
+
+        assert_eq!(reply.text, "final");
+        assert!(deltas.contains("premature"), "{deltas:?}");
+
+        let received_positions: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, event)| {
+                matches!(event, Progress::Received(summary) if summary == "supervisor/alpha")
+                    .then_some(i)
+            })
+            .collect();
+        assert_eq!(received_positions.len(), 3, "{events:?}");
+        let started_pos = events
+            .iter()
+            .position(
+                |event| matches!(event, Progress::Started { name, .. } if name == "list_agents"),
+            )
+            .unwrap();
+        let finished_pos = events
+            .iter()
+            .position(|event| matches!(event, Progress::Finished { .. }))
+            .unwrap();
+        let superseded_pos = events
+            .iter()
+            .position(|event| matches!(event, Progress::Superseded))
+            .unwrap();
+        assert!(received_positions[0] < started_pos, "{events:?}");
+        assert!(
+            received_positions[1] > finished_pos && received_positions[1] < superseded_pos,
+            "{events:?}"
+        );
+        assert_eq!(received_positions[2], superseded_pos + 1, "{events:?}");
+
+        let rendered_events = format!("{events:?}");
+        for secret in ["SECRET_START", "SECRET_TOOL", "SECRET_END"] {
+            assert!(!rendered_events.contains(secret), "{rendered_events}");
+        }
     }
 }

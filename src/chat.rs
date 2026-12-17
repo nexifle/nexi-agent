@@ -254,6 +254,16 @@ pub fn clean(text: &str) -> String {
         .filter(|c| *c == '\n' || !c.is_control())
         .collect()
 }
+
+fn sanitize_action_target(raw: &str) -> String {
+    let cleaned = clean(raw).replace('\n', " ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "team".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
 #[derive(Default)]
 pub struct Composer {
     pub width: usize,
@@ -899,15 +909,37 @@ impl Chat {
                     state: ActionState::Running,
                 });
             }
-            Progress::Finished { error } => self.finish_action(error.as_deref()),
+            Progress::Finished {
+                error,
+                name,
+                target,
+            } => self.finish_action(error.as_deref(), name, target.as_deref()),
+            Progress::Received(summary) => {
+                self.streaming = None;
+                if self.last_activity().is_none() {
+                    self.messages.push(('◆', String::new()));
+                }
+                let group = self.activities.entry(self.messages.len() - 1).or_default();
+                group.actions.push(Action {
+                    name: "receive_mail".into(),
+                    target: sanitize_action_target(&summary),
+                    state: ActionState::Succeeded,
+                });
+            }
         }
     }
 
-    fn finish_action(&mut self, error: Option<&str>) {
+    fn finish_action(&mut self, error: Option<&str>, name: Option<&str>, target: Option<&str>) {
         if let Some(group) = self.activities.values_mut().next_back()
             && let Some(action) = group.actions.last_mut()
             && action.state == ActionState::Running
         {
+            if let Some(name) = name {
+                action.name = name.to_owned();
+            }
+            if let Some(target) = target {
+                action.target = sanitize_action_target(target);
+            }
             action.state = error.map_or(ActionState::Succeeded, |e| ActionState::Failed(e.into()));
             group.failures += usize::from(error.is_some());
         }
@@ -924,7 +956,7 @@ impl Chat {
 
     fn detach_turn(&mut self) -> Option<usize> {
         // Cancellation can skip a tool's Finished event.
-        self.finish_action(Some("Interrupted"));
+        self.finish_action(Some("Interrupted"), None, None);
         self.retry = None;
         self.streaming.take()
     }
@@ -1773,7 +1805,11 @@ mod tests {
         chat.input(b"instead\r");
         assert!(chat.activities[&0].running());
         assert_eq!(chat.activities[&0].failures, 0);
-        chat.progress(Progress::Finished { error: None });
+        chat.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
         assert!(!chat.activities[&0].running());
         assert_eq!(chat.activities[&0].failures, 0);
 
@@ -2771,5 +2807,121 @@ models = [{ id = "m", context_window = 200000 }]
         assert!(filtered.expire_escape());
         assert!(filtered.composer_panel.is_none());
         assert!(filtered.draft.is_empty() && filtered.cursor == 0);
+    }
+
+    #[test]
+    fn mail_progress_updates_wait_agent_and_appends_received() {
+        use crate::llm::Progress;
+
+        let mut chat = Chat {
+            status: Some("test".into()),
+            waiting: true,
+            ..Default::default()
+        };
+
+        // wait_agent updates in place to receive_mail on arrival without bumping failures.
+        chat.progress(Progress::Started {
+            name: "wait_agent".into(),
+            target: "team".into(),
+        });
+        chat.progress(Progress::Finished {
+            error: None,
+            name: Some("receive_mail"),
+            target: Some("supervisor/rani (failed)".into()),
+        });
+        let group = &chat.activities[&0];
+        assert_eq!(group.actions.len(), 1);
+        assert_eq!(group.failures, 0);
+        assert_eq!(group.actions[0].name, "receive_mail");
+        assert_eq!(group.actions[0].target, "supervisor/rani (failed)");
+        assert!(group.actions[0].state == ActionState::Succeeded);
+
+        // Finished never mutates an already-Succeeded action in place.
+        chat.progress(Progress::Finished {
+            error: None,
+            name: Some("receive_mail"),
+            target: Some("should-not-overwrite".into()),
+        });
+        assert_eq!(
+            chat.activities[&0].actions[0].target,
+            "supervisor/rani (failed)"
+        );
+
+        // Empty wait_agent updates target to "team · no updates".
+        chat.progress(Progress::Started {
+            name: "wait_agent".into(),
+            target: "team".into(),
+        });
+        chat.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: Some("team · no updates".into()),
+        });
+        let group = &chat.activities[&0];
+        assert_eq!(group.actions.len(), 2);
+        assert_eq!(group.actions[1].name, "wait_agent");
+        assert_eq!(group.actions[1].target, "team · no updates");
+        assert!(group.actions[1].state == ActionState::Succeeded);
+
+        // Blank/control target on Finished falls back to "team".
+        chat.progress(Progress::Started {
+            name: "wait_agent".into(),
+            target: "team".into(),
+        });
+        chat.progress(Progress::Finished {
+            error: None,
+            name: Some("receive_mail"),
+            target: Some("  \t\r\n\x07 ".into()),
+        });
+        assert_eq!(chat.activities[&0].actions[2].name, "receive_mail");
+        assert_eq!(chat.activities[&0].actions[2].target, "team");
+
+        // Progress::Received appends to trailing activity group, sanitizes, and falls back.
+        chat.progress(Progress::Received("supervisor/a\n\t\x07\x1b[31m".into()));
+        let sanitized = &chat.activities[&0].actions[3];
+        assert_eq!(sanitized.name, "receive_mail");
+        assert!(sanitized.state == ActionState::Succeeded);
+        assert!(
+            !sanitized
+                .target
+                .chars()
+                .any(|c| c.is_control() || c == '\n')
+        );
+        assert!(sanitized.target.contains("supervisor/a"));
+
+        chat.progress(Progress::Received("   \n\x00".into()));
+        assert_eq!(chat.activities[&0].actions[4].target, "team");
+        assert_eq!(chat.messages.len(), 1);
+
+        // Streaming followed directly by Received clears streaming and opens a new group.
+        chat.append_delta("partial");
+        assert!(chat.streaming.is_some());
+        chat.progress(Progress::Received("supervisor/b".into()));
+        assert!(chat.streaming.is_none());
+        assert_eq!(chat.messages.len(), 3);
+        assert_eq!(chat.messages[2].0, '◆');
+        assert_eq!(chat.activities[&2].actions.len(), 1);
+        assert_eq!(chat.activities[&2].actions[0].target, "supervisor/b");
+
+        // Superseded followed by Received still pops the premature streamed reply.
+        chat.append_delta("premature");
+        assert_eq!(chat.messages.len(), 4);
+        chat.progress(Progress::Superseded);
+        chat.progress(Progress::Received("supervisor/c".into()));
+        assert!(chat.streaming.is_none());
+        assert!(chat.messages.iter().all(|(_, text)| text != "premature"));
+        assert_eq!(chat.messages.len(), 3);
+        assert_eq!(chat.activities[&2].actions.len(), 2);
+        assert_eq!(chat.activities[&2].actions[1].target, "supervisor/c");
+
+        // After a user message, Superseded + Received pops the reply and starts a new group.
+        chat.messages.push(('›', "next".into()));
+        chat.append_delta("premature-2");
+        chat.progress(Progress::Superseded);
+        chat.progress(Progress::Received("supervisor/d".into()));
+        assert!(chat.messages.iter().all(|(_, text)| text != "premature-2"));
+        assert_eq!(chat.messages.last().map(|(m, _)| *m), Some('◆'));
+        let last_id = chat.messages.len() - 1;
+        assert_eq!(chat.activities[&last_id].actions[0].target, "supervisor/d");
     }
 }

@@ -1,5 +1,8 @@
 //! Assemble a complete provider turn before allowing any side effects.
-use super::{Api, context, tools::Tools};
+use super::{
+    Api, context,
+    tools::{MailOutcome, Tools},
+};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -22,7 +25,12 @@ pub enum Progress {
     },
     Finished {
         error: Option<String>,
+        name: Option<&'static str>,
+        target: Option<String>,
     },
+    /// Incoming team mail outside `wait_agent`. Contains only a sanitized
+    /// sender and status summary, never raw message body content.
+    Received(String),
 }
 
 #[derive(Default)]
@@ -239,8 +247,12 @@ impl Calls {
                     prepared = prepare_reads(&tools.root, &calls[index..]).into_iter();
                 }
             }
-            let (result, exit) = match prepared.next().flatten() {
-                Some(source) => (tools.finish_read(&call.id, args.clone(), source), None),
+            let (result, exit, mail) = match prepared.next().flatten() {
+                Some(source) => (
+                    tools.finish_read(&call.id, args.clone(), source),
+                    None,
+                    None,
+                ),
                 None => tools.execute(&call.id, &call.name, &call.arguments, index),
             };
             let mut observation = context::Observation::capture(
@@ -253,32 +265,44 @@ impl Calls {
             );
             observation.images = result.images().len();
             observations.push(observation);
-            notify(Progress::Finished {
-                error: result.is_error().then(|| {
-                    if call.name == "exec" {
-                        if let Some(code) = exit {
-                            return format!("Command failed (exit code {code})");
+            let error = result.is_error().then(|| {
+                if call.name == "exec" {
+                    if let Some(code) = exit {
+                        return format!("Command failed (exit code {code})");
+                    }
+                    return "Command failed".to_owned();
+                }
+                match call.name.as_str() {
+                    "read" => match result.content().split(':').next() {
+                        Some("AGT_READ_NOT_FOUND") => "Not found",
+                        Some("AGT_READ_OUTSIDE_WORKSPACE" | "AGT_READ_UNSAFE_PATH") => {
+                            "Path blocked"
                         }
-                        return "Command failed".to_owned();
-                    }
-                    match call.name.as_str() {
-                        "read" => match result.content().split(':').next() {
-                            Some("AGT_READ_NOT_FOUND") => "Not found",
-                            Some("AGT_READ_OUTSIDE_WORKSPACE" | "AGT_READ_UNSAFE_PATH") => {
-                                "Path blocked"
-                            }
-                            Some("AGT_READ_IS_DIRECTORY") => "Is a directory",
-                            Some("AGT_READ_FORBIDDEN") => "Access denied",
-                            Some("AGT_READ_BINARY") => "Binary file",
-                            Some("AGT_READ_LIMIT_EXCEEDED") => "Read limit exceeded",
-                            _ => "Read failed",
-                        },
-                        "write" => "Write failed",
-                        "edit" => "Edit failed",
-                        _ => "Failed",
-                    }
-                    .to_owned()
-                }),
+                        Some("AGT_READ_IS_DIRECTORY") => "Is a directory",
+                        Some("AGT_READ_FORBIDDEN") => "Access denied",
+                        Some("AGT_READ_BINARY") => "Binary file",
+                        Some("AGT_READ_LIMIT_EXCEEDED") => "Read limit exceeded",
+                        _ => "Read failed",
+                    },
+                    "write" => "Write failed",
+                    "edit" => "Edit failed",
+                    _ => "Failed",
+                }
+                .to_owned()
+            });
+            let (name, target) = if error.is_some() {
+                (None, None)
+            } else {
+                match mail {
+                    Some(MailOutcome::Received(summary)) => (Some("receive_mail"), Some(summary)),
+                    Some(MailOutcome::Empty) => (None, Some("team · no updates".into())),
+                    None => (None, None),
+                }
+            };
+            notify(Progress::Finished {
+                error,
+                name,
+                target,
             })?;
             let message = match api {
                 Api::ChatCompletions => {
@@ -412,10 +436,19 @@ mod tests {
         assert_eq!(
             events[2],
             Progress::Finished {
-                error: Some("Not found".into())
+                error: Some("Not found".into()),
+                name: None,
+                target: None,
             }
         );
-        assert_eq!(events[28], Progress::Finished { error: None });
+        assert_eq!(
+            events[28],
+            Progress::Finished {
+                error: None,
+                name: None,
+                target: None,
+            }
+        );
     }
 
     #[test]
@@ -446,7 +479,14 @@ mod tests {
             assert_eq!(events.len(), 10);
             for i in 0..5 {
                 assert!(matches!(events[2 * i], Progress::Started { .. }));
-                assert_eq!(events[2 * i + 1], Progress::Finished { error: None });
+                assert_eq!(
+                    events[2 * i + 1],
+                    Progress::Finished {
+                        error: None,
+                        name: None,
+                        target: None,
+                    }
+                );
                 let result = &body["input"][5 + i];
                 assert_eq!(result["call_id"], i.to_string());
                 let expected = if i == 0 || (parallel && i < 4) {
@@ -476,7 +516,7 @@ mod tests {
         let mut errors = Vec::new();
         let (observations, steered) = calls
             .run(Api::Responses, &tools, &mut body, "", true, |event| {
-                if let Progress::Finished { error } = event {
+                if let Progress::Finished { error, .. } = event {
                     errors.push(error);
                 }
                 Ok(())
@@ -502,7 +542,7 @@ mod tests {
             .strip_prefix("Revision: ")
             .unwrap();
         let args = json!({"path":"file","rev":rev,"edits":[{"op":"replace","range":[1,1],"text":"edited"}]});
-        let (result, _) = tools.execute("edit-id", "edit", &args.to_string(), 0);
+        let (result, _, _) = tools.execute("edit-id", "edit", &args.to_string(), 0);
         assert!(!result.is_error(), "{}", result.content());
         assert_eq!(
             std::fs::read_to_string(dir.path().join("file")).unwrap(),
@@ -775,5 +815,158 @@ mod tests {
             started[34],
             ("send_message".into(), "supervisor/worker".into())
         );
+    }
+
+    #[test]
+    fn wait_agent_progress_reports_mail_empty_and_errors() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api": "responses",
+            "base_url": format!("http://{}/v1", server.server_addr()),
+            "models": ["test"]
+        }))
+        .unwrap();
+        let client = Llm::new(&provider, "test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let run_wait = |tools: &Tools, arguments: &str| -> (Vec<Progress>, String) {
+            let mut calls = Calls::default();
+            calls.finished_item(&json!({
+                "type": "function_call",
+                "call_id": "w-1",
+                "name": "wait_agent",
+                "arguments": arguments
+            }));
+            let mut body = json!({"input": []});
+            let mut events = Vec::new();
+            calls
+                .run(Api::Responses, tools, &mut body, "", false, |event| {
+                    events.push(event);
+                    Ok(())
+                })
+                .unwrap();
+            let output = body["input"][1]["output"].as_str().unwrap().to_owned();
+            (events, output)
+        };
+
+        // Without a member, wait_agent reports Failed / Unknown tool.
+        let bare_tools = Tools::new(dir.path()).unwrap();
+        let (events, output) = run_wait(&bare_tools, "{}");
+        assert_eq!(output, "Unknown tool");
+        assert_eq!(
+            events,
+            vec![
+                Progress::Started {
+                    name: "wait_agent".into(),
+                    target: "team".into(),
+                },
+                Progress::Finished {
+                    error: Some("Failed".into()),
+                    name: None,
+                    target: None,
+                },
+            ]
+        );
+
+        let team = crate::team::Team::new(client, dir.path().into());
+        let mut tools = Tools::new(dir.path()).unwrap();
+        tools.member = Some(team.root());
+
+        // Invalid JSON emits Failed with the standard error message.
+        let (events, output) = run_wait(&tools, "{");
+        assert_eq!(output, "Invalid JSON arguments");
+        assert_eq!(
+            events[1],
+            Progress::Finished {
+                error: Some("Failed".into()),
+                name: None,
+                target: None,
+            }
+        );
+
+        // Non-object JSON matches list_agents (accepted as valid JSON by Tools::execute).
+        let (list_out, _, _) = tools.execute("l-1", "list_agents", "[]", 0);
+        let (wait_out, _, wait_outcome) = tools.execute("w-2", "wait_agent", "[]", 0);
+        assert!(!list_out.is_error());
+        assert!(!wait_out.is_error());
+        assert_eq!(wait_out.content(), crate::team::NO_MAIL_UPDATES);
+        assert_eq!(wait_outcome, Some(MailOutcome::Empty));
+
+        // Empty wait_agent transitions target to "team · no updates".
+        let (events, output) = run_wait(&tools, "{}");
+        assert_eq!(output, crate::team::NO_MAIL_UPDATES);
+        assert_eq!(
+            events[1],
+            Progress::Finished {
+                error: None,
+                name: None,
+                target: Some("team · no updates".into()),
+            }
+        );
+
+        // Pending mail from a child rewrites name to "receive_mail" with summary only.
+        team.root()
+            .call("spawn_agent", &json!({"name": "rani", "task": "hold"}))
+            .unwrap();
+        let child_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("child request");
+        team.send(Some(1), 0, "SECRET_MAIL_BODY").unwrap();
+        let (events, output) = run_wait(&tools, "{}");
+        assert_eq!(output, "From supervisor/rani · SECRET_MAIL_BODY");
+        assert_eq!(
+            events[1],
+            Progress::Finished {
+                error: None,
+                name: Some("receive_mail"),
+                target: Some("supervisor/rani".into()),
+            }
+        );
+
+        // Closing the team while wait_agent is blocked produces Failed with no MailOutcome.
+        let team_close = team.clone();
+        let root_path = dir.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let mut wait_tools = Tools::new(&root_path).unwrap();
+            wait_tools.member = Some(team_close.root());
+            let mut calls = Calls::default();
+            calls.finished_item(&json!({
+                "type": "function_call",
+                "call_id": "w-3",
+                "name": "wait_agent",
+                "arguments": "{}"
+            }));
+            let mut body = json!({"input": []});
+            let mut events = Vec::new();
+            calls
+                .run(Api::Responses, &wait_tools, &mut body, "", false, |event| {
+                    events.push(event);
+                    Ok(())
+                })
+                .unwrap();
+            let output = body["input"][1]["output"].as_str().unwrap().to_owned();
+            (events, output)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while team.snapshot(0)[0].status != crate::team::Status::Waiting {
+            assert!(std::time::Instant::now() < deadline, "wait_agent stuck");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        team.close();
+        let (events, output) = worker.join().unwrap();
+        assert_eq!(output, "Agent stopped");
+        assert_eq!(
+            events[1],
+            Progress::Finished {
+                error: Some("Failed".into()),
+                name: None,
+                target: None,
+            }
+        );
+        let _ = child_req.respond(Response::from_string(
+            json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]})
+                .to_string(),
+        ));
     }
 }

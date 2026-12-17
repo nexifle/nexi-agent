@@ -296,6 +296,7 @@ fn draw_activity(frame: &mut String, group: &crate::chat::Activity, row: usize, 
         "send_message" => ("Messaging", "Messaged"),
         "list_agents" | "list_models" => ("Listing", "Listed"),
         "wait_agent" => ("Waiting for", "Checked"),
+        "receive_mail" => ("Receiving", "Received"),
         _ => ("Calling", "Called"),
     };
     let (label, tint) = match &action.state {
@@ -2579,7 +2580,11 @@ mod tests {
         let frame = renderer.render(&mut chat, (80, 24));
         assert!(frame.contains("Reading") && !frame.contains("Thinking"));
         assert_eq!(frame.matches("Checking files").count(), 1);
-        chat.progress(Finished { error: None });
+        chat.progress(Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
         assert!(renderer.render(&mut chat, (80, 24)).contains("Thinking"));
         chat.progress(Started {
             name: "exec".into(),
@@ -2590,6 +2595,8 @@ mod tests {
         assert!(!frame.contains("private") && !frame.contains("\x1b[2J"));
         chat.progress(Finished {
             error: Some("Command failed (exit code 7)".into()),
+            name: None,
+            target: None,
         });
         chat.append_delta("**Do");
         renderer.render(&mut chat, (12, 8));
@@ -3148,7 +3155,11 @@ mod tests {
                 name: "exec".into(),
                 target: target.into(),
             });
-            chat.progress(Finished { error: None });
+            chat.progress(Finished {
+                error: None,
+                name: None,
+                target: None,
+            });
             renderer.render(&mut chat, (80, 24));
             if target == "second" {
                 chat.messages.push(('›', "adjust".into()));
@@ -3193,7 +3204,11 @@ mod tests {
                 target: command.into(),
             });
             renderer.render(&mut chat, (80, 24));
-            chat.progress(Finished { error: None });
+            chat.progress(Finished {
+                error: None,
+                name: None,
+                target: None,
+            });
             renderer.render(&mut chat, (80, 24));
         }
         chat.finish(Ok(crate::usage::Reply {
@@ -3240,12 +3255,20 @@ mod tests {
             name: "exec".into(),
             target: "first command".into(),
         });
-        chat.progress(Finished { error: None });
+        chat.progress(Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
         chat.progress(Started {
             name: "read".into(),
             target: "second file".into(),
         });
-        chat.progress(Finished { error: None });
+        chat.progress(Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
         renderer.render(&mut chat, size);
 
         let mut check = |chat: &mut Chat| {
@@ -3264,5 +3287,189 @@ mod tests {
             chat.append_delta(delta);
             check(&mut chat);
         }
+    }
+
+    #[test]
+    fn activity_renders_received_mail_alignment_truncation_and_round_trip() {
+        use crate::{
+            chat::{Action, ActionState, Activity},
+            llm::Progress::*,
+            storage::SessionDir,
+        };
+
+        let row_text = |group: &Activity, row: usize, width: usize| -> String {
+            let mut buf = String::new();
+            draw_activity(&mut buf, group, row, width);
+            crate::team::strip_ansi(&buf)
+        };
+
+        // Alignment: Received matches Messaged (both 8 chars, gap 1).
+        let group = Activity {
+            actions: vec![
+                Action {
+                    name: "send_message".into(),
+                    target: "supervisor/rani".into(),
+                    state: ActionState::Succeeded,
+                },
+                Action {
+                    name: "receive_mail".into(),
+                    target: "supervisor/rani".into(),
+                    state: ActionState::Succeeded,
+                },
+            ],
+            failures: 0,
+        };
+        let sent_row = row_text(&group, 1, 60);
+        let recv_row = row_text(&group, 2, 60);
+        assert!(
+            sent_row.contains("Messaged supervisor/rani"),
+            "{sent_row:?}"
+        );
+        assert!(
+            recv_row.contains("Received supervisor/rani"),
+            "{recv_row:?}"
+        );
+        assert_eq!(
+            sent_row.find("supervisor/rani"),
+            recv_row.find("supervisor/rani")
+        );
+
+        // Single-row empty wait_agent and legacy wait_agent/team rendering.
+        let empty_group = Activity {
+            actions: vec![Action {
+                name: "wait_agent".into(),
+                target: "team · no updates".into(),
+                state: ActionState::Succeeded,
+            }],
+            failures: 0,
+        };
+        assert!(
+            row_text(&empty_group, 0, 60).contains("Checked team · no updates"),
+            "{:?}",
+            row_text(&empty_group, 0, 60)
+        );
+
+        // Narrow widths preserve trailing (failed), +N, and no updates via compact().
+        let failed_group = Activity {
+            actions: vec![Action {
+                name: "receive_mail".into(),
+                target: "supervisor/long_worker_name (failed)".into(),
+                state: ActionState::Succeeded,
+            }],
+            failures: 0,
+        };
+        let narrow_failed = row_text(&failed_group, 0, 24);
+        assert!(
+            narrow_failed.contains('…') && narrow_failed.ends_with("(failed)"),
+            "{narrow_failed:?}"
+        );
+
+        let overflow_group = Activity {
+            actions: vec![Action {
+                name: "receive_mail".into(),
+                target: "supervisor/a, supervisor/b, supervisor/c +2".into(),
+                state: ActionState::Succeeded,
+            }],
+            failures: 0,
+        };
+        let narrow_overflow = row_text(&overflow_group, 0, 24);
+        assert!(
+            narrow_overflow.contains('…') && narrow_overflow.ends_with("+2"),
+            "{narrow_overflow:?}"
+        );
+
+        let narrow_empty = row_text(&empty_group, 0, 20);
+        assert!(
+            narrow_empty.contains('…') && narrow_empty.ends_with("no updates"),
+            "{narrow_empty:?}"
+        );
+
+        // Incremental Renderer repaint on wait_agent -> receive_mail and Superseded -> Received.
+        let mut chat = Chat::default();
+        chat.status = Some("test".into());
+        chat.input(b"check\r");
+        let mut renderer = Renderer::default();
+        chat.progress(Started {
+            name: "wait_agent".into(),
+            target: "team".into(),
+        });
+        let waiting = crate::team::strip_ansi(renderer.render(&mut chat, (80, 24)));
+        assert!(waiting.contains("Waiting for team"), "{waiting}");
+
+        chat.progress(Finished {
+            error: None,
+            name: Some("receive_mail"),
+            target: Some("supervisor/rani".into()),
+        });
+        let updated = crate::team::strip_ansi(renderer.render(&mut chat, (80, 24)));
+        assert!(updated.contains("Received supervisor/rani"), "{updated}");
+        assert!(!updated.contains("Waiting for"), "{updated}");
+
+        chat.append_delta("premature");
+        let _ = renderer.render(&mut chat, (80, 24));
+        chat.progress(Superseded);
+        chat.progress(Received("supervisor/rani (failed)".into()));
+        let after = crate::team::strip_ansi(renderer.render(&mut chat, (80, 24)));
+        assert!(
+            after.contains("Received supervisor/rani (failed)"),
+            "{after}"
+        );
+        assert!(!after.contains("premature"), "{after}");
+        let mut fresh = Renderer::default();
+        assert_eq!(renderer.history.extra, {
+            fresh.render(&mut chat, (80, 24));
+            fresh.history.extra
+        });
+
+        // Legacy wait_agent/team and persisted receive_mail round-trip via save_chat/restore_chat.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::pending(temp.path(), chrono::Local::now().date_naive());
+        let mut persisted = Chat::default();
+        persisted.directory = Some(dir.clone());
+        persisted.messages.push(('›', "hi".into()));
+        persisted.messages.push(('◆', String::new()));
+        persisted.activities.insert(
+            1,
+            Activity {
+                actions: vec![
+                    Action {
+                        name: "wait_agent".into(),
+                        target: "team".into(),
+                        state: ActionState::Succeeded,
+                    },
+                    Action {
+                        name: "receive_mail".into(),
+                        target: "supervisor/rani (failed)".into(),
+                        state: ActionState::Succeeded,
+                    },
+                ],
+                failures: 0,
+            },
+        );
+        persisted.save_chat().unwrap();
+
+        let mut restored = Chat::default();
+        restored.restore_chat(dir).unwrap();
+        let restored_group = &restored.activities[&1];
+        assert_eq!(restored_group.failures, 0);
+        assert!(
+            row_text(restored_group, 1, 60).contains("Checked team"),
+            "{:?}",
+            row_text(restored_group, 1, 60)
+        );
+        let legacy_single = Activity {
+            actions: vec![Action {
+                name: restored_group.actions[0].name.clone(),
+                target: restored_group.actions[0].target.clone(),
+                state: ActionState::Succeeded,
+            }],
+            failures: 0,
+        };
+        assert!(row_text(&legacy_single, 0, 60).contains("Checked team"));
+        assert!(
+            row_text(restored_group, 2, 60).contains("Received supervisor/rani (failed)"),
+            "{:?}",
+            row_text(restored_group, 2, 60)
+        );
     }
 }
