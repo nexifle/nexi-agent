@@ -44,7 +44,6 @@ pub enum SettingSection {
 }
 
 impl SettingSection {
-    #[allow(dead_code, reason = "used by the /config settings view")]
     pub fn title(&self) -> &'static str {
         match self {
             Self::Compaction => "Compaction",
@@ -112,12 +111,12 @@ pub struct SettingSpec {
 
 const AUTO_COMPACT_SCOPE_OPTIONS: &[EnumOption] = &[
     EnumOption {
-        value: "total",
-        label: "total",
+        value: AutoCompactScope::Total.as_str(),
+        label: AutoCompactScope::Total.as_str(),
     },
     EnumOption {
-        value: "body_after_prefix",
-        label: "body_after_prefix",
+        value: AutoCompactScope::BodyAfterPrefix.as_str(),
+        label: AutoCompactScope::BodyAfterPrefix.as_str(),
     },
 ];
 
@@ -283,7 +282,6 @@ impl SettingId {
     }
 
     /// Parses inline user input for this setting. Empty input resets to the default.
-    #[allow(dead_code, reason = "used by the /config settings view")]
     pub fn parse_input(self, raw: &str) -> std::result::Result<SettingPatch, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -293,7 +291,19 @@ impl SettingId {
         match spec.kind {
             SettingKind::TokenCount { min, max } => {
                 let tokens = parse_token_count(trimmed, min, max)?;
-                Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(tokens)))
+                match self {
+                    Self::AutoCompactTokenLimit => {
+                        Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(tokens)))
+                    }
+                    Self::AutoCompactScope
+                    | Self::PostTurnCompactThresholdPercent
+                    | Self::ScrollLines
+                    | Self::PasteCollapseLines
+                    | Self::RequestTimeoutSecs
+                    | Self::MaxRetries => {
+                        unreachable!("non-token-count setting matched SettingKind::TokenCount")
+                    }
+                }
             }
             SettingKind::Enum(options) => {
                 let matched = options.iter().find(|option| {
@@ -310,7 +320,19 @@ impl SettingId {
                 let value = parse_bounded_u64(body, 0, 100, spec.label)?;
                 let percent = u8::try_from(value)
                     .map_err(|_| format!("{} must be between 0 and 100", spec.label))?;
-                Ok(SettingPatch::PostTurnCompactThresholdPercent(percent))
+                match self {
+                    Self::PostTurnCompactThresholdPercent => {
+                        Ok(SettingPatch::PostTurnCompactThresholdPercent(percent))
+                    }
+                    Self::AutoCompactTokenLimit
+                    | Self::AutoCompactScope
+                    | Self::ScrollLines
+                    | Self::PasteCollapseLines
+                    | Self::RequestTimeoutSecs
+                    | Self::MaxRetries => {
+                        unreachable!("non-percent setting matched SettingKind::Percent")
+                    }
+                }
             }
             SettingKind::Integer { min, max, unit, .. } => {
                 let body = match unit {
@@ -348,7 +370,6 @@ impl SettingId {
     }
 
     /// Advances an enum setting to its next option; returns `None` for non-enum settings.
-    #[allow(dead_code, reason = "used by the /config settings view")]
     pub fn cycle_value(self, config: &Config) -> Option<SettingPatch> {
         let SettingKind::Enum(options) = self.spec().kind else {
             return None;
@@ -388,7 +409,6 @@ impl SettingPatch {
     }
 
     /// Returns `true` when updating this setting requires rebuilding the active LLM client.
-    #[allow(dead_code, reason = "used by the /config settings view")]
     pub fn affects_client(&self) -> bool {
         self.id().spec().effect == SettingEffect::NextTurn
     }
@@ -786,7 +806,6 @@ impl Config {
     }
 
     /// Formats the current display value of `id` for the `/config` view.
-    #[allow(dead_code, reason = "used by the /config settings view")]
     pub fn format_setting(&self, id: SettingId) -> String {
         let spec = id.spec();
         match (self.setting_value(id), spec.kind) {
@@ -828,7 +847,6 @@ impl Config {
     }
 
     /// Returns the initial editable text when opening an inline editor for `id`.
-    #[allow(dead_code, reason = "used by the /config settings view")]
     pub fn format_setting_input(&self, id: SettingId) -> String {
         match self.setting_value(id) {
             SettingPatch::AutoCompactTokenLimit(None) => String::new(),
@@ -843,7 +861,6 @@ impl Config {
     }
 
     /// Returns `true` when `id` currently equals its built-in default value.
-    #[allow(dead_code, reason = "used by the /config settings view")]
     pub fn setting_is_default(&self, id: SettingId) -> bool {
         self.setting_value(id).is_default()
     }
@@ -851,13 +868,16 @@ impl Config {
     /// Atomically updates a single global setting on disk while preserving
     /// comments, formatting, and concurrent edits to every other key.
     ///
-    /// Creates missing parent directories with mode `0o700`, handles a missing
-    /// `config.toml` by starting from an empty document, removes the key when
-    /// reset to its default, and validates the full configuration before saving.
-    #[allow(dead_code, reason = "used by the /config settings view")]
+    /// Creates missing parent directories with mode `0o700`, skips creating an
+    /// empty file when `path` is absent and `patch` already equals its default,
+    /// removes the key when reset to its default, and validates the full
+    /// configuration before saving.
     pub fn save_setting(path: &Path, patch: SettingPatch) -> Result<Self> {
         use toml_edit::DocumentMut;
         patch.validate()?;
+        if !path.exists() && patch.is_default() {
+            return Ok(Self::default());
+        }
         let (target, lock_dir) = if path.exists() {
             let resolved = path.canonicalize()?;
             let lock_dir = non_empty_parent(&resolved).to_path_buf();
@@ -872,15 +892,20 @@ impl Config {
         directory
             .lock()
             .with_context(|| lock_dir.display().to_string())?;
-        let mut doc = match fs::read_to_string(&target) {
-            Ok(text) => text
-                .parse::<DocumentMut>()
-                .map_err(|_| anyhow::anyhow!("Invalid TOML in configuration"))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => DocumentMut::new(),
+        let (existed, mut doc) = match fs::read_to_string(&target) {
+            Ok(text) => (
+                true,
+                text.parse::<DocumentMut>()
+                    .map_err(|_| anyhow::anyhow!("Invalid TOML in configuration"))?,
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (false, DocumentMut::new()),
             Err(error) => return Err(error.into()),
         };
         patch.apply(&mut doc)?;
         let text = doc.to_string();
+        if !existed && text.is_empty() {
+            return Ok(Self::default());
+        }
         let updated: Self =
             toml::from_str(&text).map_err(|_| anyhow::anyhow!("Invalid configuration"))?;
         updated.validate()?;
@@ -6660,6 +6685,21 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
         // Invalid patch on missing path does not create parent dir or file.
         assert!(Config::save_setting(&path, SettingPatch::ScrollLines(0)).is_err());
         assert!(!missing_dir.exists());
+
+        // Default patch on missing path returns defaults without creating parent dir or file.
+        for default_patch in [
+            SettingPatch::AutoCompactTokenLimit(None),
+            SettingPatch::AutoCompactScope(AutoCompactScope::Total),
+            SettingPatch::ScrollLines(DEFAULT_SCROLL_LINES),
+            SettingPatch::MaxRetries(DEFAULT_MAX_RETRIES),
+        ] {
+            assert_eq!(
+                Config::save_setting(&path, default_patch).unwrap(),
+                Config::default()
+            );
+            assert!(!missing_dir.exists());
+            assert!(!path.exists());
+        }
 
         // Valid patch creates missing parent dir (0700) and file (0600) with no stray .tmp.
         let created = Config::save_setting(&path, SettingPatch::ScrollLines(6)).unwrap();
