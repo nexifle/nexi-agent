@@ -294,6 +294,7 @@ fn draw_activity(frame: &mut String, group: &crate::chat::Activity, row: usize, 
         "edit" => ("Editing", "Edited"),
         "spawn_agent" => ("Starting", "Started"),
         "send_message" => ("Messaging", "Messaged"),
+        "stop_agent" => ("Stopping", "Stopped"),
         "list_agents" | "list_models" => ("Listing", "Listed"),
         "wait_agent" => ("Waiting for", "Checked"),
         "receive_mail" => ("Receiving", "Received"),
@@ -3348,6 +3349,32 @@ mod tests {
             row_text(&empty_group, 0, 60).contains("Checked team · no updates"),
             "{:?}",
             row_text(&empty_group, 0, 60)
+        );
+
+        let stop_group = Activity {
+            actions: vec![
+                Action {
+                    name: "stop_agent".into(),
+                    target: "supervisor/worker".into(),
+                    state: ActionState::Running,
+                },
+                Action {
+                    name: "stop_agent".into(),
+                    target: "supervisor/worker".into(),
+                    state: ActionState::Succeeded,
+                },
+            ],
+            failures: 0,
+        };
+        assert!(
+            row_text(&stop_group, 1, 60).contains("Stopping supervisor/worker"),
+            "{:?}",
+            row_text(&stop_group, 1, 60)
+        );
+        assert!(
+            row_text(&stop_group, 2, 60).contains("Stopped supervisor/worker"),
+            "{:?}",
+            row_text(&stop_group, 2, 60)
         );
 
         // Narrow widths preserve trailing (failed), +N, and no updates via compact().

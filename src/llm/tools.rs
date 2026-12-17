@@ -89,6 +89,7 @@ pub(crate) struct SteerQueue {
 
 pub struct Tools {
     pub(crate) root: PathBuf,
+    pub(crate) extra_read_root: Option<PathBuf>,
     pub(crate) member: Option<crate::team::Member>,
     tools: Vec<Box<dyn Tool>>,
     session: EditSession,
@@ -123,6 +124,7 @@ impl Tools {
         .build()?;
         Ok(Self {
             root,
+            extra_read_root: None,
             tools,
             session,
             exec,
@@ -133,6 +135,10 @@ impl Tools {
             context: super::context::Engine::new()?.into(),
             member: None,
         })
+    }
+
+    pub(crate) fn set_extra_read_root(&mut self, dir: PathBuf) {
+        self.extra_read_root = Some(dir);
     }
 
     // Only shared instructions belong in the system message or tool schemas.
@@ -232,16 +238,21 @@ impl Tools {
 
     // ReadTool locks the shared EditSession *before* lookup. Move only the
     // expensive host I/O outside that lock; register snapshots in call order.
-    pub(super) fn prepare_read(root: &Path, args: &str) -> Option<PreparedRead> {
+    pub(super) fn prepare_read(
+        root: &Path,
+        extra_read_root: Option<&Path>,
+        args: &str,
+    ) -> Option<PreparedRead> {
         let input: serde_json::Value = serde_json::from_str(args).ok()?;
         let path = input["path"].as_str()?;
         if path.is_empty() || path.trim() != path {
             return None;
         }
-        let node = futures_executor::block_on(Workspace(root.to_owned()).lookup(path));
+        let (node, readonly) = lookup_read(root, extra_read_root, path);
         Some(PreparedRead {
             path: path.to_owned(),
             node: Some(node).into(),
+            readonly,
         })
     }
 
@@ -251,12 +262,17 @@ impl Tools {
         input: serde_json::Value,
         source: PreparedRead,
     ) -> ToolOutput {
+        let readonly = source.readonly;
         ReadTool::new(source, ReadConfig::new())
             .and_then(|tool| {
-                futures_executor::block_on(
+                // Omit EditSession for read-only session detail snapshots so they
+                // never fail with AGT_READ_UNSAFE_PATH or emit a Revision header.
+                let tool = if readonly {
+                    tool
+                } else {
                     tool.with_session(self.session.clone())
-                        .call(&CallContext::with_call_id(id), input),
-                )
+                };
+                futures_executor::block_on(tool.call(&CallContext::with_call_id(id), input))
             })
             .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()))
     }
@@ -314,11 +330,33 @@ impl Tools {
     }
 
     #[cfg(test)]
-    fn call(&self, id: &str, name: &str, args: &str) -> ToolOutput {
+    pub(crate) fn call(&self, id: &str, name: &str, args: &str) -> ToolOutput {
         self.execute(id, name, args, 0).0
     }
 
     fn workspace_call(&self, id: &str, name: &str, input: serde_json::Value) -> ToolOutput {
+        if name == "read"
+            && let Some(extra) = self.extra_read_root.as_deref()
+            && let Some(path) = input["path"].as_str()
+            && !path.is_empty()
+            && path.trim() == path
+            && !Path::new(path).starts_with(&self.root)
+            && Workspace(self.root.clone()).resolve(path).is_err()
+        {
+            let node = lookup_extra_read(extra, path);
+            if !matches!(node, Ok(ReadNode::OutsideWorkspace)) {
+                let owned_path = path.to_owned();
+                return self.finish_read(
+                    id,
+                    input,
+                    PreparedRead {
+                        path: owned_path,
+                        node: Some(node).into(),
+                        readonly: true,
+                    },
+                );
+            }
+        }
         let Some(tool) = self.tools.iter().find(|tool| tool.spec().name() == name) else {
             return match &self.member {
                 Some(member) => member
@@ -336,6 +374,7 @@ impl Tools {
 pub(super) struct PreparedRead {
     path: String,
     node: std::sync::Mutex<Option<Result<ReadNode, SourceFailure>>>,
+    readonly: bool,
 }
 
 #[async_trait]
@@ -451,8 +490,11 @@ fn version(path: &Path, m: &Metadata) -> FileVersion {
 
 struct Snapshot(FileVersion, Vec<u8>);
 fn snapshot(file: &Path) -> io::Result<Snapshot> {
+    snapshot_handle(file, File::open(file)?)
+}
+
+fn snapshot_handle(file: &Path, handle: File) -> io::Result<Snapshot> {
     const LIMIT: u64 = 32 * 1024 * 1024;
-    let handle = File::open(file)?;
     let initial = version(file, &handle.metadata()?);
     let mut bytes = Vec::new();
     (&handle).take(LIMIT + 1).read_to_end(&mut bytes)?;
@@ -463,6 +505,117 @@ fn snapshot(file: &Path) -> io::Result<Snapshot> {
         return Err(io::Error::other("File changed during read"));
     }
     Ok(Snapshot(initial, bytes))
+}
+
+fn resolve_extra_read<'a>(
+    extra: &Path,
+    path: &'a str,
+) -> Option<(PathBuf, (u64, u64), &'a std::ffi::OsStr)> {
+    if path.ends_with('/') || path.ends_with("/.") {
+        return None;
+    }
+    let req = Path::new(path);
+    if !req.is_absolute() || req.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let Some(Component::Normal(file_name)) = req.components().next_back() else {
+        return None;
+    };
+    if !file_name
+        .to_str()
+        .is_some_and(|name| !name.starts_with('.') && name.ends_with(".json"))
+    {
+        return None;
+    }
+    // Reject missing or symlinked extra roots and symlinked request parent directories
+    // without creating the directory (ancestor symlinks such as a symlinked HOME remain valid).
+    let extra_meta = fs::symlink_metadata(extra).ok()?;
+    if !extra_meta.file_type().is_dir() {
+        return None;
+    }
+    let req_parent = req.parent()?;
+    let parent_meta = fs::symlink_metadata(req_parent).ok()?;
+    if !parent_meta.file_type().is_dir() {
+        return None;
+    }
+    let canon_extra = fs::canonicalize(extra).ok()?;
+    if fs::canonicalize(req_parent).ok()? != canon_extra {
+        return None;
+    }
+    let canon_meta = fs::metadata(&canon_extra).ok()?;
+    let dev_ino = (canon_meta.dev(), canon_meta.ino());
+    if (extra_meta.dev(), extra_meta.ino()) != dev_ino
+        || (parent_meta.dev(), parent_meta.ino()) != dev_ino
+    {
+        return None;
+    }
+    Some((canon_extra, dev_ino, file_name))
+}
+
+fn lookup_extra_read(extra: &Path, path: &str) -> Result<ReadNode, SourceFailure> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let Some((canon_extra, expected_dev_ino, file_name)) = resolve_extra_read(extra, path) else {
+        return Ok(ReadNode::OutsideWorkspace);
+    };
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_file = match open(extra, dir_flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR | rustix::io::Errno::NOENT) => {
+            return Ok(ReadNode::OutsideWorkspace);
+        }
+        Err(errno) => return Err(SourceFailure::new(io::Error::from(errno).to_string())),
+    };
+    let dir_meta = dir_file
+        .metadata()
+        .map_err(|e| SourceFailure::new(e.to_string()))?;
+    if !dir_meta.is_dir() || (dir_meta.dev(), dir_meta.ino()) != expected_dev_ino {
+        return Ok(ReadNode::OutsideWorkspace);
+    }
+    let file_flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let handle = match openat(&dir_file, file_name, file_flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(errno) => {
+            if matches!(errno, rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR) {
+                return Ok(ReadNode::OutsideWorkspace);
+            }
+            let err = io::Error::from(errno);
+            return if err.kind() == io::ErrorKind::NotFound {
+                Ok(ReadNode::Absent)
+            } else {
+                Err(SourceFailure::new(err.to_string()))
+            };
+        }
+    };
+    let meta = handle
+        .metadata()
+        .map_err(|e| SourceFailure::new(e.to_string()))?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Ok(ReadNode::OutsideWorkspace);
+    }
+    let candidate = canon_extra.join(file_name);
+    match snapshot_handle(&candidate, handle) {
+        Ok(body) => Ok(ReadNode::File(FileMeta::new(body.1.len() as u64, body))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ReadNode::Absent),
+        Err(e) => Err(SourceFailure::new(e.to_string())),
+    }
+}
+
+fn lookup_read(
+    root: &Path,
+    extra_read_root: Option<&Path>,
+    path: &str,
+) -> (Result<ReadNode, SourceFailure>, bool) {
+    let node = futures_executor::block_on(Workspace(root.to_owned()).lookup(path));
+    if matches!(node, Ok(ReadNode::OutsideWorkspace))
+        && let Some(extra) = extra_read_root
+        && !Path::new(path).starts_with(root)
+    {
+        let extra_node = lookup_extra_read(extra, path);
+        if !matches!(extra_node, Ok(ReadNode::OutsideWorkspace)) {
+            return (extra_node, true);
+        }
+    }
+    (node, false)
 }
 
 #[async_trait]
@@ -772,5 +925,170 @@ mod tests {
                 .call("2", "exec", r#"{"command":"true","cwd":".."}"#)
                 .is_error()
         );
+    }
+
+    #[test]
+    fn extra_read_root_allows_flat_json_and_blocks_escapes_and_writes() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let sess_base = tempfile::tempdir().unwrap();
+        let real_home = sess_base.path().join("real-home");
+        let link_home = sess_base.path().join("link-home");
+        let real_session = real_home.join("session");
+        let real_agents = real_session.join("agents");
+        let link_agents = link_home.join("session/agents");
+        fs::create_dir_all(&real_session).unwrap();
+        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+
+        let mut tools = Tools::new(ws_dir.path()).unwrap();
+        tools.set_extra_read_root(link_agents.clone());
+
+        let read = |t: &Tools, path: &Path| t.call("r", "read", &json!({"path": path}).to_string());
+
+        // Missing agents/ directory is rejected without creating it.
+        let before = read(&tools, &link_agents.join("worker-1.json"));
+        assert!(before.is_error());
+        assert!(
+            before.content().starts_with("AGT_READ_OUTSIDE_WORKSPACE"),
+            "{}",
+            before.content()
+        );
+        assert!(!real_agents.exists());
+
+        fs::create_dir(&real_agents).unwrap();
+        let snapshot = real_agents.join("worker-1.json");
+        let payload = "{\n  \"outcome\": \"completed\",\n  \"result\": \"all good\"\n}";
+        fs::write(&snapshot, payload).unwrap();
+        fs::write(real_agents.join("note.tmp"), "transient").unwrap();
+        fs::create_dir(real_agents.join("subdir")).unwrap();
+        fs::write(real_agents.join("subdir/nested.json"), "{}").unwrap();
+        fs::create_dir(real_agents.join("dir.json")).unwrap();
+        fs::write(real_agents.join(".json"), "{}").unwrap();
+        fs::write(real_agents.join(".tmp.json"), "{}").unwrap();
+        let pipe = real_agents.join("pipe.json");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(real_session.join("chat.jsonl"), "secret").unwrap();
+        fs::write(real_session.join("agents.json"), "secret").unwrap();
+        fs::write(real_session.join("context-1.jsonl"), "secret").unwrap();
+        std::os::unix::fs::symlink(&snapshot, real_agents.join("link.json")).unwrap();
+        let outside = sess_base.path().join("outside.json");
+        fs::write(&outside, "{}").unwrap();
+        fs::hard_link(&outside, real_agents.join("hard.json")).unwrap();
+
+        // Both canonical and symlinked-HOME paths succeed without a Revision header.
+        for candidate in [snapshot.clone(), link_agents.join("worker-1.json")] {
+            let out = read(&tools, &candidate);
+            assert!(!out.is_error(), "{candidate:?}: {}", out.content());
+            assert!(out.content().contains("\"all good\""), "{}", out.content());
+            assert!(!out.content().contains("Revision: "), "{}", out.content());
+        }
+
+        // Pagination (offset/limit) works on extra_read_root files without a Revision header.
+        let page = tools.call(
+            "rp",
+            "read",
+            &json!({"path": snapshot, "offset": 3, "limit": 1}).to_string(),
+        );
+        assert!(!page.is_error(), "{}", page.content());
+        assert!(
+            page.content().contains("\"all good\""),
+            "{}",
+            page.content()
+        );
+        assert!(
+            !page.content().contains("\"completed\""),
+            "{}",
+            page.content()
+        );
+        assert!(!page.content().contains("Revision: "), "{}", page.content());
+
+        // Disallowed files and traversals are rejected.
+        for bad in [
+            real_session.join("chat.jsonl"),
+            real_session.join("agents.json"),
+            real_session.join("context-1.jsonl"),
+            real_agents.join("../agents.json"),
+            real_agents.join("note.tmp"),
+            real_agents.join(".json"),
+            real_agents.join(".tmp.json"),
+            real_agents.join("subdir/nested.json"),
+            real_agents.join("dir.json"),
+            real_agents.join("pipe.json"),
+            real_agents.join("link.json"),
+            real_agents.join("hard.json"),
+            real_agents.join("missing.json"),
+            PathBuf::from("worker-1.json"),
+        ] {
+            let out = read(&tools, &bad);
+            assert!(
+                out.is_error(),
+                "expected rejection for {bad:?}: {}",
+                out.content()
+            );
+        }
+        for bad_raw in [
+            format!("{}/", snapshot.display()),
+            format!("{}/.", snapshot.display()),
+        ] {
+            let out = tools.call("r", "read", &json!({"path": bad_raw}).to_string());
+            assert!(out.is_error(), "expected rejection for {bad_raw:?}");
+        }
+
+        // Symlink inside the workspace pointing at agents/ stays rejected, even via a symlinked workspace alias.
+        std::os::unix::fs::symlink(&real_agents, ws_dir.path().join("escape")).unwrap();
+        assert!(read(&tools, &ws_dir.path().join("escape/worker-1.json")).is_error());
+        let ws_link = sess_base.path().join("ws-link");
+        std::os::unix::fs::symlink(ws_dir.path(), &ws_link).unwrap();
+        assert!(read(&tools, &ws_link.join("escape/worker-1.json")).is_error());
+
+        // Symlinked extra root (both as request parent on valid tools and as configured root) is rejected.
+        let sym_root = real_session.join("sym-agents");
+        std::os::unix::fs::symlink(&real_agents, &sym_root).unwrap();
+        assert!(read(&tools, &sym_root.join("worker-1.json")).is_error());
+        assert!(
+            tools
+                .call(
+                    "r",
+                    "read",
+                    &json!({"path": format!("{}/./worker-1.json", sym_root.display())}).to_string(),
+                )
+                .is_error()
+        );
+        let mut sym_tools = Tools::new(ws_dir.path()).unwrap();
+        sym_tools.set_extra_read_root(sym_root.clone());
+        assert!(read(&sym_tools, &sym_root.join("worker-1.json")).is_error());
+
+        // write, edit, and exec cwd stay strictly inside the workspace root.
+        let write_out = tools.call(
+            "w",
+            "write",
+            &json!({"path": snapshot, "content": "overwritten"}).to_string(),
+        );
+        assert!(write_out.is_error(), "{}", write_out.content());
+        assert_eq!(fs::read_to_string(&snapshot).unwrap(), payload);
+
+        let edit_out = tools.call(
+            "e",
+            "edit",
+            &json!({
+                "path": snapshot,
+                "rev": "fake",
+                "edits": [{"op": "replace", "range": [1, 1], "text": "x"}]
+            })
+            .to_string(),
+        );
+        assert!(edit_out.is_error(), "{}", edit_out.content());
+
+        let exec_out = tools.call(
+            "x",
+            "exec",
+            &json!({"cwd": real_agents, "command": "pwd"}).to_string(),
+        );
+        assert!(exec_out.is_error(), "{}", exec_out.content());
     }
 }

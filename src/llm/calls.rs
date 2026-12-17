@@ -52,6 +52,7 @@ pub(super) struct Calls {
 
 fn prepare_reads(
     root: &std::path::Path,
+    extra_read_root: Option<&std::path::Path>,
     calls: &[Call],
 ) -> Vec<Option<super::tools::PreparedRead>> {
     // Each workspace snapshot can hold up to 32 MiB. Any other tool is a barrier.
@@ -67,8 +68,9 @@ fn prepare_reads(
         let jobs: Vec<_> = calls[..count]
             .iter()
             .map(|call| {
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, move || Tools::prepare_read(root, &call.arguments))
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    Tools::prepare_read(root, extra_read_root, &call.arguments)
+                })
             })
             .collect();
         // Keep one slot per call. On spawn or worker failure, use the normal serial path.
@@ -147,7 +149,12 @@ impl Calls {
             .filter(|c| {
                 !matches!(
                     c.name.as_str(),
-                    "spawn_agent" | "list_agents" | "send_message" | "wait_agent" | "list_models"
+                    "spawn_agent"
+                        | "list_agents"
+                        | "send_message"
+                        | "wait_agent"
+                        | "list_models"
+                        | "stop_agent"
                 )
             })
             .count();
@@ -230,7 +237,7 @@ impl Calls {
                 "context_recall" => "ref",
                 "context_record" => "entity",
                 "spawn_agent" => "name",
-                "send_message" => "to",
+                "send_message" | "stop_agent" => "to",
                 _ => "path",
             };
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
@@ -247,7 +254,12 @@ impl Calls {
             if prepared.len() == 0 {
                 batch_revision = tools.revision().load(std::sync::atomic::Ordering::SeqCst);
                 if parallel {
-                    prepared = prepare_reads(&tools.root, &calls[index..]).into_iter();
+                    prepared = prepare_reads(
+                        &tools.root,
+                        tools.extra_read_root.as_deref(),
+                        &calls[index..],
+                    )
+                    .into_iter();
                 }
             }
             let (result, exit, mail) = match prepared.next().flatten() {
@@ -1032,5 +1044,82 @@ mod tests {
             json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]})
                 .to_string(),
         ));
+    }
+
+    #[test]
+    fn stop_agent_batch_exemption_and_progress_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let mut calls = Calls::default();
+        for i in 0..34 {
+            calls.finished_item(&json!({
+                "type": "function_call",
+                "call_id": format!("stop-{i}"),
+                "name": "stop_agent",
+                "arguments": r#"{"to":"supervisor/worker"}"#
+            }));
+        }
+        let mut body = json!({"input": []});
+        let mut started = Vec::new();
+        calls
+            .run(Api::Responses, &tools, &mut body, "", false, |event| {
+                if let Progress::Started { name, target } = event {
+                    started.push((name, target));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(started.len(), 34);
+        assert_eq!(
+            started[0],
+            ("stop_agent".into(), "supervisor/worker".into())
+        );
+    }
+
+    #[test]
+    fn parallel_reads_mix_workspace_and_extra_read_root() {
+        let ws = tempfile::tempdir().unwrap();
+        let sess = tempfile::tempdir().unwrap();
+        let agents = sess.path().join("agents");
+        std::fs::create_dir(&agents).unwrap();
+        std::fs::write(ws.path().join("note.txt"), "workspace body\n").unwrap();
+        let detail = agents.join("worker-1.json");
+        std::fs::write(&detail, "{\"outcome\":\"stopped\"}\n").unwrap();
+        let escape = agents.join("../agents.json");
+        std::fs::write(sess.path().join("agents.json"), "[]").unwrap();
+
+        let mut tools = Tools::new(ws.path()).unwrap();
+        tools.set_extra_read_root(agents);
+
+        let mut calls = Calls::default();
+        for (id, path) in [
+            ("r-1", "note.txt".to_owned()),
+            ("r-2", detail.to_string_lossy().into_owned()),
+            ("r-3", escape.to_string_lossy().into_owned()),
+        ] {
+            calls.finished_item(&json!({
+                "type": "function_call",
+                "call_id": id,
+                "name": "read",
+                "arguments": json!({"path": path}).to_string()
+            }));
+        }
+        let mut body = json!({"input": []});
+        let mut errors = Vec::new();
+        calls
+            .run(Api::Responses, &tools, &mut body, "", true, |event| {
+                if let Progress::Finished { error, .. } = event {
+                    errors.push(error);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(errors, [None, None, Some("Path blocked".into())]);
+        let ws_out = body["input"][3]["output"].as_str().unwrap();
+        let detail_out = body["input"][4]["output"].as_str().unwrap();
+        assert!(ws_out.contains("workspace body"));
+        assert!(ws_out.starts_with("Revision: "), "{ws_out}");
+        assert!(detail_out.contains("\"stopped\""), "{detail_out}");
+        assert!(!detail_out.contains("Revision: "), "{detail_out}");
     }
 }

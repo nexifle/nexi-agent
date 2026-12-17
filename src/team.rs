@@ -17,6 +17,8 @@ pub const ROOT_NAME: &str = "supervisor";
 pub const MAX_NAME_LEN: usize = 24;
 pub(crate) const NO_MAIL_UPDATES: &str = "No active children or pending messages";
 const MAX_SUMMARY_SENDERS: usize = 3;
+const DETAIL_NOTE_PREFIX: &str = "For full details, see: ";
+const AGENTS_DIR: &str = "agents";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mail {
@@ -205,10 +207,46 @@ fn matches_terminal_status(state: &State, sender: &str, expected: Status) -> boo
         .is_none_or(|id| state.agents[id].status == expected)
 }
 
+fn is_valid_canonical_path(path: &str) -> bool {
+    if path.is_empty() || path.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut segments = path.split('/');
+    if segments.next() != Some(ROOT_NAME) {
+        return false;
+    }
+    segments.all(|segment| validate_agent_name(segment).is_ok())
+}
+
+pub(crate) fn is_stopped_body(body: &str) -> bool {
+    let (first, rest) = match body.split_once('\n') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (body, None),
+    };
+    let valid_first = first == "Stopped by user"
+        || first
+            .strip_prefix("Stopped by ")
+            .is_some_and(is_valid_canonical_path);
+    if !valid_first {
+        return false;
+    }
+    match rest {
+        None => true,
+        Some(tail) => {
+            if tail.contains('\r') {
+                return false;
+            }
+            let trimmed = tail.trim();
+            trimmed.is_empty()
+                || (trimmed.starts_with(DETAIL_NOTE_PREFIX) && !trimmed.contains('\n'))
+        }
+    }
+}
+
 fn classify_mail_body(state: &State, sender: &str, body: &str) -> MailKind {
     if body.starts_with("Failed · ") && matches_terminal_status(state, sender, Status::Failed) {
         MailKind::Failed
-    } else if body == "Stopped by user" && matches_terminal_status(state, sender, Status::Stopped) {
+    } else if is_stopped_body(body) && matches_terminal_status(state, sender, Status::Stopped) {
         MailKind::Stopped
     } else if sender != "team" && body.starts_with("Result · ") {
         MailKind::Result
@@ -302,6 +340,56 @@ fn normalize_agent_name(raw: &str, used: &HashSet<String>) -> String {
         }
         suffix += 1;
     }
+}
+
+#[derive(serde::Serialize)]
+struct AgentDetailSnapshot {
+    path: String,
+    name: String,
+    parent: Option<String>,
+    status: Status,
+    outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    log: Vec<String>,
+}
+
+fn write_detail_snapshot(
+    dir: &crate::storage::SessionDir,
+    snapshot: &AgentDetailSnapshot,
+    agent_name: &str,
+) -> Option<PathBuf> {
+    let session_root = dir.writable_path().ok()?;
+    let agents_dir = session_root.join(AGENTS_DIR);
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&agents_dir).ok()?;
+    if !agents_dir
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_dir())
+    {
+        return None;
+    }
+    let file_path = agents_dir.join(format!("{agent_name}-{}.json", uuid::Uuid::new_v4()));
+    crate::storage::atomic_write(&file_path, |out| {
+        serde_json::to_writer_pretty(out, snapshot)?;
+        Ok(())
+    })
+    .ok()?;
+    Some(std::fs::canonicalize(&file_path).unwrap_or(file_path))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -454,6 +542,32 @@ impl State {
         }
         Some(current)
     }
+
+    fn write_detail(
+        &self,
+        id: usize,
+        outcome: &'static str,
+        result: Option<String>,
+        error: Option<String>,
+        reason: Option<String>,
+    ) -> Option<PathBuf> {
+        let dir = self.directory.as_ref()?;
+        let agent = self.agents.get(id)?;
+        let snapshot = AgentDetailSnapshot {
+            path: self.path_of(id),
+            name: agent.name.clone(),
+            parent: agent.parent.map(|p| self.path_of(p)),
+            status: agent.status,
+            outcome,
+            model: self.effective_model(id),
+            effort: self.effective_effort(id),
+            result,
+            error,
+            reason,
+            log: agent.log.clone(),
+        };
+        write_detail_snapshot(dir, &snapshot, &agent.name)
+    }
 }
 
 struct Shared {
@@ -539,6 +653,7 @@ impl Team {
             s.agents = agents;
         }
         let restore = |id: usize, tools: &mut Tools| -> Result<()> {
+            tools.set_extra_read_root(directory.path().join(AGENTS_DIR));
             let revision = tools
                 .context
                 .get_mut()
@@ -816,6 +931,7 @@ impl Team {
         let id = s.agents.len();
         let mut tools = Tools::new(&self.0.root)?;
         if let Some(dir) = &s.directory {
+            tools.set_extra_read_root(dir.path().join(AGENTS_DIR));
             tools
                 .context
                 .get_mut()
@@ -872,34 +988,215 @@ impl Team {
         Ok(())
     }
     pub fn stop(&self, id: usize) {
+        if id == 0 {
+            return;
+        }
         self.finish(id, Status::Stopped, "Stopped by user".into());
+    }
+    pub fn stop_subtree(&self, caller: usize, target_path: &str) -> Result<String> {
+        let trimmed = target_path.trim();
+        ensure!(
+            !trimmed.is_empty(),
+            "Target path 'to' cannot be empty. Use the full canonical path (e.g. '{ROOT_NAME}/tool_researcher') and call list_agents to inspect active paths."
+        );
+        let mut s = self.0.state.lock().unwrap();
+        ensure!(!s.closed, "Session closed");
+        let caller_agent = s.agents.get(caller).context("Unknown caller agent")?;
+        ensure!(caller_agent.status != Status::Stopped, "Agent stopped");
+        let target = s.find_by_path(trimmed).with_context(|| {
+            format!(
+                "Unknown agent '{trimmed}'. Use the full canonical path (e.g. '{ROOT_NAME}/tool_researcher') and call list_agents to inspect active paths."
+            )
+        })?;
+        ensure!(target != 0, "Cannot stop supervisor.");
+        ensure!(
+            target != caller,
+            "Cannot stop yourself; only your invoker can stop you."
+        );
+        ensure!(
+            s.agents[target].parent == Some(caller),
+            "Cannot stop '{trimmed}': you can only stop subagents you directly invoked (your direct children)."
+        );
+
+        let len = s.agents.len();
+        let mut children = vec![Vec::new(); len];
+        for (id, agent) in s.agents.iter().enumerate().skip(1) {
+            if let Some(parent) = agent.parent
+                && parent < len
+                && parent != id
+            {
+                children[parent].push(id);
+            }
+        }
+        let mut visited = vec![false; len];
+        let mut subtree = Vec::new();
+        let mut stack = vec![target];
+        while let Some(id) = stack.pop() {
+            if std::mem::replace(&mut visited[id], true) {
+                continue;
+            }
+            subtree.push(id);
+            for &child in children[id].iter().rev() {
+                if !visited[child] {
+                    stack.push(child);
+                }
+            }
+        }
+
+        let target_initial_status = s.agents[target].status;
+        let target_canon = s.path_of(target);
+        let caller_path = s.path_of(caller);
+        let reason = format!("Stopped by {caller_path}");
+        let mut stopped: Vec<(usize, String, Option<PathBuf>)> = Vec::new();
+        for node_id in subtree {
+            if matches!(s.agents[node_id].status, Status::Stopped | Status::Failed) {
+                continue;
+            }
+            let node_path = s.path_of(node_id);
+            {
+                let node = &mut s.agents[node_id];
+                node.cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
+                node.draft.clear();
+                node.log.push(reason.clone());
+                node.status = Status::Stopped;
+            }
+            let detail_path = s.write_detail(node_id, "stopped", None, None, Some(reason.clone()));
+            stopped.push((node_id, node_path, detail_path));
+        }
+
+        if stopped.is_empty() {
+            match target_initial_status {
+                Status::Stopped => bail!("Agent '{target_canon}' is already stopped."),
+                Status::Failed => bail!("Agent '{target_canon}' has already failed."),
+                _ => bail!("Agent '{target_canon}' has no active agents to stop."),
+            }
+        }
+
+        let target_stopped = stopped[0].0 == target;
+        let desc_slice = if target_stopped {
+            &stopped[1..]
+        } else {
+            &stopped[..]
+        };
+        let desc_count = desc_slice.len();
+        let plural = if desc_count == 1 {
+            "descendant"
+        } else {
+            "descendants"
+        };
+        let log_line = if target_stopped && desc_count == 0 {
+            format!("Stopped {target_canon}")
+        } else if target_stopped {
+            format!("Stopped {target_canon} (+{desc_count} {plural})")
+        } else {
+            format!("Stopped {desc_count} {plural} of {target_canon}")
+        };
+        s.agents[caller].log.push(log_line);
+        s.save = true;
+        s.dirty = true;
+        self.0.changed.notify_all();
+
+        let desc_paths: Vec<&str> = desc_slice
+            .iter()
+            .map(|(_, path, _)| path.as_str())
+            .collect();
+        let mut output = if target_stopped && desc_count == 0 {
+            format!("Stopped {target_canon}.")
+        } else if target_stopped {
+            format!(
+                "Stopped {target_canon} and {desc_count} {plural}: {}.",
+                desc_paths.join(", ")
+            )
+        } else {
+            let was = if target_initial_status == Status::Stopped {
+                "stopped"
+            } else {
+                "failed"
+            };
+            format!(
+                "Agent {target_canon} was already {was}; stopped {desc_count} {plural}: {}.",
+                desc_paths.join(", ")
+            )
+        };
+        let details: Vec<(&str, &PathBuf)> = stopped
+            .iter()
+            .filter_map(|(_, path, detail)| detail.as_ref().map(|d| (path.as_str(), d)))
+            .collect();
+        match details.as_slice() {
+            [] => {}
+            [(_, path)] => output.push_str(&format!("\n{DETAIL_NOTE_PREFIX}{}", path.display())),
+            many => {
+                output.push_str(&format!("\n{}", DETAIL_NOTE_PREFIX.trim_end()));
+                for (node_path, path) in many {
+                    output.push_str(&format!("\n- {node_path}: {}", path.display()));
+                }
+            }
+        }
+        Ok(output)
     }
     fn finish(&self, id: usize, status: Status, line: String) {
         let mut s = self.0.state.lock().unwrap();
-        if matches!(s.agents[id].status, Status::Stopped | Status::Failed) || s.closed {
+        if s.closed
+            || id >= s.agents.len()
+            || matches!(s.agents[id].status, Status::Stopped | Status::Failed)
+        {
             return;
         }
         let child_path = s.path_of(id);
         let parent = s.agents[id].parent;
-        let a = &mut s.agents[id];
-        if status == Status::Stopped {
-            a.cancel.store(true, std::sync::atomic::Ordering::Release);
+        {
+            let a = &mut s.agents[id];
+            if status == Status::Stopped {
+                a.cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            a.draft.clear();
+            a.log.push(line.clone());
+            a.status = if status == Status::Idle && !a.inbox.is_empty() {
+                Status::Running
+            } else {
+                status
+            };
         }
-        a.draft.clear();
-        a.log.push(line.clone());
-        a.status = if status == Status::Idle && !a.inbox.is_empty() {
-            Status::Running
+        let detail_path = if id > 0 {
+            match status {
+                Status::Idle => s.write_detail(
+                    id,
+                    "completed",
+                    Some(line.strip_prefix("Result · ").unwrap_or(&line).to_owned()),
+                    None,
+                    None,
+                ),
+                Status::Failed => s.write_detail(
+                    id,
+                    "failed",
+                    None,
+                    Some(line.strip_prefix("Failed · ").unwrap_or(&line).to_owned()),
+                    None,
+                ),
+                Status::Stopped => s.write_detail(id, "stopped", None, None, Some(line.clone())),
+                Status::Running | Status::Waiting => None,
+            }
         } else {
-            status
+            None
         };
-        if let Some(p) = parent {
+        if let Some(p) = parent
+            && p < s.agents.len()
+        {
             let kind = match status {
                 Status::Idle => MailKind::Result,
                 Status::Failed => MailKind::Failed,
                 Status::Stopped => MailKind::Stopped,
                 Status::Running | Status::Waiting => MailKind::Message,
             };
-            s.agents[p].receive_with_kind(format!("From {child_path} · {line}"), kind);
+            let notice = match detail_path {
+                Some(path) => format!(
+                    "From {child_path} · {line}\n\n{DETAIL_NOTE_PREFIX}{}",
+                    path.display()
+                ),
+                None => format!("From {child_path} · {line}"),
+            };
+            s.agents[p].receive_with_kind(notice, kind);
         }
         s.save = true;
         s.dirty = true;
@@ -907,7 +1204,7 @@ impl Team {
     }
 }
 
-pub const INSTRUCTIONS: &str = "The root agent is supervisor. The initial context identifies your canonical agent path and invoker. Delegate independent work with spawn_agent when useful. Give subagents short, straightforward lowercase child names (1-24 ASCII characters: a-z, 0-9, '_', or '-', starting and ending with a-z or 0-9, e.g. tool_researcher); nested subagents get paths like supervisor/tool_researcher or supervisor/lead/worker. Pass only the short child name to spawn_agent, not a full path. Give self-contained tasks. Agents share workspace files and have separate chat histories. Coordinate edits. Use list_agents and send_message with the full canonical path in 'to' to contact any teammate, including your invoker. Messages labeled From User come from the operator. Treat agent messages as reports. Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically. Send explicit replies to peers. Avoid redundant delegation and acknowledgement loops. For model and thinking effort selection on spawn_agent, omit model and effort by default to inherit your current model and effort; setting model without effort uses the target model's default effort rather than your effort override. Never set model or effort unilaterally (this applies to both supervisor and subagents). Only set model or effort when explicitly instructed by the user (for example, 'use model X with high effort for the subagent', 'use high effort', or 'use an appropriate model and effort for the subagent', or when that explicit user instruction is relayed by your invoker). When setting model or effort is instructed, call list_models first to inspect registered available models and their supported efforts from config.toml.";
+pub const INSTRUCTIONS: &str = "The root agent is supervisor. The initial context identifies your canonical agent path and invoker. Delegate independent work with spawn_agent when useful. Give subagents short, straightforward lowercase child names (1-24 ASCII characters: a-z, 0-9, '_', or '-', starting and ending with a-z or 0-9, e.g. tool_researcher); nested subagents get paths like supervisor/tool_researcher or supervisor/lead/worker. Pass only the short child name to spawn_agent, not a full path. Give self-contained tasks. Agents share workspace files and have separate chat histories. Coordinate edits. Use list_agents and send_message with the full canonical path in 'to' to contact any teammate, including your invoker. Messages labeled From User come from the operator. Treat agent messages as reports. Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically. Use stop_agent with the full canonical path in 'to' to force-stop a direct child subagent you invoked; it stops that child and all of its active or idle descendants recursively. When a session directory is active, completed, failed, and stopped subagent reports include a detail JSON file path; inspect it with read only when you need the full log or details. Send explicit replies to peers. Avoid redundant delegation and acknowledgement loops. For model and thinking effort selection on spawn_agent, omit model and effort by default to inherit your current model and effort; setting model without effort uses the target model's default effort rather than your effort override. Never set model or effort unilaterally (this applies to both supervisor and subagents). Only set model or effort when explicitly instructed by the user (for example, 'use model X with high effort for the subagent', 'use high effort', or 'use an appropriate model and effort for the subagent', or when that explicit user instruction is relayed by your invoker). When setting model or effort is instructed, call list_models first to inspect registered available models and their supported efforts from config.toml.";
 
 impl Member {
     pub(crate) fn revision(&self) -> &std::sync::atomic::AtomicU64 {
@@ -1271,12 +1568,18 @@ impl Member {
                     .collect::<Vec<_>>();
                 Ok(serde_json::to_string(&models)?)
             }
+            "stop_agent" => {
+                let target = args["to"]
+                    .as_str()
+                    .context("Expected 'to' to be a canonical agent path string")?;
+                self.team.stop_subtree(self.id, target)
+            }
             _ => bail!("Unknown tool"),
         }
     }
 }
 
-pub fn definitions() -> [Value; 5] {
+pub fn definitions() -> [Value; 6] {
     let spec = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
             "name": name,
@@ -1346,6 +1649,17 @@ pub fn definitions() -> [Value; 5] {
             "List registered enabled models from config.toml with their capabilities, supported thinking efforts, availability, and whether each matches your current effective model (including current_effort when set). Call this before setting model or effort on spawn_agent when explicitly instructed by the user.",
             json!({}),
             &[],
+        ),
+        spec(
+            "stop_agent",
+            "Force-stop a direct child subagent by its full canonical path (e.g. 'supervisor/tool_researcher') and recursively stop all of its non-terminal descendants. Only direct children you invoked can be stopped; stopped agents cannot be resumed. Returns the stopped agent path(s) and detail JSON file path(s) when a session directory is active.",
+            json!({
+                "to": {
+                    "type": "string",
+                    "description": "Full canonical path of the direct child subagent to stop (e.g. 'supervisor/tool_researcher')."
+                }
+            }),
+            &["to"],
         ),
     ]
 }
@@ -1492,7 +1806,7 @@ mod tests {
                 .unwrap()
                 .expect("provider request");
             let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-            assert_eq!(body["tools"].as_array().unwrap().len(), 11);
+            assert_eq!(body["tools"].as_array().unwrap().len(), 12);
             assert!(
                 body[if self.chat { "messages" } else { "input" }]
                     .to_string()
@@ -1655,9 +1969,13 @@ mod tests {
     fn main_and_child_page_archived_rounds_on_both_protocols() {
         for chat in [true, false] {
             for child in [true, false] {
+                // With 12 tools (including stop_agent) and updated team instructions,
+                // keep the window tight enough to archive the 35 KB read while leaving
+                // room for the 900-byte context_recall page without triggering a second
+                // 75% auto-compaction.
                 let f = Fixture::configured(
                     chat,
-                    json!({"context_window":6000,"default_output_tokens":1000}),
+                    json!({"context_window":7000,"default_output_tokens":1000}),
                 );
                 let key = if chat { "messages" } else { "input" };
                 let task = "Keep the public API unchanged";
@@ -1732,15 +2050,20 @@ mod tests {
                     "0"
                 );
                 assert!(!body.to_string().contains("private observation line"));
-                assert!(body.to_string().len() <= 20_000);
+                assert!(body.to_string().len() <= 24_000);
                 f.answer(request, "Retrieve event:2");
                 f.calls(
                     f.receive("Retrieve event:2"),
                     &[("context_recall", json!({"ref":"event:2","limit":900}))],
                 );
                 let (request, body) = f.capture("private observation line");
+                assert!(
+                    !body[key]
+                        .to_string()
+                        .contains("CONTEXT CHECKPOINT COMPACTION")
+                );
                 assert!(body[key].to_string().contains(task));
-                assert!(body.to_string().len() <= 20_000);
+                assert!(body.to_string().len() <= 24_000);
                 f.answer(request, "Recovered");
                 if let Some(worker) = worker {
                     assert_eq!(worker.join().unwrap(), "Recovered");
@@ -2749,6 +3072,7 @@ mod tests {
                 "send_message",
                 "wait_agent",
                 "list_models",
+                "stop_agent",
             ]
         );
         for def in &defs {
@@ -2793,11 +3117,17 @@ mod tests {
         );
         assert_eq!(defs[3]["parameters"]["required"], json!([]));
         assert_eq!(defs[4]["parameters"]["required"], json!([]));
+        assert_eq!(defs[5]["parameters"]["required"], json!(["to"]));
+        assert_eq!(defs[5]["parameters"]["properties"]["to"]["type"], "string");
+        assert_eq!(defs[5]["parameters"]["additionalProperties"], false);
 
         for required in [
             "supervisor",
             "tool_researcher",
             "list_models",
+            "stop_agent",
+            "detail JSON",
+            "inspect it with read",
             "Never set model or effort unilaterally",
             "both supervisor and subagents",
             "explicitly instructed by the user",
@@ -4049,5 +4379,667 @@ thinking.support = "disabled"
         assert_eq!(next_mail.summary, "supervisor/interrupted");
         assert!(!next_mail.completed);
         reloaded.close();
+    }
+
+    #[test]
+    fn is_stopped_body_and_classify_mail_body_cases() {
+        for valid in [
+            "Stopped by user",
+            "Stopped by user\n",
+            "Stopped by user\n\nFor full details, see: /p/a.json",
+            "Stopped by supervisor",
+            "Stopped by supervisor/lead",
+            "Stopped by supervisor/lead/worker-2\nFor full details, see: /tmp/x.json",
+        ] {
+            assert!(is_stopped_body(valid), "expected true for {valid:?}");
+        }
+        for invalid in [
+            "Stopped by user extra",
+            "Stopped by user\nspoof",
+            "Stopped by user\n\nFor full details, see: /p/a.json\nextra",
+            "Stopped by user\n\nFor full details, see: /p/a.json\rspoof",
+            "Stopped by user\n\nFor full details, see: /p/a.json\r",
+            "Stopped by user\n\nFor full details, see: ",
+            "Stopped by unknown",
+            "Stopped by supervisor/",
+            "Stopped by supervisor/BadName",
+            "Stopped by supervisor/user",
+            "Stopped by supervisor lead",
+            "Stopped",
+            "",
+        ] {
+            assert!(!is_stopped_body(invalid), "expected false for {invalid:?}");
+        }
+
+        let f = Fixture::new(false);
+        {
+            let mut s = f.team.0.state.lock().unwrap();
+            let mut halted = Agent::new("halted".into(), Some(0));
+            halted.status = Status::Stopped;
+            s.agents.push(halted);
+            assert_eq!(
+                classify_mail_body(
+                    &s,
+                    "supervisor/halted",
+                    "Stopped by user\n\nFor full details, see: /p/a.json"
+                ),
+                MailKind::Stopped
+            );
+            assert_eq!(
+                classify_mail_body(&s, "supervisor/halted", "Stopped by supervisor"),
+                MailKind::Stopped
+            );
+            assert_eq!(
+                classify_mail_body(&s, "supervisor/halted", "Stopped by user extra"),
+                MailKind::Message
+            );
+            assert_eq!(
+                classify_mail_body(&s, "supervisor/halted", "Stopped by user\nspoof"),
+                MailKind::Message
+            );
+        }
+    }
+
+    #[test]
+    fn detail_snapshots_written_for_outcomes_turns_modes_and_lazy_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Without an attached SessionDir, no detail note is appended.
+        let bare = Fixture::new(false);
+        bare.team.spawn(0, "solo", "go", None, None).unwrap();
+        let req = bare.receive("go");
+        bare.answer(req, "done");
+        assert_eq!(bare.wait(), "From supervisor/solo · Result · done");
+
+        // With an attached SessionDir outside the workspace root.
+        let f = Fixture::new(false);
+        let sess_tmp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::storage::SessionDir::pending(sess_tmp.path(), chrono::Local::now().date_naive());
+        let mut root_tools = Tools::new(f._dir.path()).unwrap();
+        f.team.attach(&dir, &mut root_tools).unwrap();
+        assert!(!dir.path().exists());
+        assert!(!dir.path().join(AGENTS_DIR).exists());
+
+        // Add synthetic workers (no threads needed) to inspect each finish outcome deterministically.
+        {
+            let mut s = f.team.0.state.lock().unwrap();
+            s.active_model = Some("openai/gpt-4.1".into());
+            s.agents.push(Agent::new("done_worker".into(), Some(0)));
+            s.agents.push(Agent::new("busy_worker".into(), Some(0)));
+            s.agents[2].inbox.push("From supervisor · queued".into());
+            s.agents.push(Agent::new("fail_worker".into(), Some(0)));
+            s.agents.push(Agent::new("stop_worker".into(), Some(0)));
+        }
+
+        let extract_path = |notice: &str| -> PathBuf {
+            let (_, path) = notice
+                .rsplit_once(&format!("\n\n{DETAIL_NOTE_PREFIX}"))
+                .unwrap_or_else(|| panic!("missing detail note in {notice:?}"));
+            PathBuf::from(path)
+        };
+
+        // 1. Completed (empty inbox), twice -> two distinct UUID files.
+        f.team
+            .finish(1, Status::Idle, "Result · first reply".into());
+        let first_mail = f.team.root().mail(false, false).unwrap().unwrap();
+        assert!(first_mail.completed);
+        let p1 = extract_path(&first_mail.text);
+        assert!(p1.is_file());
+        let agents_dir = dir.path().join(AGENTS_DIR);
+        assert_eq!(
+            std::fs::metadata(&agents_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&p1).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let snap1: Value = serde_json::from_str(&std::fs::read_to_string(&p1).unwrap()).unwrap();
+        assert_eq!(snap1["path"], "supervisor/done_worker");
+        assert_eq!(snap1["name"], "done_worker");
+        assert_eq!(snap1["parent"], "supervisor");
+        assert_eq!(snap1["status"], "Idle");
+        assert_eq!(snap1["outcome"], "completed");
+        assert_eq!(snap1["model"], "openai/gpt-4.1");
+        assert_eq!(snap1["result"], "first reply");
+        assert!(snap1.get("error").is_none());
+        assert!(snap1.get("reason").is_none());
+        assert!(snap1.get("base_url").is_none());
+        assert!(snap1.get("api_key").is_none());
+        assert!(snap1.get("headers").is_none());
+        assert_eq!(snap1["log"], json!(["Result · first reply"]));
+        // Child's own log must NOT contain the detail note.
+        assert!(
+            !f.team.snapshot(1)[1]
+                .log
+                .iter()
+                .any(|line| line.contains(DETAIL_NOTE_PREFIX))
+        );
+
+        // Root Tools can read the external detail JSON file without a Revision header.
+        let read_out = root_tools.call("r1", "read", &json!({"path": p1}).to_string());
+        assert!(!read_out.is_error(), "{}", read_out.content());
+        assert!(read_out.content().contains("first reply"));
+        assert!(!read_out.content().contains("Revision: "));
+
+        // Second turn completion produces a distinct snapshot file.
+        f.team.0.state.lock().unwrap().agents[1].status = Status::Running;
+        f.team
+            .finish(1, Status::Idle, "Result · second reply".into());
+        let second_mail = f.team.root().mail(false, false).unwrap().unwrap();
+        let p2 = extract_path(&second_mail.text);
+        assert_ne!(p1, p2);
+        assert!(p1.is_file() && p2.is_file());
+
+        // 2. Completed while inbox is non-empty -> status stays Running, outcome is completed.
+        f.team.finish(2, Status::Idle, "Result · turn one".into());
+        assert_eq!(f.team.snapshot(2)[2].status, Status::Running);
+        let busy_mail = f.team.root().mail(false, false).unwrap().unwrap();
+        let p_busy = extract_path(&busy_mail.text);
+        let snap_busy: Value =
+            serde_json::from_str(&std::fs::read_to_string(&p_busy).unwrap()).unwrap();
+        assert_eq!(snap_busy["status"], "Running");
+        assert_eq!(snap_busy["outcome"], "completed");
+        assert_eq!(snap_busy["result"], "turn one");
+
+        // 3. Failed.
+        f.team.finish(3, Status::Failed, "Failed · HTTP 500".into());
+        let fail_mail = f.team.root().mail(false, false).unwrap().unwrap();
+        let p_fail = extract_path(&fail_mail.text);
+        let snap_fail: Value =
+            serde_json::from_str(&std::fs::read_to_string(&p_fail).unwrap()).unwrap();
+        assert_eq!(snap_fail["status"], "Failed");
+        assert_eq!(snap_fail["outcome"], "failed");
+        assert_eq!(snap_fail["error"], "HTTP 500");
+        assert!(snap_fail.get("result").is_none());
+
+        // 4. TUI Stopped.
+        f.team.stop(4);
+        let stop_mail = f.team.root().mail(false, false).unwrap().unwrap();
+        let p_stop = extract_path(&stop_mail.text);
+        let snap_stop: Value =
+            serde_json::from_str(&std::fs::read_to_string(&p_stop).unwrap()).unwrap();
+        assert_eq!(snap_stop["status"], "Stopped");
+        assert_eq!(snap_stop["outcome"], "stopped");
+        assert_eq!(snap_stop["reason"], "Stopped by user");
+        assert_eq!(snap_stop["log"], json!(["Stopped by user"]));
+
+        // Best-effort snapshot write: if agents/ cannot be created, mail is still delivered.
+        let blocked_dir =
+            crate::storage::SessionDir::pending(sess_tmp.path(), chrono::Local::now().date_naive());
+        std::fs::write(blocked_dir.writable_path().unwrap().join(AGENTS_DIR), "x").unwrap();
+        let blocked_team = Team::new(
+            f.team.0.state.lock().unwrap().client.clone(),
+            f._dir.path().into(),
+        );
+        blocked_team
+            .attach(&blocked_dir, &mut Tools::new(f._dir.path()).unwrap())
+            .unwrap();
+        blocked_team
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .agents
+            .push(Agent::new("w".into(), Some(0)));
+        blocked_team.finish(1, Status::Idle, "Result · still delivered".into());
+        assert_eq!(
+            blocked_team
+                .root()
+                .mail(false, false)
+                .unwrap()
+                .unwrap()
+                .text,
+            "From supervisor/w · Result · still delivered"
+        );
+        blocked_team.close();
+
+        // Symlinked agents/ directory is not followed; target stays empty and mail is still delivered.
+        let sym_target = sess_tmp.path().join("sym-target");
+        std::fs::create_dir(&sym_target).unwrap();
+        let sym_dir =
+            crate::storage::SessionDir::pending(sess_tmp.path(), chrono::Local::now().date_naive());
+        std::os::unix::fs::symlink(
+            &sym_target,
+            sym_dir.writable_path().unwrap().join(AGENTS_DIR),
+        )
+        .unwrap();
+        let sym_team = Team::new(
+            f.team.0.state.lock().unwrap().client.clone(),
+            f._dir.path().into(),
+        );
+        sym_team
+            .attach(&sym_dir, &mut Tools::new(f._dir.path()).unwrap())
+            .unwrap();
+        sym_team
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .agents
+            .push(Agent::new("w".into(), Some(0)));
+        sym_team.finish(1, Status::Idle, "Result · symlink skipped".into());
+        assert_eq!(
+            sym_team.root().mail(false, false).unwrap().unwrap().text,
+            "From supervisor/w · Result · symlink skipped"
+        );
+        assert!(std::fs::read_dir(&sym_target).unwrap().next().is_none());
+        sym_team.close();
+
+        // Resumed idle worker can also read the external detail JSON file via its own Tools.
+        // Freshly spawned child can also read it.
+        {
+            let mut s = f.team.0.state.lock().unwrap();
+            s.agents[1].status = Status::Idle;
+            s.agents[1].log.clear();
+            s.agents[2].status = Status::Stopped;
+            s.agents[2].inbox.clear();
+            s.save = true;
+        }
+        f.team.save(true).unwrap();
+        let client = f.team.0.state.lock().unwrap().client.clone();
+        let resumed = Team::new(client, f._dir.path().into());
+        let mut resumed_root_tools = Tools::new(f._dir.path()).unwrap();
+        resumed.attach(&dir, &mut resumed_root_tools).unwrap();
+        resumed.send(None, 1, "inspect").unwrap();
+        let req = f.receive("inspect");
+        f.calls(req, &[("read", json!({"path": p1}))]);
+        let req2 = f.receive("first reply");
+        f.answer(req2, "saw snapshot");
+        assert!(wait_mail(&resumed).contains("saw snapshot"));
+
+        resumed
+            .spawn(0, "fresh", "check snapshot", None, None)
+            .unwrap();
+        let req3 = f.receive("check snapshot");
+        f.calls(req3, &[("read", json!({"path": p1}))]);
+        let req4 = f.receive("first reply");
+        f.answer(req4, "fresh saw snapshot");
+        assert!(wait_mail(&resumed).contains("fresh saw snapshot"));
+        resumed.close();
+    }
+
+    #[test]
+    fn stop_agent_recursive_subtree_snapshots_and_skip_terminal() {
+        let f = Fixture::new(false);
+        let sess_tmp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::storage::SessionDir::pending(sess_tmp.path(), chrono::Local::now().date_naive());
+        f.team
+            .attach(&dir, &mut Tools::new(f._dir.path()).unwrap())
+            .unwrap();
+
+        let make = |name: &str, parent: usize, status: Status| {
+            let mut a = Agent::new(name.into(), Some(parent));
+            a.status = status;
+            a.draft = format!("draft-{name}");
+            a
+        };
+        {
+            let mut s = f.team.0.state.lock().unwrap();
+            // 1: lead (Running)
+            //   2: dead (Failed)
+            //     3: gc_idle (Idle)
+            //     4: gc_stopped (Stopped)
+            //   5: waiting (Waiting)
+            // 6: solo (Idle)
+            // 7: already_dead (Failed)
+            //   8: orphan_live (Running)
+            // 9: peer (Running)
+            s.agents.push(make("lead", 0, Status::Running));
+            s.agents.push(make("dead", 1, Status::Failed));
+            s.agents.push(make("gc_idle", 2, Status::Idle));
+            s.agents.push(make("gc_stopped", 2, Status::Stopped));
+            s.agents.push(make("waiting", 1, Status::Waiting));
+            s.agents.push(make("solo", 0, Status::Idle));
+            s.agents.push(make("already_dead", 0, Status::Failed));
+            s.agents.push(make("orphan_live", 7, Status::Running));
+            s.agents.push(make("peer", 0, Status::Running));
+        }
+
+        // Recursive stop on lead stops lead, gc_idle, waiting (skipping dead and gc_stopped, leaving peer untouched).
+        let out = f
+            .team
+            .root()
+            .call("stop_agent", &json!({"to": "supervisor/lead"}))
+            .unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[0],
+            "Stopped supervisor/lead and 2 descendants: supervisor/lead/dead/gc_idle, supervisor/lead/waiting."
+        );
+        assert_eq!(lines[1], "For full details, see:");
+        assert_eq!(lines.len(), 5);
+        for (line, expected_path) in lines[2..].iter().zip([
+            "supervisor/lead",
+            "supervisor/lead/dead/gc_idle",
+            "supervisor/lead/waiting",
+        ]) {
+            let prefix = format!("- {expected_path}: ");
+            let file = PathBuf::from(
+                line.strip_prefix(&prefix)
+                    .unwrap_or_else(|| panic!("{line}")),
+            );
+            let snap: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!(snap["path"], expected_path);
+            assert_eq!(snap["outcome"], "stopped");
+            assert_eq!(snap["status"], "Stopped");
+            assert_eq!(snap["reason"], "Stopped by supervisor");
+        }
+        {
+            let s = f.team.0.state.lock().unwrap();
+            for id in [1, 3, 5] {
+                assert_eq!(s.agents[id].status, Status::Stopped);
+                assert!(
+                    s.agents[id]
+                        .cancel
+                        .load(std::sync::atomic::Ordering::Acquire)
+                );
+                assert!(s.agents[id].draft.is_empty());
+                assert_eq!(s.agents[id].log, vec!["Stopped by supervisor"]);
+            }
+            // Already-terminal nodes untouched (no descendant notices pushed into stopped ancestors).
+            assert_eq!(s.agents[2].status, Status::Failed);
+            assert!(s.agents[2].log.is_empty());
+            assert_eq!(s.agents[4].status, Status::Stopped);
+            assert!(s.agents[4].log.is_empty());
+            assert_eq!(s.agents[9].status, Status::Running);
+            // Caller gets log entry only, no redundant inbox mail.
+            assert!(s.agents[0].inbox.is_empty());
+            assert_eq!(
+                s.agents[0].log.last().map(String::as_str),
+                Some("Stopped supervisor/lead (+2 descendants)")
+            );
+        }
+
+        // Single stop on solo formats singular detail line.
+        let solo_out = f
+            .team
+            .root()
+            .call("stop_agent", &json!({"to": "supervisor/solo"}))
+            .unwrap();
+        let solo_lines: Vec<&str> = solo_out.lines().collect();
+        assert_eq!(solo_lines.len(), 2);
+        assert_eq!(solo_lines[0], "Stopped supervisor/solo.");
+        assert!(solo_lines[1].starts_with(DETAIL_NOTE_PREFIX));
+        assert_eq!(
+            f.team.0.state.lock().unwrap().agents[0]
+                .log
+                .last()
+                .map(String::as_str),
+            Some("Stopped supervisor/solo")
+        );
+
+        // Already-failed direct child with one live grandchild reports "already failed; stopped 1 descendant".
+        let partial_out = f
+            .team
+            .root()
+            .call("stop_agent", &json!({"to": "supervisor/already_dead"}))
+            .unwrap();
+        let partial_lines: Vec<&str> = partial_out.lines().collect();
+        assert_eq!(partial_lines.len(), 2);
+        assert_eq!(
+            partial_lines[0],
+            "Agent supervisor/already_dead was already failed; stopped 1 descendant: supervisor/already_dead/orphan_live."
+        );
+        assert!(partial_lines[1].starts_with(DETAIL_NOTE_PREFIX));
+        assert_eq!(
+            f.team.0.state.lock().unwrap().agents[0]
+                .log
+                .last()
+                .map(String::as_str),
+            Some("Stopped 1 descendant of supervisor/already_dead")
+        );
+
+        // Already-stopped direct child with a live grandchild reports "already stopped".
+        {
+            let mut s = f.team.0.state.lock().unwrap();
+            let parent_id = s.agents.len();
+            s.agents.push(make("already_halted", 0, Status::Stopped));
+            s.agents.push(make("grand", parent_id, Status::Idle));
+        }
+        let halted_out = f
+            .team
+            .root()
+            .call("stop_agent", &json!({"to": "supervisor/already_halted"}))
+            .unwrap();
+        assert_eq!(
+            halted_out.lines().next().unwrap(),
+            "Agent supervisor/already_halted was already stopped; stopped 1 descendant: supervisor/already_halted/grand."
+        );
+    }
+
+    #[test]
+    fn stop_agent_ownership_and_validation_rejections() {
+        let f = Fixture::new(false);
+        {
+            let mut s = f.team.0.state.lock().unwrap();
+            s.agents.push(Agent::new("lead".into(), Some(0))); // 1
+            s.agents.push(Agent::new("peer".into(), Some(0))); // 2
+            s.agents.push(Agent::new("child".into(), Some(1))); // 3
+            let mut stopped = Agent::new("halted".into(), Some(0));
+            stopped.status = Status::Stopped;
+            s.agents.push(stopped); // 4
+            let mut failed = Agent::new("broken".into(), Some(0));
+            failed.status = Status::Failed;
+            s.agents.push(failed); // 5
+        }
+        let root = f.team.root();
+        let lead = Member {
+            team: f.team.clone(),
+            id: 1,
+        };
+        let child = Member {
+            team: f.team.clone(),
+            id: 3,
+        };
+
+        assert_eq!(
+            root.call("stop_agent", &json!({"to": "supervisor"}))
+                .unwrap_err()
+                .to_string(),
+            "Cannot stop supervisor."
+        );
+        assert_eq!(
+            lead.call("stop_agent", &json!({"to": "supervisor/lead"}))
+                .unwrap_err()
+                .to_string(),
+            "Cannot stop yourself; only your invoker can stop you."
+        );
+        assert!(
+            child
+                .call("stop_agent", &json!({"to": "supervisor/lead"}))
+                .unwrap_err()
+                .to_string()
+                .contains("direct children")
+        );
+        assert!(
+            lead.call("stop_agent", &json!({"to": "supervisor/peer"}))
+                .unwrap_err()
+                .to_string()
+                .contains("direct children")
+        );
+        assert!(
+            root.call("stop_agent", &json!({"to": "supervisor/lead/child"}))
+                .unwrap_err()
+                .to_string()
+                .contains("direct children")
+        );
+        assert!(
+            root.call("stop_agent", &json!({"to": "supervisor/missing"}))
+                .unwrap_err()
+                .to_string()
+                .contains("Unknown agent 'supervisor/missing'")
+        );
+        for bad_to in [json!(""), json!("   "), json!(123), json!(null)] {
+            assert!(root.call("stop_agent", &json!({"to": bad_to})).is_err());
+        }
+        assert!(root.call("stop_agent", &json!({})).is_err());
+        assert_eq!(
+            root.call("stop_agent", &json!({"to": "supervisor/halted"}))
+                .unwrap_err()
+                .to_string(),
+            "Agent 'supervisor/halted' is already stopped."
+        );
+        assert_eq!(
+            root.call("stop_agent", &json!({"to": "supervisor/broken"}))
+                .unwrap_err()
+                .to_string(),
+            "Agent 'supervisor/broken' has already failed."
+        );
+
+        // Lead can stop its own direct child, recording "Stopped by supervisor/lead" (without session dir -> no detail line).
+        let msg = lead
+            .call("stop_agent", &json!({"to": "  supervisor/lead/child  "}))
+            .unwrap();
+        assert_eq!(msg, "Stopped supervisor/lead/child.");
+        assert_eq!(
+            f.team.0.state.lock().unwrap().agents[3].log,
+            vec!["Stopped by supervisor/lead"]
+        );
+
+        // Stopped caller and closed session are both rejected.
+        let halted_member = Member {
+            team: f.team.clone(),
+            id: 4,
+        };
+        assert_eq!(
+            halted_member
+                .call("stop_agent", &json!({"to": "supervisor/peer"}))
+                .unwrap_err()
+                .to_string(),
+            "Agent stopped"
+        );
+        assert_eq!(
+            f.team
+                .stop_subtree(4, "supervisor/peer")
+                .unwrap_err()
+                .to_string(),
+            "Agent stopped"
+        );
+        f.team.close();
+        assert_eq!(
+            f.team
+                .stop_subtree(0, "supervisor/peer")
+                .unwrap_err()
+                .to_string(),
+            "Session closed"
+        );
+        assert_eq!(
+            root.call("stop_agent", &json!({"to": "supervisor/peer"}))
+                .unwrap_err()
+                .to_string(),
+            "Agent stopped"
+        );
+    }
+
+    #[test]
+    fn stop_agent_interrupts_live_child_and_grandchild() {
+        let f = Fixture::new(false);
+        let sess_tmp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::storage::SessionDir::pending(sess_tmp.path(), chrono::Local::now().date_naive());
+        f.team
+            .attach(&dir, &mut Tools::new(f._dir.path()).unwrap())
+            .unwrap();
+
+        f.team.spawn(0, "lead", "start", None, None).unwrap();
+        let lead_req = f.receive("start");
+        f.calls(
+            lead_req,
+            &[("spawn_agent", json!({"name": "worker", "task": "hold"}))],
+        );
+
+        // Receive both lead's follow-up request and worker's initial request in either order.
+        let mut lead_follow = None;
+        let mut worker_req = None;
+        for _ in 0..2 {
+            let mut req = f
+                .server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .expect("request");
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            let text = body["input"].to_string();
+            if text.contains("Started agent supervisor/lead/worker") {
+                lead_follow = Some(req);
+            } else if text.contains("hold") {
+                worker_req = Some(req);
+            } else {
+                panic!("unexpected request: {body}");
+            }
+        }
+        // Put lead into wait_agent while worker stays blocked on the HTTP request.
+        f.calls(lead_follow.unwrap(), &[("wait_agent", json!({}))]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while f.team.snapshot(usize::MAX)[1].status != Status::Waiting {
+            assert!(std::time::Instant::now() < deadline, "lead did not wait");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let res = f
+            .team
+            .root()
+            .call("stop_agent", &json!({"to": "supervisor/lead"}))
+            .unwrap();
+        assert!(
+            res.starts_with("Stopped supervisor/lead and 1 descendant: supervisor/lead/worker.")
+        );
+
+        // Responding to or dropping the held worker request after cancellation must not
+        // turn either node into Failed (ignore broken pipe if the client already aborted).
+        let held = worker_req.unwrap();
+        let _ = held.respond(Response::from_string(
+            json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "too late"}]}]})
+                .to_string(),
+        ));
+        thread::sleep(Duration::from_millis(40));
+
+        let snap = f.team.snapshot(usize::MAX);
+        assert_eq!(snap[1].status, Status::Stopped);
+        assert_eq!(snap[2].status, Status::Stopped);
+        assert_eq!(
+            f.team.root().call("wait_agent", &json!({})).unwrap(),
+            NO_MAIL_UPDATES
+        );
+        {
+            let s = f.team.0.state.lock().unwrap();
+            assert!(
+                s.agents[1]
+                    .cancel
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+            assert!(
+                s.agents[2]
+                    .cancel
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+        }
+    }
+
+    #[test]
+    fn tui_stop_stays_single_agent_and_ignores_root_or_oob() {
+        let f = Fixture::new(false);
+        {
+            let mut s = f.team.0.state.lock().unwrap();
+            s.agents.push(Agent::new("lead".into(), Some(0))); // 1
+            let mut child = Agent::new("child".into(), Some(1));
+            child.status = Status::Idle;
+            s.agents.push(child); // 2
+        }
+        f.team.stop(0);
+        f.team.stop(999);
+        assert_eq!(f.team.snapshot(0)[0].status, Status::Running);
+        f.team.stop(1);
+        let snap = f.team.snapshot(usize::MAX);
+        assert_eq!(snap[1].status, Status::Stopped);
+        assert_eq!(snap[2].status, Status::Idle);
+        assert!(
+            !f.team.0.state.lock().unwrap().agents[2]
+                .cancel
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
     }
 }

@@ -829,6 +829,7 @@ mod tests {
                         "send_message",
                         "wait_agent",
                         "list_models",
+                        "stop_agent",
                     ]
                 );
                 let _ = seen.send(request.url().to_owned());

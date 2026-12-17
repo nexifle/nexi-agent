@@ -95,7 +95,7 @@ impl Observation {
             "exec" => command_kind(command),
             "context_record" => "decision",
             "read" | "write" | "edit" | "context_recall" | "spawn_agent" | "send_message"
-            | "wait_agent" | "list_agents" | "list_models" => name,
+            | "wait_agent" | "list_agents" | "list_models" | "stop_agent" => name,
             _ => "unknown",
         };
         let entity = match name {
@@ -3203,5 +3203,15 @@ mod tests {
         );
         assert_eq!(message.kind, "send_message");
         assert_eq!(message.entity, "supervisor/lead/worker");
+        let stopped = Observation::capture(
+            &tools,
+            "stop_agent",
+            &json!({"to": "supervisor/lead/worker"}),
+            false,
+            None,
+            0,
+        );
+        assert_eq!(stopped.kind, "stop_agent");
+        assert_eq!(stopped.entity, "supervisor/lead/worker");
     }
 }

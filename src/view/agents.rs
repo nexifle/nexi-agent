@@ -50,13 +50,25 @@ fn format_log_entry(agent_path: &str, entry: &str) -> (String, usize, &'static s
             let len = label.len();
             return (format!("{label}{rest}"), len, "\x1b[31m", BASE);
         }
-        if body == "Stopped by user" {
-            return (
-                format!("Stopped {sender}"),
-                0,
-                BASE,
-                status_style(Status::Stopped),
-            );
+        if crate::team::is_stopped_body(body) {
+            let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
+            let label = if first == "Stopped by user" {
+                format!("Stopped {sender}")
+            } else {
+                format!("Stopped {sender} · {first}")
+            };
+            let detail = rest.trim();
+            return if detail.is_empty() {
+                (label, 0, BASE, status_style(Status::Stopped))
+            } else {
+                let len = label.len();
+                (
+                    format!("{label}\n{detail}"),
+                    len,
+                    status_style(Status::Stopped),
+                    BASE,
+                )
+            };
         }
     }
     let style = if entry.starts_with("Tool ·") {
@@ -850,6 +862,52 @@ mod tests {
                 status_style(Status::Stopped)
             )
         );
+        let detail_entry =
+            "From supervisor/halt · Stopped by user\n\nFor full details, see: /p/a.json";
+        assert_eq!(
+            format_log_entry("supervisor", detail_entry),
+            (
+                "Stopped supervisor/halt\nFor full details, see: /p/a.json".to_owned(),
+                "Stopped supervisor/halt".len(),
+                status_style(Status::Stopped),
+                BASE
+            )
+        );
+        let mut wrapped = Vec::new();
+        wrap_log_entry("supervisor", detail_entry, 80, &mut wrapped);
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(
+            format_styled_line(&wrapped[0], 80),
+            format!(
+                "{}Stopped supervisor/halt{RESET}",
+                status_style(Status::Stopped)
+            )
+        );
+        assert_eq!(
+            format_styled_line(&wrapped[1], 80),
+            format!("{BASE}For full details, see: /p/a.json{RESET}")
+        );
+        assert_eq!(
+            format_log_entry(
+                "supervisor/lead",
+                "From supervisor/lead/w · Stopped by supervisor/lead"
+            ),
+            (
+                "Stopped supervisor/lead/w · Stopped by supervisor/lead".to_owned(),
+                0,
+                BASE,
+                status_style(Status::Stopped)
+            )
+        );
+        for spoof in [
+            "From supervisor/halt · Stopped by user extra",
+            "From supervisor/halt · Stopped by user\nspoof",
+        ] {
+            assert_eq!(
+                format_log_entry("supervisor", spoof),
+                (spoof.to_owned(), 0, BASE, ACCENT)
+            );
+        }
 
         let preview = "p".repeat(80);
         let make_agent =
