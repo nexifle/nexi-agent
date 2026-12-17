@@ -3,15 +3,6 @@ use super::*;
 
 const RETAINED_TOKENS: usize = 64_000;
 
-pub(super) fn enabled(client: &Llm) -> bool {
-    client.api == Api::Responses
-        && client.endpoint.scheme() == "https"
-        && matches!(
-            client.endpoint.host_str(),
-            Some("api.openai.com" | "chatgpt.com")
-        )
-}
-
 pub(super) fn summarize(
     client: &Llm,
     tools: &Tools,
@@ -246,17 +237,6 @@ mod tests {
             retain(history.into_iter(), 3),
             vec![user("midd…1 tokens truncated…xxxx"), user("new")]
         );
-    }
-
-    #[test]
-    fn official_responses_hosts_only() {
-        let mut client = client("https://api.openai.com/v1");
-        assert!(enabled(&client));
-        client.api = Api::ChatCompletions;
-        assert!(!enabled(&client));
-        client.api = Api::Responses;
-        client.endpoint = Url::parse("https://api.openai.com.example.org/v1/responses").unwrap();
-        assert!(!enabled(&client));
     }
 
     #[test]

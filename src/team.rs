@@ -843,6 +843,21 @@ mod tests {
                     }))
                 };
                 f.calls(f.receive(task), &[("read", json!({"path":"large"}))]);
+                if !chat {
+                    // A Responses provider can reject the remote trigger. The local
+                    // handoff must still receive the original projected history.
+                    let (probe, snapshot) = f.capture("Archived at event:2");
+                    let input = snapshot[key].as_array().unwrap();
+                    assert_eq!(input.last().unwrap()["type"], "compaction_trigger");
+                    probe
+                        .respond(
+                            Response::from_string(
+                                r#"{"error":{"message":"Unsupported compaction_trigger"}}"#,
+                            )
+                            .with_status_code(400),
+                        )
+                        .unwrap();
+                }
                 let (request, body) = f.capture("Archived at event:2");
                 let items = body[key].as_array().unwrap();
                 assert!(
