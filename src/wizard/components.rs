@@ -566,6 +566,18 @@ pub fn pad_column_parts(
     column: usize,
     width: usize,
 ) -> (String, usize, String) {
+    pad_column_parts_with_gap(label, value, column, width, COLUMN_GAP)
+}
+
+/// Like [`pad_column_parts`], using `min_gap` (clamped to at least 1) as the
+/// preferred minimum spacing between `label` and `value` before tightening.
+pub fn pad_column_parts_with_gap(
+    label: &str,
+    value: &str,
+    column: usize,
+    width: usize,
+    min_gap: usize,
+) -> (String, usize, String) {
     if width == 0 {
         return (String::new(), 0, String::new());
     }
@@ -575,7 +587,7 @@ pub fn pad_column_parts(
     let fitted_label = fit(label, width);
     let label_width = width_of(&fitted_label);
     let value_width = width_of(value);
-    let target = column.max(label_width.saturating_add(COLUMN_GAP));
+    let target = column.max(label_width.saturating_add(min_gap.max(1)));
     if target.saturating_add(value_width) <= width {
         return (fitted_label, target - label_width, value.to_owned());
     }

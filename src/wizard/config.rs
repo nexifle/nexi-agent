@@ -9,7 +9,8 @@
 //! surface tint stays intact.
 
 use super::components::{
-    COLUMN_GAP, Key, KeyParser, MAX_LABEL_COLUMN, TextInput, fit, pad_column_parts, width_of,
+    COLUMN_GAP, Key, KeyParser, MAX_LABEL_COLUMN, TextInput, fit, pad_column_parts_with_gap,
+    width_of,
 };
 use super::{DANGER, PanelOutcome, PanelSave, RESET, TITLE, muted, provider, styled};
 use crate::chat::clean;
@@ -68,6 +69,7 @@ struct RowGrid<'a> {
     indent: &'a str,
     inner: usize,
     value_col: usize,
+    min_gap: usize,
     wide: bool,
 }
 
@@ -401,8 +403,22 @@ impl ConfigPanel {
         if chrome.top_gap {
             push(String::new(), None);
         }
-        for line in body.iter().skip(scroll).take(visible_body) {
+        let mut slice_end = scroll + visible_body;
+        // Avoid leaving a section heading dangling alone on the last visible
+        // row when further items sit scrolled off below it.
+        if body.len() > body_budget
+            && visible_body > 0
+            && slice_end < body.len()
+            && body[slice_end - 1].setting.is_none()
+            && !body[slice_end - 1].text.is_empty()
+        {
+            slice_end -= 1;
+        }
+        for line in &body[scroll..slice_end] {
             push(line.text.clone(), line.setting);
+        }
+        for _ in slice_end..scroll + visible_body {
+            push(String::new(), None);
         }
         if chrome.bottom_gap {
             push(String::new(), None);
@@ -495,6 +511,7 @@ impl ConfigPanel {
             indent,
             inner,
             value_col,
+            min_gap: gap,
             wide,
         };
 
@@ -577,6 +594,7 @@ impl ConfigPanel {
             indent,
             inner,
             value_col,
+            min_gap,
             wide,
         } = grid;
         if inner == 0 {
@@ -617,7 +635,8 @@ impl ConfigPanel {
             return out;
         }
 
-        let (fitted_head, gap, fitted_value) = pad_column_parts(head, value, value_col, inner);
+        let (fitted_head, gap, fitted_value) =
+            pad_column_parts_with_gap(head, value, value_col, inner, min_gap);
         let mut out = String::from(indent);
         if !fitted_head.is_empty() {
             if focused {
@@ -1260,5 +1279,60 @@ mod tests {
             .collect();
         assert_eq!(indices.len(), 2, "narrow layout stacks label and value");
         assert_eq!(indices[1], indices[0] + 1);
+    }
+
+    #[test]
+    fn medium_width_aligns_values_and_hides_orphan_trailing_heading() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut panel, _) = panel_in(&dir);
+        let width = 46; // 50 - 4
+        let cap = (16 * 6) / 10; // 9 rows on a 50x16 terminal
+        panel.set_rows(16);
+        panel.set_max_height(cap);
+        panel.set_bounds(0, cap, 0, width);
+
+        let layout = panel.layout(width);
+        let plain_lines: Vec<String> = layout.lines.iter().map(|line| strip_sgr(line)).collect();
+        assert_eq!(plain_lines.len(), cap);
+
+        // All three Compaction values share the exact same display start column.
+        let value_col = |label: &str, value: &str| {
+            let line = plain_lines
+                .iter()
+                .find(|line| line.contains(label))
+                .unwrap_or_else(|| panic!("missing {label:?} in {plain_lines:#?}"));
+            let byte_pos = line
+                .rfind(value)
+                .unwrap_or_else(|| panic!("missing {value:?} in {line:?}"));
+            width_of(&line[..byte_pos])
+        };
+        let c0 = value_col("Auto-compact token limit", "auto");
+        let c1 = value_col("Auto-compact scope", "total");
+        let c2 = value_col("Post-turn compact threshold", "off");
+        assert_eq!(c0, c1, "rows 0 and 1 misaligned: {plain_lines:#?}");
+        assert_eq!(c1, c2, "rows 1 and 2 misaligned: {plain_lines:#?}");
+        // indent (2) + marker (2) + widest label (27) + COMPACT_COLUMN_GAP (2) = 33.
+        assert_eq!(c0, 33);
+
+        // At 1/7 on 50x16, `Interface` would be the lone trailing body row and
+        // is suppressed with a blank line instead of dangling without items.
+        assert!(
+            !plain_lines.iter().any(|line| line.trim() == "Interface"),
+            "orphan heading should be omitted: {plain_lines:#?}"
+        );
+        // Body layout: row 1 header, 2 Compaction, 3 row 0, 4 row 1, 5 row 2, 6 blanked.
+        assert_eq!(plain_lines[5], "");
+        assert_eq!(layout.line_settings[5], None);
+        // Clicking row 3 (row 0) vs row 5 (row 2) vs blanked row 6 works accurately.
+        panel.input_deferred(b"\x1b[<0;5;5M");
+        assert_eq!(panel.selected, 2);
+        panel.input_deferred(b"\x1b[<0;5;6M");
+        assert_eq!(panel.selected, 2, "click on blanked orphan row is ignored");
+
+        // Scrolling down to `Scroll lines` brings `Interface` into view above it.
+        panel.input_deferred(b"j");
+        assert_eq!(panel.selected, 3);
+        let scrolled = joined_plain(&panel, width);
+        assert!(scrolled.contains("Interface") && scrolled.contains("Scroll lines"));
     }
 }
