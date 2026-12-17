@@ -30,12 +30,7 @@ pub(super) fn summarize(
         .as_array_mut()
         .context("Expected a message list")?
         .push(api.user_message(SUMMARIZATION_PROMPT, &[]));
-    let limit = client
-        .settings
-        .advanced
-        .as_ref()
-        .and_then(|a| a.max_retries)
-        .unwrap_or(3);
+    let limit = client.max_retries;
     let mut retries = 0;
     let reply = loop {
         ensure!(!tools.cancelled(), "Stopped by user");

@@ -186,7 +186,7 @@ fn build_client(config: &Config, pinned: Option<&str>) -> Result<Llm> {
     {
         bail!("Model {model} is disabled: enable it in the model detail page first");
     }
-    Ok(Llm::new(&provider, &model)?.with_compaction(config))
+    Llm::with_config(&provider, &model, config)
 }
 
 fn selection_label(provider: &Provider, selection: &str, model: &str) -> String {
@@ -1707,5 +1707,62 @@ data: [DONE]
         moved.providers.get_mut("acme").unwrap().base_url = "https://other.example/v1".into();
         full.reconfigure(moved).unwrap();
         assert_eq!(full.cache_target().base_url, "https://other.example/v1");
+    }
+
+    #[test]
+    fn build_client_and_reconfigure_wire_global_timeout_and_retries() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut cfg = http_config(&format!("http://{}/v1", server.server_addr()));
+        cfg.request_timeout_secs = 37;
+        cfg.max_retries = 6;
+        let client = build_client(&cfg.with_efforts(), None).unwrap();
+        assert_eq!(client.timeout_secs(), 37);
+        assert_eq!(client.max_retries(), 6);
+
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::start(cfg.clone(), dir.path().join("config.toml"), None, vec![])
+            .unwrap()
+            .session
+            .unwrap();
+        cfg.max_retries = 0;
+        session.reconfigure(cfg).unwrap();
+        session
+            .send(Prompt {
+                text: "ping".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let req = server
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        req.respond(
+            tiny_http::Response::from_string(r#"{"error":{"message":"unavailable"}}"#)
+                .with_status_code(503),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match session.poll().unwrap() {
+                Some(Event::Finished(result)) => {
+                    assert!(result.is_err());
+                    break;
+                }
+                Some(Event::Progress(crate::llm::Progress::Retrying(msg))) => {
+                    panic!("expected no retries after reconfigure, got {msg}");
+                }
+                Some(_) => {}
+                None => {
+                    assert!(std::time::Instant::now() < deadline, "timed out waiting");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        assert!(
+            server
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -11,6 +11,18 @@ default_model = "openai/gpt-4.1-mini"
 # Optional post-turn compaction threshold (0 disables it; maximum 100).
 # model_post_turn_compact_threshold_percent = 0
 
+# Interface defaults (global only).
+# Lines scrolled per mouse wheel step (1 to 100; default 3).
+# scroll_lines = 3
+# Collapse pasted text exceeding this many lines (0 disables line-count collapse; default 30).
+# paste_collapse_lines = 30
+
+# Default request tuning (global only; overridden by per-model `advanced.*`).
+# HTTP request timeout in seconds (minimum 1; default 120).
+# request_timeout_secs = 120
+# Retry attempts for transient failures (0 disables retries; default 3).
+# max_retries = 3
+
 # Optional flat presets shared across providers (no preset chaining, no `effort`).
 # Keys must be lowercase slugs matching [a-z0-9-]+ without leading or trailing dashes.
 # Presets fitting within 120 chars stay inline; longer ones expand to [presets.<name>].
@@ -57,7 +69,7 @@ capabilities = { structured_output = "enabled", system_message = "enabled" }
 # Published prices in USD per million tokens. Also supports
 # `cache_read_per_million` and `cache_write_per_million`.
 pricing = { input_per_million = 0.4, output_per_million = 1.6 }
-# Per-model request tuning (built-in defaults: 120 s timeout, 3 retries).
+# Per-model request tuning (overrides top-level defaults: 120 s timeout, 3 retries).
 # Expanded to dotted keys here because the inline table would exceed 120 chars.
 advanced.temperature = 0.7
 advanced.top_p = 1.0

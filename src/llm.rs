@@ -21,7 +21,7 @@ mod stream;
 pub mod tools;
 use crate::config::Tristate;
 use crate::config::validate_base_url;
-use crate::config::{Budget, Effort, EffortValue, ModelSettings, Provider, RequestFormat};
+use crate::config::{Budget, Config, Effort, EffortValue, ModelSettings, Provider, RequestFormat};
 use crate::usage::{Reply, Usage};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -393,12 +393,20 @@ pub struct Llm {
     api: Api,
     model: String,
     settings: ModelSettings,
+    max_retries: u32,
+    #[cfg(test)]
+    request_timeout_secs: u64,
     policy: compact::Policy,
     pub effort: Option<String>,
 }
 
 impl Llm {
+    #[cfg(test)]
     pub fn new(provider: &Provider, model: &str) -> Result<Self> {
+        Self::with_config(provider, model, &Config::default())
+    }
+
+    pub(crate) fn with_config(provider: &Provider, model: &str, config: &Config) -> Result<Self> {
         let key = match provider.api_key_env.as_ref() {
             // The environment variable always wins over an inline key, so a
             // missing or blank variable is an error even when `api_key` is set.
@@ -425,7 +433,10 @@ impl Llm {
         let advanced = settings.advanced.as_ref();
         let timeout = advanced
             .and_then(|advanced| advanced.request_timeout_secs)
-            .unwrap_or(120);
+            .unwrap_or(config.request_timeout_secs);
+        let max_retries = advanced
+            .and_then(|advanced| advanced.max_retries)
+            .unwrap_or(config.max_retries);
         // One retry budget covers transport, HTTP and stream failures.
         let http = Client::builder()
             .timeout(Duration::from_secs(timeout))
@@ -449,9 +460,23 @@ impl Llm {
                 Some(effort) => Some(effort.as_str().to_owned()),
                 None => settings.reasoning_effort.clone(),
             },
-            policy: compact::Policy::new(&crate::config::Config::default(), &settings),
+            max_retries,
+            #[cfg(test)]
+            request_timeout_secs: timeout,
+            policy: compact::Policy::new(&Config::default(), &settings),
             settings,
-        })
+        }
+        .with_compaction(config))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timeout_secs(&self) -> u64 {
+        self.request_timeout_secs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_retries(&self) -> u32 {
+        self.max_retries
     }
 
     fn request(&self, tools: &Tools) -> Result<Value> {
@@ -580,12 +605,7 @@ impl Llm {
         // Auto leaves negotiation to the endpoint: a returned batch is enough
         // evidence of support. Never relax a local opt-out on HTTP fallback.
         let parallel = body["parallel_tool_calls"] != false;
-        let limit = self
-            .settings
-            .advanced
-            .as_ref()
-            .and_then(|a| a.max_retries)
-            .unwrap_or(3);
+        let limit = self.max_retries;
         let key = self.api.input_key();
         let prefix = body[key]
             .as_array()
@@ -2273,5 +2293,95 @@ mod tests {
             body["instructions"].as_str(),
             Some(format!("{expected_base}\n\nAlways reply briefly.").as_str())
         );
+    }
+
+    #[test]
+    fn global_timeout_and_retries_precedence() {
+        use crate::config::{Advanced, DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT_SECS};
+
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", server.server_addr());
+
+        // Built-in defaults when using `Llm::new` without config.
+        let bare = Provider {
+            name: None,
+            api: Api::ChatCompletions,
+            base_url: base_url.clone(),
+            api_key: None,
+            api_key_env: None,
+            models: vec!["plain".into()],
+            headers: Default::default(),
+            settings: Default::default(),
+        };
+        let default_client = Llm::new(&bare, "plain").unwrap();
+        assert_eq!(default_client.timeout_secs(), DEFAULT_REQUEST_TIMEOUT_SECS);
+        assert_eq!(default_client.max_retries(), DEFAULT_MAX_RETRIES);
+
+        // Global < preset < model precedence after `with_efforts()`.
+        let mut config: Config = toml::from_str(&format!(
+            r#"
+default_model = "p/plain"
+request_timeout_secs = 45
+max_retries = 0
+
+[presets.slow]
+advanced.request_timeout_secs = 90
+advanced.max_retries = 4
+
+[providers.p]
+api = "chat-completions"
+base_url = "{base_url}"
+models = ["plain", "from-preset", "from-model"]
+
+[providers.p.settings.from-preset]
+preset = "slow"
+
+[providers.p.settings.from-model]
+preset = "slow"
+advanced.request_timeout_secs = 15
+advanced.max_retries = 2
+"#
+        ))
+        .unwrap();
+        let runtime = config.with_efforts();
+        let provider = &runtime.providers["p"];
+
+        let plain = Llm::with_config(provider, "plain", &runtime).unwrap();
+        assert_eq!(plain.timeout_secs(), 45);
+        assert_eq!(plain.max_retries(), 0);
+
+        let from_preset = Llm::with_config(provider, "from-preset", &runtime).unwrap();
+        assert_eq!(from_preset.timeout_secs(), 90);
+        assert_eq!(from_preset.max_retries(), 4);
+
+        let from_model = Llm::with_config(provider, "from-model", &runtime).unwrap();
+        assert_eq!(from_model.timeout_secs(), 15);
+        assert_eq!(from_model.max_retries(), 2);
+
+        // Per-model `max_retries = 0` overrides a non-zero global value.
+        config.max_retries = 5;
+        config
+            .model_settings_mut("p", "plain")
+            .advanced
+            .get_or_insert_with(Advanced::default)
+            .max_retries = Some(0);
+        let runtime = config.with_efforts();
+        let overridden = Llm::with_config(&runtime.providers["p"], "plain", &runtime).unwrap();
+        assert_eq!(overridden.max_retries(), 0);
+
+        // Behavioral check: global `max_retries = 0` sends exactly one request on HTTP 503.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let listener = std::thread::spawn(move || {
+            while let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(200)) {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = req.respond(
+                    Response::from_string(r#"{"error":{"message":"busy"}}"#).with_status_code(503),
+                );
+            }
+        });
+        assert!(plain.complete(&[]).is_err());
+        listener.join().unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
