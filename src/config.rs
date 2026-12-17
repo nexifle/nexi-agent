@@ -980,6 +980,15 @@ pub fn supports_effort(settings: Option<&ModelSettings>, level: Effort) -> bool 
     })
 }
 
+/// Selectable thinking efforts for `settings` in canonical [`Effort::ALL`] order,
+/// deduplicated and excluding disabled or `EffortValue::Unsupported` entries.
+pub fn available_efforts(settings: Option<&ModelSettings>) -> Vec<Effort> {
+    Effort::ALL
+        .into_iter()
+        .filter(|&level| supports_effort(settings, level))
+        .collect()
+}
+
 impl Config {
     /// The global trigger defaults to 75% of the raw window. Explicit limits may
     /// raise it up to 95%. Use the projection fallback for missing window metadata.
@@ -2134,6 +2143,7 @@ pub(crate) struct RegisteredModel {
     pub thinking: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    pub efforts: Vec<String>,
     pub tool_calling: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pricing: Option<ModelPricing>,
@@ -2509,6 +2519,85 @@ impl Config {
             .is_some_and(|settings| settings.enabled == Some(false))
     }
 
+    /// Parses a user- or tool-supplied thinking effort spelling.
+    pub(crate) fn parse_effort(raw: &str) -> Result<Effort> {
+        let trimmed = raw.trim();
+        ensure!(
+            !trimmed.is_empty(),
+            "Thinking effort must be non-empty or omitted to inherit"
+        );
+        Effort::parse(trimmed).with_context(|| {
+            format!(
+                "Unknown thinking effort '{trimmed}'. Valid values: off, minimal, low, medium, high, xhigh, max."
+            )
+        })
+    }
+
+    /// Validates that `level` is selectable for `(provider_key, model_id)` under
+    /// its effective (preset-merged) thinking settings.
+    pub(crate) fn validate_effort(
+        &self,
+        provider_key: &str,
+        model_id: &str,
+        level: Effort,
+    ) -> Result<()> {
+        let effective = self.effective_model_settings(provider_key, model_id);
+        if supports_effort(effective.as_ref(), level) {
+            return Ok(());
+        }
+        let supported = available_efforts(effective.as_ref());
+        if supported.is_empty() {
+            bail!("Thinking effort is not supported for '{provider_key}/{model_id}'.");
+        }
+        bail!(
+            "Thinking effort '{}' is not supported for '{provider_key}/{model_id}'. Supported values: {}.",
+            level.as_str(),
+            supported
+                .iter()
+                .map(|effort| effort.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
+    /// Resolves the effective configured thinking effort for `canonical` using
+    /// pre-resolved (preset-merged) `effective` settings. Produces identical
+    /// results on raw and [`Config::with_efforts`]-expanded configs.
+    pub(crate) fn effective_effort_for_settings(
+        &self,
+        canonical: &str,
+        effective: &ModelSettings,
+    ) -> Option<String> {
+        let thinking_cfg = effective.thinking.as_ref();
+        let thinking_disabled = thinking_cfg.is_some_and(|t| t.support == Some(Tristate::Disabled));
+        let override_effort = self
+            .effort_overrides
+            .get(canonical)
+            .copied()
+            .filter(|level| supports_effort(Some(effective), *level));
+        let default_effort = thinking_cfg
+            .and_then(|t| t.default_effort)
+            .filter(|level| supports_effort(Some(effective), *level));
+        let legacy_effort = (!thinking_disabled)
+            .then(|| trimmed_non_empty(effective.reasoning_effort.as_deref()))
+            .flatten();
+        override_effort
+            .or(default_effort)
+            .map(|level| level.as_str().to_owned())
+            .or(legacy_effort)
+    }
+
+    /// Resolves the effective configured thinking effort for a registered
+    /// canonical `provider/model` identifier.
+    pub(crate) fn model_effort(&self, canonical: &str) -> Option<String> {
+        let (_, model_id) = self.select(Some(canonical)).ok()?;
+        let (provider_key, _) = canonical.split_once('/')?;
+        let effective = self
+            .effective_model_settings(provider_key, model_id)
+            .unwrap_or_default();
+        self.effective_effort_for_settings(canonical, &effective)
+    }
+
     /// Returns sanitized metadata for all enabled registered models, ordered
     /// alphabetically by provider key and by insertion order within each provider.
     pub(crate) fn registered_models(&self) -> Vec<RegisteredModel> {
@@ -2523,52 +2612,36 @@ impl Config {
             let available = unavailable_reason.is_none();
             let provider_name = provider.display(key).to_string();
             for model_id in &provider.models {
-                let settings = self.effective_model_settings(key, model_id);
-                if settings.as_ref().is_some_and(|s| s.enabled == Some(false)) {
+                let effective = self
+                    .effective_model_settings(key, model_id)
+                    .unwrap_or_default();
+                if effective.enabled == Some(false) {
                     continue;
                 }
                 let id = format!("{key}/{model_id}");
-                let settings_ref = settings.as_ref();
-                let api = settings_ref
-                    .and_then(|s| s.api)
-                    .unwrap_or(provider.api)
-                    .as_str()
-                    .to_owned();
-                let thinking_cfg = settings_ref.and_then(|s| s.thinking.as_ref());
-                let thinking_disabled =
-                    thinking_cfg.is_some_and(|t| t.support == Some(Tristate::Disabled));
-                let override_effort = self
-                    .effort_overrides
-                    .get(&id)
-                    .copied()
-                    .filter(|level| supports_effort(settings_ref, *level));
-                let default_effort = thinking_cfg
-                    .and_then(|t| t.default_effort)
-                    .filter(|level| supports_effort(settings_ref, *level));
-                let legacy_effort = (!thinking_disabled)
-                    .then(|| {
-                        trimmed_non_empty(settings_ref.and_then(|s| s.reasoning_effort.as_deref()))
-                    })
-                    .flatten();
-                let effective_effort = override_effort.or(default_effort);
+                let settings_ref = Some(&effective);
+                let api = effective.api.unwrap_or(provider.api).as_str().to_owned();
+                let thinking_cfg = effective.thinking.as_ref();
+                let supported_efforts = available_efforts(settings_ref);
+                let effort = self.effective_effort_for_settings(&id, &effective);
                 let thinking = match thinking_cfg.and_then(|t| t.support) {
                     Some(Tristate::Disabled) => false,
                     Some(Tristate::Enabled) => true,
                     Some(Tristate::Auto) | None => {
-                        effective_effort.is_some_and(|level| level != Effort::Off)
+                        effort
+                            .as_deref()
+                            .is_some_and(|raw| !raw.eq_ignore_ascii_case("off"))
                             || thinking_cfg.is_some_and(|t| {
-                                t.efforts.as_ref().is_some_and(|levels| {
-                                    levels.iter().any(|&level| level != Effort::Off)
-                                }) || t.budget.and_then(Budget::tokens).is_some()
+                                (t.efforts.is_some()
+                                    && supported_efforts.iter().any(|&level| level != Effort::Off))
+                                    || t.budget.and_then(Budget::tokens).is_some()
                             })
-                            || legacy_effort
-                                .as_deref()
-                                .is_some_and(|raw| !raw.eq_ignore_ascii_case("off"))
                     }
                 };
-                let effort = effective_effort
+                let efforts = supported_efforts
+                    .into_iter()
                     .map(|level| level.as_str().to_owned())
-                    .or(legacy_effort);
+                    .collect();
                 let tool_calling = settings_ref
                     .and_then(|s| s.capabilities.as_ref())
                     .and_then(|c| c.tool_calling)
@@ -2626,6 +2699,7 @@ impl Config {
                     output_modalities,
                     thinking,
                     effort,
+                    efforts,
                     tool_calling,
                     pricing,
                 });
@@ -8409,5 +8483,186 @@ models = [\"m1\"]
         }
         assert!(config.resolve_model("").is_err());
         assert!(config.resolve_model("   ").is_err());
+    }
+
+    #[test]
+    fn available_efforts_parse_validate_and_thinking_consistency() {
+        assert_eq!(available_efforts(None), Effort::ALL.to_vec());
+
+        let mut config: Config = toml::from_str(
+            r#"
+            [presets.base]
+            thinking.efforts = ["high", "low", "off", "max"]
+            thinking.mapping = { off = "omit", low = 1024, high = "deep", max = "unsupported" }
+
+            [presets.child-base]
+            thinking.efforts = ["max", "low", "low", "minimal", "off"]
+            thinking.mapping = { low = false, minimal = "unsupported" }
+
+            [providers.alpha]
+            api = "responses"
+            base_url = "https://example.com/v1"
+            models = [
+                "plain",
+                { id = "from-preset", preset = "base" },
+                { id = "from-preset-unsup", preset = "base", thinking.default_effort = "low" },
+                { id = "override-list", preset = "child-base", thinking.efforts = ["high", "low", "high"], thinking.mapping = { high = "custom", low = 2048 } },
+                { id = "disabled", thinking.support = "disabled", thinking.efforts = ["low", "high"] },
+                { id = "disabled-budget", thinking.support = "disabled", thinking.default_effort = "high", thinking.budget = 4096 },
+                { id = "empty", thinking.efforts = [] },
+                { id = "only-off-left", thinking.efforts = ["off", "low", "high"], thinking.mapping = { low = "unsupported", high = "unsupported" } },
+                { id = "all-unsupported", thinking.efforts = ["low", "high"], thinking.mapping = { low = "unsupported", high = "unsupported" } },
+                { id = "auto-only-off", thinking.support = "auto", thinking.mapping = { minimal = "unsupported", low = "unsupported", medium = "unsupported", high = "unsupported", xhigh = "unsupported", max = "unsupported" } },
+                { id = "auto-all-unsup", thinking.support = "auto", thinking.mapping = { off = "unsupported", minimal = "unsupported", low = "unsupported", medium = "unsupported", high = "unsupported", xhigh = "unsupported", max = "unsupported" } },
+                { id = "def-unsup-list", thinking.efforts = ["off", "low"], thinking.default_effort = "low", thinking.mapping = { low = "unsupported" } },
+                { id = "def-unsup-nolist", thinking.default_effort = "high", thinking.mapping = { high = "unsupported" } },
+                { id = "enabled-all-unsup", thinking.support = "enabled", thinking.efforts = ["low"], thinking.mapping = { low = "unsupported" } },
+                { id = "bool-mapped", preset = "child-base" },
+                { id = "dup-order", thinking.efforts = ["high", "low", "high", "off", "low"] },
+            ]
+            "#,
+        )
+        .unwrap();
+        config
+            .effort_overrides
+            .insert("alpha/from-preset".into(), Effort::High);
+        config
+            .effort_overrides
+            .insert("alpha/from-preset-unsup".into(), Effort::Max);
+
+        let eff = |model: &str| {
+            available_efforts(config.effective_model_settings("alpha", model).as_ref())
+        };
+        assert_eq!(eff("plain"), Effort::ALL.to_vec());
+        assert_eq!(
+            eff("from-preset"),
+            vec![Effort::Off, Effort::Low, Effort::High]
+        );
+        // Preset mapping merges key-by-key, while child `efforts` replaces wholesale and deduplicates.
+        assert_eq!(eff("override-list"), vec![Effort::Low, Effort::High]);
+        let merged = config
+            .effective_model_settings("alpha", "override-list")
+            .unwrap();
+        let mapping = &merged.thinking.as_ref().unwrap().mapping;
+        assert_eq!(
+            mapping.get(&Effort::Minimal),
+            Some(&EffortValue::Unsupported)
+        );
+        assert_eq!(mapping.get(&Effort::Low), Some(&EffortValue::Tokens(2048)));
+        assert_eq!(
+            mapping.get(&Effort::High),
+            Some(&EffortValue::String("custom".into()))
+        );
+
+        assert!(eff("disabled").is_empty());
+        assert!(eff("empty").is_empty());
+        assert_eq!(eff("only-off-left"), vec![Effort::Off]);
+        assert!(eff("all-unsupported").is_empty());
+        assert!(eff("enabled-all-unsup").is_empty());
+        assert_eq!(
+            eff("bool-mapped"),
+            vec![Effort::Off, Effort::Low, Effort::Max]
+        );
+        assert_eq!(
+            eff("dup-order"),
+            vec![Effort::Off, Effort::Low, Effort::High]
+        );
+
+        let raw = config.registered_models();
+        let expanded = config.with_efforts().registered_models();
+        assert_eq!(raw, expanded);
+        for entry in &raw {
+            assert_eq!(config.model_effort(&entry.id), entry.effort);
+            assert_eq!(config.with_efforts().model_effort(&entry.id), entry.effort);
+        }
+        assert_eq!(config.model_effort("alpha/missing"), None);
+        assert_eq!(config.model_effort("plain"), None);
+
+        let by_id = |model: &str| raw.iter().find(|m| m.model == model).unwrap();
+        assert!(!by_id("only-off-left").thinking);
+        assert_eq!(by_id("only-off-left").efforts, vec!["off"]);
+        assert!(!by_id("all-unsupported").thinking);
+        assert!(by_id("all-unsupported").efforts.is_empty());
+        assert!(by_id("enabled-all-unsup").thinking);
+        assert!(by_id("enabled-all-unsup").efforts.is_empty());
+        assert!(!by_id("disabled").thinking);
+        assert!(by_id("disabled").efforts.is_empty());
+        assert!(!by_id("disabled-budget").thinking);
+        assert_eq!(by_id("disabled-budget").effort, None);
+        assert!(by_id("disabled-budget").efforts.is_empty());
+        assert!(!by_id("auto-only-off").thinking);
+        assert_eq!(by_id("auto-only-off").efforts, vec!["off"]);
+        assert!(!by_id("auto-all-unsup").thinking);
+        assert!(by_id("auto-all-unsup").efforts.is_empty());
+        assert!(!by_id("def-unsup-list").thinking);
+        assert_eq!(by_id("def-unsup-list").effort, None);
+        assert_eq!(by_id("def-unsup-list").efforts, vec!["off"]);
+        assert!(!by_id("def-unsup-nolist").thinking);
+        assert_eq!(by_id("def-unsup-nolist").effort, None);
+        assert_eq!(by_id("from-preset").effort.as_deref(), Some("high"));
+        assert_eq!(by_id("from-preset-unsup").effort.as_deref(), Some("low"));
+
+        let disabled_json = serde_json::to_value(by_id("disabled")).unwrap();
+        assert_eq!(
+            disabled_json.as_object().unwrap().get("efforts"),
+            Some(&serde_json::json!([]))
+        );
+
+        assert_eq!(Config::parse_effort("  HIGH \n").unwrap(), Effort::High);
+        assert_eq!(Config::parse_effort("off").unwrap(), Effort::Off);
+        for empty in ["", "   ", "\t\n"] {
+            assert_eq!(
+                Config::parse_effort(empty).unwrap_err().to_string(),
+                "Thinking effort must be non-empty or omitted to inherit"
+            );
+        }
+        assert_eq!(
+            Config::parse_effort(" turbo ").unwrap_err().to_string(),
+            "Unknown thinking effort 'turbo'. Valid values: off, minimal, low, medium, high, xhigh, max."
+        );
+
+        assert!(
+            config
+                .validate_effort("alpha", "from-preset", Effort::Off)
+                .is_ok()
+        );
+        assert!(
+            config
+                .validate_effort("alpha", "from-preset", Effort::Low)
+                .is_ok()
+        );
+        assert!(
+            config
+                .validate_effort("alpha", "from-preset", Effort::High)
+                .is_ok()
+        );
+        assert_eq!(
+            config
+                .validate_effort("alpha", "from-preset", Effort::Max)
+                .unwrap_err()
+                .to_string(),
+            "Thinking effort 'max' is not supported for 'alpha/from-preset'. Supported values: off, low, high."
+        );
+        assert_eq!(
+            config
+                .validate_effort("alpha", "disabled", Effort::Off)
+                .unwrap_err()
+                .to_string(),
+            "Thinking effort is not supported for 'alpha/disabled'."
+        );
+        assert_eq!(
+            config
+                .validate_effort("alpha", "empty", Effort::Low)
+                .unwrap_err()
+                .to_string(),
+            "Thinking effort is not supported for 'alpha/empty'."
+        );
+        assert_eq!(
+            config
+                .validate_effort("alpha", "override-list", Effort::Off)
+                .unwrap_err()
+                .to_string(),
+            "Thinking effort 'off' is not supported for 'alpha/override-list'. Supported values: low, high."
+        );
     }
 }

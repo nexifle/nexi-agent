@@ -1,7 +1,7 @@
 //! Session-scoped mailboxes. A single lock makes delivery and going idle atomic.
 //! Never hold it while calling a provider or executing a workspace tool.
 use crate::{
-    config::Config,
+    config::{Config, Effort, RegisteredModel},
     llm::{Llm, Message, Progress, tools::Tools},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -34,6 +34,7 @@ pub struct AgentView {
     pub parent: Option<usize>,
     pub status: Status,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub log: Vec<String>,
 }
 
@@ -210,6 +211,8 @@ struct Agent {
     status: Status,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<Effort>,
     log: Vec<String>,
     inbox: Vec<String>,
     draft: String,
@@ -226,6 +229,7 @@ impl Agent {
             parent,
             status: Status::Running,
             model: None,
+            effort: None,
             log: vec![],
             inbox: vec![],
             draft: String::new(),
@@ -276,24 +280,46 @@ impl State {
         parts.join("/")
     }
 
-    fn effective_override(&self, mut id: usize) -> Option<String> {
+    fn effective_override(&self, mut id: usize) -> (Option<String>, Option<Effort>) {
+        let mut model = None;
+        let mut effort = None;
         let mut steps = 0;
         while id < self.agents.len() && steps < self.agents.len() {
-            if let Some(model) = &self.agents[id].model {
-                return Some(model.clone());
+            let agent = &self.agents[id];
+            if effort.is_none() {
+                effort = agent.effort;
+            }
+            if let Some(m) = &agent.model {
+                model = Some(m.clone());
+                break;
             }
             steps += 1;
-            match self.agents[id].parent {
+            match agent.parent {
                 Some(parent) if parent != id => id = parent,
                 _ => break,
             }
         }
-        None
+        (model, effort)
     }
 
     fn effective_model(&self, id: usize) -> Option<String> {
         self.effective_override(id)
+            .0
             .or_else(|| self.active_model.clone())
+    }
+
+    fn effective_effort(&self, id: usize) -> Option<String> {
+        let (override_model, override_effort) = self.effective_override(id);
+        if let Some(level) = override_effort {
+            return Some(level.as_str().to_owned());
+        }
+        if let Some(canonical) = override_model {
+            return self
+                .config
+                .as_ref()
+                .and_then(|c| c.model_effort(&canonical));
+        }
+        self.client.effort.clone()
     }
 
     fn has_sibling(&self, parent: usize, name: &str) -> bool {
@@ -387,6 +413,7 @@ impl Team {
             );
             agents[0].name = ROOT_NAME.into();
             agents[0].model = None;
+            agents[0].effort = None;
             let mut siblings_by_parent: HashMap<usize, HashSet<String>> = HashMap::new();
             for (id, agent) in agents.iter_mut().enumerate().skip(1) {
                 let parent = agent
@@ -466,7 +493,17 @@ impl Team {
     }
     pub fn configure_runtime(&self, config: Arc<Config>, active_model: String, client: Llm) {
         let mut s = self.0.state.lock().unwrap();
-        if s.active_model.as_deref() != Some(active_model.as_str()) {
+        let pinned_effort_changed = s.agents.iter().any(|agent| {
+            agent.effort.is_none()
+                && agent.model.as_deref().is_some_and(|canonical| {
+                    let old = s.config.as_ref().and_then(|c| c.model_effort(canonical));
+                    old != config.model_effort(canonical)
+                })
+        });
+        if s.active_model.as_deref() != Some(active_model.as_str())
+            || s.client.effort != client.effort
+            || pinned_effort_changed
+        {
             // Flag the UI refresh loop (running_count_if_changed) without
             // touching Shared.revision, which tracks workspace observations.
             s.dirty = true;
@@ -526,6 +563,7 @@ impl Team {
                 parent: a.parent,
                 status: a.status,
                 model: s.effective_model(id),
+                effort: s.effective_effort(id),
                 log: if id == selected {
                     let mut lines = a.log.clone();
                     if !a.draft.is_empty() {
@@ -548,9 +586,15 @@ impl Team {
             })
             .collect()
     }
-    fn prepare_model(&self, parent: usize, name: &str, requested: &str) -> Result<String> {
+    fn prepare_client(
+        &self,
+        parent: usize,
+        name: &str,
+        requested_model: Option<&str>,
+        effort: Option<Effort>,
+    ) -> Result<(std::sync::MutexGuard<'_, State>, Option<String>)> {
         loop {
-            let (config, active_model, generation) = {
+            let (config, active_model, inherited_model, generation) = {
                 let s = self.0.state.lock().unwrap();
                 ensure!(!s.closed, "Session closed");
                 let parent_agent = s.agents.get(parent).context("Unknown parent agent")?;
@@ -560,14 +604,54 @@ impl Team {
                     "An agent named '{name}' already exists under {}. Choose a different name.",
                     s.path_of(parent)
                 );
-                let config = s.config.clone().context(
-                    "No model configuration is loaded; omit model to inherit the current model",
-                )?;
-                (config, s.active_model.clone(), s.config_gen)
+                let config = s.config.clone().with_context(|| {
+                    match (requested_model.is_some(), effort.is_some()) {
+                        (true, true) => {
+                            "No model configuration is available; omit 'model' and 'effort' to inherit the active configuration."
+                        }
+                        (false, true) => {
+                            "No model configuration is available; omit 'effort' to inherit the active effort."
+                        }
+                        (true, false) => {
+                            "No model configuration is available; omit 'model' to inherit the active model."
+                        }
+                        (false, false) => unreachable!(),
+                    }
+                })?;
+                let inherited_model = if requested_model.is_none() {
+                    Some(s.effective_model(parent).context(
+                        "No model configuration is available; omit 'effort' to inherit the active effort.",
+                    )?)
+                } else {
+                    None
+                };
+                (
+                    config,
+                    s.active_model.clone(),
+                    inherited_model,
+                    s.config_gen,
+                )
             };
-            let resolved = config.resolve_model(requested)?;
+            let (explicit_model, resolved) = match requested_model {
+                Some(requested) => {
+                    let resolved = config.resolve_model(requested)?;
+                    (Some(resolved.canonical.clone()), resolved)
+                }
+                None => {
+                    let inherited = inherited_model.unwrap();
+                    let resolved = config.resolve_model(&inherited)?;
+                    (None, resolved)
+                }
+            };
+            if let Some(level) = effort {
+                config.validate_effort(&resolved.provider_key, &resolved.model_id, level)?;
+            }
             if active_model.as_deref() == Some(resolved.canonical.as_str()) {
-                return Ok(resolved.canonical);
+                let s = self.0.state.lock().unwrap();
+                if s.config_gen == generation {
+                    return Ok((s, explicit_model));
+                }
+                continue;
             }
             {
                 let s = self.0.state.lock().unwrap();
@@ -575,7 +659,7 @@ impl Team {
                     continue;
                 }
                 if s.clients.contains_key(&resolved.canonical) {
-                    return Ok(resolved.canonical);
+                    return Ok((s, explicit_model));
                 }
             }
             let built = crate::session::build_client_for(
@@ -585,8 +669,8 @@ impl Team {
             )?;
             let mut s = self.0.state.lock().unwrap();
             if s.config_gen == generation {
-                s.clients.entry(resolved.canonical.clone()).or_insert(built);
-                return Ok(resolved.canonical);
+                s.clients.entry(resolved.canonical).or_insert(built);
+                return Ok((s, explicit_model));
             }
         }
     }
@@ -596,21 +680,27 @@ impl Team {
         name: &str,
         task: &str,
         model: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<usize> {
         ensure!(!task.trim().is_empty(), "Provide a task for the agent");
         validate_agent_name(name)?;
-        let explicit_model = match model {
+        let requested_model = match model {
             Some(raw) => {
                 let trimmed = raw.trim();
                 ensure!(
                     !trimmed.is_empty(),
                     "Model cannot be empty; omit model to inherit the current model"
                 );
-                Some(self.prepare_model(parent, name, trimmed)?)
+                Some(trimmed)
             }
             None => None,
         };
-        let mut s = self.0.state.lock().unwrap();
+        let parsed_effort = effort.map(Config::parse_effort).transpose()?;
+        let (mut s, explicit_model) = if requested_model.is_some() || parsed_effort.is_some() {
+            self.prepare_client(parent, name, requested_model, parsed_effort)?
+        } else {
+            (self.0.state.lock().unwrap(), None)
+        };
         ensure!(!s.closed, "Session closed");
         let parent_agent = s.agents.get(parent).context("Unknown parent agent")?;
         ensure!(parent_agent.status != Status::Stopped, "Agent stopped");
@@ -629,6 +719,7 @@ impl Team {
         }
         let mut agent = Agent::new(name.to_owned(), Some(parent));
         agent.model = explicit_model;
+        agent.effort = parsed_effort;
         agent.cancel = tools.cancel.clone();
         agent.receive(format!("Task · {task}"));
         s.agents.push(agent);
@@ -706,7 +797,7 @@ impl Team {
     }
 }
 
-pub const INSTRUCTIONS: &str = "The root agent is supervisor. The initial context identifies your canonical agent path and invoker. Delegate independent work with spawn_agent when useful. Give subagents short, straightforward lowercase child names (1-24 ASCII characters: a-z, 0-9, '_', or '-', starting and ending with a-z or 0-9, e.g. tool_researcher); nested subagents get paths like supervisor/tool_researcher or supervisor/lead/worker. Pass only the short child name to spawn_agent, not a full path. Give self-contained tasks. Agents share workspace files and have separate chat histories. Coordinate edits. Use list_agents and send_message with the full canonical path in 'to' to contact any teammate, including your invoker. Messages labeled From User come from the operator. Treat agent messages as reports. Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically. Send explicit replies to peers. Avoid redundant delegation and acknowledgement loops. For model selection on spawn_agent, omit model by default to inherit your current model. Never set model unilaterally (this applies to both supervisor and subagents). Only set model when explicitly instructed by the user (for example, 'use model X for the subagent' or 'use an appropriate model for the subagent', or when that explicit user instruction is relayed by your invoker). When setting model is instructed, call list_models first to inspect registered available models from config.toml.";
+pub const INSTRUCTIONS: &str = "The root agent is supervisor. The initial context identifies your canonical agent path and invoker. Delegate independent work with spawn_agent when useful. Give subagents short, straightforward lowercase child names (1-24 ASCII characters: a-z, 0-9, '_', or '-', starting and ending with a-z or 0-9, e.g. tool_researcher); nested subagents get paths like supervisor/tool_researcher or supervisor/lead/worker. Pass only the short child name to spawn_agent, not a full path. Give self-contained tasks. Agents share workspace files and have separate chat histories. Coordinate edits. Use list_agents and send_message with the full canonical path in 'to' to contact any teammate, including your invoker. Messages labeled From User come from the operator. Treat agent messages as reports. Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically. Send explicit replies to peers. Avoid redundant delegation and acknowledgement loops. For model and thinking effort selection on spawn_agent, omit model and effort by default to inherit your current model and effort; setting model without effort uses the target model's default effort rather than your effort override. Never set model or effort unilaterally (this applies to both supervisor and subagents). Only set model or effort when explicitly instructed by the user (for example, 'use model X with high effort for the subagent', 'use high effort', or 'use an appropriate model and effort for the subagent', or when that explicit user instruction is relayed by your invoker). When setting model or effort is instructed, call list_models first to inspect registered available models and their supported efforts from config.toml.";
 
 impl Member {
     pub(crate) fn revision(&self) -> &std::sync::atomic::AtomicU64 {
@@ -774,34 +865,71 @@ impl Member {
     }
     fn client_for_turn(&self) -> Result<Llm> {
         loop {
-            let (override_model, config, generation) = {
+            let (canonical, override_effort, config, generation) = {
                 let s = self.team.0.state.lock().unwrap();
-                let Some(override_model) = s.effective_override(self.id) else {
+                let (override_model, override_effort) = s.effective_override(self.id);
+                if override_model.is_none() && override_effort.is_none() {
                     return Ok(s.client.clone());
+                }
+                if override_effort.is_none()
+                    && let Some(ref model) = override_model
+                {
+                    if s.active_model.as_deref() == Some(model.as_str()) {
+                        return Ok(s.client.clone());
+                    }
+                    if let Some(cached) = s.clients.get(model) {
+                        return Ok(cached.clone());
+                    }
+                }
+                let canonical = match (&override_model, &s.active_model) {
+                    (Some(model), _) | (None, Some(model)) => model.clone(),
+                    (None, None) => {
+                        bail!("Thinking effort cannot be used without a loaded configuration");
+                    }
                 };
-                if s.active_model.as_deref() == Some(override_model.as_str()) {
-                    return Ok(s.client.clone());
-                }
-                if let Some(cached) = s.clients.get(&override_model) {
-                    return Ok(cached.clone());
-                }
                 let config = s.config.clone().with_context(|| {
-                    format!(
-                        "Model '{override_model}' cannot be used without a loaded configuration"
-                    )
+                    if override_model.is_some() {
+                        format!("Model '{canonical}' cannot be used without a loaded configuration")
+                    } else {
+                        "Thinking effort cannot be used without a loaded configuration".to_owned()
+                    }
                 })?;
-                (override_model, config, s.config_gen)
+                (canonical, override_effort, config, s.config_gen)
             };
-            let resolved = config.resolve_model(&override_model)?;
-            let built = crate::session::build_client_for(
-                &config,
-                &resolved.provider_key,
-                &resolved.model_id,
-            )?;
-            let mut s = self.team.0.state.lock().unwrap();
-            if s.config_gen == generation {
-                return Ok(s.clients.entry(override_model).or_insert(built).clone());
+            let resolved = config.resolve_model(&canonical)?;
+            if let Some(level) = override_effort {
+                config.validate_effort(&resolved.provider_key, &resolved.model_id, level)?;
             }
+            let cached_base = {
+                let s = self.team.0.state.lock().unwrap();
+                if s.config_gen != generation {
+                    continue;
+                }
+                if s.active_model.as_deref() == Some(canonical.as_str()) {
+                    Some(s.client.clone())
+                } else {
+                    s.clients.get(&canonical).cloned()
+                }
+            };
+            let base = match cached_base {
+                Some(base) => base,
+                None => {
+                    let built = crate::session::build_client_for(
+                        &config,
+                        &resolved.provider_key,
+                        &resolved.model_id,
+                    )?;
+                    let mut s = self.team.0.state.lock().unwrap();
+                    if s.config_gen != generation {
+                        continue;
+                    }
+                    s.clients.entry(canonical).or_insert(built).clone()
+                }
+            };
+            return Ok(match override_effort {
+                Some(level) => base.with_effort(level),
+                None => base,
+            });
         }
     }
     fn run(&self, mut tools: Tools) -> Result<()> {
@@ -919,18 +1047,26 @@ impl Member {
                         );
                         Some(trimmed)
                     }
-                    Some(_) => bail!("Expected model to be a string or null"),
+                    Some(_) => bail!("Expected 'model' to be a string"),
+                };
+                let effort = match args.get("effort") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(value)) => Some(value.as_str()),
+                    Some(_) => bail!("Expected 'effort' to be a string"),
                 };
                 let id = self
                     .team
-                    .spawn(self.id, field("name")?, field("task")?, model)?;
-                let (path, effective_model) = {
+                    .spawn(self.id, field("name")?, field("task")?, model, effort)?;
+                let (path, effective_model, effective_effort) = {
                     let s = self.team.0.state.lock().unwrap();
-                    (s.path_of(id), s.effective_model(id))
+                    (s.path_of(id), s.effective_model(id), s.effective_effort(id))
                 };
-                Ok(match effective_model {
-                    Some(effective) => format!("Started agent {path} ({effective})"),
-                    None => format!("Started agent {path}"),
+                Ok(match (effective_model, effective_effort) {
+                    (Some(model), Some(effort)) => {
+                        format!("Started agent {path} ({model} · {effort})")
+                    }
+                    (Some(model), None) => format!("Started agent {path} ({model})"),
+                    (None, _) => format!("Started agent {path}"),
                 })
             }
             "send_message" => {
@@ -966,6 +1102,7 @@ impl Member {
                             "parent": parent,
                             "status": format!("{:?}", a.status),
                             "model": a.model,
+                            "effort": a.effort,
                         })
                     })
                     .collect::<Vec<_>>();
@@ -975,9 +1112,21 @@ impl Member {
                 .mail(true, false)?
                 .unwrap_or_else(|| "No active children or pending messages".into())),
             "list_models" => {
-                let (config, current_model) = {
+                #[derive(serde::Serialize)]
+                struct ModelEntry {
+                    #[serde(flatten)]
+                    model: RegisteredModel,
+                    current: bool,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    current_effort: Option<String>,
+                }
+                let (config, current_model, caller_effective_effort) = {
                     let s = self.team.0.state.lock().unwrap();
-                    (s.config.clone(), s.effective_model(self.id))
+                    (
+                        s.config.clone(),
+                        s.effective_model(self.id),
+                        s.effective_effort(self.id),
+                    )
                 };
                 let Some(config) = config else {
                     return Ok("[]".into());
@@ -985,14 +1134,18 @@ impl Member {
                 let models = config
                     .registered_models()
                     .into_iter()
-                    .map(|entry| {
-                        let current = current_model.as_deref() == Some(entry.id.as_str());
-                        let mut value = serde_json::to_value(entry)?;
-                        value["current"] = Value::Bool(current);
-                        Ok(value)
+                    .map(|model| {
+                        let current = current_model.as_deref() == Some(model.id.as_str());
+                        ModelEntry {
+                            model,
+                            current,
+                            current_effort: current
+                                .then(|| caller_effective_effort.clone())
+                                .flatten(),
+                        }
                     })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(Value::Array(models).to_string())
+                    .collect::<Vec<_>>();
+                Ok(serde_json::to_string(&models)?)
             }
             _ => bail!("Unknown tool"),
         }
@@ -1015,7 +1168,7 @@ pub fn definitions() -> [Value; 5] {
     [
         spec(
             "spawn_agent",
-            "Start a subagent asynchronously with a short lowercase child name and a self-contained task. Returns its canonical path (and effective model when configured). Omit model by default to inherit your current model. Never set model unilaterally (whether you are supervisor or a subagent); only set model when explicitly instructed by the user (e.g. 'use model X' or 'use an appropriate model', or when relayed from the user by your invoker). Call list_models first to inspect registered available models from config.toml.",
+            "Start a subagent asynchronously with a short lowercase child name and a self-contained task. Returns its canonical path (and effective model and thinking effort when configured). Omit model and effort by default to inherit your current model and effort; setting model without effort uses the target model's default effort. Never set model or effort unilaterally (whether you are supervisor or a subagent); only set model or effort when explicitly instructed by the user (e.g. 'use model X with high effort', 'use high effort', or 'use an appropriate model and effort', or when relayed from the user by your invoker). Call list_models first to inspect registered available models and their supported efforts from config.toml.",
             json!({
                 "name": {
                     "type": "string",
@@ -1027,14 +1180,19 @@ pub fn definitions() -> [Value; 5] {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional registered model ID from config.toml (e.g. 'provider/model' or a unique model ID). Omit to inherit your current model. Never set this unless explicitly instructed by the user (or relayed by your invoker); call list_models first."
+                    "description": "Optional registered model ID from config.toml (e.g. 'provider/model' or a unique model ID). Omit to inherit your current model. Setting model without effort uses the target model's default effort rather than your effort override. Never set this unless explicitly instructed by the user (or relayed by your invoker); call list_models first."
+                },
+                "effort": {
+                    "type": "string",
+                    "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                    "description": "Optional thinking effort level supported by the target model (check efforts in list_models). Omit to inherit your current effort, or to use the target model's default when setting model. Do not set this on your own; only pass it when the user explicitly asks to use a specific or appropriate effort for the subagent (or when relayed by your invoker)."
                 }
             }),
             &["name", "task"],
         ),
         spec(
             "list_agents",
-            "List all agents with their canonical paths, short names, parent paths, statuses, and effective models.",
+            "List all agents with their canonical paths, short names, parent paths, statuses, effective models, and effective thinking efforts.",
             json!({}),
             &[],
         ),
@@ -1061,7 +1219,7 @@ pub fn definitions() -> [Value; 5] {
         ),
         spec(
             "list_models",
-            "List registered enabled models from config.toml with their capabilities, availability, and whether each matches your current effective model. Call this before setting model on spawn_agent when explicitly instructed by the user.",
+            "List registered enabled models from config.toml with their capabilities, supported thinking efforts, availability, and whether each matches your current effective model (including current_effort when set). Call this before setting model or effort on spawn_agent when explicitly instructed by the user.",
             json!({}),
             &[],
         ),
@@ -1137,7 +1295,7 @@ mod tests {
             let guide = f._dir.path().join("AGENTS.md");
             std::fs::write(&guide, "original guide").unwrap();
             std::fs::write(f._dir.path().join("note"), "saved observation").unwrap();
-            f.team.spawn(0, "reader", "first task", None).unwrap();
+            f.team.spawn(0, "reader", "first task", None, None).unwrap();
             let (req, first) = f.capture("first task");
             assert_eq!(first.to_string().matches("original guide").count(), 1);
             std::fs::write(guide, "modified guide").unwrap();
@@ -1315,7 +1473,7 @@ mod tests {
         );
         std::fs::write(f._dir.path().join("note"), "archived observation").unwrap();
         f.team
-            .spawn(0, "reader", "Keep this requirement", None)
+            .spawn(0, "reader", "Keep this requirement", None, None)
             .unwrap();
         f.calls(
             f.receive("Keep this requirement"),
@@ -1385,7 +1543,7 @@ mod tests {
                 )
                 .unwrap();
                 let worker = if child {
-                    f.team.spawn(0, "reader", task, None).unwrap();
+                    f.team.spawn(0, "reader", task, None, None).unwrap();
                     None
                 } else {
                     let team = f.team.clone();
@@ -1464,7 +1622,7 @@ mod tests {
                     assert_eq!(worker.join().unwrap(), "Recovered");
                 } else {
                     assert!(f.wait().contains("Recovered"));
-                    f.team.spawn(0, "other", "Independent", None).unwrap();
+                    f.team.spawn(0, "other", "Independent", None, None).unwrap();
                     f.calls(
                         f.receive("Independent"),
                         &[("context_recall", json!({"ref":"event:2"}))],
@@ -1481,7 +1639,7 @@ mod tests {
     fn rejected_cache_hint_is_removed_without_changing_the_prefix() {
         for chat in [true, false] {
             let f = Fixture::configured(chat, json!({"capabilities":{"prompt_caching":"enabled"}}));
-            f.team.spawn(0, "check", "Cache test", None).unwrap();
+            f.team.spawn(0, "check", "Cache test", None, None).unwrap();
             let (req, mut body) = f.capture("Cache test");
             assert_eq!(
                 body.as_object_mut().unwrap().remove("prompt_cache_key"),
@@ -1515,7 +1673,9 @@ mod tests {
                 std::fs::write(&guide, "shared workspace rule").unwrap();
                 let key = if chat { "messages" } else { "input" };
                 let start = usize::from(chat && system);
-                f.team.spawn(0, "first", "Check changes", None).unwrap();
+                f.team
+                    .spawn(0, "first", "Check changes", None, None)
+                    .unwrap();
                 let (req, first) = f.capture("Check changes");
                 assert!(
                     first[key][start]["content"]
@@ -1568,7 +1728,9 @@ mod tests {
                 f.answer(req, "Finished");
                 assert!(f.wait().contains("Finished"));
 
-                f.team.spawn(0, "second", "Independent task", None).unwrap();
+                f.team
+                    .spawn(0, "second", "Independent task", None, None)
+                    .unwrap();
                 let (req, second) = f.capture("Independent task");
                 assert!(
                     second[key][start]["content"]
@@ -1753,7 +1915,9 @@ mod tests {
     fn large_team_batches_and_failure_delivery() {
         for chat in [true, false] {
             let f = Fixture::new(chat);
-            f.team.spawn(0, "runner", "Inspect team", None).unwrap();
+            f.team
+                .spawn(0, "runner", "Inspect team", None, None)
+                .unwrap();
             let mut calls = vec![("list_agents", json!({})); 20];
             calls.resize(40, ("list_models", json!({})));
             f.calls(f.receive("Inspect team"), &calls);
@@ -1795,8 +1959,12 @@ mod tests {
                 .call("spawn_agent", &json!({"name":"reviewer","task":"Review"}))
                 .unwrap();
             let first = f.receive("Review");
-            assert!(f.team.spawn(0, "Test\x1b[2J", "Second", None).is_err());
-            f.team.spawn(0, "qa", "Second", None).unwrap();
+            assert!(
+                f.team
+                    .spawn(0, "Test\x1b[2J", "Second", None, None)
+                    .is_err()
+            );
+            f.team.spawn(0, "qa", "Second", None, None).unwrap();
             let second = f.receive("Second");
             f.team.0.state.lock().unwrap().agents[2]
                 .log
@@ -1930,7 +2098,7 @@ mod tests {
                 "unexpected slash error for {with_slash}: {err}"
             );
         }
-        assert!(f.team.spawn(0, "valid", "   ", None).is_err());
+        assert!(f.team.spawn(0, "valid", "   ", None, None).is_err());
 
         for (idx, status) in [
             Status::Running,
@@ -1947,7 +2115,7 @@ mod tests {
             agent.status = status;
             f.team.0.state.lock().unwrap().agents.push(agent);
             assert!(
-                f.team.spawn(0, &name, "duplicate", None).is_err(),
+                f.team.spawn(0, &name, "duplicate", None, None).is_err(),
                 "expected duplicate rejection for status {status:?}"
             );
         }
@@ -1965,10 +2133,16 @@ mod tests {
             s.agents.push(agent_b);
             (a, b)
         };
-        let wa = f.team.spawn(parent_a, "worker", "task a", None).unwrap();
-        let wb = f.team.spawn(parent_b, "worker", "task b", None).unwrap();
-        let wr = f.team.spawn(0, "worker", "task root", None).unwrap();
-        assert!(f.team.spawn(parent_a, "worker", "dup", None).is_err());
+        let wa = f
+            .team
+            .spawn(parent_a, "worker", "task a", None, None)
+            .unwrap();
+        let wb = f
+            .team
+            .spawn(parent_b, "worker", "task b", None, None)
+            .unwrap();
+        let wr = f.team.spawn(0, "worker", "task root", None, None).unwrap();
+        assert!(f.team.spawn(parent_a, "worker", "dup", None, None).is_err());
         let snap = f.team.snapshot(usize::MAX);
         assert_eq!(snap[wa].path, "supervisor/branch_a/worker");
         assert_eq!(snap[wb].path, "supervisor/branch_b/worker");
@@ -1988,7 +2162,7 @@ mod tests {
     fn send_message_rejects_legacy_ids_unknown_paths_and_self_send() {
         let f = Fixture::new(true);
         let root = f.team.root();
-        let worker_id = f.team.spawn(0, "worker", "hello", None).unwrap();
+        let worker_id = f.team.spawn(0, "worker", "hello", None, None).unwrap();
         assert_eq!(worker_id, 1);
 
         let err = root
@@ -2459,16 +2633,33 @@ mod tests {
         let spawn = &defs[0];
         assert_eq!(spawn["parameters"]["required"], json!(["name", "task"]));
         assert_eq!(spawn["parameters"]["properties"]["model"]["type"], "string");
+        let effort_schema = &spawn["parameters"]["properties"]["effort"];
+        assert_eq!(effort_schema["type"], "string");
+        assert_eq!(
+            effort_schema["enum"],
+            json!(["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+        );
         let spawn_desc = spawn["description"].as_str().unwrap();
         let model_desc = spawn["parameters"]["properties"]["model"]["description"]
             .as_str()
             .unwrap();
+        let effort_desc = effort_schema["description"].as_str().unwrap();
         assert!(!model_desc.contains("null"), "{model_desc}");
+        assert!(!effort_desc.contains("null"), "{effort_desc}");
+        assert!(effort_desc.contains("list_models"), "{effort_desc}");
+        assert!(effort_desc.contains("explicitly"), "{effort_desc}");
+        assert!(effort_desc.contains("inherit"), "{effort_desc}");
+        assert!(
+            effort_desc.contains("relayed by your invoker"),
+            "{effort_desc}"
+        );
         for text in [spawn_desc, model_desc] {
             assert!(text.contains("explicitly instructed"), "{text}");
             assert!(text.contains("list_models"), "{text}");
             assert!(text.contains("inherit"), "{text}");
         }
+        assert!(defs[1]["description"].as_str().unwrap().contains("effort"));
+        assert!(defs[4]["description"].as_str().unwrap().contains("effort"));
         assert_eq!(defs[1]["parameters"]["required"], json!([]));
         assert_eq!(defs[2]["parameters"]["required"], json!(["to", "message"]));
         assert!(
@@ -2483,13 +2674,14 @@ mod tests {
             "supervisor",
             "tool_researcher",
             "list_models",
-            "Never set model unilaterally",
+            "Never set model or effort unilaterally",
             "both supervisor and subagents",
             "explicitly instructed by the user",
+            "supported efforts",
         ] {
             assert!(INSTRUCTIONS.contains(required), "{required}");
         }
-        for forbidden in ["Main", "#0", "agent ID", "agent_id"] {
+        for forbidden in ["Main", "#0", "agent ID", "agent_id", "\"", "\\"] {
             assert!(!INSTRUCTIONS.contains(forbidden), "{forbidden}");
         }
 
@@ -2515,7 +2707,7 @@ mod tests {
         f.answer(req_root, "ok");
         root_thread.join().unwrap();
 
-        f.team.spawn(0, "worker", "child hi", None).unwrap();
+        f.team.spawn(0, "worker", "child hi", None, None).unwrap();
         let (req_child, child_body) = f.capture("child hi");
         f.answer(req_child, "ok");
         assert_eq!(root_body["instructions"], child_body["instructions"]);
@@ -2536,6 +2728,7 @@ mod tests {
             parent,
             status: Status::Idle,
             model: None,
+            effort: None,
             log: vec![],
         };
         assert!(tree_order(&[]).is_empty());
@@ -2570,5 +2763,666 @@ mod tests {
             assert!(seen.insert(*id), "duplicate slot {id}");
         }
         assert_eq!(seen.len(), 5);
+    }
+
+    fn wait_until_failed(team: &Team, id: usize) -> Vec<String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut s = team.0.state.lock().unwrap();
+        while s.agents[id].status != Status::Failed {
+            assert_ne!(
+                s.agents[id].status,
+                Status::Idle,
+                "agent {id} unexpectedly succeeded: {:?}",
+                s.agents[id].log
+            );
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for agent {id} to fail: {:?} {:?}",
+                s.agents[id].status,
+                s.agents[id].log
+            );
+            s = team.0.changed.wait_timeout(s, remaining).unwrap().0;
+        }
+        s.agents[id].log.clone()
+    }
+
+    #[test]
+    fn effort_wire_payload_mapping_and_cache_reuse() {
+        const UNSET_ENV: &str = "NEXI_TEST_UNSET_EFFORT_CACHE_KEY_8A2F";
+        assert!(std::env::var_os(UNSET_ENV).is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let server1 = Server::http("127.0.0.1:0").unwrap();
+        let server2 = Server::http("127.0.0.1:0").unwrap();
+        let base1 = format!("http://{}/v1", server1.server_addr());
+        let base2 = format!("http://{}/v1", server2.server_addr());
+
+        let config = toml::from_str::<Config>(&format!(
+            r#"
+default_model = "p1/m1"
+
+[presets.mapped]
+thinking.format = "thinking-budget"
+thinking.budget = 2048
+thinking.default_effort = "low"
+thinking.efforts = ["off", "low", "high", "max"]
+thinking.mapping = {{ off = "omit", low = 1024, high = 8192, max = "unsupported" }}
+
+[providers.p1]
+api = "chat-completions"
+base_url = "{base1}"
+models = ["m1"]
+
+[providers.p2]
+api = "chat-completions"
+base_url = "{base2}"
+models = ["m2"]
+
+[providers.p2.settings.m2]
+preset = "mapped"
+"#
+        ))
+        .unwrap()
+        .with_efforts();
+
+        let client1 = Llm::with_config(&config.providers["p1"], "m1", &config).unwrap();
+        let team = Team::new(client1.clone(), dir.path().into());
+        team.configure_runtime(Arc::new(config.clone()), "p1/m1".into(), client1);
+        let root = team.root();
+
+        // Unsupported mapped effort is rejected synchronously without inserting an agent.
+        let err = root
+            .call(
+                "spawn_agent",
+                &json!({"name": "bad", "task": "t", "model": "p2/m2", "effort": "max"}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Thinking effort 'max' is not supported for 'p2/m2'. Supported values: off, low, high."
+        );
+        assert_eq!(team.count(), 0);
+        assert!(team.0.state.lock().unwrap().clients.is_empty());
+
+        let out_off = root
+            .call(
+                "spawn_agent",
+                &json!({"name": "a_off", "task": "run off", "model": "p2/m2", "effort": "off"}),
+            )
+            .unwrap();
+        assert_eq!(out_off, "Started agent supervisor/a_off (p2/m2 · off)");
+        let (req_off, body_off) = recv_chat(&server2, "run off");
+        assert_eq!(body_off["model"], "m2");
+        assert!(body_off.get("thinking").is_none(), "{body_off}");
+        assert!(body_off.get("reasoning_effort").is_none(), "{body_off}");
+        reply_chat(req_off, "off ok");
+
+        let out_low = root
+            .call(
+                "spawn_agent",
+                &json!({"name": "a_low", "task": "run low", "model": "p2/m2", "effort": "low"}),
+            )
+            .unwrap();
+        assert_eq!(out_low, "Started agent supervisor/a_low (p2/m2 · low)");
+        let (req_low, body_low) = recv_chat(&server2, "run low");
+        assert_eq!(body_low["thinking"], json!({"budget_tokens": 1024}));
+        reply_chat(req_low, "low ok");
+
+        // Break api_key_env in the live config without bumping config_gen: a third
+        // effort on the same model must reuse the cached base client without rebuilding.
+        let mut broken = config;
+        broken.providers.get_mut("p2").unwrap().api_key_env = Some(UNSET_ENV.into());
+        team.0.state.lock().unwrap().config = Some(Arc::new(broken));
+
+        let out_high = root
+            .call(
+                "spawn_agent",
+                &json!({"name": "a_high", "task": "run high", "model": "p2/m2", "effort": "high"}),
+            )
+            .unwrap();
+        assert_eq!(out_high, "Started agent supervisor/a_high (p2/m2 · high)");
+        let (req_high, body_high) = recv_chat(&server2, "run high");
+        assert_eq!(body_high["thinking"], json!({"budget_tokens": 8192}));
+        reply_chat(req_high, "high ok");
+
+        wait_until_idle(&team, &[1, 2, 3]);
+        {
+            let s = team.0.state.lock().unwrap();
+            assert_eq!(s.clients.len(), 1);
+            assert!(s.clients.contains_key("p2/m2"));
+        }
+        team.close();
+    }
+
+    #[test]
+    fn effort_spawn_validation_inheritance_and_model_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let server1 = Server::http("127.0.0.1:0").unwrap();
+        let server2 = Server::http("127.0.0.1:0").unwrap();
+        let server3 = Server::http("127.0.0.1:0").unwrap();
+        let server4 = Server::http("127.0.0.1:0").unwrap();
+        let base1 = format!("http://{}/v1", server1.server_addr());
+        let base2 = format!("http://{}/v1", server2.server_addr());
+        let base3 = format!("http://{}/v1", server3.server_addr());
+        let base4 = format!("http://{}/v1", server4.server_addr());
+
+        let config = toml::from_str::<Config>(&format!(
+            r#"
+default_model = "p1/m1"
+
+[providers.p1]
+api = "chat-completions"
+base_url = "{base1}"
+models = ["m1"]
+
+[providers.p1.settings.m1]
+reasoning_effort = "HIGH"
+
+[providers.p2]
+api = "chat-completions"
+base_url = "{base2}"
+models = ["m2"]
+
+[providers.p2.settings.m2]
+thinking.default_effort = "medium"
+
+[providers.p3]
+api = "chat-completions"
+base_url = "{base3}"
+models = ["m3", "plain"]
+
+[providers.p3.settings.m3]
+thinking.default_effort = "low"
+
+[providers.p4]
+api = "chat-completions"
+base_url = "{base4}"
+models = ["nothink"]
+
+[providers.p4.settings.nothink]
+thinking.support = "disabled"
+"#
+        ))
+        .unwrap()
+        .with_efforts();
+
+        let client1 = Llm::with_config(&config.providers["p1"], "m1", &config).unwrap();
+        let client3 = Llm::with_config(&config.providers["p3"], "m3", &config).unwrap();
+        let client4 = Llm::with_config(&config.providers["p4"], "nothink", &config).unwrap();
+
+        let team = Team::new(client1.clone(), dir.path().into());
+        let root = team.root();
+
+        // Unconfigured team rejects effort and formats plain output without effort.
+        for bad in [
+            json!({"name": "x", "task": "t", "effort": "high"}),
+            json!({"name": "x", "task": "t", "model": "p1/m1", "effort": "high"}),
+        ] {
+            assert!(root.call("spawn_agent", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(team.count(), 0);
+        let unconf = root
+            .call("spawn_agent", &json!({"name": "u", "task": "unconf task"}))
+            .unwrap();
+        assert_eq!(unconf, "Started agent supervisor/u");
+        let (req_u, _) = recv_chat(&server1, "unconf task");
+        reply_chat(req_u, "u ok");
+        wait_until_idle(&team, &[1]);
+
+        team.configure_runtime(Arc::new(config.clone()), "p1/m1".into(), client1);
+
+        // Invalid effort values rejected without inserting agents.
+        for bad_effort in [
+            json!(""),
+            json!("   "),
+            json!("turbo"),
+            json!(42),
+            json!(true),
+        ] {
+            assert!(
+                root.call(
+                    "spawn_agent",
+                    &json!({"name": "bad", "task": "t", "effort": bad_effort})
+                )
+                .is_err(),
+                "{bad_effort}"
+            );
+        }
+        assert_eq!(team.count(), 1);
+
+        // Explicit effort on active model applies `.with_effort` (superseding legacy "HIGH"
+        // with canonical lowercase "high") and does not populate s.clients.
+        let out_a = root
+            .call(
+                "spawn_agent",
+                &json!({"name": "a", "task": "task a", "effort": "  HIGH "}),
+            )
+            .unwrap();
+        assert_eq!(out_a, "Started agent supervisor/a (p1/m1 · high)");
+        assert!(team.0.state.lock().unwrap().clients.is_empty());
+        let (req_a, body_a) = recv_chat(&server1, "task a");
+        assert_eq!(body_a["reasoning_effort"], "high");
+        reply_chat(req_a, "a ok");
+        wait_until_idle(&team, &[2]);
+
+        // model: None + effort: null defensively inherits supervisor's active model & effort.
+        let out_null = root
+            .call(
+                "spawn_agent",
+                &json!({"name": "n", "task": "task n", "model": null, "effort": null}),
+            )
+            .unwrap();
+        assert_eq!(out_null, "Started agent supervisor/n (p1/m1 · HIGH)");
+        let (req_n, body_n) = recv_chat(&server1, "task n");
+        assert_eq!(body_n["reasoning_effort"], "HIGH");
+        reply_chat(req_n, "n ok");
+        wait_until_idle(&team, &[3]);
+
+        // Build nested hierarchy for model-scoped effort inheritance checks:
+        // sup -> m2_hi(p2/m2, high) -> b(None, None) -> (p2/m2, high)
+        //                           -> c(p3/m3, None) -> (p3/m3, low)
+        //                           -> d(p2/m2, None) -> (p2/m2, medium)
+        //                           -> plain(p3/plain, None) -> (p3/plain, None)
+        // sup -> lo(None, low) -> e(None, None) -> (active, low)
+        // sup -> m2_def(p2/m2, None) -> f(None, low) -> (p2/m2, low)
+        let id_m2_hi = team
+            .spawn(0, "m2_hi", "t m2_hi", Some("p2/m2"), Some("high"))
+            .unwrap();
+        let (r, body) = recv_chat(&server2, "t m2_hi");
+        assert_eq!(body["reasoning_effort"], "high");
+        reply_chat(r, "ok");
+        wait_until_idle(&team, &[id_m2_hi]);
+
+        let id_b = team.spawn(id_m2_hi, "b", "t b", None, None).unwrap();
+        let (r, body) = recv_chat(&server2, "t b");
+        assert_eq!(body["reasoning_effort"], "high");
+        reply_chat(r, "b ok");
+        let (rn, _) = recv_chat(&server2, "b ok");
+        reply_chat(rn, "noted");
+        wait_until_idle(&team, &[id_m2_hi, id_b]);
+
+        let id_c = team
+            .spawn(id_m2_hi, "c", "t c", Some("p3/m3"), None)
+            .unwrap();
+        let (r, body) = recv_chat(&server3, "t c");
+        assert_eq!(body["model"], "m3");
+        assert_eq!(body["reasoning_effort"], "low");
+        reply_chat(r, "c ok");
+        let (rn, _) = recv_chat(&server2, "c ok");
+        reply_chat(rn, "noted");
+        wait_until_idle(&team, &[id_m2_hi, id_c]);
+
+        let id_d = team
+            .spawn(id_m2_hi, "d", "t d", Some("p2/m2"), None)
+            .unwrap();
+        let (r, body) = recv_chat(&server2, "t d");
+        assert_eq!(body["reasoning_effort"], "medium");
+        reply_chat(r, "d ok");
+        let (rn, _) = recv_chat(&server2, "d ok");
+        reply_chat(rn, "noted");
+        wait_until_idle(&team, &[id_m2_hi, id_d]);
+
+        let m2_hi_member = Member {
+            team: team.clone(),
+            id: id_m2_hi,
+        };
+        let out_plain = m2_hi_member
+            .call(
+                "spawn_agent",
+                &json!({"name": "plain", "task": "t plain", "model": "p3/plain"}),
+            )
+            .unwrap();
+        assert_eq!(out_plain, "Started agent supervisor/m2_hi/plain (p3/plain)");
+        let (r, body) = recv_chat(&server3, "t plain");
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+        reply_chat(r, "plain ok");
+        let (rn, _) = recv_chat(&server2, "plain ok");
+        reply_chat(rn, "noted");
+        wait_until_idle(&team, &[id_m2_hi, id_d + 1]);
+
+        let id_lo = team.spawn(0, "lo", "t lo", None, Some("low")).unwrap();
+        let (r, body) = recv_chat(&server1, "t lo");
+        assert_eq!(body["reasoning_effort"], "low");
+        reply_chat(r, "lo ok");
+        wait_until_idle(&team, &[id_lo]);
+
+        let id_e = team.spawn(id_lo, "e", "t e", None, None).unwrap();
+        let (r, body) = recv_chat(&server1, "t e");
+        assert_eq!(body["reasoning_effort"], "low");
+        reply_chat(r, "e ok");
+        let (rn, _) = recv_chat(&server1, "e ok");
+        reply_chat(rn, "noted");
+        wait_until_idle(&team, &[id_lo, id_e]);
+
+        let id_m2_def = team
+            .spawn(0, "m2_def", "t m2_def", Some("p2/m2"), None)
+            .unwrap();
+        let (r, body) = recv_chat(&server2, "t m2_def");
+        assert_eq!(body["reasoning_effort"], "medium");
+        reply_chat(r, "ok");
+        wait_until_idle(&team, &[id_m2_def]);
+
+        let id_f = team
+            .spawn(id_m2_def, "f", "t f", None, Some("low"))
+            .unwrap();
+        let (r, body) = recv_chat(&server2, "t f");
+        assert_eq!(body["reasoning_effort"], "low");
+        reply_chat(r, "f ok");
+        let (rn, _) = recv_chat(&server2, "f ok");
+        reply_chat(rn, "noted");
+        wait_until_idle(&team, &[id_m2_def, id_f]);
+
+        // Switching supervisor to p3/m3 keeps b on (p2/m2, high).
+        team.configure_runtime(Arc::new(config.clone()), "p3/m3".into(), client3);
+        let snap = team.snapshot(usize::MAX);
+        assert_eq!(snap[id_b].model.as_deref(), Some("p2/m2"));
+        assert_eq!(snap[id_b].effort.as_deref(), Some("high"));
+        assert_eq!(snap[id_c].effort.as_deref(), Some("low"));
+        assert_eq!(snap[id_d].effort.as_deref(), Some("medium"));
+        assert_eq!(snap[id_f].model.as_deref(), Some("p2/m2"));
+        assert_eq!(snap[id_f].effort.as_deref(), Some("low"));
+
+        team.send(None, id_b, "b after switch").unwrap();
+        let (r, body) = recv_chat(&server2, "b after switch");
+        assert_eq!(body["reasoning_effort"], "high");
+        reply_chat(r, "b still hi");
+        let (rn, _) = recv_chat(&server2, "b still hi");
+        reply_chat(rn, "noted");
+        wait_until_idle(&team, &[id_m2_hi, id_b]);
+
+        // Pinned-model parent validates `model: None, effort: Some(...)` against its own
+        // pinned model rather than active_model (rejected when pinned p4/nothink while active p3/m3).
+        let id_pin_no = team
+            .spawn(0, "pin_no", "t pin_no", Some("p4/nothink"), None)
+            .unwrap();
+        reply_chat(recv_chat(&server4, "t pin_no").0, "pin_no ok");
+        wait_until_idle(&team, &[id_pin_no]);
+        assert_eq!(
+            team.spawn(id_pin_no, "pin_no_bad", "t", None, Some("low"))
+                .unwrap_err()
+                .to_string(),
+            "Thinking effort is not supported for 'p4/nothink'."
+        );
+
+        // Switching supervisor to p4/nothink causes `a` (model: None, effort: high) to fail
+        // lazily on its next turn, while `n` (model: None, effort: None) succeeds cleanly.
+        team.configure_runtime(Arc::new(config.clone()), "p4/nothink".into(), client4);
+
+        // Conversely, pinned p2/m2 parent still accepts `model: None, effort: Some("high")`
+        // while active_model is p4/nothink.
+        let id_pin_ok = team
+            .spawn(id_m2_def, "pin_ok", "t pin_ok", None, Some("high"))
+            .unwrap();
+        let (r, body) = recv_chat(&server2, "t pin_ok");
+        assert_eq!(body["model"], "m2");
+        assert_eq!(body["reasoning_effort"], "high");
+        reply_chat(r, "pin_ok done");
+        let (rn, _) = recv_chat(&server2, "pin_ok done");
+        reply_chat(rn, "noted");
+        wait_until_idle(&team, &[id_m2_def, id_pin_ok]);
+        team.send(None, 2, "a on nothink").unwrap();
+        let log_a = wait_until_failed(&team, 2);
+        assert!(
+            log_a
+                .iter()
+                .any(|line| line
+                    .contains("Failed · Thinking effort is not supported for 'p4/nothink'.")),
+            "{log_a:?}"
+        );
+        assert!(server4.try_recv().unwrap().is_none());
+
+        team.send(None, 3, "n on nothink").unwrap();
+        let (r, body) = recv_chat(&server4, "n on nothink");
+        assert_eq!(body["model"], "nothink");
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+        reply_chat(r, "n ok");
+        wait_until_idle(&team, &[3]);
+
+        // Marking `high` unsupported on p2/m2 via reconfiguration causes `m2_hi` to fail lazily.
+        let mut updated = config;
+        updated
+            .model_settings_mut("p2", "m2")
+            .thinking
+            .get_or_insert_default()
+            .mapping
+            .insert(Effort::High, crate::config::EffortValue::Unsupported);
+        let updated = updated.with_efforts();
+        let client4_b = Llm::with_config(&updated.providers["p4"], "nothink", &updated).unwrap();
+        team.configure_runtime(Arc::new(updated), "p4/nothink".into(), client4_b);
+        team.send(None, id_m2_hi, "m2_hi after unsup").unwrap();
+        let log_m2 = wait_until_failed(&team, id_m2_hi);
+        assert!(
+            log_m2.iter().any(|line| line
+                .contains("Failed · Thinking effort 'high' is not supported for 'p2/m2'.")),
+            "{log_m2:?}"
+        );
+        assert!(server2.try_recv().unwrap().is_none());
+
+        team.close();
+    }
+
+    #[test]
+    fn configure_runtime_dirty_flag_tracks_effort_and_pinned_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", server.server_addr());
+
+        let make_cfg = |m1_eff: Effort, m2_eff: Effort, m3_eff: Effort| -> (Config, Llm) {
+            let mut cfg: Config = toml::from_str(&format!(
+                r#"
+default_model = "p/m1"
+[providers.p]
+api = "chat-completions"
+base_url = "{base}"
+models = ["m1", "m2", "m3"]
+"#
+            ))
+            .unwrap();
+            cfg.effort_overrides.insert("p/m1".into(), m1_eff);
+            cfg.effort_overrides.insert("p/m2".into(), m2_eff);
+            cfg.effort_overrides.insert("p/m3".into(), m3_eff);
+            let runtime = cfg.with_efforts();
+            let client = Llm::with_config(&runtime.providers["p"], "m1", &runtime).unwrap();
+            (runtime, client)
+        };
+
+        let (cfg1, client1) = make_cfg(Effort::Low, Effort::Low, Effort::Low);
+        let team = Team::new(client1.clone(), dir.path().into());
+        team.configure_runtime(Arc::new(cfg1.clone()), "p/m1".into(), client1.clone());
+
+        let id_pin_default = team.spawn(0, "pin_def", "t1", Some("p/m2"), None).unwrap();
+        reply_chat(recv_chat(&server, "t1").0, "ok");
+        let id_pin_override = team
+            .spawn(0, "pin_ovr", "t2", Some("p/m3"), Some("high"))
+            .unwrap();
+        reply_chat(recv_chat(&server, "t2").0, "ok");
+        wait_until_idle(&team, &[id_pin_default, id_pin_override]);
+
+        team.0.state.lock().unwrap().save = false;
+        let _ = team.running_count_if_changed();
+        let rev_before = team.0.revision.load(std::sync::atomic::Ordering::SeqCst);
+
+        // Idempotent re-apply stays clean.
+        team.configure_runtime(Arc::new(cfg1), "p/m1".into(), client1);
+        assert_eq!(team.running_count_if_changed(), None);
+        assert!(!team.0.state.lock().unwrap().save);
+        assert_eq!(
+            team.0.revision.load(std::sync::atomic::Ordering::SeqCst),
+            rev_before
+        );
+
+        // Changing only active client's effort sets dirty without save/revision bump.
+        let (cfg2, client2) = make_cfg(Effort::High, Effort::Low, Effort::Low);
+        team.configure_runtime(Arc::new(cfg2), "p/m1".into(), client2);
+        assert_eq!(team.running_count_if_changed(), Some(0));
+        assert!(!team.0.state.lock().unwrap().save);
+        assert_eq!(
+            team.0.revision.load(std::sync::atomic::Ordering::SeqCst),
+            rev_before
+        );
+
+        // Changing default of a model pinned with an explicit effort override stays clean.
+        let (cfg3, client3) = make_cfg(Effort::High, Effort::Low, Effort::Medium);
+        team.configure_runtime(Arc::new(cfg3), "p/m1".into(), client3);
+        assert_eq!(team.running_count_if_changed(), None);
+
+        // Changing default of a model pinned without an explicit effort override sets dirty.
+        let (cfg4, client4) = make_cfg(Effort::High, Effort::Medium, Effort::Medium);
+        team.configure_runtime(Arc::new(cfg4), "p/m1".into(), client4);
+        assert_eq!(team.running_count_if_changed(), Some(0));
+        assert!(!team.0.state.lock().unwrap().save);
+        assert_eq!(
+            team.0.revision.load(std::sync::atomic::Ordering::SeqCst),
+            rev_before
+        );
+
+        team.close();
+    }
+
+    #[test]
+    fn effort_listing_persistence_and_lazy_resume_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_path = tmp.path();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", server.server_addr());
+
+        let config = toml::from_str::<Config>(&format!(
+            r#"
+default_model = "p/m1"
+
+[providers.p]
+api = "chat-completions"
+base_url = "{base}"
+models = ["m1", "m2", "disabled"]
+
+[providers.p.settings.m1]
+thinking.default_effort = "low"
+thinking.efforts = ["low", "high"]
+
+[providers.p.settings.m2]
+thinking.efforts = ["low", "high"]
+
+[providers.p.settings.disabled]
+thinking.support = "disabled"
+"#
+        ))
+        .unwrap()
+        .with_efforts();
+        let client1 = Llm::with_config(&config.providers["p"], "m1", &config).unwrap();
+
+        let session_dir =
+            crate::storage::SessionDir::pending(root_path, chrono::Local::now().date_naive());
+        let team = Team::new(client1.clone(), root_path.into());
+        team.configure_runtime(Arc::new(config.clone()), "p/m1".into(), client1);
+        team.attach(&session_dir, &mut Tools::new(root_path).unwrap())
+            .unwrap();
+
+        let id_ovr = team
+            .spawn(0, "ovr", "t ovr", Some("p/m1"), Some("high"))
+            .unwrap();
+        reply_chat(recv_chat(&server, "t ovr").0, "ok");
+        let id_child = team.spawn(id_ovr, "child", "t child", None, None).unwrap();
+        reply_chat(recv_chat(&server, "t child").0, "child ok");
+        reply_chat(recv_chat(&server, "child ok").0, "noted");
+        let id_m2 = team.spawn(0, "m2", "t m2", Some("p/m2"), None).unwrap();
+        reply_chat(recv_chat(&server, "t m2").0, "ok");
+        wait_until_idle(&team, &[id_ovr, id_child, id_m2]);
+
+        // list_models for `ovr`: p/m1 keeps model default `effort: "low"` and reports
+        // `current_effort: "high"` only on `current: true`; `disabled` serializes `efforts: []`.
+        let ovr_member = Member {
+            team: team.clone(),
+            id: id_ovr,
+        };
+        let models: Vec<Value> =
+            serde_json::from_str(&ovr_member.call("list_models", &json!({})).unwrap()).unwrap();
+        let m1 = models.iter().find(|m| m["id"] == "p/m1").unwrap();
+        let m2 = models.iter().find(|m| m["id"] == "p/m2").unwrap();
+        let dis = models.iter().find(|m| m["id"] == "p/disabled").unwrap();
+        assert_eq!(m1["current"], true);
+        assert_eq!(m1["effort"], "low");
+        assert_eq!(m1["efforts"], json!(["low", "high"]));
+        assert_eq!(m1["current_effort"], "high");
+        assert_eq!(m2["current"], false);
+        assert!(m2.get("current_effort").is_none(), "{m2}");
+        assert_eq!(dis["current"], false);
+        assert!(dis.get("current_effort").is_none(), "{dis}");
+        assert_eq!(dis.as_object().unwrap().get("efforts"), Some(&json!([])));
+
+        // list_models for `m2` (no effective effort): omits `current_effort` even on current.
+        let m2_member = Member {
+            team: team.clone(),
+            id: id_m2,
+        };
+        let m2_models: Vec<Value> =
+            serde_json::from_str(&m2_member.call("list_models", &json!({})).unwrap()).unwrap();
+        let m2_cur = m2_models.iter().find(|m| m["id"] == "p/m2").unwrap();
+        assert_eq!(m2_cur["current"], true);
+        assert!(m2_cur.get("current_effort").is_none(), "{m2_cur}");
+
+        // list_agents exposes effective effort for every agent.
+        let roster: Vec<Value> =
+            serde_json::from_str(&team.root().call("list_agents", &json!({})).unwrap()).unwrap();
+        assert_eq!(roster[0]["effort"], "low");
+        assert_eq!(roster[id_ovr]["effort"], "high");
+        assert_eq!(roster[id_child]["effort"], "high");
+        assert!(roster[id_m2]["effort"].is_null());
+
+        // agents.json stores `effort` only on explicitly overridden agents.
+        team.save(true).unwrap();
+        let agents_path = session_dir.writable_path().unwrap().join("agents.json");
+        let saved: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(&agents_path).unwrap()).unwrap();
+        assert!(saved[0].get("effort").is_none());
+        assert_eq!(saved[id_ovr]["effort"], "high");
+        assert!(saved[id_child].get("effort").is_none());
+        assert!(saved[id_m2].get("effort").is_none());
+        team.close();
+
+        // Write a persisted session with root effort (must be cleared without setting dirty)
+        // and idle agents carrying now-unsupported efforts (both pinned and inherited-model).
+        std::fs::write(
+            &agents_path,
+            json!([
+                {"name":"supervisor","parent":null,"status":"Running","effort":"max","log":[],"inbox":[],"draft":""},
+                {"name":"pinned_bad","parent":0,"status":"Idle","model":"p/m1","effort":"max","log":[],"inbox":[],"draft":""},
+                {"name":"active_bad","parent":0,"status":"Idle","effort":"high","log":[],"inbox":[],"draft":""}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let client_dis = Llm::with_config(&config.providers["p"], "disabled", &config).unwrap();
+        let reloaded = Team::new(client_dis.clone(), root_path.into());
+        reloaded.configure_runtime(Arc::new(config), "p/disabled".into(), client_dis);
+        assert!(reloaded.running_count_if_changed().is_some());
+        reloaded
+            .attach(&session_dir, &mut Tools::new(root_path).unwrap())
+            .unwrap();
+        assert!(reloaded.running_count_if_changed().is_none());
+        {
+            let s = reloaded.0.state.lock().unwrap();
+            assert!(s.agents[0].effort.is_none());
+        }
+        let snap = reloaded.snapshot(usize::MAX);
+        assert_eq!(snap[0].effort, None);
+        assert_eq!(snap[1].status, Status::Idle);
+        assert_eq!(snap[2].status, Status::Idle);
+
+        reloaded.send(None, 1, "wake pinned").unwrap();
+        let notice1 = wait_mail(&reloaded);
+        assert!(
+            notice1.contains("From supervisor/pinned_bad · Failed · Thinking effort 'max' is not supported for 'p/m1'."),
+            "{notice1}"
+        );
+        reloaded.send(None, 2, "wake active").unwrap();
+        let notice2 = wait_mail(&reloaded);
+        assert!(
+            notice2.contains("From supervisor/active_bad · Failed · Thinking effort is not supported for 'p/disabled'."),
+            "{notice2}"
+        );
+        assert!(server.try_recv().unwrap().is_none());
+        reloaded.close();
     }
 }

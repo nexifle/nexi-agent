@@ -5,12 +5,22 @@ use crate::{
     wizard::fit,
 };
 
-fn format_header(path: &str, parent: &str, model: Option<&str>, scroll: &str, w: usize) -> String {
+fn format_header(
+    path: &str,
+    parent: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    scroll: &str,
+    w: usize,
+) -> String {
     let path = clean(path).replace('\n', " ");
     let parent = clean(parent).replace('\n', " ");
     let model = model
         .map(|m| clean(m).replace('\n', " "))
         .filter(|m| !m.is_empty());
+    let effort = effort
+        .map(|e| clean(e).replace('\n', " ").trim().to_owned())
+        .filter(|e| !e.is_empty());
     let scroll = if !scroll.is_empty() && w >= scroll.width() + 12 {
         scroll
     } else {
@@ -21,6 +31,14 @@ fn format_header(path: &str, parent: &str, model: Option<&str>, scroll: &str, w:
     let parent_w = parent.width();
     let model_w = model.as_deref().map_or(0, UnicodeWidthStr::width);
     let model_sep = usize::from(model.is_some()) * 3;
+    if let Some(e) = &effort
+        && path_w + 8 + parent_w + model_sep + model_w + 3 + e.width() <= budget
+    {
+        return match model {
+            Some(m) => format!("{path} · From {parent} · {m} · {e}{scroll}"),
+            None => format!("{path} · From {parent} · {e}{scroll}"),
+        };
+    }
     if path_w + 8 + parent_w + model_sep + model_w <= budget {
         return match model {
             Some(m) => format!("{path} · From {parent} · {m}{scroll}"),
@@ -219,7 +237,14 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
         } else {
             String::new()
         };
-        let header = format_header(&a.path, parent, a.model.as_deref(), &scroll, w);
+        let header = format_header(
+            &a.path,
+            parent,
+            a.model.as_deref(),
+            a.effort.as_deref(),
+            &scroll,
+            w,
+        );
         put(top, x, "\x1b[1m", &header);
         for (i, line) in lines[end.saturating_sub(p.page)..end].iter().enumerate() {
             let style = if line.starts_with("Tool ·") {
@@ -292,10 +317,38 @@ mod tests {
 
     #[test]
     fn header_preserves_parent_and_path_tail_across_widths() {
+        let wide_effort = format_header(
+            "supervisor/reviewer",
+            ROOT_NAME,
+            Some("openai/gpt-4.1-mini"),
+            Some("high"),
+            "",
+            66,
+        );
+        assert_eq!(
+            wide_effort,
+            "supervisor/reviewer · From supervisor · openai/gpt-4.1-mini · high"
+        );
+        assert_eq!(wide_effort.width(), 66);
+
+        let drop_effort_first = format_header(
+            "supervisor/reviewer",
+            ROOT_NAME,
+            Some("openai/gpt-4.1-mini"),
+            Some("high"),
+            "",
+            65,
+        );
+        assert_eq!(
+            drop_effort_first,
+            "supervisor/reviewer · From supervisor · openai/gpt-4.1-mini"
+        );
+
         let wide = format_header(
             "supervisor/reviewer",
             ROOT_NAME,
             Some("openai/gpt-4.1-mini"),
+            None,
             "",
             63,
         );
@@ -308,6 +361,7 @@ mod tests {
             "supervisor/reviewer",
             ROOT_NAME,
             Some("openai/gpt-4.1-mini"),
+            Some("medium"),
             "",
             50,
         );
@@ -317,12 +371,16 @@ mod tests {
         );
         assert!(standard.width() <= 50);
 
-        let narrow = format_header("supervisor/reviewer", ROOT_NAME, None, "", 38);
+        let narrow = format_header("supervisor/reviewer", ROOT_NAME, None, Some("high"), "", 38);
         assert_eq!(narrow, "supervisor/reviewer · From supervisor");
+
+        let no_model_effort = format_header("supervisor/a", ROOT_NAME, None, Some("low"), "", 40);
+        assert_eq!(no_model_effort, "supervisor/a · From supervisor · low");
 
         let long_narrow = format_header(
             "supervisor/very_long_subagent_name",
             ROOT_NAME,
+            None,
             None,
             "",
             38,
@@ -331,23 +389,78 @@ mod tests {
         assert!(long_narrow.starts_with('…'));
         assert!(long_narrow.ends_with(" · From supervisor"));
 
-        let scrolled = format_header("supervisor/a", ROOT_NAME, None, " · 2/10", 38);
+        let scrolled = format_header("supervisor/a", ROOT_NAME, None, None, " · 2/10", 38);
         assert_eq!(scrolled, "supervisor/a · From supervisor · 2/10");
 
         let tiny = format_header(
             "supervisor/reviewer",
             ROOT_NAME,
             Some("openai/gpt-4.1"),
+            Some("high"),
             "",
             18,
         );
         assert!(tiny.width() <= 18);
         assert!(tiny.ends_with("reviewer"));
 
-        let sanitized = format_header("supervisor/a\x1b[2Jb", ROOT_NAME, Some("p/m\x07"), "", 60);
+        let sanitized = format_header(
+            "supervisor/a\x1b[2Jb",
+            ROOT_NAME,
+            Some("p/m\x07"),
+            Some("hi\x1b[31m\ngh\x07"),
+            "",
+            60,
+        );
         assert!(!sanitized.contains('\x1b'));
         assert!(!sanitized.contains('\x07'));
+        assert!(!sanitized.contains('\n'));
+        assert!(sanitized.ends_with(" · hi[31m gh"), "{sanitized:?}");
 
-        assert_eq!(format_header("supervisor/a", ROOT_NAME, None, "", 0), "");
+        let blank_effort = format_header(
+            "supervisor/a",
+            ROOT_NAME,
+            Some("p/m"),
+            Some(" \x07\t\n "),
+            "",
+            60,
+        );
+        assert_eq!(blank_effort, "supervisor/a · From supervisor · p/m");
+
+        // Wide Unicode effort (display width 2) and exact boundary drop with non-empty scroll.
+        let wide_cjk_fit =
+            format_header("supervisor/a", ROOT_NAME, Some("p/m"), Some("高"), "", 41);
+        assert_eq!(wide_cjk_fit, "supervisor/a · From supervisor · p/m · 高");
+        assert_eq!(wide_cjk_fit.width(), 41);
+        let wide_cjk_drop =
+            format_header("supervisor/a", ROOT_NAME, Some("p/m"), Some("高"), "", 40);
+        assert_eq!(wide_cjk_drop, "supervisor/a · From supervisor · p/m");
+
+        let scrolled_fit = format_header(
+            "supervisor/a",
+            ROOT_NAME,
+            Some("p/m"),
+            Some("high"),
+            " · 2/10",
+            50,
+        );
+        assert_eq!(
+            scrolled_fit,
+            "supervisor/a · From supervisor · p/m · high · 2/10"
+        );
+        assert_eq!(scrolled_fit.width(), 50);
+        let scrolled_drop = format_header(
+            "supervisor/a",
+            ROOT_NAME,
+            Some("p/m"),
+            Some("high"),
+            " · 2/10",
+            49,
+        );
+        assert_eq!(scrolled_drop, "supervisor/a · From supervisor · p/m · 2/10");
+
+        assert_eq!(
+            format_header("supervisor/a", ROOT_NAME, None, None, "", 0),
+            ""
+        );
     }
 }

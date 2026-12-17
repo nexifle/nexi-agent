@@ -469,6 +469,18 @@ impl Llm {
         .with_compaction(config))
     }
 
+    /// Returns a client handle with an explicit thinking effort override while
+    /// sharing the underlying HTTP client and Tokio runtime. Callers must verify
+    /// `supports_effort` before calling this method.
+    pub(crate) fn with_effort(mut self, level: Effort) -> Self {
+        self.settings
+            .thinking
+            .get_or_insert_default()
+            .default_effort = Some(level);
+        self.effort = Some(level.as_str().to_owned());
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn timeout_secs(&self) -> u64 {
         self.request_timeout_secs
@@ -2383,5 +2395,141 @@ advanced.max_retries = 2
         assert!(plain.complete(&[]).is_err());
         listener.join().unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn with_effort_preserves_mapping_supersedes_legacy_and_shares_runtime() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", server.server_addr());
+        let config = toml::from_str::<Config>(&format!(
+            r#"
+default_model = "p/budget"
+
+[presets.budget-preset]
+thinking.format = "thinking-budget"
+thinking.budget = 2048
+thinking.mapping = {{ off = "omit", minimal = 0, low = 1024, high = 8192 }}
+advanced.temperature = 0.25
+
+[providers.p]
+api = "chat-completions"
+base_url = "{base_url}"
+models = ["budget", "budget-bool", "custom", "legacy", "resp"]
+
+[providers.p.settings.budget]
+preset = "budget-preset"
+reasoning_effort = "HIGH"
+
+[providers.p.settings.budget-bool]
+thinking.format = "thinking-budget"
+thinking.budget = 2048
+thinking.mapping = {{ off = false }}
+
+[providers.p.settings.custom]
+thinking.format = "custom:extra.think"
+thinking.mapping = {{ off = false, low = "light", high = 4096 }}
+
+[providers.p.settings.legacy]
+reasoning_effort = "HIGH"
+
+[providers.p.settings.resp]
+api = "responses"
+thinking.mapping = {{ off = "omit", high = "deep" }}
+"#
+        ))
+        .unwrap()
+        .with_efforts();
+
+        let provider = &config.providers["p"];
+        let base = Llm::with_config(provider, "budget", &config).unwrap();
+        assert_eq!(base.effort.as_deref(), Some("HIGH"));
+
+        let payload_of = |client: &Llm| {
+            let mut body = json!({});
+            client.api.thinking(&mut body, &client.settings);
+            apply_advanced(&mut body, &client.settings);
+            body
+        };
+
+        let omitted = base.clone().with_effort(Effort::Off);
+        assert!(std::sync::Arc::ptr_eq(&base.runtime, &omitted.runtime));
+        assert_eq!(omitted.effort.as_deref(), Some("off"));
+        let omitted_body = payload_of(&omitted);
+        assert!(omitted_body.get("thinking").is_none(), "{omitted_body}");
+        assert!(
+            omitted_body.get("reasoning_effort").is_none(),
+            "{omitted_body}"
+        );
+        assert_eq!(omitted_body["temperature"], json!(0.25));
+
+        let zero = base.clone().with_effort(Effort::Minimal);
+        assert_eq!(payload_of(&zero)["thinking"], json!({"budget_tokens": 0}));
+
+        let low = base.clone().with_effort(Effort::Low);
+        assert_eq!(payload_of(&low)["thinking"], json!({"budget_tokens": 1024}));
+
+        let high = base.clone().with_effort(Effort::High);
+        assert_eq!(
+            payload_of(&high)["thinking"],
+            json!({"budget_tokens": 8192})
+        );
+
+        // Base client remains untouched.
+        assert_eq!(base.effort.as_deref(), Some("HIGH"));
+        assert_eq!(
+            payload_of(&base)["thinking"],
+            json!({"budget_tokens": 8192})
+        );
+
+        let custom = Llm::with_config(provider, "custom", &config).unwrap();
+        let custom_off = custom.clone().with_effort(Effort::Off);
+        assert!(std::sync::Arc::ptr_eq(&custom.runtime, &custom_off.runtime));
+        assert_eq!(payload_of(&custom_off), json!({"extra": {"think": false}}));
+        let custom_low = custom.clone().with_effort(Effort::Low);
+        assert_eq!(
+            payload_of(&custom_low),
+            json!({"extra": {"think": "light"}})
+        );
+        let custom_high = custom.clone().with_effort(Effort::High);
+        assert_eq!(payload_of(&custom_high), json!({"extra": {"think": 4096}}));
+
+        let legacy = Llm::with_config(provider, "legacy", &config).unwrap();
+        assert_eq!(payload_of(&legacy), json!({"reasoning_effort": "HIGH"}));
+        let legacy_over = legacy.clone().with_effort(Effort::High);
+        assert!(std::sync::Arc::ptr_eq(
+            &legacy.runtime,
+            &legacy_over.runtime
+        ));
+        assert_eq!(legacy_over.effort.as_deref(), Some("high"));
+        assert_eq!(
+            payload_of(&legacy_over),
+            json!({"reasoning_effort": "high"})
+        );
+
+        let budget_bool = Llm::with_config(provider, "budget-bool", &config).unwrap();
+        let budget_bool_off = budget_bool.clone().with_effort(Effort::Off);
+        assert!(std::sync::Arc::ptr_eq(
+            &budget_bool.runtime,
+            &budget_bool_off.runtime
+        ));
+        assert_eq!(
+            payload_of(&budget_bool_off),
+            json!({"thinking": {"budget_tokens": 2048}})
+        );
+
+        let resp = Llm::with_config(provider, "resp", &config).unwrap();
+        let resp_high = resp.clone().with_effort(Effort::High);
+        assert!(std::sync::Arc::ptr_eq(&resp.runtime, &resp_high.runtime));
+        assert_eq!(
+            payload_of(&resp_high),
+            json!({"reasoning": {"effort": "deep"}})
+        );
+        let resp_low = resp.clone().with_effort(Effort::Low);
+        assert_eq!(
+            payload_of(&resp_low),
+            json!({"reasoning": {"effort": "low"}})
+        );
+        let resp_off = resp.clone().with_effort(Effort::Off);
+        assert_eq!(payload_of(&resp_off), json!({}));
     }
 }

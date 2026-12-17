@@ -2,7 +2,7 @@
 use super::*;
 #[cfg(test)]
 use crate::config::Tristate;
-use crate::config::{Effort, supports_effort};
+use crate::config::{Effort, available_efforts, supports_effort};
 use crate::storage::Summary;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -233,11 +233,10 @@ impl Chat {
         let active = self.active_effort_override();
         let api = settings.api.unwrap_or(provider.api);
         let mut items = Vec::new();
-        for level in std::iter::once(None).chain(Effort::ALL.map(Some)) {
+        for level in
+            std::iter::once(None).chain(available_efforts(Some(&settings)).into_iter().map(Some))
+        {
             if let Some(level) = level {
-                if !supports_effort(Some(&settings), level) {
-                    continue;
-                }
                 settings.thinking.get_or_insert_default().default_effort = Some(level);
             }
             // Preview the same typed JSON the active API will send, including

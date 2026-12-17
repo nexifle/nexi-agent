@@ -117,11 +117,11 @@ Run `nexi` in the project directory with a model that supports function calls. E
 | `exec` | Run a command with `/bin/sh` and return captured output. |
 | `context_recall` | Retrieve an original event or a page of it by reference or indexed entity. |
 | `context_record` | Record, replace or retire an agent decision or task status with explicit evidence dependencies. |
-| `spawn_agent` | Start a child subagent with a short lowercase name, a task, and an optional `model` override (only when explicitly instructed by the user). |
-| `list_agents` | List all agents in the session with their canonical path, name, parent path, status, and effective model. |
+| `spawn_agent` | Start a child subagent with a short lowercase name, a task, and optional `model` and `effort` overrides (only when explicitly instructed by the user). |
+| `list_agents` | List all agents in the session with their canonical path, name, parent path, status, effective model, and effective thinking effort. |
 | `send_message` | Send a message to another agent by its canonical path (`to`). |
 | `wait_agent` | Wait for updates from active children or pending messages. |
-| `list_models` | List enabled models registered in `config.toml` with metadata, availability, and which model is current for the caller. |
+| `list_models` | List enabled models registered in `config.toml` with metadata, supported `efforts`, availability, and which model (and `current_effort`, when set) is current for the caller. |
 
 **Calls run automatically and results go to the provider.** Use trusted projects and providers. Nexi sends the absolute launch directory in the initial context of each conversation. The four workspace tools accept paths relative to this directory and absolute paths inside it. Each `exec` starts there unless given a different workspace `cwd`. File tools reject symlinks, parent components and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
 
@@ -168,7 +168,7 @@ By default, Nexi relies on provider-managed caching. Set `capabilities.prompt_ca
 
 ### Working with subagents
 
-Only `supervisor` and its subagents can create subagents. Open **/agents** to monitor their work, send a follow-up or stop an agent. **Ctrl+T** opens the same panel while a reply is streaming and preserves your chat draft. The panel shows subagents in an indented hierarchy with each agent's status, canonical path, invoker, effective model (when configured) and activity. On narrow terminals the roster moves above the selected agent's log.
+Only `supervisor` and its subagents can create subagents. Open **/agents** to monitor their work, send a follow-up or stop an agent. **Ctrl+T** opens the same panel while a reply is streaming and preserves your chat draft. The panel shows subagents in an indented hierarchy with each agent's status, canonical path, invoker, effective model and thinking effort (when configured and space permits; effort drops before the model name is truncated on narrow terminals) and activity. On narrow terminals the roster moves above the selected agent's log.
 
 | Key | Action |
 | --- | --- |
@@ -181,11 +181,11 @@ Only `supervisor` and its subagents can create subagents. Open **/agents** to mo
 
 The root agent is `supervisor`. Each subagent has a short, straightforward lowercase name (1–24 characters using `a-z`, `0-9`, `_`, and `-`, starting and ending with `a-z` or `0-9`, such as `tool_researcher`) that must be unique among siblings of the same parent across all statuses. Names combine into nested canonical paths such as `supervisor/tool_researcher/helper`; the same leaf name may be reused under different parents.
 
-Each agent can use the five team tools: `spawn_agent` (with an optional `model`), `list_agents`, `send_message` (using a `to` canonical path), `wait_agent`, and `list_models`. Agents can delegate recursively and send messages across branches. Messages arrive between provider requests. An agent can wait for updates from its active children and receives their results automatically. An idle subagent resumes with its own conversation history when messaged. Messages for an idle `supervisor` are collected on its next turn.
+Each agent can use the five team tools: `spawn_agent` (with optional `model` and `effort`), `list_agents`, `send_message` (using a `to` canonical path), `wait_agent`, and `list_models`. Agents can delegate recursively and send messages across branches. Messages arrive between provider requests. An agent can wait for updates from its active children and receives their results automatically. An idle subagent resumes with its own conversation history when messaged. Messages for an idle `supervisor` are collected on its next turn.
 
-By default, omitting `model` (or passing `null`) in `spawn_agent` inherits the invoker's effective model, including across nested delegation. Neither `supervisor` nor any subagent may set a subagent's model unilaterally; a model override may be used only when explicitly instructed by the user (for example, "use model X for the subagent" or "use an appropriate model for the subagent"), calling `list_models` first to inspect enabled models registered in `config.toml`.
+By default, omitting `model` or `effort` in `spawn_agent` inherits the invoker's effective model and thinking effort, including across nested delegation. Setting `model` without `effort` uses the target model's configured effort rather than carrying over the invoker's effort override. Accepted `effort` values (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) are validated against the target model's effective settings and `thinking.mapping`: levels marked `unsupported` (or disallowed by `thinking.support = "disabled"` or `thinking.efforts`) are rejected, while levels mapped to `omit` remain supported and send no thinking parameter. Neither `supervisor` nor any subagent may set a subagent's `model` or `effort` unilaterally; an override may be used only when explicitly instructed by the user (for example, "use model X with high effort for the subagent", "use high effort", or "use an appropriate model and effort for the subagent"), calling `list_models` first to inspect enabled models registered in `config.toml`, their supported `efforts`, and `current_effort` on the caller's current model (when set).
 
-Agents share the project directory, workspace tools and account permissions, and keep separate conversations. Subagents without an explicit model override in their ancestor chain follow the active model when starting a turn. Coordinate edits to shared files. Stopping an agent prevents further calls and leaves its children independent. An in-flight request or command may still finish. Nexi saves the team and activity logs with the session.
+Agents share the project directory, workspace tools and account permissions, and keep separate conversations. Subagents without an explicit model override in their ancestor chain follow the active model when starting a turn; subagents without an explicit effort override in their model scope follow that model's configured effort (or the active effort when following the active model). `list_agents` reports each agent's effective `model` and `effort`. Coordinate edits to shared files. Stopping an agent prevents further calls and leaves its children independent. An in-flight request or command may still finish. Nexi saves the team and activity logs with the session.
 
 Nexi sets no limit on team size or delegation depth. Each subagent uses a worker thread and can incur provider charges. The chat footer counts `supervisor`'s usage only. Machine resources and provider limits still apply.
 
