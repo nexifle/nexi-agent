@@ -14,7 +14,9 @@ use super::components::{
 };
 use super::{DANGER, PanelOutcome, PanelSave, RESET, TITLE, muted, provider, styled};
 use crate::chat::clean;
-use crate::config::{Config, SETTINGS, SettingEffect, SettingKind, SettingPatch, SettingSection};
+use crate::config::{
+    Config, EnumOption, SETTINGS, SettingContext, SettingKind, SettingPatch, SettingSection,
+};
 use crate::view::{ACCENT, MUTED};
 use std::fmt;
 use std::path::PathBuf;
@@ -52,16 +54,36 @@ struct RenderedLayout {
     total_height: usize,
 }
 
+struct DetailLines {
+    primary: String,
+    secondary: Option<String>,
+    secondary_is_error: bool,
+    secondary_clamped: bool,
+    reserve_secondary: bool,
+}
+
 #[derive(Clone, Copy)]
 struct Chrome {
     header: bool,
     top_gap: bool,
     section_gaps: bool,
     bottom_gap: bool,
+    divider: bool,
     desc: bool,
     note: bool,
     status: bool,
     hints: bool,
+}
+
+#[derive(Clone, Copy)]
+struct InlineRow<'a> {
+    head: &'a str,
+    value: &'a str,
+    placeholder: &'a str,
+    enum_state: Option<(&'a [EnumOption], usize)>,
+    focused: bool,
+    editing: bool,
+    is_default: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +100,7 @@ impl Chrome {
         usize::from(self.header)
             + usize::from(self.top_gap)
             + usize::from(self.bottom_gap)
+            + usize::from(self.divider)
             + usize::from(self.desc)
             + usize::from(self.note)
             + usize::from(self.status)
@@ -90,6 +113,7 @@ pub struct ConfigPanel {
     parser: KeyParser,
     config: Config,
     path: PathBuf,
+    context: SettingContext,
     selected: usize,
     editing: bool,
     edit: TextInput,
@@ -113,11 +137,12 @@ impl fmt::Debug for ConfigPanel {
 }
 
 impl ConfigPanel {
-    pub fn new(config: Config, path: PathBuf) -> Self {
+    pub fn new(config: Config, path: PathBuf, context: SettingContext) -> Self {
         Self {
             parser: KeyParser::new(),
             config,
             path,
+            context,
             selected: 0,
             editing: false,
             edit: TextInput::new(),
@@ -130,6 +155,10 @@ impl ConfigPanel {
             scroll: 0,
             last_width: DEFAULT_WIDTH,
         }
+    }
+
+    pub(crate) fn set_context(&mut self, context: SettingContext) {
+        self.context = context;
     }
 
     pub(crate) fn set_backspace_is_bs(&mut self, value: bool) {
@@ -264,9 +293,15 @@ impl ConfigPanel {
                     self.status = None;
                 }
             }
-            Key::Space => {
+            Key::Space | Key::Right | Key::Char('l') => {
                 let spec = &SETTINGS[self.selected];
-                if let Some(patch) = spec.id.cycle_value(&self.config) {
+                if let Some(patch) = spec.id.step_value(&self.config, 1) {
+                    self.save_patch(patch);
+                }
+            }
+            Key::Left | Key::Char('h') => {
+                let spec = &SETTINGS[self.selected];
+                if let Some(patch) = spec.id.step_value(&self.config, -1) {
                     self.save_patch(patch);
                 }
             }
@@ -295,7 +330,11 @@ impl ConfigPanel {
                 let spec = &SETTINGS[self.selected];
                 match spec.id.parse_input(self.edit.value()) {
                     Ok(patch) => {
-                        if self.save_patch(patch) {
+                        if self.config.setting_matches(patch) {
+                            self.editing = false;
+                            self.edit.clear();
+                            self.status = None;
+                        } else if self.save_patch(patch) {
                             self.editing = false;
                             self.edit.clear();
                         }
@@ -375,14 +414,16 @@ impl ConfigPanel {
         let rows_per_setting = 1 + usize::from(stacked);
         let compact_body_len = sections + SETTINGS.len() * rows_per_setting;
 
-        let (desc_text, note_text, combined_detail) = self.detail_texts(inner);
+        let status_in_note = self.editing && matches!(self.status, Some(Status::Error(_)));
+        let detail = self.detail_lines(inner);
         let chrome = choose_chrome(
             limit,
             has_status,
+            status_in_note,
             rows_per_setting,
             compact_body_len,
             section_gap_count,
-            !combined_detail,
+            detail.reserve_secondary || detail.secondary.is_some(),
         );
 
         let body = self.build_body(width, indent, inner, stacked, chrome.section_gaps);
@@ -423,11 +464,33 @@ impl ConfigPanel {
         if chrome.bottom_gap {
             push(String::new(), None);
         }
+        if chrome.divider {
+            let rule = if inner == 0 {
+                String::new()
+            } else {
+                styled(&format!("{indent}{}", "─".repeat(inner)), width, MUTED)
+            };
+            push(rule, None);
+        }
         if chrome.desc {
-            push(muted(&format!("{indent}{desc_text}"), width), None);
+            push(fit(&format!("{indent}{}", detail.primary), width), None);
         }
         if chrome.note {
-            push(muted(&format!("{indent}{note_text}"), width), None);
+            let line = match &detail.secondary {
+                Some(text) if detail.secondary_is_error => {
+                    styled(&format!("{indent}{text}"), width, DANGER)
+                }
+                Some(text) => {
+                    let style = if detail.secondary_clamped {
+                        ACCENT
+                    } else {
+                        MUTED
+                    };
+                    styled(&format!("{indent}{text}"), width, style)
+                }
+                None => String::new(),
+            };
+            push(line, None);
         }
         if chrome.status
             && let Some(status) = &self.status
@@ -459,20 +522,59 @@ impl ConfigPanel {
             .is_some_and(|spec| matches!(spec.kind, SettingKind::Enum(_)))
     }
 
-    fn detail_texts(&self, inner: usize) -> (String, String, bool) {
+    fn detail_lines(&self, inner: usize) -> DetailLines {
         let Some(spec) = SETTINGS.get(self.selected) else {
-            return (String::new(), String::new(), true);
+            return DetailLines {
+                primary: String::new(),
+                secondary: None,
+                secondary_is_error: false,
+                secondary_clamped: false,
+                reserve_secondary: false,
+            };
         };
-        let effect = match spec.effect {
-            SettingEffect::Immediate => "Applies immediately",
-            SettingEffect::NextTurn => "Applies next turn",
+        if self.editing {
+            if let Some(Status::Error(message)) = &self.status {
+                return DetailLines {
+                    primary: spec.input_hint.to_owned(),
+                    secondary: Some(clean(message).replace('\n', " ")),
+                    secondary_is_error: true,
+                    secondary_clamped: false,
+                    reserve_secondary: true,
+                };
+            }
+            let preview =
+                self.config
+                    .preview_setting_input(spec.id, self.edit.value(), self.context);
+            return DetailLines {
+                primary: spec.input_hint.to_owned(),
+                secondary_clamped: preview.as_ref().is_some_and(|p| p.clamped),
+                secondary: preview.map(|p| p.text),
+                secondary_is_error: false,
+                reserve_secondary: true,
+            };
+        }
+        let primary = match spec.kind {
+            SettingKind::Enum(_) => self
+                .config
+                .selected_enum_description(spec.id)
+                .map(|description| {
+                    let label = self.config.format_setting_for(spec.id, self.context);
+                    let prefixed = format!("{label} — {description}");
+                    if width_of(&prefixed) <= inner {
+                        prefixed
+                    } else {
+                        description.to_owned()
+                    }
+                })
+                .unwrap_or_else(|| spec.description.to_owned()),
+            _ => spec.description.to_owned(),
         };
-        let note = format!("{effect} · default: {}", spec.default_display);
-        let combined = format!("{}  ·  {note}", spec.description);
-        if width_of(&combined) <= inner {
-            (combined, String::new(), true)
-        } else {
-            (spec.description.to_owned(), note, false)
+        DetailLines {
+            primary,
+            secondary: Some(self.config.setting_detail_note(spec.id, self.context)),
+            secondary_is_error: false,
+            secondary_clamped: false,
+            reserve_secondary: true,
         }
     }
 
@@ -535,8 +637,15 @@ impl ConfigPanel {
             let editing_here = focused && self.editing;
             let marker = if focused { "› " } else { "  " };
             let head = format!("{marker}{}", spec.label);
-            let value = self.config.format_setting(spec.id);
+            let value = self.config.format_setting_for(spec.id, self.context);
             let is_default = self.config.setting_is_default(spec.id);
+            let enum_state = match spec.kind {
+                SettingKind::Enum(options) => self
+                    .config
+                    .selected_enum_index(spec.id)
+                    .map(|selected| (options, selected)),
+                _ => None,
+            };
 
             if stacked {
                 let label_text = fit(&head, inner);
@@ -548,9 +657,18 @@ impl ConfigPanel {
                 let val_pad = if width >= 12 { "    " } else { "  " };
                 let val_budget = width.saturating_sub(val_pad.len());
                 let val_line = if editing_here {
-                    let editor =
-                        render_inline_input(self.edit.value(), self.edit.cursor, val_budget);
+                    let editor = render_inline_input(
+                        self.edit.value(),
+                        self.edit.cursor,
+                        spec.placeholder,
+                        val_budget,
+                    );
                     format!("{val_pad}{editor}")
+                } else if let Some((options, selected)) = enum_state
+                    && let Some((styled_enum, _)) =
+                        render_enum_styled(options, selected, is_default, focused, val_budget)
+                {
+                    format!("{val_pad}{styled_enum}")
                 } else {
                     let fitted = fit(&value, val_budget);
                     let style = value_style(is_default);
@@ -571,8 +689,18 @@ impl ConfigPanel {
                 continue;
             }
 
-            let line =
-                self.render_inline_row(grid, focused, editing_here, &head, &value, is_default);
+            let line = self.render_inline_row(
+                grid,
+                InlineRow {
+                    head: &head,
+                    value: &value,
+                    placeholder: spec.placeholder,
+                    enum_state,
+                    focused,
+                    editing: editing_here,
+                    is_default,
+                },
+            );
             body.push(BodyLine {
                 text: line,
                 setting: Some(index),
@@ -581,15 +709,7 @@ impl ConfigPanel {
         body
     }
 
-    fn render_inline_row(
-        &self,
-        grid: RowGrid<'_>,
-        focused: bool,
-        editing_here: bool,
-        head: &str,
-        value: &str,
-        is_default: bool,
-    ) -> String {
+    fn render_inline_row(&self, grid: RowGrid<'_>, row: InlineRow<'_>) -> String {
         let RowGrid {
             indent,
             inner,
@@ -597,6 +717,15 @@ impl ConfigPanel {
             min_gap,
             wide,
         } = grid;
+        let InlineRow {
+            head,
+            value,
+            placeholder,
+            enum_state,
+            focused,
+            editing: editing_here,
+            is_default,
+        } = row;
         if inner == 0 {
             return String::new();
         }
@@ -619,7 +748,12 @@ impl ConfigPanel {
                     (fitted, 1, inner.saturating_sub(used + 1))
                 }
             };
-            let editor = render_inline_input(self.edit.value(), self.edit.cursor, editor_budget);
+            let editor = render_inline_input(
+                self.edit.value(),
+                self.edit.cursor,
+                placeholder,
+                editor_budget,
+            );
             let mut out = String::from(indent);
             if !fitted_head.is_empty() {
                 out.push_str(ACCENT);
@@ -635,18 +769,41 @@ impl ConfigPanel {
             return out;
         }
 
+        if let Some((options, selected)) = enum_state {
+            let head_width = width_of(head);
+            let target = value_col.max(head_width.saturating_add(min_gap));
+            if head_width <= inner
+                && let Some((styled_enum, enum_width)) = render_enum_styled(
+                    options,
+                    selected,
+                    is_default,
+                    focused,
+                    inner.saturating_sub(target),
+                )
+            {
+                let gap = target - head_width;
+                let mut out = String::from(indent);
+                push_head(&mut out, head, focused);
+                if gap > 0 {
+                    out.push_str(&" ".repeat(gap));
+                }
+                out.push_str(&styled_enum);
+                if wide && !is_default {
+                    let tag = "  edited";
+                    if target + enum_width + tag.len() <= inner {
+                        out.push_str(ACCENT);
+                        out.push_str(tag);
+                        out.push_str(RESET);
+                    }
+                }
+                return out;
+            }
+        }
+
         let (fitted_head, gap, fitted_value) =
             pad_column_parts_with_gap(head, value, value_col, inner, min_gap);
         let mut out = String::from(indent);
-        if !fitted_head.is_empty() {
-            if focused {
-                out.push_str(ACCENT);
-                out.push_str(&fitted_head);
-                out.push_str(RESET);
-            } else {
-                out.push_str(&fitted_head);
-            }
-        }
+        push_head(&mut out, &fitted_head, focused);
         if gap > 0 {
             out.push_str(&" ".repeat(gap));
         }
@@ -656,17 +813,101 @@ impl ConfigPanel {
             out.push_str(&fitted_value);
             out.push_str(RESET);
         }
-        if wide && is_default && fitted_value == value && value != "default" {
+        if wide && !is_default && fitted_value == value {
             let used = width_of(&fitted_head) + gap + width_of(&fitted_value);
-            let tag = "  default";
+            let tag = "  edited";
             if used + tag.len() <= inner {
-                out.push_str(MUTED);
+                out.push_str(ACCENT);
                 out.push_str(tag);
                 out.push_str(RESET);
             }
         }
         out
     }
+}
+
+fn push_head(out: &mut String, head: &str, focused: bool) {
+    if head.is_empty() {
+        return;
+    }
+    if focused {
+        out.push_str(ACCENT);
+        out.push_str(head);
+        out.push_str(RESET);
+    } else {
+        out.push_str(head);
+    }
+}
+
+/// Render an enum value as a segmented control (`● A  ○ B`) or stepper (`‹ A ›`)
+/// when it fits within `budget` display cells; returns `None` so callers can fall
+/// back to truncating the plain label cleanly.
+fn render_enum_styled(
+    options: &[EnumOption],
+    selected: usize,
+    is_default: bool,
+    focused: bool,
+    budget: usize,
+) -> Option<(String, usize)> {
+    let current = options.get(selected)?;
+    let selected_bullet = width_of("● ");
+    let idle_bullet = width_of("○ ");
+    let segmented_width: usize = options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let sep = if index == 0 { 0 } else { 2 };
+            let bullet = if index == selected {
+                selected_bullet
+            } else {
+                idle_bullet
+            };
+            sep + bullet + width_of(option.label)
+        })
+        .sum();
+    if options.len() >= 2 && segmented_width <= budget {
+        let mut out = String::new();
+        for (index, option) in options.iter().enumerate() {
+            if index > 0 {
+                out.push_str("  ");
+            }
+            if index == selected {
+                out.push_str(ACCENT);
+                out.push('●');
+                out.push_str(RESET);
+                out.push(' ');
+                if is_default {
+                    out.push_str(option.label);
+                } else {
+                    out.push_str(CUSTOM);
+                    out.push_str(option.label);
+                    out.push_str(RESET);
+                }
+            } else {
+                out.push_str(MUTED);
+                out.push_str("○ ");
+                out.push_str(option.label);
+                out.push_str(RESET);
+            }
+        }
+        return Some((out, segmented_width));
+    }
+
+    let stepper_width = width_of("‹ ") + width_of(current.label) + width_of(" ›");
+    if stepper_width <= budget {
+        let out = if !is_default {
+            format!(
+                "{MUTED}‹ {RESET}{CUSTOM}{}{RESET}{MUTED} ›{RESET}",
+                current.label
+            )
+        } else if focused {
+            format!("{MUTED}‹ {RESET}{}{MUTED} ›{RESET}", current.label)
+        } else {
+            format!("{MUTED}‹ {} ›{RESET}", current.label)
+        };
+        return Some((out, stepper_width));
+    }
+    None
 }
 
 fn value_style(is_default: bool) -> &'static str {
@@ -688,16 +929,18 @@ fn section_count() -> usize {
 fn choose_chrome(
     limit: usize,
     has_status: bool,
+    status_in_note: bool,
     rows_per_setting: usize,
     compact_body_len: usize,
     section_gap_count: usize,
-    separate_note: bool,
+    has_note: bool,
 ) -> Chrome {
     let mut chrome = Chrome {
         header: false,
         top_gap: false,
         section_gaps: false,
         bottom_gap: false,
+        divider: false,
         desc: false,
         note: false,
         status: false,
@@ -720,19 +963,31 @@ fn choose_chrome(
     chrome.status = has_status;
     chrome.hints = true;
 
-    let rem = limit.saturating_sub(chrome.non_body_rows());
     let min_body = rows_per_setting;
-    // Show the focused description (and separate default/effect note when it
-    // does not fit on the same line) once the focused row stays comfortably visible.
-    if rem >= min_body + 2 {
+    // Show the focused description (and secondary note/preview/error line) once
+    // the focused row stays comfortably visible.
+    if limit.saturating_sub(chrome.non_body_rows()) >= min_body + 2 {
         chrome.desc = true;
     }
-    let rem = limit.saturating_sub(chrome.non_body_rows());
-    if separate_note && chrome.desc && rem >= min_body + 3 {
+    // While editing with a validation/save error, display it inside the note
+    // slot directly beneath `input_hint` instead of adding an extra row.
+    if status_in_note && chrome.desc {
+        chrome.note = true;
+        chrome.status = false;
+    } else if has_note
+        && chrome.desc
+        && limit.saturating_sub(chrome.non_body_rows()) >= min_body + 3
+    {
         chrome.note = true;
     }
+    // Separate the list from the detail area with a subtle hairline when space
+    // permits (including 80x24 where `limit == 14`), dropping it first on short
+    // terminals before hiding `desc` or `hints`.
+    if chrome.desc && limit.saturating_sub(chrome.non_body_rows()) >= min_body + 5 {
+        chrome.divider = true;
+    }
 
-    // Add visual breathing room only when it never introduces scrolling.
+    // Add extra vertical breathing room only when it never introduces scrolling.
     let mut spare = limit.saturating_sub(chrome.non_body_rows() + compact_body_len);
     if section_gap_count > 0 && spare >= section_gap_count {
         chrome.section_gaps = true;
@@ -742,7 +997,7 @@ fn choose_chrome(
         chrome.top_gap = true;
         spare -= 1;
     }
-    if spare >= 1 {
+    if !chrome.divider && spare >= 1 {
         chrome.bottom_gap = true;
     }
     chrome
@@ -792,18 +1047,18 @@ fn render_status(status: &Status, indent: &str, width: usize) -> String {
 fn select_hints(editing: bool, is_enum: bool, width: usize) -> &'static str {
     let options: &[&str] = if editing {
         &[
-            "Enter save    Empty default    Esc cancel",
-            "Enter save  Empty default  Esc cancel",
+            "Enter save    Empty resets    Esc cancel",
+            "Enter save  Empty resets  Esc cancel",
             "Enter save  Esc cancel",
             "Enter  Esc",
             "Esc",
         ]
     } else if is_enum {
         &[
-            "↑↓ move    Enter/Space toggle    Esc close",
-            "↑↓ move  Space toggle  Esc close",
-            "↑↓  Enter/Space  Esc",
-            "Enter Esc",
+            "↑↓ move    ←→ / Space / Enter switch    Esc close",
+            "↑↓ move  ←→/Space/Enter switch  Esc close",
+            "↑↓  ←→/Space  Esc",
+            "←→  Esc",
             "Esc",
         ]
     } else {
@@ -823,13 +1078,24 @@ fn select_hints(editing: bool, is_enum: bool, width: usize) -> &'static str {
 }
 
 /// Render an inline `TextInput` with a visible `█` caret, clipped horizontally
-/// to at most `width` display cells on grapheme boundaries.
-fn render_inline_input(value: &str, cursor: usize, width: usize) -> String {
+/// to at most `width` display cells on grapheme boundaries. When empty, shows
+/// a muted ghost `placeholder` right after the caret when space permits.
+fn render_inline_input(value: &str, cursor: usize, placeholder: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
     if width == 1 {
         return "█".to_owned();
+    }
+    if value.is_empty() {
+        if placeholder.is_empty() || width < 4 {
+            return "█".to_owned();
+        }
+        let hint = fit(placeholder, width - 2);
+        if hint.is_empty() {
+            return "█".to_owned();
+        }
+        return format!("█ {MUTED}{hint}{RESET}");
     }
     let cursor = cursor.min(value.len());
     let before = &value[..cursor];
@@ -891,7 +1157,7 @@ mod tests {
 
     fn panel_in(dir: &tempfile::TempDir) -> (ConfigPanel, PathBuf) {
         let path = dir.path().join("nested").join("config.toml");
-        let panel = ConfigPanel::new(Config::default(), path.clone());
+        let panel = ConfigPanel::new(Config::default(), path.clone(), SettingContext::default());
         (panel, path)
     }
 
@@ -911,8 +1177,13 @@ mod tests {
             scroll_lines: 8,
             ..Config::default()
         };
-        let panel = ConfigPanel::new(config, dir.path().join("config.toml"));
-        let raw = panel.lines(76).join("\n");
+        let panel = ConfigPanel::new(
+            config,
+            dir.path().join("config.toml"),
+            SettingContext::default(),
+        );
+        let raw_lines = panel.lines(76);
+        let raw = raw_lines.join("\n");
         let plain = strip_sgr(&raw);
 
         assert!(plain.contains("Config"));
@@ -929,26 +1200,60 @@ mod tests {
             "Thinking effort",
             "Presets",
             "Config file",
+            "Request timeout (s)",
         ] {
             assert!(!plain.contains(forbidden), "unexpected row {forbidden}");
         }
         assert_eq!(plain.matches("› ").count(), 1);
 
-        // Wide layout marks default values with `default` and highlights customized values.
-        let scroll_line = panel
-            .lines(76)
-            .into_iter()
+        // Wide layout highlights customized values without repeating `  default` on unmodified rows.
+        let scroll_line = raw_lines
+            .iter()
             .find(|line| strip_sgr(line).contains("Scroll lines"))
             .unwrap();
         assert!(scroll_line.contains(CUSTOM), "customized value highlighted");
-        assert!(!strip_sgr(&scroll_line).contains("default"));
+        assert!(strip_sgr(scroll_line).contains("8 lines"));
+        assert!(strip_sgr(scroll_line).contains("edited"));
+        assert!(!strip_sgr(scroll_line).contains("default"));
 
-        let retry_line = panel
-            .lines(76)
-            .into_iter()
+        let retry_line = raw_lines
+            .iter()
             .find(|line| strip_sgr(line).contains("Max retries"))
             .unwrap();
-        assert!(strip_sgr(&retry_line).contains("default"));
+        assert!(retry_line.contains(MUTED));
+        assert!(strip_sgr(retry_line).contains("3 retries"));
+        assert!(!strip_sgr(retry_line).contains("default"));
+
+        // Enum row uses segmented display when wide enough.
+        let scope_line = raw_lines
+            .iter()
+            .find(|line| strip_sgr(line).contains("Auto-compact scope"))
+            .unwrap();
+        assert!(
+            strip_sgr(scope_line).contains("● Full request  ○ After initial input"),
+            "expected segmented enum control: {scope_line:?}"
+        );
+
+        // Hairline divider separates list from detail area and carries no click target.
+        let layout = panel.layout(76);
+        let divider_idx = layout
+            .lines
+            .iter()
+            .position(|line| strip_sgr(line).contains("───"))
+            .expect("expected hairline divider");
+        assert_eq!(layout.line_settings[divider_idx], None);
+
+        // Primary description line is rendered in normal foreground (not MUTED).
+        let desc_line = &layout.lines[divider_idx + 1];
+        assert!(strip_sgr(desc_line).contains(SETTINGS[0].description));
+        assert!(!desc_line.contains(MUTED), "description must not be muted");
+
+        // Secondary note line is muted and omits confusing 95% wording when default.
+        let note_line = &layout.lines[divider_idx + 2];
+        assert!(note_line.contains(MUTED));
+        assert!(strip_sgr(note_line).contains("96,000 tokens = 75% of 128k default"));
+        assert!(!strip_sgr(note_line).contains("95%"));
+        assert!(!strip_sgr(note_line).contains("hard cap"));
     }
 
     #[test]
@@ -957,8 +1262,25 @@ mod tests {
         let (mut panel, path) = panel_in(&dir);
         assert!(!path.exists(), "starts without config.toml (local mode)");
 
-        // 0: Auto-compact token limit -> 64k (65,536) then empty -> auto.
-        assert_eq!(panel.input_deferred(b"\r64k\r"), PanelOutcome::Open);
+        // 0: Enter -> Enter on unchanged default stays default without creating config.toml.
+        assert_eq!(panel.input_deferred(b"\r"), PanelOutcome::Open);
+        assert!(panel.editing && panel.edit.is_empty());
+        assert!(
+            joined_plain(&panel, 76).contains("█ e.g. 60000 or 64k"),
+            "empty edit shows ghost placeholder"
+        );
+        assert_eq!(panel.input_deferred(b"\r"), PanelOutcome::Open);
+        assert!(!panel.editing);
+        assert!(panel.take_saved().is_none());
+        assert!(
+            !path.exists(),
+            "unchanged default must not create config.toml"
+        );
+
+        // Auto-compact token limit -> 64k (65,536) then empty -> auto.
+        assert_eq!(panel.input_deferred(b"\r64k"), PanelOutcome::Open);
+        assert!(joined_plain(&panel, 76).contains("→ 65,536 tokens (51% of 128k default)"));
+        assert_eq!(panel.input_deferred(b"\r"), PanelOutcome::Open);
         assert!(!panel.editing);
         assert!(path.exists());
         let save = panel.take_saved().unwrap();
@@ -968,12 +1290,15 @@ mod tests {
             NonZeroU64::new(65_536)
         );
         assert!(joined_plain(&panel, 76).contains("Saved · applies next turn"));
-        assert_eq!(panel.input_deferred(b"\r\x03\r"), PanelOutcome::Open);
+        // Customized value pre-fills on Enter.
+        panel.input_deferred(b"\r");
+        assert_eq!(panel.edit.value(), "65536");
+        assert_eq!(panel.input_deferred(b"\x03\r"), PanelOutcome::Open);
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
         assert_eq!(save.config.model_auto_compact_token_limit, None);
 
-        // 1: Auto-compact scope -> toggle via Space, then back via Enter.
+        // 1: Auto-compact scope -> toggle via Space, Enter, Right/Left, and l/h.
         panel.input_deferred(b"j ");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
@@ -982,14 +1307,53 @@ mod tests {
             AutoCompactScope::BodyAfterPrefix
         );
         panel.input_deferred(b"\r");
-        let save = panel.take_saved().unwrap();
         assert_eq!(
-            save.config.model_auto_compact_token_limit_scope,
+            panel
+                .take_saved()
+                .unwrap()
+                .config
+                .model_auto_compact_token_limit_scope,
+            AutoCompactScope::Total
+        );
+        panel.input_deferred(b"\x1b[C");
+        assert_eq!(
+            panel
+                .take_saved()
+                .unwrap()
+                .config
+                .model_auto_compact_token_limit_scope,
+            AutoCompactScope::BodyAfterPrefix
+        );
+        panel.input_deferred(b"\x1b[D");
+        assert_eq!(
+            panel
+                .take_saved()
+                .unwrap()
+                .config
+                .model_auto_compact_token_limit_scope,
+            AutoCompactScope::Total
+        );
+        panel.input_deferred(b"l");
+        assert_eq!(
+            panel
+                .take_saved()
+                .unwrap()
+                .config
+                .model_auto_compact_token_limit_scope,
+            AutoCompactScope::BodyAfterPrefix
+        );
+        panel.input_deferred(b"h");
+        assert_eq!(
+            panel
+                .take_saved()
+                .unwrap()
+                .config
+                .model_auto_compact_token_limit_scope,
             AutoCompactScope::Total
         );
 
-        // 2: Post-turn compact threshold -> 80% then empty -> off (0).
-        panel.input_deferred(b"j\r\x0380%\r");
+        // 2: Post-turn compact threshold -> default starts empty; type 80% directly, then reset.
+        panel.input_deferred(b"j\r80%\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
         assert_eq!(save.config.model_post_turn_compact_threshold_percent, 80);
@@ -1004,7 +1368,7 @@ mod tests {
         );
 
         // 3: Scroll lines -> 12 (UI-only: affects_client == false), then reset -> 3.
-        panel.input_deferred(b"j\r\x0312\r");
+        panel.input_deferred(b"j\r12\r");
         let save = panel.take_saved().unwrap();
         assert!(!save.affects_client);
         assert_eq!(save.config.scroll_lines, 12);
@@ -1016,7 +1380,7 @@ mod tests {
         assert_eq!(save.config.scroll_lines, 3);
 
         // 4: Paste collapse lines -> 0 (off, UI-only), then reset -> 30.
-        panel.input_deferred(b"j\r\x030\r");
+        panel.input_deferred(b"j\r0\r");
         let save = panel.take_saved().unwrap();
         assert!(!save.affects_client);
         assert_eq!(save.config.paste_collapse_lines, 0);
@@ -1024,20 +1388,26 @@ mod tests {
         panel.input_deferred(b"\r\x03\r");
         assert_eq!(panel.take_saved().unwrap().config.paste_collapse_lines, 30);
 
-        // 5: Request timeout (s) -> 45s (client-affecting), then reset -> 120.
-        panel.input_deferred(b"j\r\x0345s\r");
+        // 5: Request timeout -> 45s (client-affecting), then reset -> 120.
+        panel.input_deferred(b"j\r45s\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
         assert_eq!(save.config.request_timeout_secs, 45);
         panel.input_deferred(b"\r\x03\r");
         assert_eq!(panel.take_saved().unwrap().config.request_timeout_secs, 120);
 
-        // 6: Max retries -> 0 (0 (off), client-affecting), then reset -> 3.
-        panel.input_deferred(b"j\r\x030\r");
+        // 6: Max retries -> 0 (off, client-affecting), then reset -> 3.
+        panel.input_deferred(b"j\r0\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
         assert_eq!(save.config.max_retries, 0);
-        assert!(joined_plain(&panel, 76).contains("0 (off)"));
+        let retry_row = panel
+            .lines(76)
+            .into_iter()
+            .find(|line| strip_sgr(line).contains("Max retries"))
+            .unwrap();
+        assert!(strip_sgr(&retry_row).contains("off"));
+        assert!(!strip_sgr(&retry_row).contains("0 (off)"));
         panel.input_deferred(b"\r\x03\r");
         assert_eq!(panel.take_saved().unwrap().config.max_retries, 3);
 
@@ -1102,7 +1472,7 @@ mod tests {
             .iter()
             .position(|spec| spec.id == SettingId::ScrollLines)
             .unwrap();
-        panel.input_deferred(b"\r\x035\r");
+        panel.input_deferred(b"\r5\r");
         assert!(panel.editing);
         assert!(panel.take_saved().is_none());
         let raw = panel.lines(76).join("\n");
@@ -1117,7 +1487,7 @@ mod tests {
         let (mut panel, _) = panel_in(&dir);
         // Toggle AutoCompactScope (client-affecting) then edit ScrollLines (UI-only)
         // in one input call before draining `take_saved`.
-        panel.input_deferred(b"j jj\r\x039\r");
+        panel.input_deferred(b"j jj\r9\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
         assert_eq!(save.config.scroll_lines, 9);
@@ -1219,14 +1589,18 @@ mod tests {
             panel.set_max_height(cap);
             for selected in 0..SETTINGS.len() {
                 panel.selected = selected;
-                for state in 0..4 {
-                    panel.editing = state == 1;
-                    if panel.editing {
-                        panel.edit.set(long_input.clone());
+                for state in 0..7 {
+                    panel.editing = matches!(state, 1 | 4 | 5 | 6);
+                    match state {
+                        1 => panel.edit.set(long_input.clone()),
+                        4 => panel.edit.clear(),
+                        5 => panel.edit.set("200k"),
+                        6 => panel.edit.set("abc"),
+                        _ => {}
                     }
                     panel.status = match state {
                         2 => Some(Status::Saved("Saved · applies next turn")),
-                        3 => Some(Status::Error(
+                        3 | 6 => Some(Status::Error(
                             "Scroll lines must be between 1 and 100".to_owned(),
                         )),
                         _ => None,
@@ -1263,13 +1637,34 @@ mod tests {
         panel.selected = 0;
         panel.editing = false;
         panel.status = None;
-        panel.set_max_height(20);
-        let wide = joined_plain(&panel, 76);
-        assert!(wide.contains("1/7") && wide.contains("default"));
+        panel.set_rows(24);
+        panel.set_max_height(14);
+        let standard = joined_plain(&panel, 76);
+        assert!(standard.contains("1/7"));
+        assert!(standard.contains("───"), "80x24 shows hairline divider");
+        assert!(standard.contains("● Full request  ○ After initial input"));
+        assert!(!standard.contains("  default"));
+        // Stepper enum display at 68x24 (width 64) where segmented does not fit aligned.
+        let compact_wide = joined_plain(&panel, 64);
+        assert!(
+            compact_wide.contains("‹ Full request ›"),
+            "68x24 should show enum stepper: {compact_wide}"
+        );
         let medium = joined_plain(&panel, 46);
         assert!(medium.contains("Auto-compact") && !medium.contains("  default"));
+        // Short terminal omits hairline divider first while keeping description and hints.
+        panel.set_rows(16);
+        panel.set_max_height(9);
+        let short = joined_plain(&panel, 76);
+        assert!(
+            !short.contains("───"),
+            "short terminal omits hairline divider"
+        );
+        assert!(short.contains(SETTINGS[0].description));
+        assert!(short.contains("Esc close"));
         // Narrow stacked places label and value on two consecutive lines tagged
         // with the same setting index.
+        panel.set_max_height(20);
         let narrow = panel.layout(28);
         let indices: Vec<usize> = narrow
             .line_settings
@@ -1279,6 +1674,56 @@ mod tests {
             .collect();
         assert_eq!(indices.len(), 2, "narrow layout stacks label and value");
         assert_eq!(indices[1], indices[0] + 1);
+    }
+
+    #[test]
+    fn default_browse_omits_95_percent_and_clamped_value_warns_only_when_exceeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut panel, _) = panel_in(&dir);
+        panel.set_max_height(24);
+        for index in 0..SETTINGS.len() {
+            panel.selected = index;
+            for width in [76, 116] {
+                let plain = joined_plain(&panel, width);
+                assert!(
+                    !plain.contains("95%"),
+                    "default browse sel={index} width={width} leaked 95%:\n{plain}"
+                );
+                assert!(
+                    !plain.contains("hard cap"),
+                    "default browse sel={index} width={width} leaked hard cap:\n{plain}"
+                );
+            }
+        }
+        // Typing above the ceiling renders the clamped preview in ACCENT.
+        panel.selected = 0;
+        panel.input_deferred(b"\r200k");
+        let lines = panel.lines(116);
+        let preview = lines
+            .iter()
+            .find(|line| strip_sgr(line).contains("clamped to 121,600"))
+            .expect("expected clamped preview");
+        assert!(preview.contains(ACCENT));
+        assert!(strip_sgr(preview).contains("max 95% of window to avoid overflow"));
+        // Saving above the ceiling keeps a clamped note in browse mode.
+        panel.input_deferred(b"\r");
+        let plain = joined_plain(&panel, 116);
+        assert!(plain.contains("(clamped to 121,600)"));
+        assert!(plain.contains("Clamped to 121,600"));
+        // Invalid input on Enter replaces the preview slot (no height jump on 80x24).
+        panel.set_max_height(14);
+        panel.input_deferred(b"\r\x03abc");
+        let before_err = panel.lines(76);
+        panel.input_deferred(b"\r");
+        let after_err = panel.lines(76);
+        assert_eq!(before_err.len(), after_err.len());
+        assert_eq!(
+            after_err
+                .iter()
+                .filter(|line| line.contains(DANGER))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1307,7 +1752,7 @@ mod tests {
             width_of(&line[..byte_pos])
         };
         let c0 = value_col("Auto-compact token limit", "auto");
-        let c1 = value_col("Auto-compact scope", "total");
+        let c1 = value_col("Auto-compact scope", "Full request");
         let c2 = value_col("Post-turn compact threshold", "off");
         assert_eq!(c0, c1, "rows 0 and 1 misaligned: {plain_lines:#?}");
         assert_eq!(c1, c2, "rows 1 and 2 misaligned: {plain_lines:#?}");

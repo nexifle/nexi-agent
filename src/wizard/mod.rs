@@ -30,7 +30,7 @@ pub(crate) use provider::{
     refresh_status,
 };
 
-use crate::config::Config;
+use crate::config::{Config, SettingContext};
 use components::{KeyParser, Row, RowView, Select, pad_column, pad_column_parts};
 use config::ConfigPanel;
 use provider::{ManageFlow, ModelFlow, ProviderFlow};
@@ -720,8 +720,15 @@ impl ComposerPanel {
         Self::Provider(Box::new(Wizard::new(config, path)))
     }
 
-    pub fn config(config: Config, path: PathBuf) -> Self {
-        Self::Config(Box::new(ConfigPanel::new(config, path)))
+    pub fn config(config: Config, path: PathBuf, context: SettingContext) -> Self {
+        Self::Config(Box::new(ConfigPanel::new(config, path, context)))
+    }
+
+    pub(crate) fn set_context(&mut self, context: SettingContext) {
+        match self {
+            Self::Provider(_) => {}
+            Self::Config(panel) => panel.set_context(context),
+        }
     }
 
     pub(crate) fn set_backspace_is_bs(&mut self, value: bool) {

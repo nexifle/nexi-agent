@@ -1289,6 +1289,9 @@ impl Chat {
                         && let Some(save) = panel.take_saved()
                     {
                         self.apply_panel_save(save);
+                        panel.set_context(
+                            self.config.setting_context(self.model_override.as_deref()),
+                        );
                     }
                     self.composer_panel = Some(panel);
                     return true;
@@ -2644,18 +2647,19 @@ mod tests {
         assert!(chat.waiting && !chat.stop_requested);
         assert!(chat.draft.is_empty());
 
-        // Scroll lines (index 3) -> 7: updates immediately without triggering reconfigure.
-        assert!(chat.input(b"jjj\r\x037\r"));
+        // Scroll lines (index 3) -> 7: defaults start empty, so Enter + 7 + Enter saves
+        // immediately without backspacing or triggering a client reconfigure.
+        assert!(chat.input(b"jjj\r7\r"));
         assert_eq!(chat.config.scroll_lines, 7);
         assert!(chat.take_config_change().is_none());
 
         // Paste collapse lines (index 4) -> 0: disables line-count check, no reconfigure.
-        assert!(chat.input(b"j\r\x030\r"));
+        assert!(chat.input(b"j\r0\r"));
         assert_eq!(chat.config.paste_collapse_lines, 0);
         assert!(chat.take_config_change().is_none());
 
         // Request timeout (index 5) -> 45: triggers client reconfigure.
-        assert!(chat.input(b"j\r\x0345\r"));
+        assert!(chat.input(b"j\r45\r"));
         assert_eq!(chat.config.request_timeout_secs, 45);
         assert!(chat.take_config_change().is_some());
 
@@ -2694,5 +2698,31 @@ mod tests {
         assert!(chat.input(b"\x03/config\r"));
         assert!(chat.composer_panel.is_some());
         assert!(!chat.input(&[4]));
+
+        // Opening `/config` forwards the active model's effective context window.
+        let config: Config = toml::from_str(
+            r#"
+default_model = "p/m"
+[providers.p]
+api = "responses"
+base_url = "https://example.com/v1"
+models = [{ id = "m", context_window = 200000 }]
+"#,
+        )
+        .unwrap();
+        let mut with_model = Chat {
+            config,
+            config_path: dir.path().join("model.toml"),
+            ..Chat::default()
+        };
+        assert!(with_model.input(b"/config\r"));
+        let rendered = with_model
+            .composer_panel
+            .as_ref()
+            .unwrap()
+            .lines(100)
+            .join("\n");
+        assert!(rendered.contains("150,000 tokens"), "{rendered}");
+        assert!(rendered.contains("200k model"), "{rendered}");
     }
 }

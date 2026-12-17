@@ -9,6 +9,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 pub const DEFAULT_SCROLL_LINES: u8 = 3;
 pub const MIN_SCROLL_LINES: u8 = 1;
 pub const MAX_SCROLL_LINES: u8 = 100;
@@ -72,11 +73,62 @@ pub enum SettingId {
     MaxRetries,
 }
 
+/// Active model metadata used to compute live `/config` values and previews.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SettingContext {
+    pub context_window: Option<u64>,
+}
+
+impl SettingContext {
+    /// Returns `(window, is_explicit)`, falling back to [`DEFAULT_CONTEXT_WINDOW`]
+    /// when the active model has no explicit `context_window`.
+    pub const fn effective_window(self) -> (u64, bool) {
+        match self.context_window {
+            Some(window) => (window, true),
+            None => (DEFAULT_CONTEXT_WINDOW, false),
+        }
+    }
+
+    /// 95% overflow-safety ceiling, matching `llm::compact::Policy::new`.
+    pub const fn hard_cap(self) -> u64 {
+        let (window, _) = self.effective_window();
+        (window as u128 * 95 / 100) as u64
+    }
+
+    fn window_label(self) -> String {
+        let (window, is_explicit) = self.effective_window();
+        let size = format_window_size(window);
+        if is_explicit {
+            format!("{size} model")
+        } else {
+            format!("{size} default")
+        }
+    }
+}
+
+/// Live preview shown beneath the input hint while editing a `/config` setting.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettingPreview {
+    pub text: String,
+    pub clamped: bool,
+}
+
 /// One selectable value of an enum-typed global setting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EnumOption {
     pub value: &'static str,
     pub label: &'static str,
+    pub description: &'static str,
+}
+
+/// Display and accepted-suffix metadata for an integer-typed global setting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IntegerUnit {
+    pub singular: &'static str,
+    pub plural: &'static str,
+    pub spaced: bool,
+    /// Trailing ASCII suffixes accepted (case-insensitively), longest first.
+    pub aliases: &'static [&'static str],
 }
 
 /// Input shape and bounds of a global setting.
@@ -91,7 +143,7 @@ pub enum SettingKind {
     Integer {
         min: u64,
         max: u64,
-        unit: Option<&'static str>,
+        unit: Option<IntegerUnit>,
         zero_label: Option<&'static str>,
     },
 }
@@ -104,6 +156,8 @@ pub struct SettingSpec {
     pub section: SettingSection,
     pub label: &'static str,
     pub description: &'static str,
+    pub placeholder: &'static str,
+    pub input_hint: &'static str,
     pub default_display: &'static str,
     pub kind: SettingKind,
     pub effect: SettingEffect,
@@ -112,13 +166,36 @@ pub struct SettingSpec {
 const AUTO_COMPACT_SCOPE_OPTIONS: &[EnumOption] = &[
     EnumOption {
         value: AutoCompactScope::Total.as_str(),
-        label: AutoCompactScope::Total.as_str(),
+        label: "Full request",
+        description: "Counts the entire latest request (instructions, tools, and messages).",
     },
     EnumOption {
         value: AutoCompactScope::BodyAfterPrefix.as_str(),
-        label: AutoCompactScope::BodyAfterPrefix.as_str(),
+        label: "After initial input",
+        description: "Subtracts the first request's input; counts only new growth (full-window safety limit still applies).",
     },
 ];
+
+const LINES_UNIT: IntegerUnit = IntegerUnit {
+    singular: "line",
+    plural: "lines",
+    spaced: true,
+    aliases: &["lines", "line"],
+};
+
+const SECONDS_UNIT: IntegerUnit = IntegerUnit {
+    singular: "s",
+    plural: "s",
+    spaced: false,
+    aliases: &["seconds", "second", "secs", "sec", "s"],
+};
+
+const RETRIES_UNIT: IntegerUnit = IntegerUnit {
+    singular: "retry",
+    plural: "retries",
+    spaced: true,
+    aliases: &["retries", "retry"],
+};
 
 /// Ordered registry of all global settings (Compaction -> Interface -> Requests).
 pub const SETTINGS: &[SettingSpec] = &[
@@ -127,7 +204,9 @@ pub const SETTINGS: &[SettingSpec] = &[
         key: "model_auto_compact_token_limit",
         section: SettingSection::Compaction,
         label: "Auto-compact token limit",
-        description: "Token threshold for automatic compaction (capped at 95% of window).",
+        description: "Compact conversation when the active request reaches this many tokens.",
+        placeholder: "e.g. 60000 or 64k",
+        input_hint: "Enter tokens (e.g. 60000, 64k; 1k = 1,024). Empty or \"auto\" uses 75% of window.",
         default_display: "auto (75%)",
         kind: SettingKind::TokenCount {
             min: 1,
@@ -140,8 +219,10 @@ pub const SETTINGS: &[SettingSpec] = &[
         key: "model_auto_compact_token_limit_scope",
         section: SettingSection::Compaction,
         label: "Auto-compact scope",
-        description: "Count the full active request or exclude the initial prefix.",
-        default_display: "total",
+        description: "Choose which tokens count toward the auto-compact limit.",
+        placeholder: "",
+        input_hint: "Press Space, Enter, or ←/→ to switch.",
+        default_display: "Full request",
         kind: SettingKind::Enum(AUTO_COMPACT_SCOPE_OPTIONS),
         effect: SettingEffect::NextTurn,
     },
@@ -150,7 +231,9 @@ pub const SETTINGS: &[SettingSpec] = &[
         key: "model_post_turn_compact_threshold_percent",
         section: SettingSection::Compaction,
         label: "Post-turn compact threshold",
-        description: "Optional compaction after a reply at this share of the 95% safety cap.",
+        description: "Also compact right after a reply once context reaches this share of usable headroom.",
+        placeholder: "0–100, e.g. 80",
+        input_hint: "Enter 0 or \"off\" to disable, or 1–100 (e.g. 80).",
         default_display: "off",
         kind: SettingKind::Percent,
         effect: SettingEffect::NextTurn,
@@ -160,12 +243,14 @@ pub const SETTINGS: &[SettingSpec] = &[
         key: "scroll_lines",
         section: SettingSection::Interface,
         label: "Scroll lines",
-        description: "Lines scrolled per mouse wheel step.",
-        default_display: "3",
+        description: "Chat rows scrolled per mouse wheel step.",
+        placeholder: "1–100 (default 3)",
+        input_hint: "Enter a whole number from 1 to 100. Empty resets to 3.",
+        default_display: "3 lines",
         kind: SettingKind::Integer {
             min: MIN_SCROLL_LINES as u64,
             max: MAX_SCROLL_LINES as u64,
-            unit: None,
+            unit: Some(LINES_UNIT),
             zero_label: None,
         },
         effect: SettingEffect::Immediate,
@@ -175,12 +260,14 @@ pub const SETTINGS: &[SettingSpec] = &[
         key: "paste_collapse_lines",
         section: SettingSection::Interface,
         label: "Paste collapse lines",
-        description: "Collapse pasted text over this many lines (0 disables line collapse).",
-        default_display: "30",
+        description: "Collapse pasted text into a compact chip over this many lines.",
+        placeholder: "e.g. 30 (0 = off)",
+        input_hint: "Enter 0 or \"off\" to disable (4,000-char limit still applies). Empty resets to 30.",
+        default_display: "30 lines",
         kind: SettingKind::Integer {
             min: 0,
             max: u32::MAX as u64,
-            unit: None,
+            unit: Some(LINES_UNIT),
             zero_label: Some("off"),
         },
         effect: SettingEffect::Immediate,
@@ -189,13 +276,15 @@ pub const SETTINGS: &[SettingSpec] = &[
         id: SettingId::RequestTimeoutSecs,
         key: "request_timeout_secs",
         section: SettingSection::Requests,
-        label: "Request timeout (s)",
-        description: "Default HTTP timeout in seconds for provider requests.",
+        label: "Request timeout",
+        description: "Default HTTP timeout in seconds for provider requests (per-model overrides win).",
+        placeholder: "seconds, e.g. 120",
+        input_hint: "Enter 1 or more seconds (e.g. 60 or 120s). Empty resets to 120s.",
         default_display: "120s",
         kind: SettingKind::Integer {
             min: MIN_REQUEST_TIMEOUT_SECS,
             max: MAX_REQUEST_TIMEOUT_SECS,
-            unit: Some("s"),
+            unit: Some(SECONDS_UNIT),
             zero_label: None,
         },
         effect: SettingEffect::NextTurn,
@@ -205,13 +294,15 @@ pub const SETTINGS: &[SettingSpec] = &[
         key: "max_retries",
         section: SettingSection::Requests,
         label: "Max retries",
-        description: "Default retry attempts for transient failures (0 disables retries).",
-        default_display: "3",
+        description: "Default retries for transient request failures (per-model overrides win).",
+        placeholder: "e.g. 3 (0 = off)",
+        input_hint: "Enter 0 or \"off\" to disable retries. Empty resets to 3.",
+        default_display: "3 retries",
         kind: SettingKind::Integer {
             min: 0,
             max: u32::MAX as u64,
-            unit: None,
-            zero_label: Some("0 (off)"),
+            unit: Some(RETRIES_UNIT),
+            zero_label: Some("off"),
         },
         effect: SettingEffect::NextTurn,
     },
@@ -281,15 +372,18 @@ impl SettingId {
         }
     }
 
-    /// Parses inline user input for this setting. Empty input resets to the default.
+    /// Parses inline user input for this setting. Empty input or `"default"` resets to the default.
     pub fn parse_input(self, raw: &str) -> std::result::Result<SettingPatch, String> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
             return Ok(self.default_patch());
         }
         let spec = self.spec();
         match spec.kind {
             SettingKind::TokenCount { min, max } => {
+                if trimmed.eq_ignore_ascii_case("auto") {
+                    return Ok(self.default_patch());
+                }
                 let tokens = parse_token_count(trimmed, min, max)?;
                 match self {
                     Self::AutoCompactTokenLimit => {
@@ -316,10 +410,14 @@ impl SettingId {
                 }
             }
             SettingKind::Percent => {
-                let body = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
-                let value = parse_bounded_u64(body, 0, 100, spec.label)?;
-                let percent = u8::try_from(value)
-                    .map_err(|_| format!("{} must be between 0 and 100", spec.label))?;
+                let percent = if is_off_keyword(trimmed) {
+                    0
+                } else {
+                    let body = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+                    let value = parse_bounded_u64(body, 0, 100, spec.label)?;
+                    u8::try_from(value)
+                        .map_err(|_| format!("{} must be between 0 and 100", spec.label))?
+                };
                 match self {
                     Self::PostTurnCompactThresholdPercent => {
                         Ok(SettingPatch::PostTurnCompactThresholdPercent(percent))
@@ -334,31 +432,33 @@ impl SettingId {
                     }
                 }
             }
-            SettingKind::Integer { min, max, unit, .. } => {
-                let body = match unit {
-                    Some(suffix) => strip_ascii_suffix(trimmed, suffix)
-                        .unwrap_or(trimmed)
-                        .trim(),
-                    None => trimmed,
+            SettingKind::Integer {
+                min,
+                max,
+                unit,
+                zero_label,
+            } => {
+                let value = if zero_label.is_some() && is_off_keyword(trimmed) {
+                    0
+                } else {
+                    let body = match unit {
+                        Some(unit) => strip_unit_suffix(trimmed, unit),
+                        None => trimmed,
+                    };
+                    parse_bounded_u64(body, min, max, spec.label)?
                 };
-                let value = parse_bounded_u64(body, min, max, spec.label)?;
+                let overflow_err = || range_error_message(min, max, spec.label, true);
                 match self {
-                    Self::ScrollLines => {
-                        Ok(SettingPatch::ScrollLines(u8::try_from(value).map_err(
-                            |_| format!("{} must be between {min} and {max}", spec.label),
-                        )?))
-                    }
+                    Self::ScrollLines => Ok(SettingPatch::ScrollLines(
+                        u8::try_from(value).map_err(|_| overflow_err())?,
+                    )),
                     Self::PasteCollapseLines => Ok(SettingPatch::PasteCollapseLines(
-                        u32::try_from(value).map_err(|_| {
-                            format!("{} must be between {min} and {max}", spec.label)
-                        })?,
+                        u32::try_from(value).map_err(|_| overflow_err())?,
                     )),
                     Self::RequestTimeoutSecs => Ok(SettingPatch::RequestTimeoutSecs(value)),
-                    Self::MaxRetries => {
-                        Ok(SettingPatch::MaxRetries(u32::try_from(value).map_err(
-                            |_| format!("{} must be between {min} and {max}", spec.label),
-                        )?))
-                    }
+                    Self::MaxRetries => Ok(SettingPatch::MaxRetries(
+                        u32::try_from(value).map_err(|_| overflow_err())?,
+                    )),
                     Self::AutoCompactTokenLimit
                     | Self::AutoCompactScope
                     | Self::PostTurnCompactThresholdPercent => {
@@ -371,25 +471,26 @@ impl SettingId {
 
     /// Advances an enum setting to its next option; returns `None` for non-enum settings.
     pub fn cycle_value(self, config: &Config) -> Option<SettingPatch> {
+        self.step_value(config, 1)
+    }
+
+    /// Moves an enum setting forward or backward by `delta` options, wrapping around.
+    pub fn step_value(self, config: &Config, delta: isize) -> Option<SettingPatch> {
         let SettingKind::Enum(options) = self.spec().kind else {
             return None;
         };
         if options.is_empty() {
             return None;
         }
-        let current = match self {
-            Self::AutoCompactScope => config.model_auto_compact_token_limit_scope.as_str(),
-            Self::AutoCompactTokenLimit
-            | Self::PostTurnCompactThresholdPercent
-            | Self::ScrollLines
-            | Self::PasteCollapseLines
-            | Self::RequestTimeoutSecs
-            | Self::MaxRetries => return None,
-        };
+        let current = config.enum_value_str(self)?;
+        let len = isize::try_from(options.len()).ok()?;
         let next = options
             .iter()
             .position(|option| option.value == current)
-            .map_or(0, |index| (index + 1) % options.len());
+            .map_or(0, |index| {
+                let offset = isize::try_from(index).unwrap_or(0).saturating_add(delta);
+                offset.rem_euclid(len) as usize
+            });
         self.parse_enum_value(options[next].value).ok()
     }
 }
@@ -466,16 +567,76 @@ fn format_grouped(value: u64) -> String {
     out
 }
 
-fn format_integer(value: u64, unit: Option<&str>, zero_label: Option<&str>) -> String {
+fn format_window_size(tokens: u64) -> String {
+    if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
+        format!("{}M", tokens / 1_000_000)
+    } else if tokens >= 1_000 && tokens.is_multiple_of(1_000) {
+        format!("{}k", tokens / 1_000)
+    } else {
+        format_grouped(tokens)
+    }
+}
+
+/// Smallest active token count satisfying `active * 100 >= hard_cap * percent`,
+/// matching `llm::compact::Policy::due`.
+fn post_turn_trigger(hard_cap: u64, percent: u8) -> u64 {
+    (u128::from(hard_cap) * u128::from(percent)).div_ceil(100) as u64
+}
+
+fn format_window_share(tokens: u64, window: u64) -> String {
+    if window == 0 {
+        return "0%".to_owned();
+    }
+    let percent = ((u128::from(tokens) * 100 + u128::from(window) / 2) / u128::from(window)) as u64;
+    if percent == 0 && tokens > 0 {
+        "<1%".to_owned()
+    } else {
+        format!("{percent}%")
+    }
+}
+
+fn format_integer(value: u64, unit: Option<IntegerUnit>, zero_label: Option<&str>) -> String {
     if value == 0
         && let Some(label) = zero_label
     {
         return label.to_owned();
     }
     match unit {
-        Some(unit) => format!("{value}{unit}"),
+        Some(unit) => {
+            let suffix = if value == 1 {
+                unit.singular
+            } else {
+                unit.plural
+            };
+            if unit.spaced {
+                format!("{value} {suffix}")
+            } else {
+                format!("{value}{suffix}")
+            }
+        }
         None => value.to_string(),
     }
+}
+
+fn format_integer_setting(id: SettingId, value: u64) -> String {
+    match id.spec().kind {
+        SettingKind::Integer {
+            unit, zero_label, ..
+        } => format_integer(value, unit, zero_label),
+        _ => value.to_string(),
+    }
+}
+
+fn is_off_keyword(text: &str) -> bool {
+    text.eq_ignore_ascii_case("off") || text.eq_ignore_ascii_case("none")
+}
+
+fn strip_unit_suffix(text: &str, unit: IntegerUnit) -> &str {
+    unit.aliases
+        .iter()
+        .find_map(|suffix| strip_ascii_suffix(text, suffix))
+        .unwrap_or(text)
+        .trim()
 }
 
 fn enum_options_error(spec: &SettingSpec) -> String {
@@ -505,31 +666,64 @@ fn is_negative_digits(text: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
+fn invalid_integer_message(min: u64, max: u64) -> String {
+    if max >= u32::MAX as u64 {
+        if min == 0 {
+            "Enter 0 or a positive whole number".to_owned()
+        } else {
+            format!("Enter a whole number of at least {min}")
+        }
+    } else {
+        format!("Enter a whole number between {min} and {max}")
+    }
+}
+
+fn range_error_message(min: u64, max: u64, label: &str, too_high: bool) -> String {
+    if max >= u32::MAX as u64 {
+        if too_high {
+            format!("{label} is too large")
+        } else {
+            invalid_integer_message(min, max)
+        }
+    } else {
+        format!("{label} must be between {min} and {max}")
+    }
+}
+
 fn parse_bounded_u64(
     text: &str,
     min: u64,
     max: u64,
     label: &str,
 ) -> std::result::Result<u64, String> {
-    let out_of_range = || format!("{label} must be between {min} and {max}");
     if text.is_empty() {
-        return Err(format!("Enter a whole number between {min} and {max}"));
+        return Err(invalid_integer_message(min, max));
     }
     if is_negative_digits(text) {
-        return Err(out_of_range());
+        return Err(range_error_message(min, max, label, false));
     }
     if !text.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!("Enter a whole number between {min} and {max}"));
+        return Err(invalid_integer_message(min, max));
     }
-    let value: u64 = text.parse().map_err(|_| out_of_range())?;
-    if !(min..=max).contains(&value) {
-        return Err(out_of_range());
+    let value: u64 = text
+        .parse()
+        .map_err(|_| range_error_message(min, max, label, true))?;
+    if value < min {
+        return Err(range_error_message(min, max, label, false));
+    }
+    if value > max {
+        return Err(range_error_message(min, max, label, true));
     }
     Ok(value)
 }
 
 fn parse_token_count(text: &str, min: u64, max: u64) -> std::result::Result<u64, String> {
-    let cleaned: String = text
+    let trimmed = text.trim();
+    let without_unit = ["tokens", "token", "tok"]
+        .iter()
+        .find_map(|suffix| strip_ascii_suffix(trimmed, suffix))
+        .unwrap_or(trimmed);
+    let cleaned: String = without_unit
         .chars()
         .filter(|c| !c.is_whitespace() && *c != ',' && *c != '_')
         .collect();
@@ -539,18 +733,22 @@ fn parse_token_count(text: &str, min: u64, max: u64) -> std::result::Result<u64,
         Some('m' | 'M') => (&cleaned[..cleaned.len() - 1], 1_048_576),
         _ => (cleaned.as_str(), 1),
     };
-    let invalid = || "Enter a token count such as 128k or 200000".to_owned();
-    let out_of_range = || {
-        format!(
-            "Token count must be between {min} and {}",
-            format_grouped(max)
-        )
+    let invalid = || "Enter a token count such as 60000 or 64k".to_owned();
+    let out_of_range = |too_high: bool| {
+        if max >= u32::MAX as u64 {
+            range_error_message(min, max, "Token count", too_high)
+        } else {
+            format!(
+                "Token count must be between {min} and {}",
+                format_grouped(max)
+            )
+        }
     };
     if digits.is_empty() {
         return Err(invalid());
     }
     if is_negative_digits(digits) {
-        return Err(out_of_range());
+        return Err(out_of_range(false));
     }
     let value = if let Some((whole, frac)) = digits.split_once('.') {
         if factor == 1
@@ -563,28 +761,31 @@ fn parse_token_count(text: &str, min: u64, max: u64) -> std::result::Result<u64,
         let whole_val: u128 = if whole.is_empty() {
             0
         } else {
-            whole.parse().map_err(|_| out_of_range())?
+            whole.parse().map_err(|_| out_of_range(true))?
         };
         let frac_slice = &frac[..frac.len().min(12)];
         let scale = 10u128.pow(frac_slice.len() as u32);
-        let frac_val: u128 = frac_slice.parse().map_err(|_| out_of_range())?;
+        let frac_val: u128 = frac_slice.parse().map_err(|_| out_of_range(true))?;
         let factor = u128::from(factor);
         let scaled = whole_val
             .checked_mul(scale)
             .and_then(|v| v.checked_add(frac_val))
             .and_then(|v| v.checked_mul(factor))
             .and_then(|v| v.checked_add(scale / 2))
-            .ok_or_else(out_of_range)?
+            .ok_or_else(|| out_of_range(true))?
             / scale;
-        u64::try_from(scaled).map_err(|_| out_of_range())?
+        u64::try_from(scaled).map_err(|_| out_of_range(true))?
     } else if !digits.chars().all(|c| c.is_ascii_digit()) {
         return Err(invalid());
     } else {
-        let base: u64 = digits.parse().map_err(|_| out_of_range())?;
-        base.checked_mul(factor).ok_or_else(out_of_range)?
+        let base: u64 = digits.parse().map_err(|_| out_of_range(true))?;
+        base.checked_mul(factor).ok_or_else(|| out_of_range(true))?
     };
-    if !(min..=max).contains(&value) {
-        return Err(out_of_range());
+    if value < min {
+        return Err(out_of_range(false));
+    }
+    if value > max {
+        return Err(out_of_range(true));
     }
     Ok(value)
 }
@@ -745,7 +946,7 @@ impl Config {
     /// The global trigger defaults to 75% of the raw window. Explicit limits may
     /// raise it up to 95%. Use the projection fallback for missing window metadata.
     pub fn auto_compact_limit(&self, window: Option<u64>) -> u64 {
-        let window = u128::from(window.unwrap_or(128_000));
+        let window = u128::from(window.unwrap_or(DEFAULT_CONTEXT_WINDOW));
         match self.model_auto_compact_token_limit {
             Some(limit) => limit.get().min((window * 95 / 100) as u64),
             None => (window * 75 / 100) as u64,
@@ -805,12 +1006,90 @@ impl Config {
         }
     }
 
-    /// Formats the current display value of `id` for the `/config` view.
-    pub fn format_setting(&self, id: SettingId) -> String {
+    /// Resolves the active model's effective `context_window` (including preset merge)
+    /// for `/config` display and live preview calculations.
+    pub fn setting_context(&self, model_override: Option<&str>) -> SettingContext {
+        let selection = model_override.unwrap_or(&self.default_model);
+        let resolved = if let Ok((_, model)) = self.select(model_override) {
+            selection
+                .split_once('/')
+                .map(|(provider, _)| (provider, model))
+        } else if let Some(name) = model_override.filter(|name| !name.contains('/')) {
+            let mut matches = self.providers.iter().filter_map(|(key, provider)| {
+                provider
+                    .models
+                    .iter()
+                    .find(|id| id.as_str() == name)
+                    .map(|model| (key.as_str(), model.as_str()))
+            });
+            match (matches.next(), matches.next()) {
+                (Some(found), None) => Some(found),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let context_window = resolved
+            .and_then(|(provider, model)| self.effective_model_settings(provider, model))
+            .and_then(|settings| settings.context_window)
+            .map(NonZeroU64::get);
+        SettingContext { context_window }
+    }
+
+    fn enum_value_str(&self, id: SettingId) -> Option<&'static str> {
+        match id {
+            SettingId::AutoCompactScope => Some(self.model_auto_compact_token_limit_scope.as_str()),
+            SettingId::AutoCompactTokenLimit
+            | SettingId::PostTurnCompactThresholdPercent
+            | SettingId::ScrollLines
+            | SettingId::PasteCollapseLines
+            | SettingId::RequestTimeoutSecs
+            | SettingId::MaxRetries => None,
+        }
+    }
+
+    /// Returns the selected option index for an enum setting, or `None` otherwise.
+    pub fn selected_enum_index(&self, id: SettingId) -> Option<usize> {
+        let SettingKind::Enum(options) = id.spec().kind else {
+            return None;
+        };
+        let current = self.enum_value_str(id)?;
+        options.iter().position(|option| option.value == current)
+    }
+
+    /// Returns the description of the currently selected option for an enum setting.
+    pub fn selected_enum_description(&self, id: SettingId) -> Option<&'static str> {
+        let SettingKind::Enum(options) = id.spec().kind else {
+            return None;
+        };
+        self.selected_enum_index(id)
+            .and_then(|index| options.get(index))
+            .map(|option| option.description)
+    }
+
+    /// Formats the current display value of `id` for the `/config` view using `ctx`.
+    pub fn format_setting_for(&self, id: SettingId, ctx: SettingContext) -> String {
         let spec = id.spec();
         match (self.setting_value(id), spec.kind) {
-            (SettingPatch::AutoCompactTokenLimit(None), _) => "auto".to_owned(),
-            (SettingPatch::AutoCompactTokenLimit(Some(tokens)), _) => format_grouped(tokens.get()),
+            (SettingPatch::AutoCompactTokenLimit(None), _) => {
+                format!(
+                    "auto ({} tokens)",
+                    format_grouped(self.auto_compact_limit(ctx.context_window))
+                )
+            }
+            (SettingPatch::AutoCompactTokenLimit(Some(tokens)), _) => {
+                let n = tokens.get();
+                let hard = ctx.hard_cap();
+                if n > hard {
+                    format!(
+                        "{} tokens (clamped to {})",
+                        format_grouped(n),
+                        format_grouped(hard)
+                    )
+                } else {
+                    format!("{} tokens", format_grouped(n))
+                }
+            }
             (SettingPatch::AutoCompactScope(scope), SettingKind::Enum(options)) => options
                 .iter()
                 .find(|option| option.value == scope.as_str())
@@ -818,36 +1097,181 @@ impl Config {
                 .to_owned(),
             (SettingPatch::PostTurnCompactThresholdPercent(0), _) => "off".to_owned(),
             (SettingPatch::PostTurnCompactThresholdPercent(percent), _) => format!("{percent}%"),
-            (
-                SettingPatch::ScrollLines(lines),
-                SettingKind::Integer {
-                    unit, zero_label, ..
-                },
-            ) => format_integer(u64::from(lines), unit, zero_label),
-            (
-                SettingPatch::PasteCollapseLines(lines),
-                SettingKind::Integer {
-                    unit, zero_label, ..
-                },
-            ) => format_integer(u64::from(lines), unit, zero_label),
-            (
-                SettingPatch::RequestTimeoutSecs(secs),
-                SettingKind::Integer {
-                    unit, zero_label, ..
-                },
-            ) => format_integer(secs, unit, zero_label),
-            (
-                SettingPatch::MaxRetries(retries),
-                SettingKind::Integer {
-                    unit, zero_label, ..
-                },
-            ) => format_integer(u64::from(retries), unit, zero_label),
+            (SettingPatch::ScrollLines(lines), _) => format_integer_setting(id, u64::from(lines)),
+            (SettingPatch::PasteCollapseLines(lines), _) => {
+                format_integer_setting(id, u64::from(lines))
+            }
+            (SettingPatch::RequestTimeoutSecs(secs), _) => format_integer_setting(id, secs),
+            (SettingPatch::MaxRetries(retries), _) => {
+                format_integer_setting(id, u64::from(retries))
+            }
             _ => unreachable!("setting value matches its SettingKind"),
         }
     }
 
+    /// Formats the secondary browse-mode detail line for `id` using `ctx`.
+    pub fn setting_detail_note(&self, id: SettingId, ctx: SettingContext) -> String {
+        let spec = id.spec();
+        let effect = match spec.effect {
+            SettingEffect::Immediate => "Applies immediately",
+            SettingEffect::NextTurn => "Applies next turn",
+        };
+        let (window, _) = ctx.effective_window();
+        let hard = ctx.hard_cap();
+        let win_label = ctx.window_label();
+        match self.setting_value(id) {
+            SettingPatch::AutoCompactTokenLimit(Some(tokens)) if tokens.get() > hard => {
+                format!(
+                    "Clamped to {} (max 95% of {win_label} to avoid overflow) · Default: auto · {effect}",
+                    format_grouped(hard)
+                )
+            }
+            SettingPatch::AutoCompactTokenLimit(_) => {
+                let auto_tokens = (u128::from(window) * 75 / 100) as u64;
+                format!(
+                    "Default: auto ({} tokens = 75% of {win_label}) · {effect}",
+                    format_grouped(auto_tokens)
+                )
+            }
+            SettingPatch::AutoCompactScope(scope) => {
+                format!(
+                    "Config: {} · Default: {} · {effect}",
+                    scope.as_str(),
+                    spec.default_display
+                )
+            }
+            SettingPatch::PostTurnCompactThresholdPercent(0) => {
+                let sample = post_turn_trigger(hard, 80);
+                format!(
+                    "Default: off · e.g. 80% triggers at {} tokens ({win_label}) · {effect}",
+                    format_grouped(sample)
+                )
+            }
+            SettingPatch::PostTurnCompactThresholdPercent(percent) => {
+                let trigger = post_turn_trigger(hard, percent);
+                format!(
+                    "Triggers at {} tokens ({win_label}) · Default: off · {effect}",
+                    format_grouped(trigger)
+                )
+            }
+            SettingPatch::ScrollLines(_)
+            | SettingPatch::PasteCollapseLines(_)
+            | SettingPatch::RequestTimeoutSecs(_)
+            | SettingPatch::MaxRetries(_) => {
+                format!("Default: {} · {effect}", spec.default_display)
+            }
+        }
+    }
+
+    /// Formats a live preview for inline edit input `raw`, returning `None` while
+    /// `raw` is incomplete or invalid.
+    pub fn preview_setting_input(
+        &self,
+        id: SettingId,
+        raw: &str,
+        ctx: SettingContext,
+    ) -> Option<SettingPreview> {
+        let patch = id.parse_input(raw).ok()?;
+        let (window, _) = ctx.effective_window();
+        let hard = ctx.hard_cap();
+        let win_label = ctx.window_label();
+        let preview = match patch {
+            SettingPatch::AutoCompactTokenLimit(None) => {
+                let auto_tokens = (u128::from(window) * 75 / 100) as u64;
+                SettingPreview {
+                    text: format!(
+                        "→ auto: {} tokens (75% of {win_label})",
+                        format_grouped(auto_tokens)
+                    ),
+                    clamped: false,
+                }
+            }
+            SettingPatch::AutoCompactTokenLimit(Some(tokens)) => {
+                let n = tokens.get();
+                if n > hard {
+                    SettingPreview {
+                        text: format!(
+                            "→ {} tokens (clamped to {} — max 95% of window to avoid overflow)",
+                            format_grouped(n),
+                            format_grouped(hard)
+                        ),
+                        clamped: true,
+                    }
+                } else {
+                    let share = format_window_share(n, window);
+                    SettingPreview {
+                        text: format!("→ {} tokens ({share} of {win_label})", format_grouped(n)),
+                        clamped: false,
+                    }
+                }
+            }
+            SettingPatch::AutoCompactScope(scope) => {
+                let label = match id.spec().kind {
+                    SettingKind::Enum(options) => options
+                        .iter()
+                        .find(|option| option.value == scope.as_str())
+                        .map_or(scope.as_str(), |option| option.label),
+                    _ => scope.as_str(),
+                };
+                SettingPreview {
+                    text: format!("→ {label}"),
+                    clamped: false,
+                }
+            }
+            SettingPatch::PostTurnCompactThresholdPercent(0) => SettingPreview {
+                text: "→ off (only the auto-compact token limit applies)".to_owned(),
+                clamped: false,
+            },
+            SettingPatch::PostTurnCompactThresholdPercent(percent) => {
+                let trigger = post_turn_trigger(hard, percent);
+                SettingPreview {
+                    text: format!(
+                        "→ compacts after a reply at {} tokens ({win_label})",
+                        format_grouped(trigger)
+                    ),
+                    clamped: false,
+                }
+            }
+            SettingPatch::ScrollLines(lines) => SettingPreview {
+                text: format!(
+                    "→ {} per wheel step",
+                    format_integer_setting(id, u64::from(lines))
+                ),
+                clamped: false,
+            },
+            SettingPatch::PasteCollapseLines(0) => SettingPreview {
+                text: "→ off (line limit disabled)".to_owned(),
+                clamped: false,
+            },
+            SettingPatch::PasteCollapseLines(lines) => SettingPreview {
+                text: format!(
+                    "→ collapse over {}",
+                    format_integer_setting(id, u64::from(lines))
+                ),
+                clamped: false,
+            },
+            SettingPatch::RequestTimeoutSecs(secs) => SettingPreview {
+                text: format!("→ {} timeout", format_integer_setting(id, secs)),
+                clamped: false,
+            },
+            SettingPatch::MaxRetries(0) => SettingPreview {
+                text: "→ off (retries disabled)".to_owned(),
+                clamped: false,
+            },
+            SettingPatch::MaxRetries(retries) => SettingPreview {
+                text: format!("→ {}", format_integer_setting(id, u64::from(retries))),
+                clamped: false,
+            },
+        };
+        Some(preview)
+    }
+
     /// Returns the initial editable text when opening an inline editor for `id`.
+    /// Default values start empty so users can type directly against the ghost placeholder.
     pub fn format_setting_input(&self, id: SettingId) -> String {
+        if self.setting_is_default(id) {
+            return String::new();
+        }
         match self.setting_value(id) {
             SettingPatch::AutoCompactTokenLimit(None) => String::new(),
             SettingPatch::AutoCompactTokenLimit(Some(tokens)) => tokens.get().to_string(),
@@ -858,6 +1282,11 @@ impl Config {
             SettingPatch::RequestTimeoutSecs(secs) => secs.to_string(),
             SettingPatch::MaxRetries(retries) => retries.to_string(),
         }
+    }
+
+    /// Returns `true` when `id` currently equals `patch`.
+    pub fn setting_matches(&self, patch: SettingPatch) -> bool {
+        self.setting_value(patch.id()) == patch
     }
 
     /// Returns `true` when `id` currently equals its built-in default value.
@@ -6382,29 +6811,54 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
             assert_eq!(spec.id.spec(), spec);
             assert!(!spec.label.is_empty());
             assert!(!spec.description.is_empty());
+            assert!(!spec.input_hint.is_empty());
             assert!(!spec.default_display.is_empty());
             assert!(!spec.section.title().is_empty());
+            match spec.kind {
+                SettingKind::Enum(options) => {
+                    assert!(spec.placeholder.is_empty());
+                    for option in options {
+                        assert!(!option.value.is_empty());
+                        assert!(!option.label.is_empty());
+                        assert!(!option.description.is_empty());
+                        assert!(!option.description.contains("95%"));
+                    }
+                }
+                _ => assert!(
+                    !spec.placeholder.is_empty(),
+                    "missing placeholder for {}",
+                    spec.key
+                ),
+            }
+            assert!(!spec.description.contains("95%"));
             let rank = section_rank(spec.section);
             assert!(rank >= prev_rank, "sections out of order at {}", spec.key);
             prev_rank = rank;
         }
+        let default_ctx = SettingContext::default();
         for id in ALL {
             assert!(seen_ids.contains(&id), "missing id {id:?} from SETTINGS");
             assert!(Config::default().setting_is_default(id));
+            assert_eq!(Config::default().format_setting_input(id), "");
+            assert!(
+                !Config::default()
+                    .setting_detail_note(id, default_ctx)
+                    .contains("95%")
+            );
         }
 
         let cases = [
             (
                 SettingId::AutoCompactTokenLimit,
                 "96,000",
-                "96,000",
+                "96,000 tokens",
                 "96000",
                 true,
             ),
             (
                 SettingId::AutoCompactScope,
                 "body_after_prefix",
-                "body_after_prefix",
+                "After initial input",
                 "body_after_prefix",
                 true,
             ),
@@ -6415,10 +6869,10 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
                 "80",
                 true,
             ),
-            (SettingId::ScrollLines, "12", "12", "12", false),
+            (SettingId::ScrollLines, "12", "12 lines", "12", false),
             (SettingId::PasteCollapseLines, "0", "off", "0", false),
             (SettingId::RequestTimeoutSecs, "45s", "45s", "45", true),
-            (SettingId::MaxRetries, "0", "0 (off)", "0", true),
+            (SettingId::MaxRetries, "0", "off", "0", true),
         ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -6429,7 +6883,7 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
             let saved = Config::save_setting(&path, patch).unwrap();
             let loaded = Config::load(&path).unwrap().unwrap();
             assert_eq!(saved, loaded);
-            assert_eq!(loaded.format_setting(id), expected_display);
+            assert_eq!(loaded.format_setting_for(id, default_ctx), expected_display);
             assert_eq!(loaded.format_setting_input(id), expected_input);
             assert!(!loaded.setting_is_default(id));
             let text = fs::read_to_string(&path).unwrap();
@@ -6447,20 +6901,65 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
         }
         assert_eq!(Config::load(&path).unwrap().unwrap(), Config::default());
         assert_eq!(
-            Config::default().format_setting(SettingId::AutoCompactTokenLimit),
-            "auto"
+            Config::default().format_setting_for(SettingId::AutoCompactTokenLimit, default_ctx),
+            "auto (96,000 tokens)"
         );
         assert_eq!(
-            Config::default().format_setting_input(SettingId::AutoCompactTokenLimit),
-            ""
+            Config::default().format_setting_for(
+                SettingId::AutoCompactTokenLimit,
+                SettingContext {
+                    context_window: Some(200_000),
+                }
+            ),
+            "auto (150,000 tokens)"
         );
         assert_eq!(
-            Config::default().format_setting(SettingId::PostTurnCompactThresholdPercent),
+            Config::default().format_setting_for(SettingId::AutoCompactScope, default_ctx),
+            "Full request"
+        );
+        assert_eq!(
+            Config::default()
+                .format_setting_for(SettingId::PostTurnCompactThresholdPercent, default_ctx),
             "off"
         );
         assert_eq!(
-            Config::default().format_setting(SettingId::RequestTimeoutSecs),
+            Config::default().format_setting_for(SettingId::ScrollLines, default_ctx),
+            "3 lines"
+        );
+        assert_eq!(
+            Config::default().format_setting_for(SettingId::PasteCollapseLines, default_ctx),
+            "30 lines"
+        );
+        assert_eq!(
+            Config::default().format_setting_for(SettingId::RequestTimeoutSecs, default_ctx),
             "120s"
+        );
+        assert_eq!(
+            Config::default().format_setting_for(SettingId::MaxRetries, default_ctx),
+            "3 retries"
+        );
+        let singular = Config {
+            scroll_lines: 1,
+            paste_collapse_lines: 1,
+            request_timeout_secs: 1,
+            max_retries: 1,
+            ..Config::default()
+        };
+        assert_eq!(
+            singular.format_setting_for(SettingId::ScrollLines, default_ctx),
+            "1 line"
+        );
+        assert_eq!(
+            singular.format_setting_for(SettingId::PasteCollapseLines, default_ctx),
+            "1 line"
+        );
+        assert_eq!(
+            singular.format_setting_for(SettingId::RequestTimeoutSecs, default_ctx),
+            "1s"
+        );
+        assert_eq!(
+            singular.format_setting_for(SettingId::MaxRetries, default_ctx),
+            "1 retry"
         );
     }
 
@@ -6619,6 +7118,351 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
         );
         assert_eq!(SettingId::ScrollLines.cycle_value(&cfg), None);
         assert_eq!(SettingId::AutoCompactTokenLimit.cycle_value(&cfg), None);
+
+        // Forgiving keywords, unit suffixes, human-readable enum labels, and `default`.
+        assert_eq!(
+            SettingId::AutoCompactTokenLimit.parse_input("auto"),
+            Ok(SettingPatch::AutoCompactTokenLimit(None))
+        );
+        assert_eq!(
+            SettingId::AutoCompactTokenLimit.parse_input("AUTO"),
+            Ok(SettingPatch::AutoCompactTokenLimit(None))
+        );
+        assert_eq!(
+            SettingId::AutoCompactTokenLimit.parse_input("60000 tokens"),
+            Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(60_000)))
+        );
+        assert_eq!(
+            SettingId::AutoCompactTokenLimit.parse_input("64k TOK"),
+            Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(65_536)))
+        );
+        assert_eq!(
+            SettingId::AutoCompactTokenLimit.parse_input("60,000 TOKENS"),
+            Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(60_000)))
+        );
+        assert!(
+            SettingId::AutoCompactTokenLimit
+                .parse_input("tokens")
+                .is_err()
+        );
+        assert!(
+            SettingId::AutoCompactTokenLimit
+                .parse_input("64 tokens tokens")
+                .is_err()
+        );
+
+        for word in ["off", "OFF", "none", "None"] {
+            assert_eq!(
+                SettingId::PostTurnCompactThresholdPercent.parse_input(word),
+                Ok(SettingPatch::PostTurnCompactThresholdPercent(0))
+            );
+            assert_eq!(
+                SettingId::PasteCollapseLines.parse_input(word),
+                Ok(SettingPatch::PasteCollapseLines(0))
+            );
+            assert_eq!(
+                SettingId::MaxRetries.parse_input(word),
+                Ok(SettingPatch::MaxRetries(0))
+            );
+            assert!(SettingId::ScrollLines.parse_input(word).is_err());
+            assert!(SettingId::RequestTimeoutSecs.parse_input(word).is_err());
+        }
+        assert_eq!(
+            SettingId::ScrollLines.parse_input("5 lines"),
+            Ok(SettingPatch::ScrollLines(5))
+        );
+        assert_eq!(
+            SettingId::ScrollLines.parse_input("1 line"),
+            Ok(SettingPatch::ScrollLines(1))
+        );
+        assert_eq!(
+            SettingId::RequestTimeoutSecs.parse_input("120 sec"),
+            Ok(SettingPatch::RequestTimeoutSecs(120))
+        );
+        assert_eq!(
+            SettingId::RequestTimeoutSecs.parse_input("90 seconds"),
+            Ok(SettingPatch::RequestTimeoutSecs(90))
+        );
+        assert_eq!(
+            SettingId::MaxRetries.parse_input("2 retries"),
+            Ok(SettingPatch::MaxRetries(2))
+        );
+        assert_eq!(
+            SettingId::AutoCompactScope.parse_input("full request"),
+            Ok(SettingPatch::AutoCompactScope(AutoCompactScope::Total))
+        );
+        assert_eq!(
+            SettingId::AutoCompactScope.parse_input("After Initial Input"),
+            Ok(SettingPatch::AutoCompactScope(
+                AutoCompactScope::BodyAfterPrefix
+            ))
+        );
+        for spec in SETTINGS {
+            let patch = spec.id.parse_input("DeFaUlT").unwrap();
+            assert!(Config::default().setting_matches(patch), "{}", spec.key);
+        }
+
+        // Backward enum stepping wraps cleanly.
+        cfg.model_auto_compact_token_limit_scope = AutoCompactScope::Total;
+        assert_eq!(
+            SettingId::AutoCompactScope.step_value(&cfg, -1),
+            Some(SettingPatch::AutoCompactScope(
+                AutoCompactScope::BodyAfterPrefix
+            ))
+        );
+        cfg.model_auto_compact_token_limit_scope = AutoCompactScope::BodyAfterPrefix;
+        assert_eq!(
+            SettingId::AutoCompactScope.step_value(&cfg, -1),
+            Some(SettingPatch::AutoCompactScope(AutoCompactScope::Total))
+        );
+
+        // Large-bound errors never dump raw i64::MAX / u32::MAX digits.
+        for (id, bad) in [
+            (SettingId::AutoCompactTokenLimit, "0"),
+            (SettingId::AutoCompactTokenLimit, "-1"),
+            (SettingId::AutoCompactTokenLimit, "9223372036854775808"),
+            (SettingId::RequestTimeoutSecs, "0"),
+            (SettingId::RequestTimeoutSecs, "abc"),
+            (SettingId::RequestTimeoutSecs, "9223372036854775808"),
+            (SettingId::PasteCollapseLines, "-1"),
+            (SettingId::PasteCollapseLines, "abc"),
+            (SettingId::PasteCollapseLines, "4294967296"),
+            (SettingId::MaxRetries, "-1"),
+            (SettingId::MaxRetries, "abc"),
+            (SettingId::MaxRetries, "4294967296"),
+        ] {
+            let err = id.parse_input(bad).unwrap_err();
+            for raw in [
+                "9223372036854775807",
+                "9,223,372,036,854,775,807",
+                "4294967295",
+                "4,294,967,295",
+            ] {
+                assert!(
+                    !err.contains(raw),
+                    "{id:?}({bad:?}) leaked {raw} in {err:?}"
+                );
+            }
+        }
+        assert_eq!(
+            SettingId::PasteCollapseLines.parse_input("-1").unwrap_err(),
+            "Enter 0 or a positive whole number"
+        );
+        assert_eq!(
+            SettingId::RequestTimeoutSecs.parse_input("0").unwrap_err(),
+            "Enter a whole number of at least 1"
+        );
+    }
+
+    #[test]
+    fn setting_context_detail_notes_and_live_previews_match_compaction_math() {
+        let cfg: Config = toml::from_str(
+            r#"
+default_model = "p/inherited"
+
+[presets.big]
+context_window = 200000
+
+[providers.p]
+api = "responses"
+base_url = "https://example.com/v1"
+models = [
+  { id = "inherited", preset = "big" },
+  { id = "plain" },
+  { id = "shared", context_window = 300000 },
+]
+
+[providers.q]
+api = "responses"
+base_url = "https://example.org/v1"
+models = ["shared", "unique"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.setting_context(None).context_window, Some(200_000));
+        assert_eq!(cfg.setting_context(Some("p/plain")).context_window, None);
+        assert_eq!(
+            cfg.setting_context(Some("p/shared")).context_window,
+            Some(300_000)
+        );
+        assert_eq!(
+            cfg.setting_context(Some("inherited")).context_window,
+            Some(200_000)
+        );
+        assert_eq!(cfg.setting_context(Some("shared")).context_window, None);
+        assert_eq!(cfg.setting_context(Some("missing")).context_window, None);
+
+        let default_ctx = SettingContext::default();
+        assert_eq!(default_ctx.effective_window(), (128_000, false));
+        assert_eq!(default_ctx.hard_cap(), 121_600);
+        let model_ctx = SettingContext {
+            context_window: Some(200_000),
+        };
+        assert_eq!(model_ctx.effective_window(), (200_000, true));
+        assert_eq!(model_ctx.hard_cap(), 190_000);
+
+        let base = Config::default();
+        assert_eq!(
+            base.setting_detail_note(SettingId::AutoCompactTokenLimit, default_ctx),
+            "Default: auto (96,000 tokens = 75% of 128k default) · Applies next turn"
+        );
+        assert_eq!(
+            base.setting_detail_note(SettingId::AutoCompactTokenLimit, model_ctx),
+            "Default: auto (150,000 tokens = 75% of 200k model) · Applies next turn"
+        );
+        assert_eq!(
+            base.setting_detail_note(SettingId::AutoCompactScope, default_ctx),
+            "Config: total · Default: Full request · Applies next turn"
+        );
+        assert_eq!(
+            base.setting_detail_note(SettingId::PostTurnCompactThresholdPercent, default_ctx),
+            "Default: off · e.g. 80% triggers at 97,280 tokens (128k default) · Applies next turn"
+        );
+        assert_eq!(
+            base.setting_detail_note(SettingId::PostTurnCompactThresholdPercent, model_ctx),
+            "Default: off · e.g. 80% triggers at 152,000 tokens (200k model) · Applies next turn"
+        );
+
+        let custom = Config {
+            model_auto_compact_token_limit: NonZeroU64::new(204_800),
+            model_auto_compact_token_limit_scope: AutoCompactScope::BodyAfterPrefix,
+            model_post_turn_compact_threshold_percent: 80,
+            ..Config::default()
+        };
+        assert_eq!(
+            custom.format_setting_for(SettingId::AutoCompactTokenLimit, default_ctx),
+            "204,800 tokens (clamped to 121,600)"
+        );
+        assert!(
+            custom
+                .setting_detail_note(SettingId::AutoCompactTokenLimit, default_ctx)
+                .contains("Clamped to 121,600")
+        );
+        assert_eq!(
+            custom.setting_detail_note(SettingId::AutoCompactScope, default_ctx),
+            "Config: body_after_prefix · Default: Full request · Applies next turn"
+        );
+        assert_eq!(
+            custom.setting_detail_note(SettingId::PostTurnCompactThresholdPercent, default_ctx),
+            "Triggers at 97,280 tokens (128k default) · Default: off · Applies next turn"
+        );
+
+        // Live previews.
+        assert_eq!(
+            base.preview_setting_input(SettingId::AutoCompactTokenLimit, "", default_ctx),
+            Some(SettingPreview {
+                text: "→ auto: 96,000 tokens (75% of 128k default)".to_owned(),
+                clamped: false,
+            })
+        );
+        assert_eq!(
+            base.preview_setting_input(SettingId::AutoCompactTokenLimit, "auto", model_ctx),
+            Some(SettingPreview {
+                text: "→ auto: 150,000 tokens (75% of 200k model)".to_owned(),
+                clamped: false,
+            })
+        );
+        assert_eq!(
+            base.preview_setting_input(SettingId::AutoCompactTokenLimit, "64k", default_ctx),
+            Some(SettingPreview {
+                text: "→ 65,536 tokens (51% of 128k default)".to_owned(),
+                clamped: false,
+            })
+        );
+        assert!(
+            !base
+                .preview_setting_input(SettingId::AutoCompactTokenLimit, "121600", default_ctx)
+                .unwrap()
+                .clamped
+        );
+        assert_eq!(
+            base.preview_setting_input(SettingId::AutoCompactTokenLimit, "200k", default_ctx),
+            Some(SettingPreview {
+                text: "→ 204,800 tokens (clamped to 121,600 — max 95% of window to avoid overflow)"
+                    .to_owned(),
+                clamped: true,
+            })
+        );
+        assert_eq!(
+            base.preview_setting_input(SettingId::AutoCompactTokenLimit, "200k", model_ctx),
+            Some(SettingPreview {
+                text: "→ 204,800 tokens (clamped to 190,000 — max 95% of window to avoid overflow)"
+                    .to_owned(),
+                clamped: true,
+            })
+        );
+        assert_eq!(
+            base.preview_setting_input(SettingId::AutoCompactTokenLimit, "abc", default_ctx),
+            None
+        );
+        assert_eq!(
+            base.preview_setting_input(
+                SettingId::PostTurnCompactThresholdPercent,
+                "off",
+                default_ctx
+            ),
+            Some(SettingPreview {
+                text: "→ off (only the auto-compact token limit applies)".to_owned(),
+                clamped: false,
+            })
+        );
+        assert_eq!(
+            base.preview_setting_input(
+                SettingId::PostTurnCompactThresholdPercent,
+                "80",
+                default_ctx
+            ),
+            Some(SettingPreview {
+                text: "→ compacts after a reply at 97,280 tokens (128k default)".to_owned(),
+                clamped: false,
+            })
+        );
+        assert_eq!(
+            base.preview_setting_input(SettingId::PostTurnCompactThresholdPercent, "80", model_ctx),
+            Some(SettingPreview {
+                text: "→ compacts after a reply at 152,000 tokens (200k model)".to_owned(),
+                clamped: false,
+            })
+        );
+        // Verify ceiling division matches `compact::Policy::due` on odd windows (950 * 33 / 100 = 313.5 -> 314).
+        let odd_ctx = SettingContext {
+            context_window: Some(1_001),
+        };
+        assert_eq!(
+            base.preview_setting_input(SettingId::PostTurnCompactThresholdPercent, "33", odd_ctx),
+            Some(SettingPreview {
+                text: "→ compacts after a reply at 314 tokens (1,001 model)".to_owned(),
+                clamped: false,
+            })
+        );
+        assert_eq!(
+            base.preview_setting_input(SettingId::ScrollLines, "5", default_ctx),
+            Some(SettingPreview {
+                text: "→ 5 lines per wheel step".to_owned(),
+                clamped: false,
+            })
+        );
+        assert_eq!(
+            base.preview_setting_input(SettingId::PasteCollapseLines, "0", default_ctx),
+            Some(SettingPreview {
+                text: "→ off (line limit disabled)".to_owned(),
+                clamped: false,
+            })
+        );
+        assert_eq!(
+            base.preview_setting_input(SettingId::RequestTimeoutSecs, "120", default_ctx),
+            Some(SettingPreview {
+                text: "→ 120s timeout".to_owned(),
+                clamped: false,
+            })
+        );
+        assert_eq!(
+            base.preview_setting_input(SettingId::MaxRetries, "3", default_ctx),
+            Some(SettingPreview {
+                text: "→ 3 retries".to_owned(),
+                clamped: false,
+            })
+        );
     }
 
     #[test]

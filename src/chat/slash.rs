@@ -46,7 +46,9 @@ impl Default for Registry {
             chat.open_agents();
         });
         commands.register("/config", "Edit global configuration settings", |chat| {
-            let mut panel = ComposerPanel::config(chat.config.clone(), chat.config_path.clone());
+            let context = chat.config.setting_context(chat.model_override.as_deref());
+            let mut panel =
+                ComposerPanel::config(chat.config.clone(), chat.config_path.clone(), context);
             panel.set_backspace_is_bs(chat.backspace_is_bs);
             chat.composer_panel = Some(panel);
             chat.stash = None;

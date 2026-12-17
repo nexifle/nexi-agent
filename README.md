@@ -213,15 +213,15 @@ Settings are grouped visually under **Compaction**, **Interface**, and **Request
 
 | Setting | TOML key | Default | Notes |
 | --- | --- | --- | --- |
-| Auto-compact token limit | `model_auto_compact_token_limit` | `auto` (75%) | Positive token count (`k`/`m` and commas accepted); empty resets to `auto`. Applies next turn. |
-| Auto-compact scope | `model_auto_compact_token_limit_scope` | `total` | `total` or `body_after_prefix`. Applies next turn. |
-| Post-turn compact threshold | `model_post_turn_compact_threshold_percent` | `off` (`0`) | `0`–`100%` (optional `%`); empty resets to `off`. Applies next turn. |
-| Scroll lines | `scroll_lines` | `3` | `1`–`100` rows per mouse wheel step. Applies immediately. |
-| Paste collapse lines | `paste_collapse_lines` | `30` | Collapse pastes longer than this many lines; `0` disables line-count collapsing while keeping the 4,000-character limit. Applies immediately. |
-| Request timeout (s) | `request_timeout_secs` | `120s` | Default HTTP timeout in seconds (optional `s`); per-model `advanced.request_timeout_secs` overrides it. Applies next turn. |
-| Max retries | `max_retries` | `3` | Default retry attempts (`0` disables retries); per-model `advanced.max_retries` overrides it. Applies next turn. |
+| Auto-compact token limit | `model_auto_compact_token_limit` | `auto` (75%) | Positive token count (`k`/`m`, commas, and trailing `tokens`/`tok` accepted); empty, `auto`, or `default` resets to 75% of the active context window (128k fallback). Applies next turn. |
+| Auto-compact scope | `model_auto_compact_token_limit_scope` | `Full request` (`total`) | `Full request` (`total`) or `After initial input` (`body_after_prefix`). Applies next turn. |
+| Post-turn compact threshold | `model_post_turn_compact_threshold_percent` | `off` (`0`) | `0`–`100%` (optional `%`, `off`, or `none`); empty or `default` resets to `off`. Applies next turn. |
+| Scroll lines | `scroll_lines` | `3 lines` | `1`–`100` rows per mouse wheel step. Applies immediately. |
+| Paste collapse lines | `paste_collapse_lines` | `30 lines` | Collapse pastes longer than this many lines; `0`, `off`, or `none` disables line-count collapsing while keeping the 4,000-character limit. Applies immediately. |
+| Request timeout | `request_timeout_secs` | `120s` | Default HTTP timeout in seconds (optional `s`/`sec`/`seconds`); per-model `advanced.request_timeout_secs` overrides it. Applies next turn. |
+| Max retries | `max_retries` | `3 retries` | Default retry attempts (`0`, `off`, or `none` disables retries); per-model `advanced.max_retries` overrides it. Applies next turn. |
 
-Move with ↑/↓, `j`/`k`, Page Up/Down, Home/End, or the mouse wheel/click. Press **Enter** to edit a numeric value (empty resets to default; invalid input keeps the editor open and displays the error in red) or **Enter**/**Space** to toggle an enum value. Press **Esc** to cancel an edit or close the panel, **Ctrl+C** to clear an inline input (or cancel/close when browsing), and **Ctrl+D** to exit Nexi. Changes save immediately and atomically to `config.toml` (`0600`), preserving comments, formatting, and other keys, and removing keys reverted to their defaults. Provider and per-model settings stay in `/provider`.
+Move with ↑/↓, `j`/`k`, Page Up/Down, Home/End, or the mouse wheel/click. Press **Enter** to edit a numeric value (defaults start empty with a placeholder and live preview; customized values pre-fill; empty or `default` resets to default; invalid input keeps the editor open and displays the error in red) or **←**/**→**, `h`/`l`, **Space**, or **Enter** to switch an enum value. Press **Esc** to cancel an edit or close the panel, **Ctrl+C** to clear an inline input (or cancel/close when browsing), and **Ctrl+D** to exit Nexi. Changes save immediately and atomically to `config.toml` (`0600`), preserving comments, formatting, and other keys, and removing keys reverted to their defaults. Provider and per-model settings stay in `/provider`.
 
 ## Provider wizard
 
