@@ -95,7 +95,7 @@ impl Observation {
             "exec" => command_kind(command),
             "context_record" => "decision",
             "read" | "write" | "edit" | "context_recall" | "spawn_agent" | "send_message"
-            | "wait_agent" | "list_agents" => name,
+            | "wait_agent" | "list_agents" | "list_models" => name,
             _ => "unknown",
         };
         let entity = match name {
@@ -103,6 +103,7 @@ impl Observation {
             "context_record" => args["entity"].as_str().unwrap_or_default(),
             _ => args["path"]
                 .as_str()
+                .or_else(|| args["to"].as_str())
                 .or_else(|| args["name"].as_str())
                 .unwrap_or(name),
         };
@@ -3184,5 +3185,23 @@ mod tests {
         let len = tools.context.borrow().len();
         tools.context.borrow_mut().abort(len).unwrap();
         assert_eq!(frame(&client, &tools), r4);
+    }
+
+    #[test]
+    fn observation_captures_list_models_and_send_message_target() {
+        let (_, tools, _dir) = fixture();
+        let models = Observation::capture(&tools, "list_models", &json!({}), false, None, 0);
+        assert_eq!(models.kind, "list_models");
+        assert_eq!(models.entity, "list_models");
+        let message = Observation::capture(
+            &tools,
+            "send_message",
+            &json!({"to": "supervisor/lead/worker", "message": "hi"}),
+            false,
+            None,
+            0,
+        );
+        assert_eq!(message.kind, "send_message");
+        assert_eq!(message.entity, "supervisor/lead/worker");
     }
 }

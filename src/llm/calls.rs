@@ -136,7 +136,7 @@ impl Calls {
             .filter(|c| {
                 !matches!(
                     c.name.as_str(),
-                    "spawn_agent" | "list_agents" | "send_message" | "wait_agent"
+                    "spawn_agent" | "list_agents" | "send_message" | "wait_agent" | "list_models"
                 )
             })
             .count();
@@ -219,7 +219,7 @@ impl Calls {
                 "context_recall" => "ref",
                 "context_record" => "entity",
                 "spawn_agent" => "name",
-                "send_message" => "agent_id",
+                "send_message" => "to",
                 _ => "path",
             };
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
@@ -227,10 +227,8 @@ impl Calls {
                 name: call.name.clone(),
                 target: match call.name.as_str() {
                     "list_agents" | "wait_agent" => "team".into(),
-                    _ => args[field]
-                        .as_u64()
-                        .map(|id| format!("#{id}"))
-                        .unwrap_or_else(|| args[field].as_str().unwrap_or_default().to_owned()),
+                    "list_models" => "models".into(),
+                    _ => args[field].as_str().unwrap_or_default().to_owned(),
                 },
             })?;
             // Keep Started/Finished paired: the transcript marks the last
@@ -740,5 +738,42 @@ mod tests {
         assert!(events.iter().any(|event| matches!(
             event, Progress::Steered { ids, .. } if ids == &[7]
         )));
+    }
+
+    #[test]
+    fn team_progress_targets_and_list_models_batch_exemption() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let mut calls = Calls::default();
+        for i in 0..34 {
+            calls.finished_item(&json!({
+                "type": "function_call",
+                "call_id": format!("m-{i}"),
+                "name": "list_models",
+                "arguments": "{}"
+            }));
+        }
+        calls.finished_item(&json!({
+            "type": "function_call",
+            "call_id": "s-1",
+            "name": "send_message",
+            "arguments": r#"{"to":"supervisor/worker","message":"hi"}"#
+        }));
+        let mut body = json!({"input": []});
+        let mut started = Vec::new();
+        calls
+            .run(Api::Responses, &tools, &mut body, "", false, |event| {
+                if let Progress::Started { name, target } = event {
+                    started.push((name, target));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(started.len(), 35);
+        assert_eq!(started[0], ("list_models".into(), "models".into()));
+        assert_eq!(
+            started[34],
+            ("send_message".into(), "supervisor/worker".into())
+        );
     }
 }
