@@ -2591,7 +2591,7 @@ mod tests {
         assert!(frame.contains("Running") && frame.contains("git status"));
         assert!(!frame.contains("private") && !frame.contains("\x1b[2J"));
         chat.progress(Finished {
-            error: Some("Command failed"),
+            error: Some("Command failed (exit code 7)".into()),
         });
         chat.append_delta("**Do");
         renderer.render(&mut chat, (12, 8));
@@ -2603,7 +2603,7 @@ mod tests {
         }));
         let frame = renderer.render(&mut chat, (80, 24));
         assert!(frame.contains("1 read · 1 command · 1 failed"));
-        assert!(frame.contains("Command failed") && frame.contains("src/main.rs"));
+        assert!(frame.contains("Command failed (exit code 7)") && frame.contains("src/main.rs"));
         assert_eq!(frame.matches("Done").count(), 1);
         assert_eq!(chat.copy_text(3), "**Done**");
         chat.copy_latest = true;

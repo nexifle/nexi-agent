@@ -21,7 +21,7 @@ pub enum Progress {
         target: String,
     },
     Finished {
-        error: Option<&'static str>,
+        error: Option<String>,
     },
 }
 
@@ -256,22 +256,30 @@ impl Calls {
             observation.images = result.images().len();
             observations.push(observation);
             notify(Progress::Finished {
-                error: result.is_error().then(|| match call.name.as_str() {
-                    "read" => match result.content().split(':').next() {
-                        Some("AGT_READ_NOT_FOUND") => "Not found",
-                        Some("AGT_READ_OUTSIDE_WORKSPACE" | "AGT_READ_UNSAFE_PATH") => {
-                            "Path blocked"
+                error: result.is_error().then(|| {
+                    if call.name == "exec" {
+                        if let Some(code) = exit {
+                            return format!("Command failed (exit code {code})");
                         }
-                        Some("AGT_READ_IS_DIRECTORY") => "Is a directory",
-                        Some("AGT_READ_FORBIDDEN") => "Access denied",
-                        Some("AGT_READ_BINARY") => "Binary file",
-                        Some("AGT_READ_LIMIT_EXCEEDED") => "Read limit exceeded",
-                        _ => "Read failed",
-                    },
-                    "write" => "Write failed",
-                    "edit" => "Edit failed",
-                    "exec" => "Command failed",
-                    _ => "Failed",
+                        return "Command failed".to_owned();
+                    }
+                    match call.name.as_str() {
+                        "read" => match result.content().split(':').next() {
+                            Some("AGT_READ_NOT_FOUND") => "Not found",
+                            Some("AGT_READ_OUTSIDE_WORKSPACE" | "AGT_READ_UNSAFE_PATH") => {
+                                "Path blocked"
+                            }
+                            Some("AGT_READ_IS_DIRECTORY") => "Is a directory",
+                            Some("AGT_READ_FORBIDDEN") => "Access denied",
+                            Some("AGT_READ_BINARY") => "Binary file",
+                            Some("AGT_READ_LIMIT_EXCEEDED") => "Read limit exceeded",
+                            _ => "Read failed",
+                        },
+                        "write" => "Write failed",
+                        "edit" => "Edit failed",
+                        _ => "Failed",
+                    }
+                    .to_owned()
                 }),
             })?;
             let message = match api {
@@ -406,7 +414,7 @@ mod tests {
         assert_eq!(
             events[2],
             Progress::Finished {
-                error: Some("Not found")
+                error: Some("Not found".into())
             }
         );
         assert_eq!(events[28], Progress::Finished { error: None });
@@ -479,7 +487,13 @@ mod tests {
         assert!(steered.is_empty());
         assert_eq!(
             errors,
-            [Some("Not found"), Some("Not found"), None, None, None]
+            [
+                Some("Not found".into()),
+                Some("Not found".into()),
+                None,
+                None,
+                None
+            ]
         );
         assert_eq!(observations.len(), 5);
         let output = body["input"][9]["output"].as_str().unwrap();

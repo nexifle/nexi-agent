@@ -892,7 +892,7 @@ impl Chat {
                     state: ActionState::Running,
                 });
             }
-            Progress::Finished { error } => self.finish_action(error),
+            Progress::Finished { error } => self.finish_action(error.as_deref()),
         }
     }
 
