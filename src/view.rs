@@ -1410,7 +1410,7 @@ impl Renderer {
             // scrollbar thumb so the overflow stays visible.
             let total = panel.content_height_at(width).max(lines.len());
             let top = panel.window_start(width);
-            panel.set_bounds(divider, height, top);
+            panel.set_bounds(divider, height, top, width);
             let bar = thumb(top, total, height);
             for row in 0..height {
                 write!(frame, "\x1b[{};1H{surface}\x1b[K", divider + 1 + row).unwrap();
@@ -1523,14 +1523,16 @@ mod tests {
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains("› /agents"));
         assert!(frame.contains("Compact the main agent's context now"));
+        assert!(frame.contains("Edit global configuration settings"));
         assert!(frame.contains("Adjust thinking effort for the active model"));
-        assert!(frame.contains("Choose and remember a model"));
+        assert!(frame.contains("Exit Nexi"));
         let heading = format!(" ─ Commands {}{RESET}", "─".repeat(87));
         assert!(frame.find(&heading).unwrap() < frame.find("› /agents").unwrap());
         assert!(frame.contains(&format!("Tab{MUTED} complete")));
         assert!(frame.contains("↑↓"));
         assert!(frame.contains(&format!("\x1b[{height};4H{BASE}")));
-        assert!(!frame.contains("1/1"));
+        assert!(frame.contains(&format!("\x1b[1m1/10{RESET}")));
+        assert!(!frame.contains(&format!("\x1b[1m1/1{RESET}")));
         assert!(!frame.contains(COMMAND));
         chat.input(b"\x1b[A");
         assert!(
@@ -2984,6 +2986,63 @@ mod tests {
         chat.input(b"\x1b[<0;3;24M");
         let frame = r.render(&mut chat, (60, 24)).to_owned();
         assert!(frame.contains("› Delete provider"));
+    }
+
+    #[test]
+    fn config_panel_renders_responsively_and_handles_clicks_via_renderer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = history_chat();
+        chat.config_path = dir.path().join("config.toml");
+        chat.workdir = "/very/long/project/path/that/wraps".into();
+        chat.status = Some("(OpenRouter) long-model-name".into());
+        chat.input(b"/config\r");
+        assert!(chat.composer_panel.is_some());
+
+        let mut r = Renderer::default();
+        for (cols, rows) in [(120, 36), (80, 24), (50, 16), (32, 12), (28, 12), (8, 3)] {
+            let _ = r.render(&mut chat, (cols, rows));
+            let area = chat.composer.area.clone();
+            let cap = (rows * 6 / 10).max(1);
+            let available = rows.saturating_sub(r.footer_lines + 2 * chat.composer.padding + 1);
+            assert!(
+                area.len() <= cap.min(available).max(1),
+                "{cols}x{rows}: area={} > cap={cap} avail={available}",
+                area.len()
+            );
+        }
+
+        // At 120x36 (no scroll), click section heading (ignored) and a setting row.
+        let frame = r.render(&mut chat, (120, 36)).to_owned();
+        assert!(frame.contains("why is the sky blue?"));
+        let divider = chat.composer.area.start;
+        // Row +1 = header, +2 = top gap, +3 = "Compaction" heading, +4 = row 0,
+        // +5 = row 1 ("Auto-compact scope").
+        chat.input(format!("\x1b[<0;5;{}M", divider + 3).as_bytes());
+        assert!(
+            r.render(&mut chat, (120, 36))
+                .contains("› Auto-compact token limit")
+        );
+        chat.input(format!("\x1b[<0;5;{}M", divider + 5).as_bytes());
+        assert!(
+            r.render(&mut chat, (120, 36))
+                .contains("› Auto-compact scope")
+        );
+        // Click above panel and in footer: ignored.
+        chat.input(format!("\x1b[<0;5;{divider}M\x1b[<0;5;36M").as_bytes());
+        assert!(
+            r.render(&mut chat, (120, 36))
+                .contains("› Auto-compact scope")
+        );
+
+        // Narrow stacked 32x12: verify clicking row 0's value line from row 1 moves back to 1/7.
+        chat.status = Some("m".into());
+        chat.workdir.clear();
+        let _ = r.render(&mut chat, (32, 16));
+        assert!(r.render(&mut chat, (32, 16)).contains("2/7"));
+        let narrow_div = chat.composer.area.start;
+        // Header (+1), "Compaction" (+2), row 0 label (+3), row 0 value (+4).
+        chat.input(format!("\x1b[<0;4;{}M", narrow_div + 4).as_bytes());
+        assert!(r.render(&mut chat, (32, 16)).contains("1/7"));
     }
 
     #[test]

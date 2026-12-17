@@ -205,6 +205,24 @@ Start with `--model local/model-a` or change `default_model` at the top of the f
 
 Type `/` at the start of a message to open **Commands** above the composer. Keep typing to filter the list. Use ↑ and ↓ to select, Tab to complete, Enter to run, or Esc to close the list without changing the draft. Recognized commands appear in bold green. Arguments keep the terminal text color.
 
+## Settings (`/config`)
+
+Run `/config` to edit global settings directly in place of the composer while keeping chat history visible above. You can also open `/config` while a reply is streaming. Closing the panel clears the composer draft.
+
+Settings are grouped visually under **Compaction**, **Interface**, and **Requests**, and stored as flat top-level keys in `config.toml`:
+
+| Setting | TOML key | Default | Notes |
+| --- | --- | --- | --- |
+| Auto-compact token limit | `model_auto_compact_token_limit` | `auto` (75%) | Positive token count (`k`/`m` and commas accepted); empty resets to `auto`. Applies next turn. |
+| Auto-compact scope | `model_auto_compact_token_limit_scope` | `total` | `total` or `body_after_prefix`. Applies next turn. |
+| Post-turn compact threshold | `model_post_turn_compact_threshold_percent` | `off` (`0`) | `0`–`100%` (optional `%`); empty resets to `off`. Applies next turn. |
+| Scroll lines | `scroll_lines` | `3` | `1`–`100` rows per mouse wheel step. Applies immediately. |
+| Paste collapse lines | `paste_collapse_lines` | `30` | Collapse pastes longer than this many lines; `0` disables line-count collapsing while keeping the 4,000-character limit. Applies immediately. |
+| Request timeout (s) | `request_timeout_secs` | `120s` | Default HTTP timeout in seconds (optional `s`); per-model `advanced.request_timeout_secs` overrides it. Applies next turn. |
+| Max retries | `max_retries` | `3` | Default retry attempts (`0` disables retries); per-model `advanced.max_retries` overrides it. Applies next turn. |
+
+Move with ↑/↓, `j`/`k`, Page Up/Down, Home/End, or the mouse wheel/click. Press **Enter** to edit a numeric value (empty resets to default; invalid input keeps the editor open and displays the error in red) or **Enter**/**Space** to toggle an enum value. Press **Esc** to cancel an edit or close the panel, **Ctrl+C** to clear an inline input (or cancel/close when browsing), and **Ctrl+D** to exit Nexi. Changes save immediately and atomically to `config.toml` (`0600`), preserving comments, formatting, and other keys, and removing keys reverted to their defaults. Provider and per-model settings stay in `/provider`.
+
 ## Provider wizard
 
 Type `/provider` to open the wizard. Choose `Add provider` to set the protocol, name, base URL, authentication, and models. Use `Manage provider` to edit a provider, test its connection, duplicate it, or delete it. The `Delete provider` confirmation defaults to `Cancel`. New providers are written to TOML when you choose `Save provider` and take effect immediately.
@@ -251,7 +269,7 @@ Press **Enter** to send the entire draft. Use **Shift+Enter** or **Ctrl+J** for 
 
 Paste multiple lines into the composer and press **Enter** when ready to send. Nexi uses bracketed paste and falls back to detecting bursts of text. Without bracketed paste, a long delay before a line break may cause Nexi to interpret it as Enter.
 
-Pasting more than 30 lines or 4,000 characters creates a single text attachment such as `[#255 lines]`. Move across it with ← or →. Delete it with **Backspace** from the right or **Delete** from the left. You can insert text and newlines on either side. Chat history shows the compact label. The model receives the full text at the label’s position.
+Pasting more than `paste_collapse_lines` (default 30 lines; `0` disables the line-count check) or 4,000 characters creates a single text attachment such as `[#255 lines]`. Move across it with ← or →. Delete it with **Backspace** from the right or **Delete** from the left. You can insert text and newlines on either side. Chat history shows the compact label. The model receives the full text at the label’s position.
 
 **Ctrl+←** moves to the start of a word and **Ctrl+→** to the end. Navigation crosses line breaks and treats each attachment as one word. If the terminal intercepts these keys, try **Alt+← / →** or **Alt+B / Alt+F**.
 
@@ -287,7 +305,7 @@ A scrollbar appears on the right when history exceeds the chat area. The compose
 | Control | Action |
 | --- | --- |
 | ↑ / ↓ | Scroll one chat row when the draft is empty or fits on one line |
-| Mouse wheel | Scroll three rows on terminals with SGR mouse support |
+| Mouse wheel | Scroll `scroll_lines` rows (default 3) on terminals with SGR mouse support |
 | Click or drag the scrollbar | Jump to a position or drag with the left mouse button |
 | Home / End | Move to the start or end of the current visual line, including soft wraps |
 | Ctrl+Home / Ctrl+End | Move to the start or end of the draft, or chat history if the draft is empty |

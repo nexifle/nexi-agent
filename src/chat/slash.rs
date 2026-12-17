@@ -45,6 +45,15 @@ impl Default for Registry {
             chat.attachments.clear();
             chat.open_agents();
         });
+        commands.register("/config", "Edit global configuration settings", |chat| {
+            let mut panel = ComposerPanel::config(chat.config.clone(), chat.config_path.clone());
+            panel.set_backspace_is_bs(chat.backspace_is_bs);
+            chat.composer_panel = Some(panel);
+            chat.stash = None;
+            chat.draft.clear();
+            chat.cursor = 0;
+            chat.attachments.clear();
+        });
         commands.register("/provider", "Manage providers and models", |chat| {
             let mut panel = ComposerPanel::provider(chat.config.clone(), chat.config_path.clone());
             panel.set_backspace_is_bs(chat.backspace_is_bs);
@@ -225,6 +234,7 @@ mod tests {
                 "/agents",
                 "/clear",
                 "/compact",
+                "/config",
                 "/effort",
                 "/exit",
                 "/models",

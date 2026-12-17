@@ -16,6 +16,7 @@
 //! [`Wizard::pop`].
 
 mod components;
+mod config;
 mod provider;
 
 pub use components::Key;
@@ -31,6 +32,7 @@ pub(crate) use provider::{
 
 use crate::config::Config;
 use components::{KeyParser, Row, RowView, Select, pad_column, pad_column_parts};
+use config::ConfigPanel;
 use provider::{ManageFlow, ModelFlow, ProviderFlow};
 use std::fmt;
 use std::path::PathBuf;
@@ -702,6 +704,7 @@ pub(crate) struct PanelSave {
 pub(crate) enum PanelOutcome {
     Open,
     Close,
+    Exit,
 }
 
 /// Active section replacing the composer block in-place. Using one enum ensures
@@ -709,6 +712,7 @@ pub(crate) enum PanelOutcome {
 #[derive(Debug)]
 pub enum ComposerPanel {
     Provider(Box<Wizard>),
+    Config(Box<ConfigPanel>),
 }
 
 impl ComposerPanel {
@@ -716,51 +720,63 @@ impl ComposerPanel {
         Self::Provider(Box::new(Wizard::new(config, path)))
     }
 
+    pub fn config(config: Config, path: PathBuf) -> Self {
+        Self::Config(Box::new(ConfigPanel::new(config, path)))
+    }
+
     pub(crate) fn set_backspace_is_bs(&mut self, value: bool) {
         match self {
             Self::Provider(wizard) => wizard.set_backspace_is_bs(value),
+            Self::Config(panel) => panel.set_backspace_is_bs(value),
         }
     }
 
     pub(crate) fn set_rows(&mut self, rows: usize) {
         match self {
             Self::Provider(wizard) => wizard.set_rows(rows),
+            Self::Config(panel) => panel.set_rows(rows),
         }
     }
 
     pub(crate) fn set_max_height(&mut self, max_height: usize) {
         match self {
             Self::Provider(wizard) => wizard.set_max_height(max_height),
+            Self::Config(panel) => panel.set_max_height(max_height),
         }
     }
 
-    pub(crate) fn set_bounds(&mut self, top: usize, height: usize, scroll: usize) {
+    pub(crate) fn set_bounds(&mut self, top: usize, height: usize, scroll: usize, width: usize) {
         match self {
             Self::Provider(wizard) => wizard.set_bounds(top, height, scroll),
+            Self::Config(panel) => panel.set_bounds(top, height, scroll, width),
         }
     }
 
     pub(crate) fn desired_height_at(&self, width: usize) -> usize {
         match self {
             Self::Provider(wizard) => wizard.desired_height_at(width),
+            Self::Config(panel) => panel.desired_height_at(width),
         }
     }
 
     pub(crate) fn content_height_at(&self, width: usize) -> usize {
         match self {
             Self::Provider(wizard) => wizard.content_height_at(width),
+            Self::Config(panel) => panel.content_height_at(width),
         }
     }
 
     pub(crate) fn window_start(&self, width: usize) -> usize {
         match self {
             Self::Provider(wizard) => wizard.window_start(width),
+            Self::Config(panel) => panel.window_start(width),
         }
     }
 
     pub(crate) fn lines(&self, width: usize) -> Vec<String> {
         match self {
             Self::Provider(wizard) => wizard.lines(width),
+            Self::Config(panel) => panel.lines(width),
         }
     }
 
@@ -773,12 +789,14 @@ impl ComposerPanel {
                     PanelOutcome::Close
                 }
             }
+            Self::Config(panel) => panel.input_deferred(bytes),
         }
     }
 
     pub(crate) fn escape_pending(&self) -> bool {
         match self {
             Self::Provider(wizard) => wizard.escape_pending(),
+            Self::Config(panel) => panel.escape_pending(),
         }
     }
 
@@ -793,18 +811,21 @@ impl ComposerPanel {
                 };
                 (outcome, handled)
             }
+            Self::Config(panel) => panel.expire_escape(),
         }
     }
 
     pub(crate) fn poll(&mut self) -> bool {
         match self {
             Self::Provider(wizard) => wizard.poll(),
+            Self::Config(_) => false,
         }
     }
 
     pub(crate) fn busy(&self) -> bool {
         match self {
             Self::Provider(wizard) => wizard.busy(),
+            Self::Config(_) => false,
         }
     }
 
@@ -814,12 +835,21 @@ impl ComposerPanel {
                 config,
                 affects_client: true,
             }),
+            Self::Config(panel) => panel.take_saved(),
         }
     }
 
     pub(crate) fn restores_draft(&self) -> bool {
         match self {
             Self::Provider(_) => true,
+            Self::Config(_) => false,
+        }
+    }
+
+    pub(crate) fn drains_immediately(&self) -> bool {
+        match self {
+            Self::Provider(_) => false,
+            Self::Config(_) => true,
         }
     }
 }

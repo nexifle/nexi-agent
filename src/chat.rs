@@ -221,7 +221,7 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
         _ => None,
     }
 }
-fn pointer(sequence: &[u8]) -> Option<Scroll> {
+fn pointer(sequence: &[u8], wheel_lines: isize) -> Option<Scroll> {
     let params = sequence.strip_prefix(b"\x1b[<")?;
     let (&end, params) = params.split_last()?;
     let mut fields = std::str::from_utf8(params).ok()?.split(';');
@@ -236,8 +236,14 @@ fn pointer(sequence: &[u8]) -> Option<Scroll> {
             ctrl: button == "16",
         }),
         (b'M', "32") => Some(Scroll::Drag(row)),
-        (b'M', "64") => Some(Scroll::Wheel { row, delta: -3 }),
-        (b'M', "65") => Some(Scroll::Wheel { row, delta: 3 }),
+        (b'M', "64") => Some(Scroll::Wheel {
+            row,
+            delta: -wheel_lines,
+        }),
+        (b'M', "65") => Some(Scroll::Wheel {
+            row,
+            delta: wheel_lines,
+        }),
         _ => None,
     }
 }
@@ -529,7 +535,7 @@ pub struct Chat {
     saved_config: Option<Config>,
     /// Where `config` is loaded from and saved to.
     pub config_path: PathBuf,
-    /// Active section (such as `/provider`) while it owns the composer block.
+    /// Active section (such as `/provider` or `/config`) while it owns the composer block.
     pub composer_panel: Option<ComposerPanel>,
     /// Draft line that opened a draft-restoring panel, restored when it closes.
     pub stash: Option<String>,
@@ -638,7 +644,8 @@ impl Chat {
         }
         let lines = text.lines().count();
         let start = self.cursor;
-        if lines > 30 || text.chars().count() > 4000 {
+        let limit = self.config.paste_collapse_lines as usize;
+        if (limit > 0 && lines > limit) || text.chars().count() > 4000 {
             let unit = if lines == 1 { "line" } else { "lines" };
             self.attach(&format!("[#{lines} {unit}]"), Body::Text(text));
         } else {
@@ -1120,7 +1127,7 @@ impl Chat {
                     .suggestions()
                     .nth(self.selected_suggestion())
                     .map_or(self.draft.trim(), |(name, _)| name);
-                if !matches!(command, "/agents" | "/exit" | "/new" | "/clear") {
+                if !matches!(command, "/agents" | "/config" | "/exit" | "/new" | "/clear") {
                     return;
                 }
             }
@@ -1261,7 +1268,7 @@ impl Chat {
             let (outcome, handled) = panel.expire_escape();
             match outcome {
                 PanelOutcome::Open => self.composer_panel = Some(panel),
-                PanelOutcome::Close => self.close_composer_panel(panel),
+                PanelOutcome::Close | PanelOutcome::Exit => self.close_composer_panel(panel),
             }
             return handled;
         }
@@ -1278,7 +1285,13 @@ impl Chat {
             panel.set_backspace_is_bs(self.backspace_is_bs);
             match panel.input_deferred(bytes) {
                 PanelOutcome::Open => {
+                    if panel.drains_immediately()
+                        && let Some(save) = panel.take_saved()
+                    {
+                        self.apply_panel_save(save);
+                    }
                     self.composer_panel = Some(panel);
+                    return true;
                 }
                 PanelOutcome::Close => {
                     // `Save provider` closes the wizard while it writes the
@@ -1286,9 +1299,13 @@ impl Chat {
                     // `close_composer_panel`: `tick` runs before the read and
                     // would never see it.
                     self.close_composer_panel(panel);
+                    return true;
+                }
+                PanelOutcome::Exit => {
+                    self.close_composer_panel(panel);
+                    return false;
                 }
             }
-            return true;
         }
         for mut byte in bytes.iter().copied() {
             if let Some(data) = &mut self.paste {
@@ -1375,19 +1392,20 @@ impl Chat {
                         b"\x1b[" | b"\x1bO" | b"\x1b\x1b[" | b"\x1b\x1bO" => continue,
                         b"\x1b[200~" => self.paste = Some(Vec::new()),
                         seq if seq.starts_with(b"\x1b[<") && matches!(byte, b'M' | b'm') => {
+                            let wheel = isize::from(self.config.scroll_lines.max(1));
                             if let Some(p) = &mut self.picker {
-                                if let Some(Scroll::Wheel { delta, .. }) = pointer(seq) {
+                                if let Some(Scroll::Wheel { delta, .. }) = pointer(seq, wheel) {
                                     p.navigate(Command::Vertical(delta));
                                 }
                                 self.pending.clear();
                                 continue;
                             }
                             if self.panel.is_some() {
-                                self.panel_pointer(pointer(seq));
+                                self.panel_pointer(pointer(seq, wheel));
                                 self.pending.clear();
                                 continue;
                             }
-                            match pointer(seq) {
+                            match pointer(seq, wheel) {
                                 Some(Scroll::Press {
                                     col,
                                     row,
@@ -2608,5 +2626,73 @@ mod tests {
         // Kitty CSI-u Escape closes immediately without waiting for timeout.
         assert!(chat.input(b"\x1b[27u"));
         assert!(chat.composer_panel.is_none());
+    }
+
+    #[test]
+    fn config_command_opens_while_waiting_clears_draft_and_wires_live_prefs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = Chat {
+            status: Some("test".into()),
+            waiting: true,
+            config_path: dir.path().join("config.toml"),
+            ..Chat::default()
+        };
+
+        // Allowed while waiting, without cancelling the active turn.
+        assert!(chat.input(b"/config\r"));
+        assert!(chat.composer_panel.is_some());
+        assert!(chat.waiting && !chat.stop_requested);
+        assert!(chat.draft.is_empty());
+
+        // Scroll lines (index 3) -> 7: updates immediately without triggering reconfigure.
+        assert!(chat.input(b"jjj\r\x037\r"));
+        assert_eq!(chat.config.scroll_lines, 7);
+        assert!(chat.take_config_change().is_none());
+
+        // Paste collapse lines (index 4) -> 0: disables line-count check, no reconfigure.
+        assert!(chat.input(b"j\r\x030\r"));
+        assert_eq!(chat.config.paste_collapse_lines, 0);
+        assert!(chat.take_config_change().is_none());
+
+        // Request timeout (index 5) -> 45: triggers client reconfigure.
+        assert!(chat.input(b"j\r\x0345\r"));
+        assert_eq!(chat.config.request_timeout_secs, 45);
+        assert!(chat.take_config_change().is_some());
+
+        // Esc closes `/config`, clears draft (does not restore "/config"), and
+        // does not stop the running turn.
+        assert!(chat.input(b"\x1b"));
+        assert!(chat.escape_pending());
+        assert!(chat.expire_escape());
+        assert!(chat.composer_panel.is_none());
+        assert!(chat.draft.is_empty() && chat.cursor == 0);
+        assert!(!chat.stop_requested);
+
+        // Mouse wheel honors updated `scroll_lines = 7`.
+        chat.scroll.clear();
+        assert!(chat.input(b"\x1b[<65;1;1M\x1b[<64;1;1M"));
+        assert_eq!(
+            chat.scroll,
+            vec![
+                Scroll::Wheel { row: 0, delta: 7 },
+                Scroll::Wheel { row: 0, delta: -7 },
+            ]
+        );
+
+        // `paste_collapse_lines = 0` keeps 50 short lines inline, while >4000
+        // chars still collapses.
+        chat.waiting = false;
+        let many_lines = "a\n".repeat(50);
+        chat.insert_paste(many_lines.clone().into_bytes());
+        assert_eq!(chat.draft, many_lines);
+        chat.draft.clear();
+        chat.cursor = 0;
+        chat.insert_paste("x".repeat(4001).into_bytes());
+        assert_eq!(chat.draft, "[#1 line]");
+
+        // Ctrl+D inside `/config` exits cleanly.
+        assert!(chat.input(b"\x03/config\r"));
+        assert!(chat.composer_panel.is_some());
+        assert!(!chat.input(&[4]));
     }
 }

@@ -2149,7 +2149,7 @@ fn plain_view(label: String) -> RowView {
 ///
 /// `Some(true)` means the value changed (so the flow is dirty), `Some(false)`
 /// means only the caret moved, `None` means "not a text key".
-fn text_edit(input: &mut TextInput, key: Key) -> Option<bool> {
+pub(super) fn text_edit(input: &mut TextInput, key: Key) -> Option<bool> {
     match key {
         Key::Char(character) => {
             input.insert(character);
