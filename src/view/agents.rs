@@ -1,9 +1,19 @@
 use super::*;
 use crate::{
     chat::agents::{Mode, RosterLayout, resolve_selected},
-    team::{ROOT_NAME, Status, tree_order},
+    team::{AgentView, ROOT_NAME, Status, tree_order},
     wizard::fit,
 };
+
+fn status_style(status: Status) -> &'static str {
+    match status {
+        Status::Running => "\x1b[32m",
+        Status::Waiting => ACCENT,
+        Status::Idle => "\x1b[36m",
+        Status::Stopped => "\x1b[35m",
+        Status::Failed => "\x1b[31m",
+    }
+}
 
 fn is_direct_child(parent_path: &str, sender: &str) -> bool {
     sender
@@ -41,7 +51,12 @@ fn format_log_entry(agent_path: &str, entry: &str) -> (String, usize, &'static s
             return (format!("{label}{rest}"), len, "\x1b[31m", BASE);
         }
         if body == "Stopped by user" {
-            return (format!("Stopped {sender}"), 0, BASE, MUTED);
+            return (
+                format!("Stopped {sender}"),
+                0,
+                BASE,
+                status_style(Status::Stopped),
+            );
         }
     }
     let style = if entry.starts_with("Tool ·") {
@@ -176,14 +191,26 @@ fn format_header(
 }
 
 pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize) {
+    let agents = {
+        let p = chat.panel.as_mut().unwrap();
+        p.sync_team(chat.team.as_ref());
+        chat.team
+            .as_ref()
+            .map(|t| t.snapshot(p.selected))
+            .unwrap_or_default()
+    };
+    draw_snapshot(frame, chat, agents, cols, rows);
+}
+
+fn draw_snapshot(
+    frame: &mut String,
+    chat: &mut Chat,
+    mut agents: Vec<AgentView>,
+    cols: usize,
+    rows: usize,
+) {
     frame.push_str("\x1b[0m\x1b[H\x1b[2J");
     let p = chat.panel.as_mut().unwrap();
-    p.sync_team(chat.team.as_ref());
-    let mut agents = chat
-        .team
-        .as_ref()
-        .map(|t| t.snapshot(p.selected))
-        .unwrap_or_default();
     let mut order = tree_order(&agents);
     let resolved = resolve_selected(p.selected, &order);
     if resolved != p.selected {
@@ -278,13 +305,9 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
             color,
             &fit(&format!("{indent}{marker} {name}"), label_width),
         );
-        let style = match a.status {
-            Status::Running => "\x1b[32m",
-            Status::Failed => "\x1b[31m",
-            Status::Waiting => ACCENT,
-            _ => MUTED,
-        };
-        put(row, left - 7, style, &format!("{:?}", a.status));
+        let status = format!("{:?}", a.status);
+        let status_col = (left + 1).saturating_sub(status.len());
+        put(row, status_col, status_style(a.status), &status);
         if stride == 2
             && let Some(line) = a.log.last()
         {
@@ -644,19 +667,20 @@ mod tests {
         assert_eq!(roster.left, 33);
         assert_eq!(roster.stride, 2);
 
-        // Top bar, sidebar status column (muted Idle at col 26), and raw stride == 2 previews stay unchanged.
+        // Top bar, right-aligned sidebar status column (Idle at col 30), and raw stride == 2 previews.
         let plain = crate::team::strip_ansi(&frame);
         assert!(plain.contains("Agents   0 active · 3 total"), "{plain}");
+        let idle = status_style(Status::Idle);
         assert!(
-            frame.contains(&format!("\x1b[3;26H{MUTED}Idle\x1b[0m")),
+            frame.contains(&format!("\x1b[3;30H{idle}Idle\x1b[0m")),
             "{frame:?}"
         );
         assert!(
-            frame.contains(&format!("\x1b[5;26H{MUTED}Idle\x1b[0m")),
+            frame.contains(&format!("\x1b[5;30H{idle}Idle\x1b[0m")),
             "{frame:?}"
         );
         assert!(
-            frame.contains(&format!("\x1b[7;26H{MUTED}Idle\x1b[0m")),
+            frame.contains(&format!("\x1b[7;30H{idle}Idle\x1b[0m")),
             "{frame:?}"
         );
         assert!(
@@ -696,7 +720,10 @@ mod tests {
             "{frame:?}"
         );
         assert!(
-            frame.contains(&format!("{MUTED}Stopped supervisor/rani/halt{RESET}")),
+            frame.contains(&format!(
+                "{}Stopped supervisor/rani/halt{RESET}",
+                status_style(Status::Stopped)
+            )),
             "{frame:?}"
         );
         assert!(
@@ -792,6 +819,161 @@ mod tests {
                     visible.width()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sidebar_status_styles_are_distinct_and_right_aligned() {
+        use std::collections::HashSet;
+
+        let statuses = [
+            (Status::Running, "Running", "\x1b[32m"),
+            (Status::Waiting, "Waiting", ACCENT),
+            (Status::Idle, "Idle", "\x1b[36m"),
+            (Status::Stopped, "Stopped", "\x1b[35m"),
+            (Status::Failed, "Failed", "\x1b[31m"),
+        ];
+        let mut unique = HashSet::new();
+        for (status, _, expected) in statuses {
+            let style = status_style(status);
+            assert_eq!(style, expected);
+            assert_ne!(style, MUTED);
+            assert!(unique.insert(style), "duplicate style for {status:?}");
+        }
+        assert_eq!(unique.len(), 5);
+        assert_eq!(
+            format_log_entry("supervisor", "From supervisor/halt · Stopped by user"),
+            (
+                "Stopped supervisor/halt".to_owned(),
+                0,
+                BASE,
+                status_style(Status::Stopped)
+            )
+        );
+
+        let preview = "p".repeat(80);
+        let make_agent =
+            |name: &str, path: &str, parent: Option<usize>, status: Status| AgentView {
+                name: name.to_owned(),
+                path: path.to_owned(),
+                parent,
+                status,
+                model: None,
+                effort: None,
+                log: vec![preview.clone()],
+            };
+        let agents = vec![
+            make_agent(ROOT_NAME, ROOT_NAME, None, Status::Running),
+            make_agent(
+                "alpha_very_long_agent_name",
+                "supervisor/alpha_very_long_agent_name",
+                Some(0),
+                Status::Running,
+            ),
+            make_agent(
+                "bravo_nested_long_child",
+                "supervisor/alpha_very_long_agent_name/bravo_nested_long_child",
+                Some(1),
+                Status::Waiting,
+            ),
+            make_agent(
+                "charlie_very_long_agent",
+                "supervisor/charlie_very_long_agent",
+                Some(0),
+                Status::Idle,
+            ),
+            make_agent(
+                "delta_very_long_agent",
+                "supervisor/delta_very_long_agent",
+                Some(0),
+                Status::Stopped,
+            ),
+            make_agent(
+                "echo_very_long_agent_name",
+                "supervisor/echo_very_long_agent_name",
+                Some(0),
+                Status::Failed,
+            ),
+        ];
+        let order = tree_order(&agents);
+
+        for (cols, rows, left, stride) in [
+            (120, 30, 40, 2),
+            (76, 20, 25, 2),
+            (40, 20, 38, 1),
+            (20, 10, 18, 1),
+        ] {
+            let mut chat = Chat::default();
+            chat.input(b"/agents\r");
+            let mut seen = [false; 5];
+            let label_width = left - 10;
+            let max_depth = (label_width / 6).min(3);
+            let selections: &[usize] = if cols == 20 { &[1, 3, 5] } else { &[1] };
+            for &selected in selections {
+                chat.panel.as_mut().unwrap().selected = selected;
+                let mut frame = String::new();
+                draw_snapshot(&mut frame, &mut chat, agents.clone(), cols, rows);
+                let roster = chat.panel.as_ref().unwrap().roster;
+                assert_eq!(roster.left, left, "{cols}x{rows}");
+                assert_eq!(roster.stride, stride, "{cols}x{rows}");
+                for (vis_idx, &(id, depth)) in order
+                    .iter()
+                    .skip(roster.start)
+                    .take(roster.list_rows)
+                    .enumerate()
+                {
+                    let (status, label, style) = statuses[id - 1];
+                    let row = 3 + vis_idx * stride;
+                    let status_col = left + 1 - label.len();
+                    assert_eq!(status_col + label.len() - 1, left);
+                    assert!(
+                        frame.contains(&format!("\x1b[{row};{status_col}H{style}{label}{RESET}")),
+                        "{cols}x{rows} {status:?}: {frame:?}"
+                    );
+                    let row_color = if id == selected { "\x1b[1;33m" } else { BASE };
+                    let label_prefix = format!("\x1b[{row};2H{row_color}");
+                    let rendered_label = frame
+                        .split_once(&label_prefix)
+                        .and_then(|(_, rest)| rest.split_once(RESET))
+                        .map(|(text, _)| text)
+                        .unwrap_or_else(|| {
+                            panic!("missing label at {cols}x{rows} row {row}: {frame:?}")
+                        });
+                    assert!(rendered_label.width() <= label_width);
+                    assert!(
+                        2 + rendered_label.width() + 2 <= status_col,
+                        "{cols}x{rows} {status:?}: label collides with status"
+                    );
+                    if stride == 2 {
+                        let preview_col = 4 + depth.min(max_depth) * 2;
+                        let preview_prefix = format!("\x1b[{};{preview_col}H{MUTED}", row + 1);
+                        let rendered_preview = frame
+                            .split_once(&preview_prefix)
+                            .and_then(|(_, rest)| rest.split_once(RESET))
+                            .map(|(text, _)| text)
+                            .unwrap_or_else(|| {
+                                panic!("missing preview at {cols}x{rows} row {}", row + 1)
+                            });
+                        assert_eq!(
+                            preview_col + rendered_preview.width() - 1,
+                            left,
+                            "{cols}x{rows} {status:?}: preview not flush with status"
+                        );
+                    }
+                    if cols >= 76 {
+                        assert!(
+                            frame.contains(&format!("\x1b[{row};{}H{MUTED}│{RESET}", left + 2)),
+                            "{cols}x{rows} row {row}: missing separator"
+                        );
+                        assert!(status_col + label.len() < left + 2);
+                    }
+                    seen[id - 1] = true;
+                }
+            }
+            assert!(
+                seen.iter().all(|&ok| ok),
+                "{cols}x{rows} missed status: {seen:?}"
+            );
         }
     }
 }
