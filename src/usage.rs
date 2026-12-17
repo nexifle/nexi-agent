@@ -103,7 +103,7 @@ impl Estimate {
 }
 
 /// Cumulative main-agent token totals across a session. Kept separate from
-/// [`Usage`] so `ctx %`, `tok/s`, and compaction remain per-request.
+/// [`Usage`] so `ctx %` and `tok/s` remain per-request.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionUsage {
     pub input: Option<u64>,

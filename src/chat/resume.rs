@@ -241,7 +241,6 @@ impl Chat {
             self.totals = totals;
             self.in_flight = SessionUsage::default();
             self.cache_target = cache_target;
-            self.pending_compacted = false;
             self.scroll = vec![Scroll::Bottom];
             self.retry = None;
             self.streaming = None;

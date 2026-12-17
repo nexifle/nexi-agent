@@ -186,9 +186,7 @@ fn build_client(config: &Config, pinned: Option<&str>) -> Result<Llm> {
     {
         bail!("Model {model} is disabled: enable it in the model detail page first");
     }
-    let mut client = Llm::new(&provider, &model)?;
-    client.compaction = config.compaction();
-    Ok(client)
+    Llm::new(&provider, &model)
 }
 
 fn selection_label(provider: &Provider, selection: &str, model: &str) -> String {
@@ -664,14 +662,12 @@ impl Session {
         loop {
             match self.replies.try_recv() {
                 Ok((id, event)) if id == generation => return Ok(Some(event)),
-                // Forward completed intermediate usage, steers, and compaction notices
+                // Forward completed intermediate usage and steers
                 // already recorded right before Esc so totals and transcript stay aligned.
                 Ok((
                     id,
                     event @ (Event::RequestUsage(_, _)
-                    | Event::Progress(
-                        crate::llm::Progress::Steered { .. } | crate::llm::Progress::Compacted,
-                    )),
+                    | Event::Progress(crate::llm::Progress::Steered { .. })),
                 )) if self.stopping.get() && id + 1 == generation => {
                     return Ok(Some(event));
                 }
@@ -714,110 +710,6 @@ mod tests {
             providers: BTreeMap::from([("acme".to_owned(), provider(models))]),
             ..Config::default()
         }
-    }
-
-    #[test]
-    fn global_compaction_round_trips_and_follows_model_selection() {
-        let mut config: Config = toml::from_str(
-            r#"
-            default_model = "acme/m1"
-            model_auto_compact_token_limit = 160000
-            model_auto_compact_token_limit_scope = "total"
-            model_post_turn_compact_threshold_percent = 80
-        "#,
-        )
-        .unwrap();
-        config
-            .providers
-            .insert("acme".into(), provider(&["m1", "m2"]));
-        config.validate().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        config.save(&path).unwrap();
-        let loaded = Config::load(&path).unwrap().unwrap();
-        assert_eq!(loaded, config);
-        for selection in [None, Some("acme/m2")] {
-            let policy = build_client(&loaded, selection).unwrap().compaction;
-            assert_eq!(policy.limit, Some(160000));
-            assert_eq!(policy.scope, crate::config::CompactScope::Total);
-            assert_eq!(policy.post_turn_percent, Some(80));
-        }
-        for bad in [
-            "model_auto_compact_token_limit = 0",
-            "model_auto_compact_token_limit_scope = 'unknown'",
-            "model_post_turn_compact_threshold_percent = -1",
-            "model_post_turn_compact_threshold_percent = 101",
-        ] {
-            assert!(toml::from_str::<Config>(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn compaction_defaults_disable_and_explicit_limit() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // Omitted keys stay None on disk and default to 80% post-turn compaction.
-        let unset = config("acme/m1", &["m1"]);
-        assert!(unset.model_auto_compact_token_limit.is_none());
-        assert!(unset.model_post_turn_compact_threshold_percent.is_none());
-        let unset_path = dir.path().join("unset.toml");
-        unset.save(&unset_path).unwrap();
-        let raw = fs::read_to_string(&unset_path).unwrap();
-        assert!(!raw.contains("model_post_turn_compact_threshold_percent"));
-        assert!(!raw.contains("model_auto_compact_token_limit"));
-        let policy = build_client(&unset, None).unwrap().compaction;
-        assert_eq!(policy.limit, None);
-        assert_eq!(policy.scope, crate::config::CompactScope::Total);
-        assert_eq!(policy.post_turn_percent, Some(80));
-
-        // 0 explicitly disables post-turn compaction without falling back to 80.
-        let mut disabled: Config = toml::from_str(
-            r#"
-            default_model = "acme/m1"
-            model_post_turn_compact_threshold_percent = 0
-        "#,
-        )
-        .unwrap();
-        disabled.providers.insert("acme".into(), provider(&["m1"]));
-        let disabled_path = dir.path().join("disabled.toml");
-        disabled.save(&disabled_path).unwrap();
-        assert!(
-            fs::read_to_string(&disabled_path)
-                .unwrap()
-                .contains("model_post_turn_compact_threshold_percent = 0")
-        );
-        let loaded = Config::load(&disabled_path).unwrap().unwrap();
-        assert_eq!(loaded, disabled);
-        let policy = build_client(&loaded, None).unwrap().compaction;
-        assert_eq!(policy.limit, None);
-        assert_eq!(policy.post_turn_percent, None);
-
-        // Explicit token limit without percent preserves None (does not inject 80%).
-        let mut limit_only: Config = toml::from_str(
-            r#"
-            default_model = "acme/m1"
-            model_auto_compact_token_limit = 160000
-        "#,
-        )
-        .unwrap();
-        limit_only
-            .providers
-            .insert("acme".into(), provider(&["m1"]));
-        let policy = build_client(&limit_only, None).unwrap().compaction;
-        assert_eq!(policy.limit, Some(160_000));
-        assert_eq!(policy.post_turn_percent, None);
-
-        // Explicit token limit paired with 0 also maps post_turn_percent to None.
-        let limit_disabled: Config = toml::from_str(
-            r#"
-            model_auto_compact_token_limit = 160000
-            model_post_turn_compact_threshold_percent = 0
-        "#,
-        )
-        .unwrap();
-        let policy = limit_disabled.compaction();
-        assert_eq!(policy.limit, Some(160_000));
-        assert_eq!(policy.post_turn_percent, None);
     }
 
     #[test]
@@ -1345,89 +1237,6 @@ mod tests {
         let _ = child_req.respond(tiny_http::Response::from_string(
             r#"{"choices":[{"message":{"content":"child done"}}]}"#,
         ));
-    }
-
-    #[test]
-    fn auto_compaction_forwards_notice_and_survives_stop() {
-        use crate::llm::Progress;
-        use serde_json::json;
-        use std::time::{Duration, Instant};
-
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let mut config = http_config(&format!("http://{}/v1", server.server_addr()));
-        let settings = config.model_settings_mut("acme", "m1");
-        settings.context_window = NonZeroU64::new(200_000);
-        settings.max_output_tokens = NonZeroU64::new(128_000);
-        let session = Session::from_parts(config, None).unwrap();
-        let prompt = |text: &str| Prompt {
-            text: text.into(),
-            ..Default::default()
-        };
-        let receive = || {
-            server
-                .recv_timeout(Duration::from_secs(3))
-                .unwrap()
-                .unwrap()
-        };
-
-        // Turn 1: final reply at 91.2% triggers default 80% post-turn auto-compaction.
-        session.send(prompt("first")).unwrap();
-        receive()
-            .respond(tiny_http::Response::from_string(
-                json!({
-                    "choices":[{"message":{"content":"done"}}],
-                    "usage":{"prompt_tokens":180992,"completion_tokens":1406,"total_tokens":182398}
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let start = Instant::now();
-        let mut saw_compacted = false;
-        loop {
-            if let Some(event) = session.poll().unwrap() {
-                match event {
-                    Event::Progress(Progress::Compacted) => saw_compacted = true,
-                    Event::Finished(Ok(reply)) if reply.text == "done" => break,
-                    _ => {}
-                }
-            }
-            assert!(start.elapsed() < Duration::from_secs(3));
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(saw_compacted);
-
-        // Turn 2: tool round hits 100% mid-turn; stopping before polling keeps Compacted visible.
-        session.send(prompt("second")).unwrap();
-        receive()
-            .respond(tiny_http::Response::from_string(
-                json!({
-                    "choices":[{"message":{"tool_calls":[{
-                        "id":"c1","type":"function",
-                        "function":{"name":"exec","arguments":r#"{"command":"true"}"#}
-                    }]}}],
-                    "usage":{"prompt_tokens":199000,"completion_tokens":1000,"total_tokens":200000}
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        // Wait for the follow-up request so the tool round and Compacted event are already queued.
-        let followup = receive();
-        session.stop();
-        let start = Instant::now();
-        let mut saw_compacted = false;
-        loop {
-            if let Some(event) = session.poll().unwrap() {
-                match event {
-                    Event::Progress(Progress::Compacted) => saw_compacted = true,
-                    Event::Finished(Err(err)) if err.to_string() == "Stopped by user" => break,
-                    _ => {}
-                }
-            }
-            assert!(start.elapsed() < Duration::from_secs(3));
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(saw_compacted);
-        drop(followup);
     }
 
     #[test]

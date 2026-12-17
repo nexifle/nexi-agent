@@ -2,16 +2,6 @@
 # Copy to ~/.config/nexi-agent/config.toml (or $XDG_CONFIG_HOME/nexi-agent/config.toml).
 default_model = "openai/gpt-4.1-mini"
 
-# Optional global compaction settings for every model, main agent, and subagent.
-# "total" counts input and output; "input" counts only input.
-# At 80%, a 160,000-token limit triggers post-turn compaction at 128,000.
-# Omit both limit and percent to default to 80% post-turn. With a limit set,
-# percent = 0 disables only the lower post-turn threshold; omit the limit and
-# set percent to 0 to disable automatic threshold compaction.
-model_auto_compact_token_limit = 160000
-model_auto_compact_token_limit_scope = "total"
-model_post_turn_compact_threshold_percent = 80
-
 # Optional flat presets shared across providers (no preset chaining, no `effort`).
 # Keys must be lowercase slugs matching [a-z0-9-]+ without leading or trailing dashes.
 # Presets fitting within 120 chars stay inline; longer ones expand to [presets.<name>].

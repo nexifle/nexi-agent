@@ -16,12 +16,6 @@ pub struct Config {
     pub default_model: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effort_overrides: BTreeMap<String, Effort>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_auto_compact_token_limit: Option<NonZeroU64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_auto_compact_token_limit_scope: Option<CompactScope>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_post_turn_compact_threshold_percent: Option<CompactPercent>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub presets: BTreeMap<String, ModelSettings>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -46,44 +40,7 @@ impl PartialEq for Config {
             && self.effort_overrides == other.effort_overrides
             && self.presets == other.presets
             && self.providers == other.providers
-            && self.model_auto_compact_token_limit == other.model_auto_compact_token_limit
-            && self.model_auto_compact_token_limit_scope
-                == other.model_auto_compact_token_limit_scope
-            && self.model_post_turn_compact_threshold_percent
-                == other.model_post_turn_compact_threshold_percent
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CompactScope {
-    #[default]
-    Total,
-    Input,
-}
-
-const DEFAULT_POST_TURN_COMPACT_PERCENT: u8 = 80;
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "u8")]
-pub struct CompactPercent(u8);
-
-impl TryFrom<u8> for CompactPercent {
-    type Error = &'static str;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0..=100 => Ok(Self(value)),
-            _ => Err("model_post_turn_compact_threshold_percent must be between 0 and 100"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Compaction {
-    pub limit: Option<u64>,
-    pub scope: CompactScope,
-    pub post_turn_percent: Option<u8>,
 }
 
 pub fn supports_effort(settings: Option<&ModelSettings>, level: Effort) -> bool {
@@ -162,23 +119,6 @@ impl Config {
             toml::from_str(&text).map_err(|_| anyhow::anyhow!("Invalid configuration"))?;
         updated.validate()?;
         Self::save_text(path, &text)
-    }
-
-    pub(crate) fn compaction(&self) -> Compaction {
-        let limit = self.model_auto_compact_token_limit.map(NonZeroU64::get);
-        let post_turn_percent = match self.model_post_turn_compact_threshold_percent {
-            Some(CompactPercent(0)) => None,
-            Some(CompactPercent(percent)) => Some(percent),
-            None if limit.is_none() => Some(DEFAULT_POST_TURN_COMPACT_PERCENT),
-            None => None,
-        };
-        Compaction {
-            limit,
-            scope: self
-                .model_auto_compact_token_limit_scope
-                .unwrap_or_default(),
-            post_turn_percent,
-        }
     }
 }
 
@@ -1345,12 +1285,6 @@ struct RawConfig {
     #[serde(default)]
     effort_overrides: BTreeMap<String, Effort>,
     #[serde(default)]
-    model_auto_compact_token_limit: Option<NonZeroU64>,
-    #[serde(default)]
-    model_auto_compact_token_limit_scope: Option<CompactScope>,
-    #[serde(default)]
-    model_post_turn_compact_threshold_percent: Option<CompactPercent>,
-    #[serde(default)]
     presets: BTreeMap<String, ModelSettings>,
     #[serde(default)]
     providers: BTreeMap<String, RawProvider>,
@@ -1631,10 +1565,6 @@ impl TryFrom<RawConfig> for Config {
         Ok(Config {
             default_model: raw.default_model,
             effort_overrides,
-            model_auto_compact_token_limit: raw.model_auto_compact_token_limit,
-            model_auto_compact_token_limit_scope: raw.model_auto_compact_token_limit_scope,
-            model_post_turn_compact_threshold_percent: raw
-                .model_post_turn_compact_threshold_percent,
             presets: raw.presets,
             providers,
             scratch: ModelSettings::default(),
@@ -1911,13 +1841,6 @@ fn prune_model_settings(settings: &mut ModelSettings, base: Option<&ModelSetting
 // ---------------------------------------------------------------------------
 
 const MAX_INLINE_WIDTH: usize = 120;
-
-fn compact_scope_str(scope: CompactScope) -> &'static str {
-    match scope {
-        CompactScope::Total => "total",
-        CompactScope::Input => "input",
-    }
-}
 
 fn modality_str(modality: Modality) -> &'static str {
     match modality {
@@ -2737,24 +2660,6 @@ impl Config {
             "default_model",
             toml_edit::Item::Value(toml_edit::Value::from(self.default_model.as_str())),
         );
-        if let Some(limit) = self.model_auto_compact_token_limit {
-            doc.insert(
-                "model_auto_compact_token_limit",
-                toml_edit::Item::Value(toml_edit::Value::from(u64_to_i64(limit.get())?)),
-            );
-        }
-        if let Some(scope) = self.model_auto_compact_token_limit_scope {
-            doc.insert(
-                "model_auto_compact_token_limit_scope",
-                toml_edit::Item::Value(toml_edit::Value::from(compact_scope_str(scope))),
-            );
-        }
-        if let Some(percent) = self.model_post_turn_compact_threshold_percent {
-            doc.insert(
-                "model_post_turn_compact_threshold_percent",
-                toml_edit::Item::Value(toml_edit::Value::from(i64::from(percent.0))),
-            );
-        }
         if !self.presets.is_empty() {
             doc.insert(
                 "presets",
@@ -2780,42 +2685,6 @@ impl Config {
         if old.default_model != self.default_model {
             set_string_preserving_decor(&mut doc["default_model"], &self.default_model);
         }
-        if old.model_auto_compact_token_limit != self.model_auto_compact_token_limit {
-            match self.model_auto_compact_token_limit {
-                Some(limit) => set_value_preserving_decor(
-                    &mut doc["model_auto_compact_token_limit"],
-                    toml_edit::Value::from(u64_to_i64(limit.get())?),
-                ),
-                None => {
-                    doc.remove("model_auto_compact_token_limit");
-                }
-            }
-        }
-        if old.model_auto_compact_token_limit_scope != self.model_auto_compact_token_limit_scope {
-            match self.model_auto_compact_token_limit_scope {
-                Some(scope) => set_string_preserving_decor(
-                    &mut doc["model_auto_compact_token_limit_scope"],
-                    compact_scope_str(scope),
-                ),
-                None => {
-                    doc.remove("model_auto_compact_token_limit_scope");
-                }
-            }
-        }
-        if old.model_post_turn_compact_threshold_percent
-            != self.model_post_turn_compact_threshold_percent
-        {
-            match self.model_post_turn_compact_threshold_percent {
-                Some(percent) => set_value_preserving_decor(
-                    &mut doc["model_post_turn_compact_threshold_percent"],
-                    toml_edit::Value::from(i64::from(percent.0)),
-                ),
-                None => {
-                    doc.remove("model_post_turn_compact_threshold_percent");
-                }
-            }
-        }
-
         patch_presets(doc, &old.presets, &self.presets)?;
 
         let legacy_efforts = legacy_effort_keys_in_doc(doc);

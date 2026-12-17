@@ -13,7 +13,6 @@ pub enum Progress {
         reply: Option<String>,
         ids: Vec<u64>,
     },
-    Compacted,
     Superseded,
     Retrying(String),
     Started {
@@ -620,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn turn_emits_compacted_progress_for_tool_steer_and_final_sites() {
+    fn high_usage_keeps_tool_history_across_steers() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("note"), "hello").unwrap();
         let tools = Tools::new(dir.path()).unwrap();
@@ -631,8 +630,7 @@ mod tests {
             "settings":{"test":{"context_window":200000,"max_output_tokens":128000}}
         }))
         .unwrap();
-        let mut client = Llm::new(&provider, "test").unwrap();
-        client.compaction = crate::config::Config::default().compaction();
+        let client = Llm::new(&provider, "test").unwrap();
         let steers = tools.steers.clone();
         let worker = std::thread::spawn(move || {
             let mut events = Vec::new();
@@ -660,7 +658,7 @@ mod tests {
                 .unwrap()
         };
 
-        // Round 1: tool call at 100% triggers mid-turn Progress::Compacted.
+        // The provider reports a full window even though the history fits.
         receive()
             .respond(Response::from_string(
                 json!({
@@ -674,7 +672,7 @@ mod tests {
             ))
             .unwrap();
 
-        // Round 2: non-tool reply at 85% while a steer is queued emits Steered then Compacted.
+        // Queue a steer before delivering the intermediate reply.
         let req2 = receive();
         steers
             .lock()
@@ -696,8 +694,13 @@ mod tests {
         ))
         .unwrap();
 
-        // Round 3: final reply at 85% triggers final Progress::Compacted.
-        receive()
+        let mut request = receive();
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        assert!(
+            body.contains("hello") && body.contains("intermediate") && body.contains("follow up")
+        );
+        request
             .respond(Response::from_string(
                 json!({
                     "choices":[{"message":{"content":"final"}}],
@@ -709,20 +712,8 @@ mod tests {
 
         let (reply, events) = worker.join().unwrap();
         assert_eq!(reply.text, "final");
-        let compacted: Vec<usize> = events
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| (*e == Progress::Compacted).then_some(i))
-            .collect();
-        assert_eq!(compacted.len(), 3, "{events:?}");
-        assert!(matches!(
-            events[compacted[0] - 1],
-            Progress::Finished { error: None }
-        ));
-        assert!(matches!(
-            events[compacted[1] - 1],
-            Progress::Steered { ref ids, .. } if ids == &[7]
-        ));
-        assert_eq!(compacted[2], events.len() - 1);
+        assert!(events.iter().any(|event| matches!(
+            event, Progress::Steered { ids, .. } if ids == &[7]
+        )));
     }
 }

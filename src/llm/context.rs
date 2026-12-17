@@ -1,7 +1,6 @@
 //! Per-agent reversible projection. Each tool observation has an event ID.
 //! The original provider envelope is preserved for complete batches.
 use super::{Llm, Message, Tools};
-use crate::{config::CompactScope, usage::Usage};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -605,7 +604,6 @@ struct Entry {
     scope: Option<Scope>,
     aborted: bool,
     compact_before: bool,
-    contains_recall: bool,
     // User messages are always required and their rendering depends on the API.
     optional_cost: u64,
 }
@@ -865,7 +863,6 @@ impl Engine {
             scope,
             aborted,
             compact_before,
-            contains_recall: observations.iter().any(|o| o.kind == "context_recall"),
             optional_cost: match message {
                 Message::User { .. } => 0,
                 Message::Assistant(text) => {
@@ -1101,46 +1098,6 @@ impl Engine {
         }
     }
 
-    // Apply a boundary to the optional tail only. Keep the round that
-    // triggered it, and replay the boundary if a later turn is rolled back.
-    pub(super) fn after_response(
-        &mut self,
-        client: &Llm,
-        body: &Value,
-        usage: Usage,
-        final_text: Option<&str>,
-    ) -> bool {
-        let policy = client.compaction;
-        let percent = match (final_text, policy.post_turn_percent, policy.limit) {
-            (Some(_), Some(percent), _) => percent,
-            (_, Some(_), _) | (_, _, Some(_)) => 100,
-            _ => return false,
-        };
-        let Some(&id) = self.recent.back() else {
-            return false;
-        };
-        let first = self.entries[id - 1].batch.map_or(id, |batch| batch.first);
-        if self.recent.len() < 2 || self.recent.front() == Some(&first) {
-            return false;
-        }
-        let input = usage.input.unwrap_or(self.estimate.unwrap_or_default());
-        let tokens = match policy.scope {
-            CompactScope::Input => input,
-            CompactScope::Total => usage.total.unwrap_or_else(|| {
-                let output = usage.output.unwrap_or_else(|| {
-                    final_text.map_or(0, |text| (text.len() as u64).div_ceil(4))
-                });
-                input.saturating_add(output)
-            }),
-        };
-        let threshold = budget(client, body).threshold;
-        if u128::from(tokens) * 100 >= u128::from(threshold) * u128::from(percent) {
-            self.compact_recent();
-            return true;
-        }
-        false
-    }
-
     pub(super) fn project(&mut self, client: &Llm, tools: &Tools, body: &mut Value) -> Result<()> {
         self.scope = (client.endpoint.to_string(), client.model.clone());
         let revision = tools.revision().load(Ordering::SeqCst);
@@ -1151,8 +1108,7 @@ impl Engine {
             body[key] = json!(maximum);
         }
         let budget = budget(client, body);
-        let limit = budget.hard;
-        let target = budget.target;
+        let limit = budget.input_bytes;
         let base = cost(body);
         let checkpoint_at = self.checkpoint_at;
         let index = self
@@ -1226,15 +1182,15 @@ impl Engine {
         let state = index.state(
             revision,
             self.len(),
-            has_boundary || possible > target,
-            target.saturating_sub(used),
-            target.saturating_sub(possible),
+            has_boundary || possible > limit,
+            limit.saturating_sub(used),
+            limit.saturating_sub(possible),
             &mandatory,
         );
         let state_cost = state.cost();
         used += state_cost;
         // Discard superseded observations oldest first, only until the request fits.
-        let mut excess = possible.saturating_add(state_cost).saturating_sub(target);
+        let mut excess = possible.saturating_add(state_cost).saturating_sub(limit);
         if excess > 0 {
             candidates.retain(|&id| {
                 if excess == 0 || !index.stale_candidates.contains(&id) {
@@ -1248,13 +1204,8 @@ impl Engine {
         // Explicit evidence links are mandatory. Large inferred observations can
         // use a page reference, retaining the protocol envelope and source ID.
         for &id in mandatory.difference(&required) {
-            if used <= target {
+            if used <= limit {
                 break;
-            }
-            // A low global target must not page out the very evidence the
-            // agent just requested. The model's hard limit still applies.
-            if used <= limit && self.entries[id - 1].contains_recall {
-                continue;
             }
             let items = selected.get_mut(&id).unwrap();
             let before = items_cost(items);
@@ -1294,7 +1245,7 @@ impl Engine {
                 .iter()
                 .map(|id| batches.adjust(&self.entries[id - 1], true))
                 .sum();
-            if size <= target.saturating_sub(used) {
+            if size <= limit.saturating_sub(used) {
                 for id in missing {
                     selected.insert(id, self.render(client, id)?);
                 }
@@ -1405,10 +1356,7 @@ fn automatic_output(client: &Llm, body: &Value) -> Option<(&'static str, u64)> {
 
 struct Budget {
     window: u64,
-    // The projector works in estimated bytes. Response usage is in tokens.
-    hard: u64,
-    target: u64,
-    threshold: u64,
+    input_bytes: u64,
 }
 
 fn budget(client: &Llm, body: &Value) -> Budget {
@@ -1436,26 +1384,9 @@ fn budget(client: &Llm, body: &Value) -> Budget {
     let hard = settings
         .max_input_tokens
         .map_or(input, |n| input.min(n.get()));
-    let reserve = match client.compaction.scope {
-        CompactScope::Total if automatic => {
-            output.min(client.compaction.limit.unwrap_or(window) / 8)
-        }
-        CompactScope::Total => output,
-        CompactScope::Input => 0,
-    };
-    let capacity = match client.compaction.scope {
-        CompactScope::Total => hard.saturating_add(ceiling).min(window),
-        CompactScope::Input => hard,
-    };
-    let threshold = client.compaction.limit.unwrap_or(capacity).min(capacity);
     Budget {
         window,
-        hard: hard.saturating_mul(4),
-        target: threshold
-            .saturating_sub(reserve)
-            .min(hard)
-            .saturating_mul(4),
-        threshold,
+        input_bytes: hard.saturating_mul(4),
     }
 }
 
@@ -1593,22 +1524,17 @@ mod tests {
     }
 
     #[test]
-    fn global_limit_reserves_output_only_for_total_and_respects_model_limits() {
+    fn input_budget_reserves_output_and_respects_model_limits() {
         let (mut client, tools, _dir) = fixture();
         client.settings.context_window = NonZeroU64::new(200_000);
-        client.compaction.limit = Some(160_000);
         let body = json!({"max_output_tokens": 8192});
         let limits = budget(&client, &body);
-        assert_eq!(limits.threshold, 160_000);
-        assert_eq!(limits.target / 4, 151_808);
-        assert_eq!(limits.hard / 4, 191_808);
-        client.compaction.scope = CompactScope::Input;
-        assert_eq!(budget(&client, &body).target / 4, 160_000);
+        assert_eq!(limits.input_bytes / 4, 191_808);
         client.settings.max_input_tokens = NonZeroU64::new(50_000);
-        assert_eq!(budget(&client, &body).threshold, 50_000);
+        assert_eq!(budget(&client, &body).input_bytes / 4, 50_000);
 
         // Compaction can discard optional history, never a required instruction.
-        client.compaction.limit = Some(500);
+        client.settings.max_input_tokens = NonZeroU64::new(1200);
         let mut engine = tools.context.borrow_mut();
         engine
             .ingest(&Message::Assistant("optional".repeat(500)), &[])
@@ -1691,15 +1617,12 @@ mod tests {
     }
 
     #[test]
-    fn twenty_percent_usage_keeps_all_observations_with_a_large_output_ceiling() {
+    fn large_output_ceiling_keeps_observations_that_fit() {
         let (mut client, tools, _dir) = fixture();
         client.settings.context_window = NonZeroU64::new(200_000);
         client.settings.max_output_tokens = NonZeroU64::new(128_000);
-        client.compaction.limit = Some(160_000);
-        client.compaction.post_turn_percent = Some(80);
         let mut body = client.request(&tools).unwrap();
         client.api.output_limit(&mut body, &client.settings);
-        let usage = Usage::parse(&json!({"prompt_tokens":39_900,"completion_tokens":100}));
         let data = "word ".repeat(920);
         for n in 0..33 {
             round(
@@ -1710,10 +1633,6 @@ mod tests {
                 &format!("evidence-{n:02} {data}"),
                 false,
             );
-            tools
-                .context
-                .borrow_mut()
-                .after_response(&client, &body, usage, None);
         }
         tools
             .context
@@ -1724,7 +1643,7 @@ mod tests {
         for n in 0..33 {
             assert!(
                 projected.contains(&format!("evidence-{n:02}")),
-                "lost round {n} at 20% usage"
+                "lost round {n}"
             );
         }
     }
@@ -1834,7 +1753,7 @@ mod tests {
 
     #[test]
     fn regression_pending_calls_survive_mail() {
-        let (mut client, tools, _dir) = fixture();
+        let (client, tools, _dir) = fixture();
         tool_pair(&client, &tools, "first-result");
         tools
             .context
@@ -1848,8 +1767,6 @@ mod tests {
                 &[],
             )
             .unwrap();
-        client.compaction.scope = CompactScope::Input;
-        client.compaction.limit = Some(100);
         let request = frame(&client, &tools).to_string();
         assert!(request.contains("Team updates"));
         assert!(
@@ -1898,36 +1815,6 @@ mod tests {
         let expected = frame(&client, &tools);
         client.settings.max_input_tokens = NonZeroU64::new(cost(&expected).div_ceil(4));
         assert_eq!(expected, frame(&client, &tools));
-    }
-
-    #[test]
-    fn regression_total_capacity() {
-        let (mut client, tools, _dir) = fixture();
-        client.settings.context_window = NonZeroU64::new(200_000);
-        client.settings.max_input_tokens = NonZeroU64::new(50_000);
-        client.settings.max_output_tokens = NonZeroU64::new(100_000);
-        client.compaction.post_turn_percent = Some(80);
-        let mut body = client.request(&tools).unwrap();
-        client.api.output_limit(&mut body, &client.settings);
-        let limits = budget(&client, &body);
-        assert_eq!(limits.threshold, 150_000);
-        let mut engine = tools.context.borrow_mut();
-        engine.ingest(&user("task"), &[]).unwrap();
-        engine
-            .ingest(&Message::Assistant("done".into()), &[])
-            .unwrap();
-        for (tokens, remaining) in [(119999, 2), (120000, 1)] {
-            engine.after_response(
-                &client,
-                &body,
-                Usage {
-                    total: Some(tokens),
-                    ..Default::default()
-                },
-                Some("done"),
-            );
-            assert_eq!(engine.recent.len(), remaining);
-        }
     }
 
     #[test]
@@ -2033,7 +1920,6 @@ mod tests {
     #[test]
     fn indexed_evidence_matches_scan_across_repeated_projections() {
         let (mut client, tools, _dir) = fixture();
-        client.compaction.scope = CompactScope::Input;
         for n in 0..6 {
             tools
                 .context
@@ -2107,7 +1993,7 @@ mod tests {
             drop(engine);
             required.extend([String::from("trace[0]"), format!("trace[{}]", n / 2)]);
             for limit in [512, 1024, 2048] {
-                client.compaction.limit = Some(limit);
+                client.settings.max_input_tokens = NonZeroU64::new(limit);
                 let projected = frame(&client, &tools);
                 assert!(
                     cost(&projected) <= 4 * limit,
@@ -2128,7 +2014,6 @@ mod tests {
     #[test]
     fn slight_budget_pressure_keeps_recent_versions() {
         let (mut client, tools, _dir) = fixture();
-        client.compaction.scope = CompactScope::Input;
         for n in 0..20 {
             round(
                 &client,
@@ -2140,82 +2025,19 @@ mod tests {
             );
         }
         let full = frame(&client, &tools);
-        client.compaction.limit = Some(cost(&full) / 4 - 1);
+        let limit = cost(&full) / 4 - 1;
+        client.settings.max_input_tokens = NonZeroU64::new(limit);
         let projected = frame(&client, &tools);
-        assert!(cost(&projected) <= client.compaction.limit.unwrap() * 4);
+        assert!(cost(&projected) <= limit * 4);
         let text = projected.to_string();
         assert!(!text.contains("version-00"));
         assert!(text.contains("version-01") && text.contains("version-19"));
     }
 
     #[test]
-    fn post_turn_compaction_uses_final_request_usage_and_survives_rollback() {
-        let (mut client, tools, _dir) = fixture();
-        client.settings.context_window = NonZeroU64::new(200_000);
-        client.compaction.limit = Some(160_000);
-        client.compaction.post_turn_percent = Some(80);
-        let mut engine = tools.context.borrow_mut();
-        engine.ingest(&user("Keep this constraint"), &[]).unwrap();
-        engine
-            .ingest(&Message::Assistant("old detail".into()), &[])
-            .unwrap();
-        let mut usage = Usage {
-            input: Some(127_999),
-            output: Some(0),
-            ..Default::default()
-        };
-        let body = json!({});
-        engine.after_response(&client, &body, usage, Some("old detail"));
-        assert_eq!(engine.recent.len(), 2);
-        usage.output = Some(1);
-        engine.after_response(&client, &body, usage, None);
-        assert_eq!(engine.recent.len(), 2);
-        engine
-            .ingest(&Message::Assistant("last answer".into()), &[])
-            .unwrap();
-        client.compaction.scope = CompactScope::Input;
-        engine.after_response(&client, &body, usage, Some("last answer"));
-        assert_eq!(engine.recent.len(), 3);
-        client.compaction.scope = CompactScope::Total;
-        engine.after_response(&client, &body, usage, Some("last answer"));
-        assert_eq!(engine.recent.len(), 1);
-        engine.ingest(&user("failed turn"), &[]).unwrap();
-        engine.abort(3).unwrap();
-        engine.ingest(&user("follow up"), &[]).unwrap();
-        drop(engine);
-        let projected = frame(&client, &tools).to_string();
-        assert!(projected.contains("Keep this constraint") && projected.contains("last answer"));
-        assert!(!projected.contains("old detail"));
-        assert!(
-            tools
-                .context
-                .borrow()
-                .query("context_recall", &json!({"ref":"event:2"}))
-                .unwrap()
-                .contains("old detail")
-        );
-    }
-
-    #[test]
-    fn percentage_alone_uses_model_window_and_estimates_missing_usage() {
-        let (mut client, tools, _dir) = fixture();
-        client.settings.context_window = NonZeroU64::new(10000);
-        client.compaction.post_turn_percent = Some(80);
-        let mut engine = tools.context.borrow_mut();
-        engine.ingest(&user("task"), &[]).unwrap();
-        engine
-            .ingest(&Message::Assistant("done".into()), &[])
-            .unwrap();
-        engine.estimate = Some(7999);
-        engine.after_response(&client, &json!({}), Usage::default(), Some("done"));
-        assert_eq!(engine.recent.len(), 1);
-    }
-
-    #[test]
     fn projection_replays_exactly_and_keeps_transitive_evidence_once() {
         let (mut client, tools, _dir) = fixture();
-        client.compaction.scope = CompactScope::Input;
-        client.compaction.limit = Some(2_000);
+        client.settings.max_input_tokens = NonZeroU64::new(2_000);
         tools
             .context
             .borrow_mut()
@@ -2594,201 +2416,6 @@ mod tests {
         assert_eq!(engine.pending, Some(id));
         engine.ingest(&user("new turn"), &[]).unwrap();
         assert_eq!(engine.pending, None);
-    }
-
-    #[test]
-    fn default_compaction_policy_and_percent_only_mid_turn_thresholds() {
-        let make_client = || {
-            let (mut client, tools, dir) = fixture();
-            client.settings.context_window = NonZeroU64::new(200_000);
-            client.settings.max_output_tokens = NonZeroU64::new(128_000);
-            client.compaction = crate::config::Config::default().compaction();
-            let mut body = client.request(&tools).unwrap();
-            client.api.output_limit(&mut body, &client.settings);
-            (client, tools, dir, body)
-        };
-
-        // Default 80% on 200K window / 128K max_output_tokens (threshold = 200K, trigger = 160K).
-        let (client, tools, _dir, body) = make_client();
-        let mut engine = tools.context.borrow_mut();
-        engine.ingest(&user("task"), &[]).unwrap();
-        engine
-            .ingest(&Message::Assistant("reply".into()), &[])
-            .unwrap();
-        assert!(!engine.after_response(
-            &client,
-            &body,
-            Usage {
-                total: Some(159_999),
-                ..Default::default()
-            },
-            Some("reply"),
-        ));
-        assert_eq!(engine.recent.len(), 2);
-        // Reproduces the reported 91.2% usage (182,398 / 200,000).
-        assert!(engine.after_response(
-            &client,
-            &body,
-            Usage {
-                input: Some(180_992),
-                output: Some(1_406),
-                total: Some(182_398),
-                cached: Some(3_828),
-            },
-            Some("reply"),
-        ));
-        assert_eq!(engine.recent.len(), 1);
-        // Single-entry recent is a no-op.
-        assert!(!engine.after_response(
-            &client,
-            &body,
-            Usage {
-                total: Some(200_000),
-                ..Default::default()
-            },
-            Some("reply"),
-        ));
-
-        // Exact 80% boundary (160,000) triggers post-turn.
-        engine.ingest(&user("next"), &[]).unwrap();
-        engine
-            .ingest(&Message::Assistant("ok".into()), &[])
-            .unwrap();
-        assert!(engine.after_response(
-            &client,
-            &body,
-            Usage {
-                total: Some(160_000),
-                ..Default::default()
-            },
-            Some("ok"),
-        ));
-        assert_eq!(engine.recent.len(), 1);
-        drop(engine);
-
-        // Percent = 0 disables both post-turn and mid-turn auto-compaction.
-        let (mut client, tools, _dir, body) = make_client();
-        let disabled: crate::config::Config =
-            toml::from_str("model_post_turn_compact_threshold_percent = 0").unwrap();
-        client.compaction = disabled.compaction();
-        let mut engine = tools.context.borrow_mut();
-        engine.ingest(&user("task"), &[]).unwrap();
-        engine
-            .ingest(&Message::Assistant("reply".into()), &[])
-            .unwrap();
-        let full = Usage {
-            input: Some(199_000),
-            output: Some(1_000),
-            total: Some(200_000),
-            cached: None,
-        };
-        assert!(!engine.after_response(&client, &body, full, Some("reply")));
-        assert!(!engine.after_response(&client, &body, full, None));
-        assert_eq!(engine.recent.len(), 2);
-        drop(engine);
-
-        // Explicit limit without percent triggers at 100% of limit, not 80%.
-        let (mut client, tools, _dir, body) = make_client();
-        let limit_only: crate::config::Config =
-            toml::from_str("model_auto_compact_token_limit = 160000").unwrap();
-        client.compaction = limit_only.compaction();
-        let mut engine = tools.context.borrow_mut();
-        engine.ingest(&user("task"), &[]).unwrap();
-        engine
-            .ingest(&Message::Assistant("reply".into()), &[])
-            .unwrap();
-        assert!(!engine.after_response(
-            &client,
-            &body,
-            Usage {
-                total: Some(128_000),
-                ..Default::default()
-            },
-            Some("reply"),
-        ));
-        assert!(engine.after_response(
-            &client,
-            &body,
-            Usage {
-                total: Some(160_000),
-                ..Default::default()
-            },
-            Some("reply"),
-        ));
-        drop(engine);
-
-        // Percent-only mid-turn (final_text = None) uses 100% of budget.threshold for Total & Input.
-        let (client, tools, _dir, body) = make_client();
-        let mut engine = tools.context.borrow_mut();
-        engine.ingest(&user("task"), &[]).unwrap();
-        engine
-            .ingest(&Message::Assistant("reply".into()), &[])
-            .unwrap();
-        assert!(!engine.after_response(
-            &client,
-            &body,
-            Usage {
-                total: Some(199_999),
-                ..Default::default()
-            },
-            None,
-        ));
-        assert!(engine.after_response(
-            &client,
-            &body,
-            Usage {
-                total: Some(200_000),
-                ..Default::default()
-            },
-            None,
-        ));
-        drop(engine);
-
-        let (mut client, tools, _dir, body) = make_client();
-        client.compaction.scope = CompactScope::Input;
-        assert_eq!(budget(&client, &body).threshold, 195_904);
-        let mut engine = tools.context.borrow_mut();
-        engine.ingest(&user("task"), &[]).unwrap();
-        engine
-            .ingest(&Message::Assistant("reply".into()), &[])
-            .unwrap();
-        assert!(!engine.after_response(
-            &client,
-            &body,
-            Usage {
-                input: Some(195_903),
-                output: Some(10_000),
-                total: Some(205_903),
-                cached: None,
-            },
-            None,
-        ));
-        assert!(engine.after_response(
-            &client,
-            &body,
-            Usage {
-                input: Some(195_904),
-                output: Some(0),
-                total: Some(195_904),
-                cached: None,
-            },
-            None,
-        ));
-        drop(engine);
-
-        // Empty engine, single entry, and single multi-call batch are all no-ops.
-        let (client, tools, _dir, body) = make_client();
-        assert!(
-            !tools
-                .context
-                .borrow_mut()
-                .after_response(&client, &body, full, Some("reply"))
-        );
-        tool_pair(&client, &tools, "first");
-        let mut engine = tools.context.borrow_mut();
-        assert_eq!(engine.recent.len(), 2);
-        assert!(!engine.after_response(&client, &body, full, None));
-        assert!(!engine.entries[0].compact_before);
     }
 
     fn serialized_items(body: &Value, api: super::super::Api) -> Vec<String> {
@@ -3407,7 +3034,6 @@ mod tests {
     fn implicit_budget_pressure_without_compaction_emits_snapshot_at_tail_and_replays() {
         let (mut client, tools, _dir) = fixture();
         client.api = super::super::Api::Responses;
-        client.compaction = crate::config::Compaction::default();
         client.settings.max_input_tokens = NonZeroU64::new(3200);
         tools
             .context
@@ -3458,7 +3084,7 @@ mod tests {
         assert_eq!(&r2_items[..r0_items.len()], r0_items.as_slice());
         assert_eq!(r2["input"][1]["content"], "first");
 
-        // Trigger explicit overflow (`possible > target`) with another large read
+        // Trigger explicit overflow (`possible > limit`) with another large read
         // and verify the snapshot lands at the tail (never mutating `input[1]`).
         client.settings.max_input_tokens = NonZeroU64::new(1000);
         let r3 = frame(&client, &tools);

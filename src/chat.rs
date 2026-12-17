@@ -514,7 +514,6 @@ pub struct Chat {
     pub retry: Option<String>,
     pub retry_epoch: usize,
     pub streaming: Option<usize>,
-    pending_compacted: bool,
     pub submission: Option<Prompt>,
     pub directory: Option<SessionDir>,
     pub draft: String,
@@ -689,7 +688,6 @@ impl Chat {
                 self.attach_image(number, path);
             }
             Err(error) => {
-                self.flush_compacted();
                 self.messages.push(('!', clean(&error.to_string())));
                 self.scroll.push(Scroll::Bottom);
             }
@@ -783,14 +781,6 @@ impl Chat {
         self.activities.get(&id).map(|group| (id, group))
     }
 
-    const AUTO_COMPACTED: &'static str = "Context auto-compacted. Chat history preserved.";
-
-    fn flush_compacted(&mut self) {
-        if std::mem::take(&mut self.pending_compacted) {
-            self.messages.push(('·', Self::AUTO_COMPACTED.into()));
-        }
-    }
-
     pub fn displayed_totals(&self) -> SessionUsage {
         self.totals.plus(self.in_flight)
     }
@@ -837,17 +827,6 @@ impl Chat {
     pub fn progress(&mut self, event: crate::llm::Progress) {
         use crate::llm::Progress;
         self.retry = None;
-        if matches!(event, Progress::Compacted) {
-            // Defer while waiting without a streamed bubble so an unstreamed reply
-            // still lands before the auto-compaction notice.
-            if !self.waiting || self.streaming.is_some() {
-                self.messages.push(('·', Self::AUTO_COMPACTED.into()));
-            } else {
-                self.pending_compacted = true;
-            }
-            return;
-        }
-        self.flush_compacted();
         match event {
             Progress::Superseded | Progress::Retrying(_) => {
                 // Only the live tail can be discarded: attachments and activities
@@ -913,7 +892,6 @@ impl Chat {
                 });
             }
             Progress::Finished { error } => self.finish_action(error),
-            Progress::Compacted => unreachable!(),
         }
     }
 
@@ -929,7 +907,6 @@ impl Chat {
 
     pub fn append_delta(&mut self, text: &str) {
         self.retry = None;
-        self.flush_compacted();
         let id = *self.streaming.get_or_insert_with(|| {
             self.messages.push(('●', String::new()));
             self.messages.len() - 1
@@ -961,7 +938,6 @@ impl Chat {
                 } else {
                     self.messages.push(('●', clean(&reply.text)));
                 }
-                self.flush_compacted();
                 if !self.steers.is_empty() && self.status.is_some() {
                     let pending = std::mem::take(&mut self.steers);
                     let mut prompts = Vec::with_capacity(pending.len());
@@ -980,7 +956,6 @@ impl Chat {
             }
             Err(error) => {
                 self.in_flight = SessionUsage::default();
-                self.flush_compacted();
                 self.messages.push(('!', clean(&error.to_string())));
                 // Return any undelivered steering messages to the composer in order.
                 while let Some(steer) = self.steers.pop() {
@@ -1735,104 +1710,6 @@ mod tests {
         assert!(!chat.activities[&0].running());
         assert_eq!(chat.activities[&0].failures, 1);
         assert_eq!(chat.draft, "instead");
-    }
-
-    #[test]
-    fn auto_compaction_notice_orders_after_replies_and_between_tool_rounds() {
-        use crate::llm::Progress;
-        let notice = "Context auto-compacted. Chat history preserved.";
-        let reply = |text: &str, usage: Usage| Reply {
-            estimate: Default::default(),
-            text: text.into(),
-            usage,
-            effort: None,
-        };
-        let high = Usage {
-            input: Some(180_992),
-            output: Some(1_406),
-            total: Some(182_398),
-            cached: Some(3_828),
-        };
-
-        // Idle: pushed immediately.
-        let mut chat = Chat {
-            usage: high,
-            ..Default::default()
-        };
-        chat.progress(Progress::Compacted);
-        assert_eq!(chat.messages, vec![('·', notice.into())]);
-        assert_eq!(chat.usage, high);
-
-        // Streaming reply: notice lands after the streamed bubble, preserving usage.
-        let mut chat = Chat {
-            waiting: true,
-            usage: high,
-            ..Default::default()
-        };
-        chat.append_delta("hi");
-        chat.progress(Progress::Compacted);
-        assert_eq!(
-            chat.messages,
-            vec![('●', "hi".into()), ('·', notice.into())]
-        );
-        chat.finish(Ok(reply("hi there", high)));
-        assert_eq!(
-            chat.messages,
-            vec![('●', "hi there".into()), ('·', notice.into())]
-        );
-        assert_eq!(chat.usage, high);
-
-        // Non-streaming reply with a queued UI steer: reply, then notice, then steer.
-        let mut chat = Chat {
-            status: Some("test".into()),
-            waiting: true,
-            ..Default::default()
-        };
-        chat.input(b"queued\r");
-        chat.progress(Progress::Compacted);
-        chat.finish(Ok(reply("buffered", high)));
-        assert_eq!(
-            chat.messages,
-            vec![
-                ('●', "buffered".into()),
-                ('·', notice.into()),
-                ('›', "queued".into()),
-            ]
-        );
-        assert_eq!(chat.usage, high);
-
-        // Mid-turn tool compaction separates consecutive tool batches and precedes next delta.
-        let mut chat = Chat {
-            waiting: true,
-            ..Default::default()
-        };
-        chat.progress(Progress::Started {
-            name: "read".into(),
-            target: "a".into(),
-        });
-        chat.progress(Progress::Finished { error: None });
-        chat.progress(Progress::Compacted);
-        chat.progress(Progress::Started {
-            name: "read".into(),
-            target: "b".into(),
-        });
-        chat.progress(Progress::Finished { error: None });
-        chat.progress(Progress::Compacted);
-        chat.append_delta("next");
-        let marks: Vec<char> = chat.messages.iter().map(|(m, _)| *m).collect();
-        assert_eq!(marks, vec!['◆', '·', '◆', '·', '●']);
-
-        // Stopped/failed turn: pending notice flushes before the error row.
-        let mut chat = Chat {
-            waiting: true,
-            ..Default::default()
-        };
-        chat.progress(Progress::Compacted);
-        chat.finish(Err(anyhow::anyhow!("Stopped by user")));
-        assert_eq!(
-            chat.messages,
-            vec![('·', notice.into()), ('!', "Stopped by user".into())]
-        );
     }
 
     #[test]

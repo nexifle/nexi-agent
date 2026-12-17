@@ -382,7 +382,6 @@ pub struct Llm {
     api: Api,
     model: String,
     settings: ModelSettings,
-    pub(crate) compaction: crate::config::Compaction,
     pub effort: Option<String>,
 }
 
@@ -439,7 +438,6 @@ impl Llm {
                 None => settings.reasoning_effort.clone(),
             },
             settings,
-            compaction: Default::default(),
         })
     }
 
@@ -599,7 +597,6 @@ impl Llm {
         };
         let deliver_steers = |steers: Vec<tools::Steer>,
                               reply: Option<&Reply>,
-                              body: &Value,
                               keep_pending: bool,
                               progress: &mut dyn FnMut(Progress) -> Result<()>|
          -> Result<()> {
@@ -620,15 +617,11 @@ impl Llm {
             }
             ensure!(!tools.cancelled(), "Stopped by user");
             let mut context = tools.context.borrow_mut();
-            let (ui_reply, compacted) = if let Some(reply) = reply {
+            let ui_reply = if let Some(reply) = reply {
                 context.ingest(&Message::Assistant(reply.text.clone()), &[])?;
-                let compacted = context.after_response(self, body, reply.usage, Some(&reply.text));
-                (
-                    (!reply.text.is_empty()).then(|| reply.text.clone()),
-                    compacted,
-                )
+                (!reply.text.is_empty()).then(|| reply.text.clone())
             } else {
-                (None, false)
+                None
             };
             let message = Message::User {
                 text: combined.text,
@@ -639,11 +632,7 @@ impl Llm {
             progress(Progress::Steered {
                 reply: ui_reply,
                 ids,
-            })?;
-            if compacted {
-                progress(Progress::Compacted)?;
-            }
-            Ok(())
+            })
         };
         if let Some(member) = &tools.member
             && let Some(mail) = member.mail(false, false)?
@@ -656,7 +645,7 @@ impl Llm {
             }
             let initial_steers = tools.take_steers();
             if !initial_steers.is_empty() {
-                deliver_steers(initial_steers, None, &body, false, &mut progress)?;
+                deliver_steers(initial_steers, None, false, &mut progress)?;
             }
             body[key].as_array_mut().unwrap().truncate(prefix);
             tools.context.borrow_mut().project(self, tools, &mut body)?;
@@ -714,14 +703,6 @@ impl Llm {
                     std::mem::take(round[key].as_array_mut().unwrap()),
                     &observations,
                 )?;
-                let compacted =
-                    tools
-                        .context
-                        .borrow_mut()
-                        .after_response(self, &body, reply.usage, None);
-                if compacted {
-                    progress(Progress::Compacted)?;
-                }
                 if let Some(member) = &tools.member
                     && let Some(mail) = member.mail(false, false)?
                 {
@@ -729,7 +710,7 @@ impl Llm {
                 }
                 steered.extend(tools.take_steers());
                 if !steered.is_empty() {
-                    deliver_steers(steered, None, &body, true, &mut progress)?;
+                    deliver_steers(steered, None, true, &mut progress)?;
                 }
                 continue;
             }
@@ -762,7 +743,7 @@ impl Llm {
                 mail_event(mail)?;
                 steered.extend(tools.take_steers());
                 if !steered.is_empty() {
-                    deliver_steers(steered, None, &body, false, &mut progress)?;
+                    deliver_steers(steered, None, false, &mut progress)?;
                 }
             } else {
                 if steered.is_empty() {
@@ -773,22 +754,13 @@ impl Llm {
                 if !steered.is_empty() {
                     ensure!(!tools.cancelled(), "Stopped by user");
                     on_intermediate(reply.usage, reply.text.len() as u64)?;
-                    deliver_steers(steered, Some(&reply), &body, false, &mut progress)?;
+                    deliver_steers(steered, Some(&reply), false, &mut progress)?;
                 } else {
                     ensure!(!tools.cancelled(), "Stopped by user");
                     tools
                         .context
                         .borrow_mut()
                         .ingest(&Message::Assistant(reply.text.clone()), &[])?;
-                    let compacted = tools.context.borrow_mut().after_response(
-                        self,
-                        &body,
-                        reply.usage,
-                        Some(&reply.text),
-                    );
-                    if compacted {
-                        progress(Progress::Compacted)?;
-                    }
                     return Ok(reply);
                 }
             }

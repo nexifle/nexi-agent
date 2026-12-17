@@ -448,7 +448,7 @@ impl Member {
                 |progress| {
                     self.log(match progress {
                         Progress::Superseded => String::new(),
-                        Progress::Steered { .. } | Progress::Compacted => return self.check(),
+                        Progress::Steered { .. } => return self.check(),
                         Progress::Commentary(t) | Progress::Retrying(t) => t,
                         Progress::Started { name, target } => format!("Tool · {name} {target}"),
                         Progress::Finished { error: Some(e) } => format!("Error · {e}"),
@@ -742,20 +742,11 @@ mod tests {
     }
 
     #[test]
-    fn idle_child_keeps_the_answer_and_can_recall_evicted_tool_output() {
+    fn idle_child_keeps_the_answer_and_tool_output_after_high_usage() {
         let f = Fixture::configured(
             true,
             json!({"context_window":200000,"max_output_tokens":160000}),
         );
-        let config: crate::config::Config = toml::from_str(
-            r#"
-            model_auto_compact_token_limit = 160000
-            model_auto_compact_token_limit_scope = "total"
-            model_post_turn_compact_threshold_percent = 80
-        "#,
-        )
-        .unwrap();
-        f.team.0.state.lock().unwrap().client.compaction = config.compaction();
         std::fs::write(f._dir.path().join("note"), "archived observation").unwrap();
         f.team
             .spawn(0, "Reader".into(), "Keep this requirement".into())
@@ -775,9 +766,9 @@ mod tests {
             .unwrap();
         assert!(f.wait().contains("Still working"));
         f.team.send(Some(0), 1, "Check again").unwrap();
-        let (request, before_threshold) = f.capture("Check again");
+        let (request, first_followup) = f.capture("Check again");
         assert!(
-            before_threshold["messages"]
+            first_followup["messages"]
                 .to_string()
                 .contains("archived observation")
         );
@@ -785,26 +776,17 @@ mod tests {
             .respond(Response::from_string(
                 json!({
                     "choices":[{"message":{"content":"Read complete"}}],
-                    "usage":{"prompt_tokens":127999,"completion_tokens":1,"total_tokens":128000}
+                    "usage":{"prompt_tokens":199999,"completion_tokens":1,"total_tokens":200000}
                 })
                 .to_string(),
             ))
             .unwrap();
         assert!(f.wait().contains("Read complete"));
-        for view in f.team.snapshot(1) {
-            assert!(
-                view.log
-                    .iter()
-                    .all(|line| !line.to_ascii_lowercase().contains("compact")),
-                "subagent compaction must stay silent: {:?}",
-                view.log
-            );
-        }
         f.team.send(Some(0), 1, "Continue").unwrap();
         let (req, body) = f.capture("Continue");
         let messages = body["messages"].to_string();
         assert!(messages.contains("Keep this requirement") && messages.contains("Read complete"));
-        assert!(!messages.contains("archived observation"));
+        assert!(messages.contains("archived observation"));
         f.calls(req, &[("context_recall", json!({"ref":"event:2"}))]);
         f.answer(f.receive("archived observation"), "Recovered");
         assert!(f.wait().contains("Recovered"));
