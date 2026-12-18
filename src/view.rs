@@ -1190,9 +1190,10 @@ impl Viewport {
                         } else {
                             &[]
                         };
-                        let tree = group.actions.len() + pending.len() > 1;
+                        let count = group.actions.len() + pending.len();
+                        let tree = count > 1;
                         match history.inspector.row(id, tree, offset) {
-                            Err(line) => history.inspector.draw(frame, line, shimmer.style),
+                            Err(line) => history.inspector.draw(frame, line, shimmer.style, count),
                             Ok(row) => {
                                 let action = row
                                     .checked_sub(usize::from(tree))

@@ -306,7 +306,7 @@ The composer grows with the draft. Terminals with 24, 43, and 60 rows allow up t
 
 ## Copying messages
 
-Click a completed command marked **▸** to inspect it inline. Click again to collapse it. Use **⧉** on the row or **⧉ Command** in the expanded toolbar to copy the full command. The panel shows the command when it was shortened and the captured output when present. Use its copy icons to copy either part. Scroll inside the panel with the mouse wheel or Page Up / Page Down. At either end, scrolling further in the same direction scrolls the chat. Ctrl+Page Up / Ctrl+Page Down still scroll the chat. Command details are saved in the session transcript and can contain sensitive data. Older transcripts may only have a summary.
+Click a completed command marked **▸** to inspect it inline. Click again to collapse it. Use **⧉** on the row or **⧉ Command** in the expanded toolbar to copy the full command. The panel shows the command when it was shortened and the captured output when present. Use its copy icons to copy either part. Scroll inside the panel with the mouse wheel or Page Up / Page Down. At either end, keep scrolling in the same direction to scroll the chat after a brief pause. Ctrl+Page Up / Ctrl+Page Down still scroll the chat. Command details are saved in the session transcript and can contain sensitive data. Older transcripts may only have a summary.
 
 **Ctrl+O** opens the latest completed command or closes the panel. **Ctrl+U** and **Ctrl+N** select the previous and next commands. While the panel is open, **Ctrl+G** copies the command and **Ctrl+R** copies its output.
 

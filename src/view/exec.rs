@@ -2,6 +2,11 @@
 use super::*;
 use crate::chat::{Action, ActionState, ExecDetail, ExecKey};
 
+use std::time::{Duration, Instant};
+
+const PANEL_INDENT: &str = "   ";
+const CHAIN_DELAY: Duration = Duration::from_millis(180);
+
 type Key = (usize, usize);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,6 +25,7 @@ pub(crate) struct CopyRequest {
 pub(super) struct Inspector {
     selected: Option<Key>,
     panel: Option<Panel>,
+    edge_since: Option<Instant>,
     reveal: bool,
     pub(super) dirty_from: Option<usize>,
     feedback: Option<(Key, Part, bool)>,
@@ -76,7 +82,7 @@ impl Panel {
         width: usize,
     ) -> Self {
         let mut lines = Vec::new();
-        let body_width = cols.saturating_sub(10).max(1);
+        let body_width = cols.saturating_sub(PANEL_INDENT.len() + 6).max(1);
         let has_output = !exec.output.is_empty();
         if clipped(action, exec, command_width(cols, width)) || !has_output {
             add_lines(&mut lines, &exec.command, body_width);
@@ -110,7 +116,7 @@ impl Panel {
     }
 
     fn compact(&self) -> bool {
-        self.lines.len() == 1 && self.lines[0].width() + 3 <= self.cols - 10
+        self.lines.len() == 1 && self.lines[0].width() + 3 <= self.cols - PANEL_INDENT.len() - 6
     }
 
     fn rows(&self) -> usize {
@@ -146,6 +152,7 @@ impl Panel {
         row: usize,
         feedback: Option<(Part, bool)>,
         style: shimmer::ShimmerStyle,
+        continues: bool,
     ) {
         use shimmer::ColorLevel::*;
         let edge = match style.level {
@@ -177,8 +184,13 @@ impl Panel {
             ),
             _ => (accent, "⧉"),
         };
-        let inner = self.cols - 8;
-        write!(frame, "    {RESET}{edge}").unwrap();
+        let inner = self.cols - PANEL_INDENT.len() - 4;
+        if continues {
+            write_gutter(frame, MUTED, "│");
+        } else {
+            frame.push_str(PANEL_INDENT);
+        }
+        write!(frame, "{RESET}{edge}").unwrap();
         if row == 0 {
             write!(frame, "╭{}╮", "─".repeat(inner)).unwrap();
         } else if row == 1 {
@@ -195,7 +207,7 @@ impl Panel {
                 write!(frame, " {RESET}{text}{gap}{color}{icon} {edge}│{RESET}").unwrap();
                 return;
             }
-            let mut next_col = 6;
+            let mut next_col = PANEL_INDENT.len() + 2;
             let status = format!(
                 "{}–{} / {}",
                 self.top + 1,
@@ -206,7 +218,7 @@ impl Panel {
                 && self
                     .buttons()
                     .next()
-                    .is_some_and(|(_, col, _)| col > status.width() + 9)
+                    .is_some_and(|(_, col, _)| col > status.width() + next_col + 3)
             {
                 write!(frame, " {RESET}{status}").unwrap();
                 next_col += status.width() + 1;
@@ -270,7 +282,14 @@ impl Inspector {
         }
     }
 
-    pub(super) fn draw(&self, frame: &mut String, row: usize, style: shimmer::ShimmerStyle) {
+    pub(super) fn draw(
+        &self,
+        frame: &mut String,
+        row: usize,
+        style: shimmer::ShimmerStyle,
+        count: usize,
+    ) {
+        let continues = self.selected.is_some_and(|(_, index)| index + 1 < count);
         let feedback = self
             .feedback
             .filter(|(key, _, _)| Some(*key) == self.selected)
@@ -278,7 +297,7 @@ impl Inspector {
         self.panel
             .as_ref()
             .unwrap()
-            .draw(frame, row, feedback, style);
+            .draw(frame, row, feedback, style, continues);
     }
 
     fn show_inline_copy(&self, key: Key) -> bool {
@@ -333,6 +352,7 @@ impl History {
         {
             return;
         }
+        inspector.edge_since = None;
         let old = inspector.panel.take();
         if let Some((id, _)) = inspector.selected {
             inspector.dirty_from = Some(inspector.dirty_from.map_or(id, |prev| prev.min(id)));
@@ -395,6 +415,10 @@ impl Renderer {
     }
 
     pub fn exec_input(&mut self, chat: &mut Chat) -> Option<CopyRequest> {
+        self.exec_input_at(chat, Instant::now())
+    }
+
+    fn exec_input_at(&mut self, chat: &mut Chat, now: Instant) -> Option<CopyRequest> {
         let view = self.viewport;
         let cols = self.size.0;
         let mut selected = self.history.inspector.selected;
@@ -430,12 +454,20 @@ impl Renderer {
         let width = command_width(cols, self.history.width);
         let mut inline = None;
         let mut top = inspector.panel.as_ref().map_or(0, |panel| panel.top);
-        // Route each event separately, even when a single read crosses an edge.
+        let mut edge_since = inspector.edge_since;
         let mut pass_to_chat = |panel: &Panel, delta| {
             let next = panel.scroll_top(top, delta);
-            let at_edge = next == top;
-            top = next;
-            at_edge
+            let last = panel.lines.len() - panel.height;
+            if last == 0 {
+                return true;
+            }
+            if next != top {
+                top = next;
+                edge_since = (top == 0 || top == last).then_some(now);
+                return false;
+            }
+            // Keep the original deadline during a burst of wheel events.
+            now.duration_since(*edge_since.get_or_insert(now)) >= CHAIN_DELAY
         };
         let mut scroll = std::mem::take(&mut chat.scroll);
         scroll.retain(|event| {
@@ -467,7 +499,7 @@ impl Renderer {
             let tree = tree_at(chat, id);
             let offset = start - usize::from(self.history.padded);
             match inspector.row(id, tree, offset) {
-                Err(line) if (5..=cols - 2).contains(&col) => {
+                Err(line) if (PANEL_INDENT.len() + 1..=cols - 2).contains(&col) => {
                     let panel = inspector.panel.as_ref().unwrap();
                     if let Some(n) = wheel {
                         return pass_to_chat(panel, n);
@@ -516,6 +548,7 @@ impl Renderer {
         });
         chat.scroll = scroll;
         let inspector = &mut self.history.inspector;
+        inspector.edge_since = edge_since;
         if selected != inspector.selected {
             inspector.dirty_from = inspector.selected.map(|key| key.0);
             inspector.selected = selected;
@@ -597,8 +630,12 @@ mod tests {
                     };
                     for row in 0..panel.rows() {
                         let mut frame = String::new();
-                        panel.draw(&mut frame, row, None, style);
-                        assert_eq!(crate::team::strip_ansi(&frame).width(), cols - 2);
+                        panel.draw(&mut frame, row, None, style, false);
+                        let plain = crate::team::strip_ansi(&frame);
+                        assert_eq!(plain.width(), cols - 2);
+                        if row == 0 {
+                            assert!(plain.starts_with("   ╭"));
+                        }
                         assert!(!frame.contains("48;"));
                         if row == 1 {
                             assert_eq!(frame.matches(&format!("{accent}⧉")).count(), height);
@@ -621,12 +658,12 @@ mod tests {
             height: 8,
         };
         let mut frame = String::new();
-        panel.draw(&mut frame, 6, None, Default::default());
+        panel.draw(&mut frame, 6, None, Default::default(), false);
         assert!(frame.ends_with(&format!("┤{RESET}")));
         panel.top = panel.scroll_top(0, 2);
         for (row, stroke) in [(3, "┃"), (4, "┨"), (5, "┃")] {
             frame.clear();
-            panel.draw(&mut frame, row, None, Default::default());
+            panel.draw(&mut frame, row, None, Default::default(), false);
             assert!(frame.ends_with(&format!("{ACCENT}{stroke}{RESET}")));
         }
     }
@@ -651,7 +688,7 @@ mod tests {
         ] {
             chat.scroll.push(Scroll::Wheel { col: 9, row, delta });
             r.exec_input(&mut chat);
-            assert_eq!(chat.scroll.is_empty(), moved);
+            assert!(chat.scroll.is_empty());
             let frame = r.render(&mut chat, size);
             assert_eq!(
                 frame.contains("line"),
@@ -677,18 +714,28 @@ mod tests {
         let bottom = r.viewport.top;
         let row = r.viewport.height - 9;
         let wheel = |delta| Scroll::Wheel { col: 9, row, delta };
+        let start = Instant::now();
+        let ready = start + CHAIN_DELAY;
+        for now in [start, ready - Duration::from_millis(1)] {
+            chat.scroll.push(wheel(-3));
+            r.exec_input_at(&mut chat, now);
+            assert!(chat.scroll.is_empty());
+        }
         chat.scroll.push(wheel(-3));
-        r.exec_input(&mut chat);
+        r.exec_input_at(&mut chat, ready);
         r.render(&mut chat, size);
         assert_eq!(r.viewport.top, bottom - 3);
         chat.scroll.extend([wheel(100), wheel(3)]);
-        r.exec_input(&mut chat);
+        r.exec_input_at(&mut chat, ready);
+        assert!(chat.scroll.is_empty());
+        chat.scroll.push(wheel(3));
+        r.exec_input_at(&mut chat, ready + CHAIN_DELAY);
         assert_eq!(chat.scroll, [wheel(3)]);
         r.render(&mut chat, size);
         assert_eq!(r.viewport.top, bottom);
         chat.scroll
             .extend([Scroll::PanelPage(1), Scroll::PanelPage(-1)]);
-        r.exec_input(&mut chat);
+        r.exec_input_at(&mut chat, ready + CHAIN_DELAY);
         assert_eq!(chat.scroll, [Scroll::PanelPage(1)]);
     }
 
@@ -710,7 +757,9 @@ mod tests {
         assert!(press(&mut r, &mut chat, 68, first).is_none());
         let frame = r.render(&mut chat, size);
         assert!(frame.contains("▾") && !frame.contains("▾ ⧉"));
+        let guide = format!(" {MUTED}│{BASE} ");
         assert!(frame.contains("├ Output ") && frame.contains("line 0"));
+        assert_eq!(frame.matches(&guide).count(), r.history.inspector.rows(0));
         let row = r.viewport.height - r.viewport.total + 2;
         assert!(press(&mut r, &mut chat, 70, row).is_none());
         let top = r.viewport.top;
@@ -752,8 +801,17 @@ mod tests {
                     && !frame.contains("├ Output ")
                     && !frame.contains("\x1b[31mhi")
             );
+            assert!(!frame.contains(&format!(" {MUTED}│{BASE} ")));
             assert_eq!(r.history.inspector.rows(0), 3);
             let row = r.viewport.height - r.viewport.total + 3;
+            chat.scroll.push(Scroll::Wheel {
+                col: 9,
+                row: row + 2,
+                delta: 3,
+            });
+            r.exec_input(&mut chat);
+            assert_eq!(chat.scroll.len(), 1);
+            r.render(&mut chat, (64, 25));
             assert_eq!(
                 press(&mut r, &mut chat, 62, row).as_deref(),
                 Some("echo hi")
