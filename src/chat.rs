@@ -6,6 +6,8 @@ pub mod picker;
 pub mod resume;
 #[path = "chat/slash.rs"]
 mod slash;
+#[path = "chat/workspace.rs"]
+pub(crate) mod workspace;
 use crate::config::Config;
 use crate::storage::{Paste, SessionDir};
 use crate::usage::{Estimate, Reply, SessionUsage, Usage};
@@ -117,11 +119,16 @@ pub enum Scroll {
     Release,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExecKey {
     Toggle,
     Older,
     Newer,
     Output,
+    Group,
+    Earlier,
+    PreviousGroup,
+    NextGroup,
 }
 
 enum Command {
@@ -203,7 +210,7 @@ fn command(sequence: &[u8]) -> Option<Command> {
 
 // Normalize Kitty CSI-u and xterm modifyOtherKeys to the same control
 // bytes as legacy terminals. Lock state is independent of the shortcut.
-fn control_byte(sequence: &[u8]) -> Option<u8> {
+fn modified_key(sequence: &[u8]) -> Option<(u8, u16)> {
     let params = std::str::from_utf8(sequence.strip_prefix(b"\x1b[")?).ok()?;
     let (key, modifiers) = if let Some(params) = params.strip_suffix('u') {
         let mut fields = params.split(';');
@@ -223,7 +230,31 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
     if fields.next() == Some("3") {
         return None;
     } // Key release
-    let key = key.parse::<u8>().ok()?;
+    Some((key.parse().ok()?, modifiers))
+}
+
+fn activity_key(sequence: &[u8]) -> Option<ExecKey> {
+    let key = match sequence {
+        [27, key] => *key,
+        _ => {
+            let (key, modifiers) = modified_key(sequence)?;
+            if modifiers != 2 {
+                return None;
+            }
+            key
+        }
+    };
+    match key {
+        b'g' => Some(ExecKey::Group),
+        b'i' => Some(ExecKey::Earlier),
+        b'p' => Some(ExecKey::PreviousGroup),
+        b'n' => Some(ExecKey::NextGroup),
+        _ => None,
+    }
+}
+
+fn control_byte(sequence: &[u8]) -> Option<u8> {
+    let (key, modifiers) = modified_key(sequence)?;
     match (key, modifiers) {
         (9 | 27, 0) => Some(key),
         (13, 0) => Some(b'\r'),
@@ -233,7 +264,9 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
         (8 | 127, 2 | 4) => Some(23), // Ctrl+W
         (b'a'..=b'z' | b'A'..=b'Z', 4) => Some(key & 0x1f),
         (b'z' | b'Z' | 26, 5) => Some(25), // Ctrl+Shift+Z maps to Ctrl+Y
-        (3 | 4 | 7 | 10 | 11 | 14 | 15 | 16 | 18 | 20 | 21 | 22 | 23 | 25 | 26, 4) => Some(key),
+        (3 | 4 | 7 | 10 | 11 | 14 | 15 | 16 | 18 | 20 | 21 | 22 | 23 | 24 | 25 | 26, 4) => {
+            Some(key)
+        }
         _ => None,
     }
 }
@@ -296,6 +329,7 @@ fn sanitize_action_target(raw: &str) -> String {
 #[derive(Default)]
 pub struct Composer {
     pub width: usize,
+    pub inset: usize,
     pub area: std::ops::Range<usize>,
     pub padding: usize,
     pub top: usize,
@@ -443,6 +477,9 @@ pub struct ExecDetail {
 pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<ExecDetail>,
+    /// Wall-clock time of the most recent action state change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<i64>,
     pub name: String,
     pub target: String,
     pub state: ActionState,
@@ -540,6 +577,7 @@ impl CacheTarget {
 
 #[derive(Default)]
 pub struct Chat {
+    pub(crate) workspace: Option<workspace::Workspace>,
     journal: resume::Transcript,
     pub picker: Option<picker::Picker>,
     pub model_override: Option<String>,
@@ -607,6 +645,14 @@ pub struct Chat {
 }
 
 impl Chat {
+    fn push_user(&mut self, text: String, attachments: Vec<Attachment>) {
+        let id = self.messages.len();
+        self.messages.push(('›', text));
+        if !attachments.is_empty() {
+            self.message_attachments.insert(id, attachments);
+        }
+    }
+
     fn replace(&mut self, range: Range<usize>, text: &str, restored: Vec<Attachment>) -> Edit {
         let end = range.start + text.len();
         let first = self
@@ -697,6 +743,9 @@ impl Chat {
         }
         if let Some(panel) = &mut self.panel {
             panel.insert(&clean(&text));
+            return;
+        }
+        if self.workspace_focused() {
             return;
         }
         let lines = text.lines().count();
@@ -835,7 +884,7 @@ impl Chat {
         draft_rows(&self.draft, self.composer.width, &mut rows);
         let row = row.clamp(self.composer.area.start, self.composer.area.end - 1);
         let target = (self.composer.top + row - self.composer.area.start).min(rows.len() - 1);
-        self.move_to_cell(&rows, target, col.saturating_sub(4));
+        self.move_to_cell(&rows, target, col.saturating_sub(4 + self.composer.inset));
         self.composer.manual = false;
         self.composer.preferred_column = None;
     }
@@ -911,7 +960,6 @@ impl Chat {
         changed
     }
 
-    #[cfg(test)]
     pub(crate) fn cache_target(&self) -> Option<&CacheTarget> {
         self.cache_target.as_ref()
     }
@@ -994,11 +1042,7 @@ impl Chat {
                         continue;
                     };
                     let steer = self.steers.remove(pos);
-                    self.messages.push(('›', steer.draft));
-                    if !steer.attachments.is_empty() {
-                        self.message_attachments
-                            .insert(self.messages.len() - 1, steer.attachments);
-                    }
+                    self.push_user(steer.draft, steer.attachments);
                 }
             }
             Progress::Started { name, target } => {
@@ -1006,13 +1050,9 @@ impl Chat {
                     self.pending_calls.remove(0);
                     self.pending_epoch = self.pending_epoch.wrapping_add(1);
                 }
-                self.streaming = None;
-                if self.last_activity().is_none() {
-                    self.messages.push(('◆', String::new()));
-                }
-                self.journal.changed(self.messages.len() - 1);
-                let group = self.activities.entry(self.messages.len() - 1).or_default();
+                let group = self.activity_in_progress();
                 group.actions.push(Action {
+                    at_ms: Some(chrono::Utc::now().timestamp_millis()),
                     name: clean(&crate::team::strip_ansi(&name)).replace('\n', " "),
                     target: first_line_clean(&target),
                     exec: (name == "exec").then_some(ExecDetail {
@@ -1055,18 +1095,29 @@ impl Chat {
     }
 
     fn push_activity_action(&mut self, name: &str, target: &str) {
-        self.streaming = None;
-        if self.last_activity().is_none() {
-            self.messages.push(('◆', String::new()));
-        }
-        self.journal.changed(self.messages.len() - 1);
-        let group = self.activities.entry(self.messages.len() - 1).or_default();
+        let group = self.activity_in_progress();
         group.actions.push(Action {
             exec: None,
+            at_ms: Some(chrono::Utc::now().timestamp_millis()),
             name: name.to_owned(),
             target: sanitize_action_target(target),
             state: ActionState::Succeeded,
         });
+    }
+
+    fn activity_in_progress(&mut self) -> &mut Activity {
+        if let Some(id) = self.streaming.take()
+            && id + 1 == self.messages.len()
+            && self.messages[id].1.trim().is_empty()
+        {
+            self.messages.pop();
+        }
+        if self.last_activity().is_none() {
+            self.messages.push(('◆', String::new()));
+        }
+        let id = self.messages.len() - 1;
+        self.journal.changed(id);
+        self.activities.entry(id).or_default()
     }
 
     fn finish_action(&mut self, error: Option<&str>, name: Option<&str>, target: Option<&str>) {
@@ -1082,6 +1133,7 @@ impl Chat {
                 action.target = sanitize_action_target(target);
             }
             action.state = error.map_or(ActionState::Succeeded, |e| ActionState::Failed(e.into()));
+            action.at_ms = Some(chrono::Utc::now().timestamp_millis());
             group.failures += usize::from(error.is_some());
         }
     }
@@ -1127,11 +1179,7 @@ impl Chat {
                     let mut prompts = Vec::with_capacity(pending.len());
                     for steer in pending {
                         prompts.push(build_prompt(&steer.draft, &steer.attachments));
-                        self.messages.push(('›', steer.draft));
-                        if !steer.attachments.is_empty() {
-                            self.message_attachments
-                                .insert(self.messages.len() - 1, steer.attachments);
-                        }
+                        self.push_user(steer.draft, steer.attachments);
                     }
                     self.scroll.push(Scroll::Bottom);
                     self.submission = Some(Prompt::combine(prompts));
@@ -1335,19 +1383,14 @@ impl Chat {
         }
         let message = self.draft.as_str();
         if !message.trim().is_empty() {
-            self.messages.push(('›', message.to_owned()));
             self.scroll.push(Scroll::Bottom);
             if self.status.is_some() {
                 self.submission = Some(self.prompt());
                 // Keep the last snapshot visible until the next delta or reply.
                 self.waiting = true;
             }
-            if !self.attachments.is_empty() {
-                self.message_attachments.insert(
-                    self.messages.len() - 1,
-                    std::mem::take(&mut self.attachments),
-                );
-            }
+            let attachments = std::mem::take(&mut self.attachments);
+            self.push_user(message.to_owned(), attachments);
         }
         self.undo = History::default();
         self.redo = History::default();
@@ -1404,6 +1447,10 @@ impl Chat {
         self.composer_panel.is_some()
     }
 
+    pub(crate) fn workspace_focused(&self) -> bool {
+        self.workspace.as_ref().is_some_and(|pane| pane.focused)
+    }
+
     pub fn composer_panel_busy(&self) -> bool {
         self.composer_panel
             .as_ref()
@@ -1418,6 +1465,7 @@ impl Chat {
     /// picker or composer-swapping panel.
     pub fn escape_pending(&self) -> bool {
         self.picker_escape_pending()
+            || self.workspace_focused() && matches!(self.pending.as_slice(), [27] | [27, 27])
             || self
                 .composer_panel
                 .as_ref()
@@ -1430,6 +1478,12 @@ impl Chat {
         }
         if self.panel.is_some() {
             self.panel_escape();
+        } else if self
+            .workspace
+            .as_mut()
+            .is_some_and(workspace::Workspace::escape)
+        {
+            return true;
         } else if self.suggestions().next().is_some() {
             self.menu.dismissed = true;
         } else if self.waiting {
@@ -1554,6 +1608,28 @@ impl Chat {
                     byte = control;
                 } else {
                     let seq = self.pending.as_slice();
+                    if self.picker.is_none()
+                        && self.panel.is_none()
+                        && !self.workspace_focused()
+                        && let Some(key) = activity_key(seq)
+                    {
+                        self.exec_key = Some(key);
+                        self.pending.clear();
+                        continue;
+                    }
+                    if matches!(
+                        seq,
+                        b"\x1b[Z" | b"\x1b[1;2Z" | b"\x1b[9;2u" | b"\x1b[27;2;9~"
+                    ) && self.picker.is_none()
+                        && self.panel.is_none()
+                        && self
+                            .workspace
+                            .as_mut()
+                            .is_some_and(workspace::Workspace::previous_tab)
+                    {
+                        self.pending.clear();
+                        continue;
+                    }
                     if let Some(action) = command(seq) {
                         if let Some(p) = &mut self.picker {
                             p.navigate(action);
@@ -1561,7 +1637,11 @@ impl Chat {
                             panel.sync_team(self.team.as_ref());
                             panel
                                 .navigate(action, self.team.as_ref().map_or(0, |team| team.count()))
-                        } else {
+                        } else if !self
+                            .workspace
+                            .as_mut()
+                            .is_some_and(|pane| pane.navigate(&action))
+                        {
                             self.run_command(action);
                         }
                         self.pending.clear();
@@ -1589,7 +1669,12 @@ impl Chat {
                                 self.pending.clear();
                                 continue;
                             }
-                            match pointer(seq, wheel) {
+                            let event = pointer(seq, wheel);
+                            let event = match (&mut self.workspace, event) {
+                                (Some(pane), Some(event)) => pane.pointer(event),
+                                (_, event) => event,
+                            };
+                            match event {
                                 Some(Scroll::Press {
                                     col,
                                     row,
@@ -1601,7 +1686,7 @@ impl Chat {
                                     ctrl: false,
                                 }) if row + self.composer.padding >= self.composer.area.start
                                     && row < self.composer.area.end + self.composer.padding
-                                    && col < self.composer.width + 4 =>
+                                    && col < self.composer.width + 4 + self.composer.inset =>
                                 {
                                     self.click(col, row)
                                 }
@@ -1630,6 +1715,21 @@ impl Chat {
             }
             if byte == 4 || (byte == 3 && self.draft.is_empty()) {
                 return false;
+            }
+            if let Some(pane) = &mut self.workspace {
+                let (handled, agent) = pane.key(byte);
+                if let Some(id) = agent {
+                    self.open_agents();
+                    if id > 0
+                        && let Some(panel) = &mut self.panel
+                    {
+                        panel.selected = id;
+                    }
+                }
+                if handled {
+                    self.pending.clear();
+                    continue;
+                }
             }
             if !matches!(byte, 0x80..=0xbf) {
                 self.pending.clear();
@@ -3048,6 +3148,8 @@ models = [{ id = "m", context_window = 200000 }]
             name: "wait_agent".into(),
             target: "team".into(),
         });
+        assert!(chat.activities[&0].actions[0].at_ms.is_some());
+        chat.activities.get_mut(&0).unwrap().actions[0].at_ms = None;
         chat.progress(Progress::Finished {
             error: None,
             name: Some("receive_mail"),
@@ -3059,6 +3161,7 @@ models = [{ id = "m", context_window = 200000 }]
         assert_eq!(group.actions[0].name, "receive_mail");
         assert_eq!(group.actions[0].target, "supervisor/rani (failed)");
         assert!(group.actions[0].state == ActionState::Succeeded);
+        assert!(group.actions[0].at_ms.is_some());
 
         // Finished never mutates an already-Succeeded action in place.
         chat.progress(Progress::Finished {

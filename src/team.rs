@@ -2436,9 +2436,13 @@ mod tests {
     }
 
     #[test]
-    fn composer_counts_only_running_subagents_and_hides_zero() {
+    fn sidebar_shows_agent_roster_and_running_count_excludes_other_statuses() {
         let f = Fixture::new(true);
         let mut chat = Chat::default();
+        chat.team = Some(f.team.clone());
+        let mut workspace = crate::chat::workspace::Workspace::new(f._dir.path().to_owned());
+        workspace.tab = crate::chat::workspace::Tab::Agents;
+        chat.workspace = Some(workspace);
         let mut renderer = Renderer::default();
         for (idx, status) in [
             Status::Running,
@@ -2456,19 +2460,18 @@ mod tests {
         }
         chat.running_agents = f.team.running_count_if_changed().unwrap();
         assert_eq!(chat.running_agents, 1);
-        assert!(
-            renderer
-                .render(&mut chat, (80, 20))
-                .contains("Ctrl+T agents")
-        );
+        let frame = renderer.render(&mut chat, (128, 24));
+        assert!(frame.contains("Agents 6"));
+        assert!(frame.contains("2 active · 6 total"));
+        for id in 0..5 {
+            assert!(frame.contains(&format!("worker-{id}")));
+        }
         f.team.stop(1);
         chat.running_agents = f.team.running_count_if_changed().unwrap();
         assert_eq!(chat.running_agents, 0);
-        assert!(
-            !renderer
-                .render(&mut chat, (80, 20))
-                .contains("Ctrl+T agents")
-        );
+        let frame = renderer.render(&mut chat, (128, 24));
+        assert!(frame.contains("1 active · 6 total"));
+        assert!(frame.contains("Stopped"));
         assert_eq!(f.team.count(), 5);
     }
 

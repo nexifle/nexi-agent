@@ -69,7 +69,7 @@ fn plain_text(bytes: &[u8]) -> bool {
 fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> io::Result<bool> {
     // While a panel owns the composer every byte is a key press: never
     // coalesce a burst into a composer paste.
-    if chat.has_composer_panel() {
+    if chat.has_composer_panel() || chat.workspace_focused() {
         return Ok(chat.input(bytes));
     }
     if bytes.len() < 2 || !chat.idle_input() || !plain_text(bytes) {
@@ -222,6 +222,7 @@ fn main() -> anyhow::Result<()> {
     chat.model_override = start.pinned;
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
     let cwd = std::env::current_dir()?;
+    chat.workspace = Some(chat::workspace::Workspace::new(cwd.clone()));
     chat.workdir = std::env::home_dir()
         .and_then(|home| cwd.strip_prefix(home).ok())
         .map(|relative| std::path::PathBuf::from("~").join(relative))
@@ -248,6 +249,11 @@ fn main() -> anyhow::Result<()> {
     let mut previous_size = None;
     let mut buffer = [0u8; 4096];
     loop {
+        if let Some(pane) = &mut chat.workspace
+            && pane.tick(std::time::Instant::now(), chat.waiting)
+        {
+            previous_size = None;
+        }
         // Async wizard work (model fetch, connection test, a save) must
         // repaint without waiting for the next keystroke.
         if chat.tick() {
@@ -306,7 +312,12 @@ fn main() -> anyhow::Result<()> {
         if let Some(team) = &chat.team {
             team.save(false)?;
             if let Some(count) = team.running_count_if_changed() {
-                if chat.panel.is_some() || count != chat.running_agents {
+                if chat.panel.is_some()
+                    || chat.workspace.as_ref().is_some_and(|pane| {
+                        pane.layout.panel && pane.tab == chat::workspace::Tab::Agents
+                    })
+                    || count != chat.running_agents
+                {
                     previous_size = None;
                 }
                 chat.running_agents = count;
@@ -420,6 +431,7 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             if let Some(action) = chat.session_action.take() {
+                let new_session = matches!(action, SessionAction::New);
                 let switch = || -> anyhow::Result<()> {
                     let path = match action {
                         SessionAction::Compact => {
@@ -463,7 +475,7 @@ fn main() -> anyhow::Result<()> {
                     chat.switch_chat(dir)?;
                     session = next.session;
                     sync_session_state(&mut chat, session.as_ref())?;
-                    renderer.reset_session();
+                    renderer.reset_session(new_session);
                     shimmer_clock.reset();
                     feedback_until = None;
                     Ok(())

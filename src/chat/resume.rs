@@ -76,9 +76,15 @@ struct Metadata {
     bytes: u64,
 }
 
-// The initial rows keep the legacy format. Subsequent indexed rows replace
-// mutable messages (streaming replies and tool groups) or extend the transcript.
-type Row = ((char, String), Option<Vec<Attachment>>, Option<Activity>);
+// Accept the optional submission time from the earlier prompt layout. Indexed
+// rows replace mutable messages (streaming replies and tool groups) or extend the transcript.
+#[derive(serde::Deserialize)]
+struct Row(
+    (char, String),
+    Option<Vec<Attachment>>,
+    Option<Activity>,
+    #[serde(default)] Option<i64>,
+);
 
 #[derive(Default)]
 pub(super) struct Transcript {
@@ -94,27 +100,65 @@ impl Transcript {
 }
 
 impl Chat {
-    fn session_title(&self, opening: &str) -> String {
+    pub(crate) fn workspace_title(&self) -> String {
+        const TITLE_BYTES: usize = 1024;
         if let Some(title) = &self.manual_title {
-            return title.clone();
+            return normalized_prefix(
+                &clean(&title[..title.floor_char_boundary(TITLE_BYTES)]),
+                180,
+            );
+        }
+        let messages = &self.messages[..self.messages.len().min(64)];
+        let opening = Self::opening(messages, TITLE_BYTES);
+        let title = self.title_from(
+            messages,
+            opening.as_deref().unwrap_or("New session"),
+            TITLE_BYTES,
+        );
+        normalized_prefix(&clean(&title), 180)
+    }
+
+    fn session_opening(&self) -> Option<String> {
+        Self::opening(&self.messages, usize::MAX)
+    }
+
+    fn opening(messages: &[(char, String)], bytes: usize) -> Option<String> {
+        let (_, first) = messages.iter().find(|(mark, _)| *mark == '›')?;
+        Some(normalized_prefix(
+            &first[..first.floor_char_boundary(bytes)],
+            180,
+        ))
+    }
+
+    fn session_title(&self, opening: &str) -> String {
+        self.title_from(&self.messages, opening, usize::MAX)
+    }
+
+    fn title_from(&self, messages: &[(char, String)], opening: &str, bytes: usize) -> String {
+        if let Some(title) = &self.manual_title {
+            return title[..title.floor_char_boundary(bytes)].to_owned();
         }
         let mut fallback = opening;
-        for (id, (mark, text)) in self.messages.iter().enumerate() {
+        for (id, (mark, text)) in messages.iter().enumerate() {
             if *mark != '›' {
                 continue;
             }
+            let end = text.floor_char_boundary(bytes);
             let mut prompt = String::new();
             let mut offset = 0;
             for item in self.message_attachments.get(&id).into_iter().flatten() {
+                if item.range.start >= end {
+                    break;
+                }
                 fallback = match item.body {
                     Body::Image(_) => "Image discussion",
                     Body::Text(_) => "Pasted text",
                 };
                 prompt.push_str(&text[offset..item.range.start]);
                 prompt.push(' ');
-                offset = item.range.end;
+                offset = item.range.end.min(end);
             }
-            prompt.push_str(&text[offset..]);
+            prompt.push_str(&text[offset..end]);
             if let Some(title) = topic(&prompt) {
                 return title;
             }
@@ -126,16 +170,9 @@ impl Chat {
         let Some(dir) = &self.directory else {
             return Ok(());
         };
-        let Some((_, first)) = self.messages.iter().find(|(mark, _)| *mark == '›') else {
+        let Some(opening) = self.session_opening() else {
             return Ok(());
         };
-        let opening = first
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(180)
-            .collect::<String>();
         let mut summary = Summary {
             cwd: std::env::current_dir()?,
             updated: 0,
@@ -219,6 +256,10 @@ impl Chat {
         next.commands = std::mem::take(&mut self.commands);
         next.backspace_is_bs = self.backspace_is_bs;
         next.background = self.background;
+        next.workspace = self.workspace.take();
+        if let Some(pane) = &mut next.workspace {
+            pane.reset_session();
+        }
         *self = next;
         Ok(())
     }
@@ -295,7 +336,7 @@ impl Chat {
                 // A crash before the first metadata commit may leave extra rows.
                 bytes = bytes.min(base_bytes as u64);
             }
-            for ((mark, text), items, group) in rows {
+            for Row((mark, text), items, group, _legacy_submission_time) in rows {
                 ensure!(
                     clean(&text) == text && !mark.is_control(),
                     "Invalid session text"
@@ -366,6 +407,14 @@ impl Chat {
     }
 }
 
+fn normalized_prefix(text: &str, max_chars: usize) -> String {
+    text.split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
+        .take(max_chars)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,6 +425,42 @@ mod tests {
             directory: Some(SessionDir::pending(root, chrono::Local::now().date_naive())),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn transcript_accepts_rows_with_legacy_submission_times() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"first prompt\r");
+        chat.save_chat().unwrap();
+        let path = chat.directory.as_ref().unwrap().path().to_owned();
+        let transcript = path.join("chat.jsonl");
+        let recent = std::fs::read_to_string(&transcript).unwrap();
+        drop(chat);
+
+        let mut lines: Vec<_> = recent.lines().map(str::to_owned).collect();
+        let mut row: serde_json::Value = serde_json::from_str(&lines[2]).unwrap();
+        let fields = row.as_array_mut().unwrap();
+        assert_eq!(fields.len(), 3);
+        fields.push(1_800_000_000.into());
+        lines[2] = row.to_string();
+        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+
+        let mut resumed = Chat::default();
+        resumed
+            .restore_chat(SessionDir::resume(path.clone()).unwrap())
+            .unwrap();
+        assert_eq!(resumed.copy_text(0), "first prompt");
+        resumed.input(b"second prompt\r");
+        resumed.save_chat().unwrap();
+        drop(resumed);
+
+        let mut resumed = Chat::default();
+        resumed
+            .restore_chat(SessionDir::resume(path).unwrap())
+            .unwrap();
+        assert_eq!(resumed.copy_text(0), "first prompt");
+        assert_eq!(resumed.copy_text(1), "second prompt");
     }
 
     #[test]
@@ -489,6 +574,18 @@ mod tests {
         assert_eq!(topic("history of Rust").unwrap(), "history of Rust");
         assert_eq!(topic("Hello!"), None);
         assert!(topic(&"界".repeat(90)).unwrap().width() <= 60);
+    }
+
+    #[test]
+    fn workspace_title_looks_at_a_bounded_utf8_prompt_prefix() {
+        let mut chat = Chat::default();
+        chat.messages.push((
+            '›',
+            format!("{}\nPlease update the migration", "\u{2003}".repeat(600)),
+        ));
+        chat.messages.push(('›', "Please review the schema".into()));
+        assert_eq!(chat.workspace_title(), "review the schema");
+        assert_eq!(chat.session_title(""), "update the migration");
     }
 
     #[test]

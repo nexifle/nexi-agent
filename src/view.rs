@@ -1,13 +1,21 @@
+#[path = "view/activity.rs"]
+mod activity;
 #[path = "view/agents.rs"]
 mod agents;
 #[path = "view/choices.rs"]
 mod choices;
 #[path = "view/exec.rs"]
 mod exec;
+#[path = "view/logo.rs"]
+mod logo;
 #[path = "view/resume.rs"]
 mod resume;
 #[path = "view/shimmer.rs"]
 pub(crate) mod shimmer;
+#[path = "view/welcome.rs"]
+mod welcome;
+#[path = "view/workspace.rs"]
+mod workspace;
 use crate::chat::{Chat, Scroll, clean, draft_rows, prefix, wrap, wrap_words};
 use crate::markdown::{self, Document};
 use std::collections::BTreeMap;
@@ -20,19 +28,88 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const TEXT_COL: usize = 4;
+const STRONG: &str = "\x1b[22;1;39m";
+const VALUE: &str = "\x1b[22;39m";
+const SECONDARY: &str = "\x1b[22;39;2m";
 const COPY_GUTTER: usize = 3;
+
+fn composer_gutter(cols: usize) -> usize {
+    if cols >= 28 { 2 } else { 0 }
+}
 
 fn copy_column(cols: usize) -> Option<usize> {
     (cols >= 16).then(|| cols - 2)
 }
+
+fn history_scrollbar_column(cols: usize, gutter: usize) -> usize {
+    cols - gutter.saturating_sub(1)
+}
+
 const BASE: &str = RESET;
 const COMMAND: &str = "\x1b[1;32m";
 pub(crate) const ACCENT: &str = "\x1b[22;33m";
 pub(crate) const MUTED: &str = "\x1b[39;2m";
 const RESET: &str = "\x1b[0m";
 
+fn paint_inset_row(frame: &mut String, row: usize, cols: usize, gutter: usize, surface: &str) {
+    if gutter == 0 {
+        write!(frame, "\x1b[{row};1H{surface}\x1b[K").unwrap();
+        return;
+    }
+    // Erase in the native background, then fill only the field. Writing cells
+    // also works in terminals that erase with the default background.
+    let col = gutter + 1;
+    write!(frame, "\x1b[{row};1H{BASE}\x1b[K\x1b[{col}G").unwrap();
+    if surface != BASE {
+        write!(
+            frame,
+            "{surface}{:width$}\x1b[{col}G",
+            "",
+            width = cols - 2 * gutter
+        )
+        .unwrap();
+    }
+}
+
 fn prompt(frame: &mut String, base: &str) {
     write!(frame, " {ACCENT}›{base} ").unwrap();
+}
+
+fn background_tint(background: [u8; 3], light: bool, amount: u16) -> [u8; 3] {
+    let opposite = if light { 0 } else { 255 };
+    background.map(|cell| {
+        let mixed = u16::from(cell) * (100 - amount) + opposite * amount;
+        (mixed / 100) as u8
+    })
+}
+
+fn draw_logo(
+    frame: &mut String,
+    (width, height): (usize, usize),
+    gutter: usize,
+    reserved_top: usize,
+    background: Option<[u8; 3]>,
+    style: shimmer::ShimmerStyle,
+) {
+    if style.level == shimmer::ColorLevel::NoColor {
+        return;
+    }
+    let lines = logo::rows(width, height.saturating_sub(reserved_top));
+    let Some(first) = lines.first() else {
+        return;
+    };
+    if let (shimmer::ColorLevel::TrueColor, Some(background)) = (style.level, background) {
+        let [r, g, b] = background_tint(background, style.light, 14);
+        write!(frame, "\x1b[22;38;2;{r};{g};{b}m").unwrap();
+    } else {
+        frame.push_str(MUTED);
+    }
+    let top = ((height - lines.len()) / 2 + 1).max(reserved_top + 2);
+    let col = gutter + (width - first.len()) / 2 + 1;
+    for (offset, line) in lines.iter().enumerate() {
+        write!(frame, "\x1b[{};{col}H{line}", top + offset).unwrap();
+    }
+    frame.push_str(RESET);
 }
 
 /// One-line hint shown while no model is configured (local mode).
@@ -42,7 +119,9 @@ pub(crate) const LOCAL_NOTE: &str = "No model configured — run /provider to ad
 /// one thing the user has to do; the hint lives only here, so it is never
 /// repeated into the history and disappears once a model is configured.
 pub(crate) fn placeholder(chat: &Chat) -> &'static str {
-    if chat.status.is_none() && !chat.config.providers.is_empty() {
+    if chat.waiting {
+        "Guide the agent…"
+    } else if chat.status.is_none() && !chat.config.providers.is_empty() {
         LOCAL_NOTE
     } else {
         "Type a message…"
@@ -77,139 +156,317 @@ fn tokens(count: u64) -> String {
     count.to_string()
 }
 
-// Build the footer only when the session data or terminal dimensions change.
-pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) -> usize {
-    if rows < 8 || cols < 28 {
-        return 0;
+fn context_ratio(chat: &Chat) -> Option<f64> {
+    let used = chat.displayed_totals().last_input?;
+    let window = chat.context_window.filter(|&n| n > 0)?;
+    Some(used.min(window) as f64 / window as f64)
+}
+
+fn marked(value: String, estimated: bool) -> String {
+    if estimated {
+        format!("~{value}")
+    } else {
+        value
     }
-    let width = cols - 4;
-    let output = chat.usage.output.or(chat.estimate.output);
-    let totals = chat.displayed_totals();
-    let marked = |value: String, estimated: bool| {
-        if estimated {
-            format!("~{value}")
-        } else {
-            value
-        }
-    };
-    let model = compact(chat.status.as_deref().unwrap_or("local"), width);
-    let mut used = model.width();
-    let mut lines = vec![format!("{ACCENT}{model}{MUTED}")];
-    // Measure plain text only. Escape sequences never consume terminal cells.
-    let mut field = |gap: &str, label: &str, number: &str, suffix: &str| {
-        let cells = label.width() + number.width() + suffix.width();
-        if used + gap.width() + cells > width {
-            lines.push(String::new());
-            used = 0;
-        }
-        let line = lines.last_mut().unwrap();
-        if used > 0 {
-            line.push_str(gap);
-            used += gap.width();
-        }
-        line.push_str(label);
-        if !number.is_empty() {
-            write!(line, "{BASE}{number}{MUTED}").unwrap();
-        }
-        line.push_str(suffix);
-        used += cells;
-    };
-    let sep = " · ";
-    if chat.waiting {
-        field(
-            sep,
-            if chat.steers.is_empty() {
-                "Enter steer · Esc stop"
-            } else {
-                "Enter steer · Alt+↑ cancel · Esc stop"
-            },
-            "",
-            "",
-        );
+}
+
+fn throughput(chat: &Chat) -> Option<String> {
+    let output = chat.usage.output.or(chat.estimate.output)?;
+    let rate = chat.estimate.rate(output)?;
+    Some(marked(decimal(rate), chat.usage.output.is_none()))
+}
+
+fn cache_percent(rate: f64) -> String {
+    if rate > 0.0 && rate < 0.05 {
+        "<0.1".into()
+    } else {
+        decimal(rate)
     }
-    if chat.running_agents > 0 {
-        field(sep, "Ctrl+T agents ", &chat.running_agents.to_string(), "");
+}
+
+fn status_text(text: &str) -> String {
+    clean(&crate::team::strip_ansi(text)).replace('\n', " ")
+}
+
+fn model_parts(status: &str) -> (Option<&str>, &str) {
+    match status
+        .strip_prefix('(')
+        .and_then(|text| text.split_once(") "))
+    {
+        Some((provider, model)) => (Some(provider), model),
+        None => (None, status),
     }
-    if let Some(effort) = chat
-        .effort
+}
+
+fn effort_label(chat: &Chat) -> Option<String> {
+    chat.effort
         .as_deref()
         .or(chat.status.as_ref().map(|_| "default"))
-    {
-        field(sep, &format!("thinking {}", compact(effort, 12)), "", "");
-    }
-    // Live prompt and output estimates do not measure the model's context.
-    if let (Some(n), Some(window)) = (totals.last_input, chat.context_window.filter(|w| *w > 0)) {
-        let percent = decimal(100.0 * n.min(window) as f64 / window as f64);
-        field(sep, "ctx ", &compact(&percent, width - 5), "%");
-    }
-    if let Some(n) = totals.input {
-        field(sep, "↑ ", &marked(tokens(n), totals.input_estimated), "");
-    }
-    if let Some(n) = totals.output {
-        field(
-            if totals.input.is_some() { "  " } else { sep },
-            "↓ ",
-            &marked(tokens(n), totals.output_estimated),
-            "",
-        );
-    }
-    if let Some(n) = totals.total() {
-        field(
-            sep,
-            "",
-            &marked(tokens(n), totals.total_estimated()),
-            if n == 1 { " token" } else { " tokens" },
-        );
-    }
-    if let Some(rate) = output.and_then(|n| chat.estimate.rate(n)) {
-        field(
-            sep,
-            "",
-            &marked(decimal(rate), chat.usage.output.is_none()),
-            " tok/s",
-        );
-    }
-    // A partial usage event may report input before it reports cache reads.
-    for (label, rate) in [
-        ("cache", chat.totals.cache_rate()),
-        ("hit", chat.totals.hit_rate()),
-    ] {
-        let Some(rate) = rate.filter(|rate| *rate > 0.0) else {
-            continue;
-        };
-        let percent = if rate < 0.05 {
-            "<0.1".to_owned()
-        } else {
-            decimal(rate)
-        };
-        field(sep, &format!("{label} "), &percent, "%");
-    }
+        .map(status_text)
+}
 
-    // Give the project directory the free space at the right edge.
-    let max_lines = rows - rows / 3 - 2 - 2 * usize::from(rows >= 12);
-    if !chat.workdir.is_empty() {
-        let mut room = width.saturating_sub(used + 3);
-        if room < 12.min(chat.workdir.width()) && lines.len() < max_lines {
-            lines.push(String::new());
-            used = 0;
-            room = width;
+fn model_label(status: &str, width: usize) -> String {
+    let status = status_text(status);
+    if status.width() <= width {
+        return status;
+    }
+    let (_, model) = model_parts(&status);
+    if model.width() <= width {
+        return model.into();
+    }
+    let Some(width) = width.checked_sub(1) else {
+        return String::new();
+    };
+    let family = model
+        .split(['-', '_', '.', ' ', '/'])
+        .next()
+        .unwrap_or(model);
+    let head_width = width
+        .div_ceil(2)
+        .max(family.width().min(width.saturating_sub(2)));
+    let head = prefix(model, head_width);
+    let tail = suffix(model, width - head.width());
+    format!("{head}…{tail}")
+}
+
+pub(crate) fn usage_details(chat: &Chat) -> String {
+    let totals = chat.displayed_totals();
+    let count = |value: Option<u64>, estimated| {
+        value.map_or_else(|| "—".into(), |n| marked(n.to_string(), estimated))
+    };
+    let status = status_text(chat.status.as_deref().unwrap_or("local"));
+    let (provider, model) = model_parts(&status);
+    let mut text = format!("Model         {model}");
+    if let Some(provider) = provider {
+        write!(text, "\nProvider      {provider}").unwrap();
+    }
+    if chat.status.is_some()
+        && let Some(target) = chat.cache_target()
+    {
+        let id = status_text(&target.model_id);
+        if id != model {
+            write!(text, "\nModel ID      {id}").unwrap();
         }
-        if room > 0 {
-            let path = compact(&chat.workdir, room);
-            let gap = width - used - path.width();
-            write!(lines.last_mut().unwrap(), "{:gap$}{path}", "").unwrap();
+        if provider.is_none() {
+            write!(
+                text,
+                "\nProvider      {}",
+                status_text(&target.provider_key)
+            )
+            .unwrap();
         }
     }
-    lines.truncate(max_lines);
-    for (i, line) in lines.iter().enumerate() {
+    write!(
+        text,
+        "\nEffort        {}\nInput tokens  {}\nOutput tokens {}\nTotal tokens  {}",
+        effort_label(chat).as_deref().unwrap_or("—"),
+        count(totals.input, totals.input_estimated),
+        count(totals.output, totals.output_estimated),
+        count(totals.total(), totals.total_estimated()),
+    )
+    .unwrap();
+    if let Some(ratio) = context_ratio(chat) {
         write!(
-            frame,
-            "\x1b[{};1H{BASE}\x1b[K  {MUTED}{line}{RESET}",
-            rows - lines.len() + i + 1
+            text,
+            "\nContext       {}% ({} / {})",
+            decimal(ratio * 100.0),
+            totals.last_input.unwrap(),
+            chat.context_window.unwrap()
         )
         .unwrap();
     }
-    lines.len()
+    if let Some(rate) = throughput(chat) {
+        write!(text, "\nOutput rate   {rate} tok/s").unwrap();
+    }
+    for (label, rate) in [
+        ("Cached input", chat.totals.cache_rate()),
+        ("Cache hit rate", chat.totals.hit_rate()),
+    ] {
+        if let Some(rate) = rate {
+            write!(text, "\n{label}  {}%", cache_percent(rate)).unwrap();
+        }
+    }
+    text
+}
+
+fn stats_height(totals: crate::usage::SessionUsage, cols: usize, rows: usize) -> usize {
+    if cols < 16 || rows < 8 {
+        return 0;
+    }
+    1 + usize::from(totals.input.is_some() || totals.output.is_some() || totals.total().is_some())
+}
+
+#[cfg(test)]
+pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) -> usize {
+    let height = stats_height(chat.displayed_totals(), cols, rows);
+    if height != 0 {
+        draw_stats(frame, chat, cols, rows - height + 1, height);
+    }
+    height
+}
+
+fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: usize) {
+    let margin = 2;
+    let width = cols - 2 * margin;
+    let totals = chat.displayed_totals();
+    let ratio = context_ratio(chat);
+    let context = ratio
+        .map(|ratio| format!("ctx {}%", decimal(ratio * 100.0)))
+        .or_else(|| {
+            chat.context_window
+                .filter(|&n| n > 0)
+                .map(|_| "ctx —".into())
+        });
+    let context = context.as_deref().unwrap_or("");
+    let wide = width >= 54;
+    let context_top = if wide || height == 1 { context } else { "" };
+    let context_space = context_top.width() + usize::from(!context_top.is_empty()) * 2;
+    let effort = effort_label(chat)
+        .map(|effort| compact(&effort, width.saturating_sub(context_space + 4).min(12)));
+    let effort = effort.as_deref().unwrap_or("");
+    let gap = if effort.is_empty() { 0 } else { 2 };
+    let model = model_label(
+        chat.status.as_deref().unwrap_or("local"),
+        width.saturating_sub(context_space + effort.width() + gap),
+    );
+    write!(frame, "\x1b[{top};1H{BASE}\x1b[K{:margin$}", "").unwrap();
+    let (provider, name) = model_parts(&model);
+    if let Some(provider) = provider {
+        write!(frame, "{SECONDARY}({provider}) ").unwrap();
+    }
+    write!(frame, "{STRONG}{name}{SECONDARY}{:gap$}{effort}", "").unwrap();
+    if !context_top.is_empty() {
+        const METER_WIDTH: usize = 8;
+        let col = cols + 1 - margin - context_top.width();
+        let room = width.saturating_sub(model.width() + effort.width() + gap + context_space);
+        if room > METER_WIDTH
+            && let Some(ratio) = ratio
+            && let Some(percent) = context_top.strip_prefix("ctx ")
+        {
+            let col = col - METER_WIDTH - 1;
+            let filled = (ratio * METER_WIDTH as f64).round() as usize;
+            write!(frame, "\x1b[{col}Gctx {ACCENT}").unwrap();
+            frame.extend(std::iter::repeat_n('█', filled));
+            frame.push_str(SECONDARY);
+            frame.extend(std::iter::repeat_n('░', METER_WIDTH - filled));
+            write!(frame, " {VALUE}{percent}").unwrap();
+        } else {
+            write!(frame, "\x1b[{col}G{context_top}").unwrap();
+        }
+    }
+
+    frame.push_str(RESET);
+    if height == 1 {
+        return;
+    }
+
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    if !wide && let Some(percent) = context.strip_prefix("ctx ") {
+        right.push(Stat::new("ctx ", percent.into(), ""));
+    }
+    let mut total = totals.total().map(|n| {
+        let amount = marked(tokens(n), totals.total_estimated());
+        let unit = if n == 1 { " token" } else { " tokens" };
+        Stat::new("", amount, unit)
+    });
+    let context_width = right.first().map_or(0, Stat::width);
+    if let Some(total) = &mut total {
+        let budget = width.saturating_sub(context_width + usize::from(context_width != 0) * 2);
+        if total.width() > budget {
+            total.suffix = "";
+            total.value = compact(&total.value, budget);
+        }
+        total.value_style = STRONG;
+    }
+    let mut used = total.as_ref().map_or(0, Stat::width) + context_width;
+    if total.is_some() && context_width != 0 {
+        used += 2;
+    }
+    for (count, arrow, estimated, color) in [
+        (totals.input, "↑ ", totals.input_estimated, ACCENT),
+        (totals.output, "↓ ", totals.output_estimated, COMMAND),
+    ] {
+        if let Some(count) = count {
+            let mut field = Stat::new(arrow, marked(tokens(count), estimated), "");
+            field.label_style = color;
+            push_stat(&mut left, field, &mut used, width);
+        }
+    }
+    left.extend(total);
+    if let Some(rate) = throughput(chat) {
+        push_stat(&mut right, Stat::new("", rate, " tok/s"), &mut used, width);
+    }
+    for (label, rate) in [
+        ("cache ", chat.totals.cache_rate()),
+        ("hit ", chat.totals.hit_rate()),
+    ] {
+        if let Some(rate) = rate.filter(|&rate| rate > 0.0) {
+            let field = Stat::new(label, format!("{}%", cache_percent(rate)), "");
+            push_stat(&mut right, field, &mut used, width);
+        }
+    }
+
+    let separators = left.len().saturating_sub(1) + right.len().saturating_sub(1);
+    let dots = used + separators <= width;
+    write!(frame, "\x1b[{};1H{BASE}\x1b[K{:margin$}", top + 1, "").unwrap();
+    draw_stat_group(frame, &left, dots);
+    if !right.is_empty() {
+        let gap = if dots { 3 } else { 2 };
+        let right_width = right.iter().map(Stat::width).sum::<usize>() + (right.len() - 1) * gap;
+        let col = cols + 1 - margin - right_width;
+        write!(frame, "\x1b[{col}G").unwrap();
+        draw_stat_group(frame, &right, dots);
+    }
+    frame.push_str(RESET);
+}
+
+struct Stat {
+    label: &'static str,
+    value: String,
+    suffix: &'static str,
+    label_style: &'static str,
+    value_style: &'static str,
+}
+
+impl Stat {
+    fn new(label: &'static str, value: String, suffix: &'static str) -> Self {
+        Self {
+            label,
+            value,
+            suffix,
+            label_style: SECONDARY,
+            value_style: VALUE,
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.label.width() + self.value.width() + self.suffix.width()
+    }
+}
+
+fn push_stat(group: &mut Vec<Stat>, field: Stat, used: &mut usize, width: usize) {
+    let cells = field.width() + usize::from(*used != 0) * 2;
+    if *used + cells <= width {
+        *used += cells;
+        group.push(field);
+    }
+}
+
+fn draw_stat_group(frame: &mut String, group: &[Stat], dots: bool) {
+    for (index, field) in group.iter().enumerate() {
+        if index != 0 {
+            frame.push_str(SECONDARY);
+            frame.push_str(if dots { " · " } else { "  " });
+        }
+        if !field.label.is_empty() {
+            write!(frame, "{}{}", field.label_style, field.label).unwrap();
+        }
+        write!(frame, "{}{}", field.value_style, field.value).unwrap();
+        if !field.suffix.is_empty() {
+            write!(frame, "{SECONDARY}{}", field.suffix).unwrap();
+        }
+    }
 }
 
 fn compact(text: &str, limit: usize) -> String {
@@ -220,16 +477,20 @@ fn compact(text: &str, limit: usize) -> String {
     if limit == 0 {
         return String::new();
     }
+    format!("…{}", suffix(&text, limit - 1))
+}
+
+fn suffix(text: &str, width: usize) -> &str {
     let mut start = text.len();
-    let mut used = 1;
+    let mut used = 0;
     for (i, part) in text.grapheme_indices(true).rev() {
         used += part.width();
-        if used > limit {
+        if used > width {
             break;
         }
         start = i;
     }
-    format!("…{}", &text[start..])
+    &text[start..]
 }
 
 fn wrap_message(mark: char, text: &str, width: usize, start: impl FnMut(usize)) {
@@ -271,37 +532,6 @@ fn merges_pending_into_last_activity(chat: &Chat) -> bool {
     merged_pending_id(chat).is_some()
 }
 
-fn activity_row_is_animated(group: &crate::chat::Activity, pending_len: usize, row: usize) -> bool {
-    if row == usize::MAX {
-        return false;
-    }
-    let tree = group.actions.len() + pending_len > 1;
-    if tree && row == 0 {
-        return group.running() || pending_len > 0;
-    }
-    let index = row - usize::from(tree);
-    if index >= group.actions.len() {
-        return index < group.actions.len() + pending_len;
-    }
-    group.actions[index].state == crate::chat::ActionState::Running
-}
-
-fn activity_row_is_pending(group_len: usize, pending_len: usize, row: usize) -> bool {
-    if pending_len == 0 || row == usize::MAX {
-        return false;
-    }
-    let tree = group_len + pending_len > 1;
-    if tree && row == 0 {
-        return false;
-    }
-    let index = row - usize::from(tree);
-    index >= group_len && index < group_len + pending_len
-}
-
-fn activity_row_count(count: usize) -> usize {
-    count + usize::from(count > 1)
-}
-
 fn pending_actions(calls: &[crate::llm::StreamingCall]) -> Vec<crate::chat::Action> {
     calls
         .iter()
@@ -317,6 +547,7 @@ fn pending_actions(calls: &[crate::llm::StreamingCall]) -> Vec<crate::chat::Acti
                 (false, Some(size)) => format!("{} · {size}", call.target),
             };
             crate::chat::Action {
+                at_ms: None,
                 exec: None,
                 name: if call.name_ready {
                     call.name.clone()
@@ -330,130 +561,17 @@ fn pending_actions(calls: &[crate::llm::StreamingCall]) -> Vec<crate::chat::Acti
         .collect()
 }
 
-fn draw_activity(
-    frame: &mut String,
-    group: &crate::chat::Activity,
-    pending: &[crate::chat::Action],
-    row: usize,
-    width: usize,
-    shimmer: shimmer::ShimmerFrame,
-) {
-    // The sentinel offset marks the blank padding rows around the block.
-    if row == usize::MAX {
-        return;
-    }
-    use crate::chat::ActionState::*;
-    let count = group.actions.len() + pending.len();
-    let tree = count > 1;
-    let is_running = group.running() || !pending.is_empty();
-    let failed = "\x1b[31m";
-    let success = "\x1b[32m";
-    if tree && row == 0 {
-        let (icon, color) = if is_running {
-            (spinner_glyph(shimmer), ACCENT)
-        } else if group.failures > 0 {
-            ("!", failed)
-        } else {
-            ("✓", success)
-        };
-        let mut title = format!("{count} actions");
-        let failure_note = if group.failures > 0 {
-            format!(" · {} failed", group.failures)
-        } else {
-            String::new()
-        };
-        if !is_running {
-            let mut counts = [0usize; 4];
-            for action in &group.actions {
-                match action.name.as_str() {
-                    "read" => counts[0] += 1,
-                    "exec" => counts[1] += 1,
-                    "write" => counts[2] += 1,
-                    "edit" => counts[3] += 1,
-                    _ => {}
-                }
-            }
-            let summary = counts
-                .into_iter()
-                .zip(["read", "command", "write", "edit"])
-                .filter(|(n, _)| *n > 0)
-                .map(|(n, label)| format!("{n} {label}{}", if n == 1 { "" } else { "s" }))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            if !summary.is_empty() && summary.width() + failure_note.width() <= width {
-                title = summary;
-            }
-        }
-        title.push_str(&failure_note);
-        write_gutter(frame, color, icon);
-        write!(frame, "{MUTED}{}{RESET}", prefix(&title, width)).unwrap();
-        return;
-    }
-    let index = row - usize::from(tree);
-    let (action, is_pending) = if let Some(action) = group.actions.get(index) {
-        (action, false)
-    } else {
-        (&pending[index - group.actions.len()], true)
-    };
-    let (icon, color) = match &action.state {
-        Running => (spinner_glyph(shimmer), ACCENT),
-        Failed(_) => ("×", failed),
-        Succeeded => ("✓", success),
-    };
-    if tree {
-        let branch = if index + 1 == count { "└" } else { "├" };
-        write_gutter(frame, MUTED, branch);
-    } else {
-        write_gutter(frame, color, icon);
-    }
-    let (active, done) = match action.name.as_str() {
-        "read" => ("Reading", "Read"),
-        "exec" => ("Running", "Ran"),
-        "write" => ("Writing", "Wrote"),
-        "edit" => ("Editing", "Edited"),
-        "spawn_agent" => ("Starting", "Started"),
-        "send_message" => ("Messaging", "Messaged"),
-        "stop_agent" => ("Stopping", "Stopped"),
-        "list_agents" | "list_models" => ("Listing", "Listed"),
-        "wait_agent" => ("Waiting for", "Checked"),
-        "receive_mail" => ("Receiving", "Received"),
-        "complete_agent" => ("Completing", "Completed"),
-        _ => ("Calling", "Called"),
-    };
-    let label = match &action.state {
-        Running => active,
-        Failed(reason) => reason.as_str(),
-        Succeeded => done,
-    };
-    let target = if action.target.is_empty() && !is_pending {
-        &action.name
-    } else {
-        &action.target
-    };
-    let remaining = width.saturating_sub(label.width() + 1);
-    let visible_label = prefix(label, width);
-    match &action.state {
-        Running => shimmer::write_shimmer(frame, visible_label, shimmer),
-        Failed(_) => write!(frame, "{failed}{visible_label}{RESET}").unwrap(),
-        Succeeded => write!(frame, "{MUTED}{visible_label}{RESET}").unwrap(),
-    }
-    if remaining > 0 && !target.is_empty() {
-        frame.push(' ');
-        if target.width() <= remaining {
-            frame.push_str(target)
-        } else if action.name == "exec" {
-            frame.push_str(prefix(target, remaining - 1));
-            frame.push('…')
-        } else {
-            frame.push_str(&compact(target, remaining))
-        }
-    }
-    frame.push_str(RESET);
-}
-
 #[derive(Default)]
 struct History {
     inspector: exec::Inspector,
+    activity: BTreeMap<usize, activity::Rows>,
+    activity_preferences: BTreeMap<usize, activity::Preference>,
+    active_activity: Option<usize>,
+    pending_activity: activity::Rows,
+    activity_dirty: Option<usize>,
+    activity_epoch: u64,
+    activity_focus: Option<usize>,
+    activity_reveal: bool,
     surface: Option<String>,
     width: usize,
     padded: bool,
@@ -491,10 +609,28 @@ impl History {
     }
 
     fn update(&mut self, chat: &Chat, width: usize, padded: bool) {
-        let mut anchor = None;
+        let active = activity::active_id(chat);
+        let dirty = self
+            .inspector
+            .dirty_from
+            .take()
+            .into_iter()
+            .chain(self.activity_dirty.take())
+            .chain(
+                (self.active_activity != active)
+                    .then_some(self.active_activity)
+                    .flatten(),
+            )
+            .chain((self.active_activity != active).then_some(active).flatten())
+            .min();
+        self.active_activity = active;
+        let mut anchor = self.top.map(|i| self.start(i));
+        let activity_anchor = anchor.and_then(|(id, offset)| {
+            let offset = offset.checked_sub(usize::from(self.padded))?;
+            self.activity.get(&id)?.rows.get(offset).copied()
+        });
         if self.padded != padded || (self.width != width && self.width.min(width) < self.max_width)
         {
-            anchor = self.top.map(|i| self.start(i));
             if let Some((id, offset)) = &mut anchor
                 && self.padded != padded
                 && chat
@@ -526,8 +662,8 @@ impl History {
                     )
                 })
             });
-        let dirty = self.inspector.dirty_from.take();
         if let Some(id) = dirty {
+            self.activity_epoch = self.activity_epoch.wrapping_add(1);
             self.indexed = self.indexed.min(id);
             self.parsed = self.parsed.min(id);
         }
@@ -540,6 +676,7 @@ impl History {
             self.extra
                 .truncate(self.extra.partition_point(|&(msg, _)| msg < cut));
             let _ = self.documents.split_off(&cut);
+            let _ = self.activity.split_off(&cut);
             self.stream = stream;
         }
         self.width = width;
@@ -547,8 +684,6 @@ impl History {
         let merged_id = merged_pending_id(chat);
         for (id, (mark, text)) in chat.messages.iter().enumerate().skip(self.parsed) {
             let pad = padded && has_padding(*mark);
-            // Share padding only on the same background. A user bubble's
-            // tinted padding cannot replace a blank row outside the bubble.
             if pad && id > 0 {
                 let prev = id - 1;
                 let (role, source) = &chat.messages[prev];
@@ -573,11 +708,23 @@ impl History {
                 } else {
                     0
                 };
+                let mut layout = activity::Rows::new(
+                    group,
+                    pending,
+                    active == Some(id) || group.running() || pending > 0,
+                    self.activity_preferences
+                        .get(&id)
+                        .copied()
+                        .unwrap_or_default(),
+                    self.inspector
+                        .selected_index(id)
+                        .map(|index| (index, self.inspector.rows(id))),
+                );
                 // The implicit row is either the first activity row or top padding.
-                let rows =
-                    activity_row_count(group.actions.len() + pending) + self.inspector.rows(id);
                 self.extra
-                    .extend((1..rows + usize::from(pad)).map(|row| (id, row)));
+                    .extend((1..layout.rows.len() + usize::from(pad)).map(|row| (id, row)));
+                layout.focused = self.activity_focus == Some(id);
+                self.activity.insert(id, layout);
                 if pad {
                     self.extra.push((id, usize::MAX));
                 }
@@ -617,16 +764,57 @@ impl History {
         }
         self.indexed = chat.messages.len();
         self.parsed = chat.messages.len();
-        if let Some(anchor) = anchor {
-            self.top = Some(anchor.0 + self.extra.partition_point(|&line| line <= anchor));
+        if let Some((id, offset)) = anchor {
+            let offset = if let Some(row) = activity_anchor
+                && let Some(layout) = self.activity.get(&id)
+            {
+                layout
+                    .rows
+                    .iter()
+                    .position(|candidate| {
+                        candidate == &row
+                            || matches!(
+                                (candidate, row),
+                                (activity::Row::Earlier(_), activity::Row::Earlier(_))
+                            )
+                    })
+                    .unwrap_or(0)
+                    + usize::from(padded)
+            } else {
+                offset
+            };
+            self.top = Some(id + self.extra.partition_point(|&line| line <= (id, offset)));
         }
+        let pending = if merged_id.is_some() {
+            0
+        } else {
+            chat.pending_calls.len()
+        };
+        let mut pending_layout = activity::Rows::new(
+            &crate::chat::Activity::default(),
+            pending,
+            pending > 0,
+            self.activity_preferences
+                .get(&chat.messages.len())
+                .copied()
+                .unwrap_or_default(),
+            None,
+        );
+        pending_layout.focused = self.activity_focus == Some(chat.messages.len());
+        if pending_layout.rows != self.pending_activity.rows
+            || pending_layout.focused != self.pending_activity.focused
+        {
+            self.activity_epoch = self.activity_epoch.wrapping_add(1);
+        }
+        self.pending_activity = pending_layout;
     }
+
     fn virtual_tail_count(&self, chat: &Chat) -> (usize, usize) {
         if merges_pending_into_last_activity(chat) {
             return (0, 0);
         }
         let rows = if !chat.pending_calls.is_empty() {
-            activity_row_count(chat.pending_calls.len())
+            self.pending_activity.rows.len()
         } else if chat.is_waiting_row() {
             1
         } else {
@@ -659,6 +847,7 @@ impl History {
         chat: &mut Chat,
         height: usize,
         draft_area: std::ops::Range<usize>,
+        history_bar_col: usize,
     ) -> (usize, usize) {
         // The waiting ("Thinking...") row or transient pending_calls block sits
         // as a virtual tail after the last message. In padded mode it needs one
@@ -682,10 +871,15 @@ impl History {
                 }
                 Scroll::Press { col, row, .. } => {
                     self.grab = None;
-                    if col != composer.width + TEXT_COL {
+                    let in_draft = draft_area.contains(&row);
+                    let bar_col = if in_draft {
+                        composer.width + TEXT_COL + composer.inset
+                    } else {
+                        history_bar_col
+                    };
+                    if col != bar_col {
                         continue;
                     }
-                    let in_draft = draft_area.contains(&row);
                     let (pos, len, limit, y) = if in_draft {
                         (
                             composer.top,
@@ -743,7 +937,7 @@ impl History {
             .min(max);
         }
 
-        self.top = (top < max).then_some(top);
+        self.top = (top < max || self.inspector.is_open()).then_some(top);
         (top, total)
     }
 
@@ -838,7 +1032,7 @@ impl History {
             if start == 0 || start == text.len() + 2 {
                 return (' ', "");
             }
-            let end = (end - 1).min(text.len());
+            let end = end.saturating_sub(1).min(text.len());
             return (
                 if start == 1 { *mark } else { ' ' },
                 text[start - 1..end].trim_end_matches('\n'),
@@ -960,9 +1154,11 @@ enum VirtualRow {
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Viewport {
     exec_epoch: u64,
+    activity_epoch: u64,
     top: usize,
     total: usize,
     height: usize,
+    gutter: usize,
     waiting: bool,
     retry_epoch: usize,
     stream: Option<(usize, usize, usize)>,
@@ -974,7 +1170,9 @@ struct Viewport {
 impl Viewport {
     fn same_content(self, other: Self) -> bool {
         other.exec_epoch == self.exec_epoch
+            && other.activity_epoch == self.activity_epoch
             && other.height == self.height
+            && other.gutter == self.gutter
             && other.total == self.total
             && other.waiting == self.waiting
             && other.retry_epoch == self.retry_epoch
@@ -1004,6 +1202,8 @@ impl Viewport {
         }
         let blank = self.height.saturating_sub(self.total);
         let bar = thumb(self.top, self.total, self.height);
+        let left = self.gutter + 1;
+        let scrollbar = history_scrollbar_column(cols, self.gutter);
         let merged_id = merged_pending_id(chat);
         let empty = crate::chat::Activity::default();
         let mut pending_buf = None;
@@ -1014,20 +1214,32 @@ impl Viewport {
                 match virtual_row {
                     VirtualRow::Separator => continue,
                     VirtualRow::Waiting if chat.retry.is_none() && (animate || pending_changed) => {
-                        write!(frame, "\x1b[{};1H{BASE}", row + 1).unwrap();
+                        write!(frame, "\x1b[{};{left}H{BASE}", row + 1).unwrap();
                         draw_waiting_row(frame, None, history.width, shimmer);
                     }
                     VirtualRow::Pending(pending_row) => {
-                        if !animate
-                            && !activity_row_is_pending(0, chat.pending_calls.len(), pending_row)
-                        {
+                        let layout = &history.pending_activity;
+                        let (animated, pending) = layout.animation(
+                            &empty,
+                            layout.rows[pending_row],
+                            chat.pending_calls.len(),
+                        );
+                        if !(animate && animated || pending_changed && pending) {
                             continue;
                         }
-                        write!(frame, "\x1b[{};1H{BASE}", row + 1).unwrap();
+                        write!(frame, "\x1b[{};{left}H{BASE}", row + 1).unwrap();
                         let pending = pending_buf
                             .get_or_insert_with(|| pending_actions(&chat.pending_calls))
                             .as_slice();
-                        draw_activity(frame, &empty, pending, pending_row, history.width, shimmer);
+                        activity::draw(
+                            frame,
+                            &empty,
+                            pending,
+                            (layout, pending_row),
+                            history.width,
+                            None,
+                            shimmer,
+                        );
                     }
                     VirtualRow::Waiting => continue,
                 }
@@ -1045,17 +1257,10 @@ impl Viewport {
                 } else {
                     0
                 };
-                let Ok(offset) =
-                    history
-                        .inspector
-                        .row(id, group.actions.len() + row_pending_len > 1, offset)
-                else {
-                    continue;
-                };
-                let should_paint = (animate
-                    && activity_row_is_animated(group, row_pending_len, offset))
-                    || (pending_changed
-                        && activity_row_is_pending(group.actions.len(), row_pending_len, offset));
+                let layout = &history.activity[&id];
+                let (animated, is_pending) =
+                    layout.animation(group, layout.rows[offset], row_pending_len);
+                let should_paint = animate && animated || pending_changed && is_pending;
                 if !should_paint {
                     continue;
                 }
@@ -1066,12 +1271,20 @@ impl Viewport {
                 } else {
                     &[]
                 };
-                write!(frame, "\x1b[{};1H{BASE}", row + 1).unwrap();
-                draw_activity(frame, group, pending, offset, history.width, shimmer);
+                write!(frame, "\x1b[{};{left}H{BASE}", row + 1).unwrap();
+                activity::draw(
+                    frame,
+                    group,
+                    pending,
+                    (layout, offset),
+                    history.width,
+                    None,
+                    shimmer,
+                );
             }
             frame.push_str("\x1b[K");
             if !bar.is_empty() {
-                draw_bar_cell(frame, cols, bar.contains(&row));
+                draw_bar_cell(frame, scrollbar, bar.contains(&row));
             }
             painted = true;
         }
@@ -1100,8 +1313,14 @@ impl Viewport {
         }
         let surface = history.surface.as_deref().unwrap_or(BASE);
         let Self {
-            top, total, height, ..
+            top,
+            total,
+            height,
+            gutter,
+            ..
         } = self;
+        let scrollbar = history_scrollbar_column(cols, gutter);
+        let copy_col = copy_column(cols - 2 * gutter).map(|col| col + gutter);
         let blank = height.saturating_sub(total);
         let bar = thumb(top, total, height);
         let old_bar = thumb(previous.top, previous.total, previous.height);
@@ -1139,14 +1358,15 @@ impl Viewport {
                 if old_bar.contains(&old) == bar.contains(&row) {
                     continue;
                 }
-                write!(frame, "\x1b[{};{cols}H", row + 1).unwrap();
+                write!(frame, "\x1b[{};{scrollbar}H", row + 1).unwrap();
             } else {
-                write!(frame, "\x1b[{};1H{BASE}\x1b[K", row + 1).unwrap();
                 if row < blank {
+                    paint_inset_row(frame, row + 1, cols, gutter, BASE);
                     continue;
                 }
                 let index = top + row - blank;
                 if let Some(virtual_row) = history.virtual_row(chat, index) {
+                    paint_inset_row(frame, row + 1, cols, gutter, BASE);
                     match virtual_row {
                         VirtualRow::Separator => {}
                         VirtualRow::Waiting => {
@@ -1156,18 +1376,19 @@ impl Viewport {
                             let pending = pending_buf
                                 .get_or_insert_with(|| pending_actions(&chat.pending_calls))
                                 .as_slice();
-                            draw_activity(
+                            activity::draw(
                                 frame,
                                 &empty,
                                 pending,
-                                pending_row,
+                                (&history.pending_activity, pending_row),
                                 history.width,
+                                None,
                                 shimmer,
                             );
                         }
                     }
                     if !bar.is_empty() {
-                        draw_bar_cell(frame, cols, bar.contains(&row));
+                        draw_bar_cell(frame, scrollbar, bar.contains(&row));
                     }
                     continue;
                 }
@@ -1181,6 +1402,13 @@ impl Viewport {
                     .copied()
                     .unwrap_or(0);
                 let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
+                paint_inset_row(
+                    frame,
+                    row + 1,
+                    cols,
+                    gutter,
+                    if user { surface } else { BASE },
+                );
                 if let Some(group) = chat.activities.get(&id) {
                     if mark == '◆' {
                         let pending = if merged_id == Some(id) {
@@ -1190,30 +1418,45 @@ impl Viewport {
                         } else {
                             &[]
                         };
-                        let count = group.actions.len() + pending.len();
-                        let tree = count > 1;
-                        match history.inspector.row(id, tree, offset) {
-                            Err(line) => history.inspector.draw(frame, line, shimmer.style, count),
-                            Ok(row) => {
-                                let action = row
-                                    .checked_sub(usize::from(tree))
-                                    .and_then(|i| group.actions.get(i).map(|a| (i, a)));
-                                let width = if action.is_some_and(|(_, a)| a.exec.is_some()) {
-                                    exec::command_width(cols, history.width)
-                                } else {
-                                    history.width
-                                };
-                                draw_activity(frame, group, pending, row, width, shimmer);
-                                if let Some((index, action)) = action {
-                                    history
-                                        .inspector
-                                        .icon(frame, (id, index), action, cols, width);
+                        let layout = &history.activity[&id];
+                        match layout.rows[offset] {
+                            activity::Row::Panel(line) => history.inspector.draw(
+                                frame,
+                                line,
+                                shimmer.style,
+                                layout.has_later_action(offset),
+                            ),
+                            activity::Row::Action(index) => {
+                                let action = group.actions.get(index);
+                                let key = (id, index);
+                                let width = history.width;
+                                let arrow = action
+                                    .and_then(|action| history.inspector.arrow(key, action, width));
+                                activity::draw(
+                                    frame,
+                                    group,
+                                    pending,
+                                    (layout, offset),
+                                    width,
+                                    arrow,
+                                    shimmer,
+                                );
+                                if let Some(action) = action {
+                                    history.inspector.icon(frame, key, action, copy_col);
                                 }
                             }
+                            _ => activity::draw(
+                                frame,
+                                group,
+                                pending,
+                                (layout, offset),
+                                history.width,
+                                None,
+                                shimmer,
+                            ),
                         }
                     }
                 } else if user {
-                    write!(frame, "{surface}\x1b[K").unwrap();
                     if mark == '›' {
                         prompt(frame, surface);
                     } else {
@@ -1224,7 +1467,7 @@ impl Viewport {
                     linked_text(
                         frame,
                         links,
-                        (row, TEXT_COL + indent, surface),
+                        (row, gutter + TEXT_COL + indent, surface),
                         text,
                         offset,
                         chat.images(Some(id)),
@@ -1246,7 +1489,7 @@ impl Viewport {
                         frame.push_str(text)
                     }
                 }
-                if let Some(col) = copy_column(cols)
+                if let Some(col) = copy_col
                     && history.copy_row(chat, id, start, row)
                 {
                     let base = if user { surface } else { BASE };
@@ -1260,7 +1503,7 @@ impl Viewport {
                 if bar.is_empty() {
                     continue;
                 }
-                write!(frame, "\x1b[{cols}G").unwrap();
+                write!(frame, "\x1b[{scrollbar}G").unwrap();
             }
             frame.push_str(BASE);
             frame.push_str(bar_glyph(bar.contains(&row)));
@@ -1330,9 +1573,11 @@ impl ChromeCache {
 
 #[derive(Default)]
 pub struct Renderer {
+    workspace: workspace::Frame,
     history: History,
     links: Vec<ImageLink>,
     frame: String,
+    welcome_tip: usize,
     agents_frame: Option<agents::PanelFrame>,
     resume_frame: Option<String>,
     shimmer_style: shimmer::ShimmerStyle,
@@ -1347,8 +1592,8 @@ pub struct Renderer {
     totals: crate::usage::SessionUsage,
     committed_requests: u64,
     footer_lines: usize,
+    composer_surface: Option<String>,
     choices_open: bool,
-    running_agents: usize,
     pending_steers: usize,
     steer_height: usize,
     menu_height: usize,
@@ -1536,12 +1781,18 @@ fn composer_limit(rows: usize) -> usize {
 }
 
 impl Renderer {
-    pub fn reset_session(&mut self) {
+    pub fn reset_session(&mut self, new_session: bool) {
         let surface = self.history.surface.take();
+        let composer_surface = self.composer_surface.take();
         let shimmer_style = self.shimmer_style;
+        let background = self.workspace.background;
+        let welcome_tip = (self.welcome_tip + usize::from(new_session)) % welcome::TIP_COUNT;
         *self = Self::default();
         self.history.surface = surface;
+        self.composer_surface = composer_surface;
         self.shimmer_style = shimmer_style;
+        self.workspace.background = background;
+        self.welcome_tip = welcome_tip;
     }
 
     pub fn set_color_level(&mut self, level: shimmer::ColorLevel) {
@@ -1562,20 +1813,18 @@ impl Renderer {
         }
     }
 
-    // Match Codex's user message and composer tint, preserving the terminal foreground.
-    pub fn set_background(&mut self, [r, g, b]: [u8; 3]) {
-        let light = shimmer::is_light_rgb([r, g, b]);
+    // Derive both surfaces from the terminal background.
+    pub fn set_background(&mut self, background: [u8; 3]) {
+        self.workspace.background = Some(background);
+        let light = shimmer::is_light_rgb(background);
         self.shimmer_style.light = light;
-        let [r, g, b] = [r, g, b].map(|c| {
-            let c = u16::from(c);
-            if light {
-                c * 96 / 100
-            } else {
-                (c * 88 + 255 * 12) / 100
-            }
-        });
-        self.history.surface = Some(format!("\x1b[0;48;2;{r};{g};{b}m"));
-        self.size = (0, 0); // Repaint history if the reply came after the first frame.
+        let tint = |amount: u16| {
+            let [r, g, b] = background_tint(background, light, amount);
+            format!("\x1b[0;48;2;{r};{g};{b}m")
+        };
+        self.history.surface = Some(tint(if light { 4 } else { 12 }));
+        self.composer_surface = Some(tint(if light { 2 } else { 6 }));
+        self.size = (0, 0); // Repaint when the reply arrives after the first frame.
     }
 
     // Resolve clicks against the frame the user saw, before processing scroll.
@@ -1593,7 +1842,8 @@ impl Renderer {
         if latest {
             return (first..view.height).rev().find_map(message);
         }
-        let col = copy_column(self.size.0)?;
+        let width = self.size.0.checked_sub(2 * view.gutter)?;
+        let col = copy_column(width)? + view.gutter;
         chat.scroll.iter().rev().find_map(|action| match *action {
             Scroll::Press {
                 col: x,
@@ -1612,6 +1862,49 @@ impl Renderer {
     }
 
     pub fn render(&mut self, chat: &mut Chat, size: (usize, usize)) -> &str {
+        let suppress = has_fullscreen_overlay(chat) || chat.has_composer_panel();
+        let layout = chat
+            .workspace
+            .as_ref()
+            .filter(|_| !suppress)
+            .map_or_else(crate::chat::workspace::Layout::default, |pane| {
+                pane.layout(size)
+            });
+        let changed = self.workspace.layout != layout;
+        self.workspace.layout = layout;
+        if changed {
+            self.size = (0, 0);
+        }
+        if let Some(pane) = &mut chat.workspace {
+            pane.layout = layout;
+            if layout.header == 0 && !suppress {
+                pane.focused = false;
+                pane.diff_open = false;
+            }
+        }
+        if layout.header == 0 {
+            return self.render_chat(chat, size);
+        }
+        if layout.chat_cols > 0 {
+            self.render_chat(chat, layout.chat_size());
+        } else {
+            self.frame.clear();
+            self.links.clear();
+        }
+        let mut pane = chat.workspace.take().unwrap();
+        let rows = workspace::rows(
+            chat,
+            &mut pane,
+            self.shimmer_style,
+            self.workspace.background,
+        );
+        self.workspace
+            .draw(&self.frame, rows, changed, pane.focused);
+        chat.workspace = Some(pane);
+        &self.workspace.frame
+    }
+
+    fn render_chat(&mut self, chat: &mut Chat, size: (usize, usize)) -> &str {
         let (cols, rows) = size;
         let frame = &mut self.frame;
         frame.clear();
@@ -1665,17 +1958,22 @@ impl Renderer {
             return frame;
         }
         let width = cols - TEXT_COL;
+        let editing = !choices_open && chat.composer_panel.is_none();
+        let gutter = if editing { composer_gutter(cols) } else { 0 };
+        let draft_width = width - 2 * gutter;
+        let text_col = TEXT_COL + gutter;
+        let geometry_changed = chat.composer.inset != gutter;
         let draft = &mut self.draft;
-        chat.composer.width = width;
-        draft_rows(&chat.draft, width, draft);
+        chat.composer.width = draft_width;
+        chat.composer.inset = gutter;
+        draft_rows(&chat.draft, draft_width, draft);
         let line = draft.partition_point(|&start| start <= chat.cursor) - 1;
-        let column = TEXT_COL + chat.draft[draft[line]..chat.cursor].width();
+        let column = text_col + chat.draft[draft[line]..chat.cursor].width();
         let old_lines = self.footer_lines;
         let totals = chat.displayed_totals();
         let footer_dirty = resized
             || self.viewport.waiting != chat.waiting
             || self.pending_steers != chat.steers.len()
-            || self.running_agents != chat.running_agents
             || self.usage != chat.usage
             || self.estimate != chat.estimate
             || self.committed_requests != chat.totals.cache_requests
@@ -1693,8 +1991,7 @@ impl Renderer {
                 frame.push_str("\x1b[?25l");
             }
             self.pending_steers = chat.steers.len();
-            self.running_agents = chat.running_agents;
-            self.footer_lines = footer(frame, chat, cols, rows);
+            self.footer_lines = stats_height(totals, cols, rows);
             self.usage = chat.usage;
             self.estimate = chat.estimate;
             self.committed_requests = chat.totals.cache_requests;
@@ -1703,12 +2000,15 @@ impl Renderer {
             self.status.clone_from(&chat.status);
             self.context_window = chat.context_window;
         }
-        let pad = usize::from(rows >= 12);
+        let pad = usize::from(rows >= 12 || (!choices_open && chat.waiting && rows >= 6));
+        let field_pad = usize::from(rows >= 12 && cols >= 16 && !choices_open);
         let panel_cap = {
-            // At most 60% of the terminal, and always leave the divider,
-            // the pad rows and one history row above the footer.
+            // At most 60% of the terminal, with room for the context,
+            // a composer spacer, a chat gap and one history row.
             let cap = (rows * 6 / 10).max(1);
-            let available = rows.saturating_sub(self.footer_lines + 2 * pad + 1);
+            let available = rows.saturating_sub(
+                self.footer_lines + (usize::from(self.footer_lines > 0) + 2 * field_pad) + pad + 1,
+            );
             cap.min(available).max(1)
         };
         // The panel clamps an over-tall page to a scrollable window sized from
@@ -1722,7 +2022,13 @@ impl Renderer {
             Some(desired) => desired.min(panel_cap).max(1),
             None => draft.len().min(composer_limit(rows)),
         };
-        let divider = rows - self.footer_lines - height - pad;
+        let spacer = usize::from(
+            !choices_open
+                && (self.footer_lines > 0 || (panel_height.is_none() && draft.len() > height)),
+        );
+        let divider = rows - self.footer_lines - height - field_pad - spacer;
+        let bottom_row = divider + height + 1;
+        let stats_row = bottom_row + field_pad + spacer;
         let composer = &mut chat.composer;
         composer.area = divider..divider + height;
         composer.padding = pad;
@@ -1741,13 +2047,13 @@ impl Renderer {
         } else if !composer.manual {
             composer.top = composer.top.clamp((line + 1).saturating_sub(height), line);
         }
-        // Reuse the divider for the menu footer and keep one history row.
-        let available = divider - 1 - pad;
+        // Keep at least one history row above the draft and transient overlays.
+        let available = divider - pad - field_pad;
         let count = chat.suggestions().count();
         let menu_height = if count == 0 {
             0
         } else {
-            (count.min(6) + 5).min(available)
+            (count.min(6) + 5).min(available.saturating_sub(1))
         };
         let steer_height = if panel_height.is_none() && menu_height == 0 && !chat.steers.is_empty()
         {
@@ -1762,41 +2068,54 @@ impl Renderer {
         } else {
             0
         };
-        let visible = available - menu_height.saturating_sub(1) - steer_height;
+        let visible = available - menu_height - steer_height;
         let layout_changed = resized
+            || geometry_changed
             || old_lines != self.footer_lines
             || self.viewport.height != visible
             || self.menu_height != menu_height
             || self.steer_height != steer_height;
         self.menu_height = menu_height;
         self.steer_height = steer_height;
-        let chat_width = if copy_column(cols).is_some() {
-            width - COPY_GUTTER
+        let chat_gutter = composer_gutter(cols);
+        let chat_cols = cols - 2 * chat_gutter;
+        let chat_width = if copy_column(chat_cols).is_some() {
+            chat_cols - TEXT_COL - COPY_GUTTER
         } else {
-            width
+            chat_cols - TEXT_COL
         };
         // A replacement stream may reuse the same message ID and byte length.
         if self.viewport.retry_epoch != chat.retry_epoch && self.history.stream.is_some() {
             self.history = History {
                 surface: self.history.surface.take(),
+                inspector: std::mem::take(&mut self.history.inspector),
+                activity_preferences: std::mem::take(&mut self.history.activity_preferences),
+                activity_focus: self.history.activity_focus,
                 top: self.history.top,
                 ..Default::default()
             };
         }
-        self.history.layout_exec(chat, cols, visible, chat_width);
+        self.history
+            .layout_exec(chat, chat_cols, visible, chat_width);
         self.history
             .update(chat, chat_width, rows >= 8 && cols >= 10 && visible > 1);
-        self.history.reveal_exec(chat, visible);
-        let (top, total) = self
-            .history
-            .position(chat, visible, divider..divider + height);
+        self.history.reveal_exec(visible);
+        self.history.reveal_activity(visible);
+        let (top, total) = self.history.position(
+            chat,
+            visible,
+            divider..divider + height,
+            history_scrollbar_column(cols, chat_gutter),
+        );
         let first = chat.composer.top;
         let bar = thumb(first, draft.len(), height);
         let viewport = Viewport {
             exec_epoch: self.history.inspector.epoch,
+            activity_epoch: self.history.activity_epoch,
             top,
             total,
             height: visible,
+            gutter: chat_gutter,
             waiting: chat.waiting,
             retry_epoch: chat.retry_epoch,
             stream: self.history.stream,
@@ -1869,51 +2188,78 @@ impl Renderer {
                 (frame, &mut self.links),
                 shimmer,
             );
+            if viewport.total == 0 && chat.messages.is_empty() {
+                let accent = match shimmer.style.level {
+                    shimmer::ColorLevel::NoColor => "",
+                    _ => "\x1b[22;36m",
+                };
+                let reserved_top =
+                    welcome::draw(frame, cols, visible, chat_gutter, self.welcome_tip, accent);
+                draw_logo(
+                    frame,
+                    (chat_cols, visible),
+                    chat_gutter,
+                    reserved_top,
+                    self.workspace.background,
+                    shimmer.style,
+                );
+            }
             self.viewport = viewport;
         }
-        let surface = self.history.surface.as_deref().unwrap_or(BASE);
-        let sep_row = visible + steer_height + 1;
-        if layout_changed && pad > 0 {
-            write!(frame, "\x1b[{sep_row};1H{BASE}\x1b[K{RESET}").unwrap();
-        }
+        let composer_surface = self.composer_surface.as_deref().unwrap_or(BASE);
+        let surface = if choices_open { BASE } else { composer_surface };
         if layout_changed || self.hidden != hidden {
             self.hidden = hidden;
             if pad > 0 {
-                for (row, arrow, count) in [
-                    (divider, '↑', hidden.0),
-                    (divider + height + 1, '↓', hidden.1),
-                ] {
-                    write!(frame, "\x1b[{row};1H{surface}\x1b[K").unwrap();
-                    if count > 0 {
-                        let label = if cols >= 20 {
-                            format!(
-                                "{arrow} {count} {}",
-                                if count == 1 { "line" } else { "lines" }
-                            )
-                        } else {
-                            format!("{arrow}{count}")
-                        };
-                        let col = cols.saturating_sub(label.width() + 1).max(1);
-                        write!(frame, "\x1b[{col}G{MUTED}{label}").unwrap();
-                    }
-                    frame.push_str(RESET);
-                }
-            } else {
-                write!(frame, "\x1b[{sep_row};1H{BASE}\x1b[K").unwrap();
-                if hidden != (0, 0) {
-                    let label = format!("↑{} ↓{}", hidden.0, hidden.1);
-                    if label.width() < cols {
-                        write!(frame, "{MUTED} {label}").unwrap();
-                    }
-                }
-                frame.push_str(RESET);
+                let gap_row = divider - field_pad;
+                write!(frame, "\x1b[{gap_row};1H{BASE}\x1b[K{RESET}").unwrap();
             }
+            if field_pad > 0 {
+                paint_inset_row(frame, divider, cols, gutter, surface);
+                paint_inset_row(frame, bottom_row, cols, gutter, surface);
+            }
+            if spacer > 0 {
+                let spacer_row = bottom_row + field_pad;
+                write!(frame, "\x1b[{spacer_row};1H{BASE}\x1b[K{RESET}").unwrap();
+            }
+            let hidden_label = |arrow: char, count| {
+                if count == 0 {
+                    String::new()
+                } else if pad > 0 && cols >= 20 {
+                    format!(
+                        "{arrow} {count} {}",
+                        if count == 1 { "line" } else { "lines" }
+                    )
+                } else {
+                    format!("{arrow}{count}")
+                }
+            };
+            let label = [hidden_label('↑', hidden.0), hidden_label('↓', hidden.1)];
+            let label = label
+                .iter()
+                .filter(|label| !label.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("  ");
+            if field_pad + spacer > 0 && !label.is_empty() && label.width() + 2 <= draft_width {
+                let col = cols - gutter - 3 - label.width();
+                let background = if field_pad > 0 { surface } else { BASE };
+                write!(
+                    frame,
+                    "\x1b[{bottom_row};{col}H{background}{MUTED} {label} "
+                )
+                .unwrap();
+            }
+            frame.push_str(RESET);
         }
         if steer_height > 0 {
             draw_steers(frame, chat, visible + 1, steer_height, cols);
         }
         if menu_height > 0 {
             draw_suggestions(frame, chat, visible + 1, menu_height, cols, count);
+        }
+        if !choices_open && self.footer_lines > 0 && (footer_dirty || layout_changed) {
+            draw_stats(frame, chat, cols, stats_row, self.footer_lines);
         }
         if let Some(panel) = &mut chat.composer_panel {
             self.chrome = None;
@@ -1944,9 +2290,30 @@ impl Renderer {
             return frame;
         }
         let command = chat.command_range();
+        let hints: &[&str] = match (chat.waiting, chat.steers.is_empty()) {
+            (true, false) => &[
+                "Enter steer · Alt+↑ cancel · Esc stop · Ctrl+J newline",
+                "Enter steer · Alt+↑ cancel · Esc stop",
+                "Enter steer · Esc stop",
+                "Esc stop",
+            ],
+            (true, true) => &[
+                "Enter steer · Esc stop · Ctrl+J newline",
+                "Enter steer · Esc stop",
+                "Esc stop",
+            ],
+            (false, _) if command.is_some() || count > 0 => &[],
+            (false, _) => &[
+                "Enter send · Ctrl+J newline",
+                "Ctrl+J newline",
+                "Enter send",
+            ],
+        };
         for i in first..first + height {
             let end = draft.get(i + 1).copied().unwrap_or(chat.draft.len());
-            write!(frame, "\x1b[{};1H{surface}\x1b[K", divider + 1 + i - first).unwrap();
+            let text = chat.draft[draft[i]..end].trim_end_matches('\n');
+            let mut occupied = text.width();
+            paint_inset_row(frame, divider + 1 + i - first, cols, gutter, surface);
             if i == first {
                 prompt(frame, surface);
             } else {
@@ -1960,18 +2327,18 @@ impl Renderer {
                 )
                 .unwrap();
                 if width >= 20 {
-                    let active = compact(chat.status.as_deref().unwrap_or("local"), width - 10);
+                    let active = model_label(chat.status.as_deref().unwrap_or("local"), width - 10);
                     write!(frame, "{MUTED}   {active}").unwrap();
                 }
             } else if chat.draft.is_empty() {
                 // Local mode (a configuration exists but resolves to no model)
                 // shows a one-line hint instead of the plain placeholder.
                 let placeholder = placeholder(chat);
-                if width >= placeholder.width() + 2 {
+                if draft_width >= placeholder.width() + 2 {
                     write!(frame, "\x1b[2m{placeholder}").unwrap();
+                    occupied = placeholder.width();
                 }
             } else {
-                let text = chat.draft[draft[i]..end].trim_end_matches('\n');
                 // Only leading whitespace can precede a command. Keep the rest
                 // of the row on the normal attachment/link rendering path.
                 let mut consumed = 0;
@@ -1991,7 +2358,7 @@ impl Renderer {
                     &mut self.links,
                     (
                         divider + i - first,
-                        TEXT_COL + text[..consumed].width(),
+                        text_col + text[..consumed].width(),
                         surface,
                     ),
                     &text[consumed..],
@@ -2000,13 +2367,21 @@ impl Renderer {
                     None,
                 );
             }
+            if inline.is_none() && draft.len() == 1 {
+                let room = draft_width.saturating_sub(occupied + 3);
+                if let Some(hint) = hints.iter().find(|s| s.width() <= room) {
+                    let col = cols - gutter - 1 - hint.width();
+                    write!(frame, "\x1b[{col}G{MUTED}{hint}").unwrap();
+                }
+            }
             if !bar.is_empty() {
                 let glyph = if bar.contains(&(i - first)) {
                     "┃"
                 } else {
                     "│"
                 };
-                write!(frame, "\x1b[{cols}G{MUTED}{glyph}").unwrap();
+                let col = cols - gutter;
+                write!(frame, "\x1b[{col}G{MUTED}{glyph}").unwrap();
             }
             frame.push_str(RESET);
         }
@@ -2038,6 +2413,119 @@ mod tests {
     use super::*;
 
     const SURFACE: &str = "\x1b[0;48;2;30;30;30m";
+    const COMPOSER_SURFACE: &str = "\x1b[0;48;2;15;15;15m";
+
+    #[test]
+    fn empty_welcome_keeps_its_tip_until_a_new_session() {
+        const FIRST: &str =
+            "Ask Nexi to explore your codebase, implement features, or review changes.";
+        const SECOND: &str = "Use /resume to find and continue a session in this directory.";
+        const THIRD: &str = "Send a follow-up while Nexi is working to steer the current turn.";
+
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        let size = (88, 30);
+        let start = renderer.render(&mut chat, size);
+        assert!(start.contains("Nexi Agent") && start.contains(FIRST));
+        chat.input(b"/");
+        assert!(renderer.render(&mut chat, (87, 30)).contains(FIRST));
+        chat.input(b"\x03");
+        chat.input(b"start\r");
+        let started = renderer.render(&mut chat, size);
+        assert!(!started.contains(FIRST) && !started.contains("Nexi Agent"));
+        assert!(started.contains(&format!("\x1b[5;1H{BASE}\x1b[K")));
+
+        let dir = tempfile::tempdir().unwrap();
+        for expected in [SECOND, THIRD] {
+            chat.input(b"/new\r");
+            assert!(matches!(
+                chat.session_action.take(),
+                Some(crate::chat::SessionAction::New)
+            ));
+            let session =
+                crate::storage::SessionDir::pending(dir.path(), chrono::Local::now().date_naive());
+            chat.switch_chat(session).unwrap();
+            assert!(chat.messages.is_empty());
+            renderer.reset_session(true);
+            let empty = renderer.render(&mut chat, size);
+            assert!(empty.contains(expected) && !empty.contains(FIRST));
+        }
+        renderer.reset_session(false);
+        assert!(renderer.render(&mut chat, size).contains(THIRD));
+    }
+
+    #[test]
+    fn empty_logo_stays_centered_reflows_and_clears_when_chat_starts() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        renderer.set_color_level(shimmer::ColorLevel::TrueColor);
+        renderer.set_background([37, 42, 50]);
+        let size = (80, 38);
+        let large_logo = logo::rows(80, 30);
+        let first_line = large_logo[0];
+        let start = renderer.render(&mut chat, size).to_owned();
+        let original_top = (renderer.viewport.height - large_logo.len()) / 2 + 1;
+        assert!(start.contains(&format!(
+            "\x1b[22;38;2;67;71;78m\x1b[{original_top};24H{first_line}"
+        )));
+        assert!(!renderer.render(&mut chat, size).contains(first_line));
+
+        chat.input(b"/");
+        let with_menu = renderer.render(&mut chat, (size.0, 35)).to_owned();
+        assert!(renderer.menu_height > 0);
+        let height = renderer.viewport.height;
+        let menu_logo = logo::rows(size.0 - 4, height - 5);
+        assert!(menu_logo.len() < large_logo.len());
+        let top = ((height - menu_logo.len()) / 2 + 1).max(7);
+        let col = (size.0 - menu_logo[0].len()) / 2 + 1;
+        assert!(with_menu.contains(&format!("\x1b[{top};{col}H{}", menu_logo[0])));
+        chat.input(b"\x03");
+        renderer.render(&mut chat, size);
+
+        chat.input(b"first\nsecond\nthird");
+        let multiline = renderer.render(&mut chat, size).to_owned();
+        let new_top = (renderer.viewport.height - large_logo.len()) / 2 + 1;
+        assert_eq!(new_top, original_top - 1);
+        assert!(multiline.contains(&format!("\x1b[{new_top};24H{first_line}")));
+
+        chat.input(b"\r");
+        let populated = renderer.render(&mut chat, size);
+        assert!(!populated.contains(first_line));
+        assert!(populated.contains(&format!("\x1b[{new_top};1H{BASE}\x1b[K")));
+        assert!(populated.contains("first"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let session =
+            crate::storage::SessionDir::pending(dir.path(), chrono::Local::now().date_naive());
+        chat.switch_chat(session).unwrap();
+        renderer.reset_session(true);
+        let start = renderer.render(&mut chat, size);
+        assert!(start.contains(&format!("\x1b[{original_top};24H{first_line}")));
+    }
+
+    #[test]
+    fn empty_logo_respects_compact_geometry_and_color_capabilities() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        let size = (30, 25);
+        let small_logo = logo::rows(26, 12);
+        let first_line = small_logo[0];
+        let compact = renderer.render(&mut chat, size).to_owned();
+        let top = (renderer.viewport.height - small_logo.len()) / 2 + 1;
+        assert!(compact.contains(&format!("{MUTED}\x1b[{top};7H{first_line}")));
+        assert!(!compact.contains("38;2;"));
+
+        renderer.set_color_level(shimmer::ColorLevel::TrueColor);
+        renderer.set_background([250; 3]);
+        let light = renderer.render(&mut chat, size);
+        assert!(light.contains(&format!(
+            "\x1b[22;38;2;215;215;215m\x1b[{top};7H{first_line}"
+        )));
+        assert!(!renderer.render(&mut chat, (30, 10)).contains(first_line));
+
+        renderer.set_color_level(shimmer::ColorLevel::NoColor);
+        assert!(!renderer.render(&mut chat, size).contains(first_line));
+    }
 
     #[test]
     fn slash_suggestions_use_the_divider_and_restore_history() {
@@ -2047,6 +2535,7 @@ mod tests {
         let size = (100, 20);
         renderer.render(&mut chat, size);
         let height = renderer.viewport.height;
+        let footer_row = height - 1;
         chat.input(b"/");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains("› /agents"));
@@ -2058,8 +2547,8 @@ mod tests {
         assert!(frame.find(&heading).unwrap() < frame.find("› /agents").unwrap());
         assert!(frame.contains(&format!("Tab{MUTED} complete")));
         assert!(frame.contains("↑↓"));
-        assert!(frame.contains(&format!("\x1b[{height};4H{BASE}")));
-        assert!(frame.contains(&format!("\x1b[1m1/11{RESET}")));
+        assert!(frame.contains(&format!("\x1b[{footer_row};4H{BASE}")));
+        assert!(frame.contains(&format!("\x1b[1m1/12{RESET}")));
         assert!(!frame.contains(&format!("\x1b[1m1/1{RESET}")));
         assert!(!frame.contains(COMMAND));
         chat.input(b"\x1b[A");
@@ -2070,17 +2559,18 @@ mod tests {
         );
         chat.input(b"\x1b[B");
         for n in 0..9 {
-            chat.commands.register(&format!("/test{n}"), "test", |_| {});
+            chat.commands
+                .register(&format!("/ztest{n}"), "test", |_| {});
         }
         chat.input(b"\x1b[A");
         let frame = renderer.render(&mut chat, size);
-        assert!(frame.contains("\x1b[1;33m › /test8"));
+        assert!(frame.contains("\x1b[1;33m › /ztest8"));
         let total = chat.suggestions().count();
         assert!(frame.contains(&format!("\x1b[1m{total}/{total}")));
-        assert!(!frame.contains("/test2"));
-        let footer = format!("\x1b[{height};4H{BASE}↑↓{MUTED} select");
+        assert!(!frame.contains("/ztest2"));
+        let footer = format!("\x1b[{footer_row};4H{BASE}↑↓{MUTED} select");
         assert!(frame.contains(&footer));
-        assert_eq!(renderer.viewport.height, height - 10);
+        assert_eq!(renderer.viewport.height, height - 11);
         chat.input(b"\x1b[B");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains(&footer));
@@ -2110,22 +2600,22 @@ mod tests {
         renderer.set_background([0; 3]);
         chat.input(b"/prov\t");
         let frame = renderer.render(&mut chat, (9, 20));
-        assert!(frame.contains(&format!("{COMMAND}/prov{SURFACE}")));
-        assert!(frame.contains(&format!("{COMMAND}ider{SURFACE}")));
+        assert!(frame.contains(&format!("{COMMAND}/prov{COMPOSER_SURFACE}")));
+        assert!(frame.contains(&format!("{COMMAND}ider{COMPOSER_SURFACE}")));
         assert!(!frame.contains("Manage providers"));
         chat.input(b" arg ");
         chat.attach_image(1, "/tmp/s.png".into());
         let frame = renderer.render(&mut chat, (80, 24));
-        assert!(frame.contains(&format!("{COMMAND}/provider{SURFACE} arg ")));
+        assert!(frame.contains(&format!("{COMMAND}/provider{COMPOSER_SURFACE} arg ")));
         assert_eq!(
             renderer.links[0].columns.start,
-            TEXT_COL + "/provider arg ".len()
+            TEXT_COL + chat.composer.inset + "/provider arg ".len()
         );
         assert_eq!(chat.draft, "/provider arg [#image 1]");
     }
 
     #[test]
-    fn terminal_background_is_default_until_a_reply_repaints_both_surfaces() {
+    fn terminal_background_tints_user_messages_and_the_inset_composer_field() {
         let mut chat = Chat::default();
         chat.input(b"hello\r");
         chat.messages.push(('●', "`answer`".into()));
@@ -2133,16 +2623,54 @@ mod tests {
         let size = (60, 20);
         let plain = renderer.render(&mut chat, size);
         assert!(!plain.contains("48;") && !plain.contains("38;2;"));
-        for (color, tint) in [
-            ([255; 3], "\x1b[0;48;2;244;244;244m"),
-            ([10, 20, 30], "\x1b[0;48;2;39;48;57m"),
+        assert!(plain.contains(&format!("\x1b[15;1H{BASE}\x1b[K{RESET}")));
+        assert!(plain.contains(&format!("\x1b[19;1H{BASE}\x1b[K{RESET}")));
+        assert!(plain.contains(&format!("\x1b[20;1H{BASE}\x1b[K  {STRONG}local")));
+        assert!(plain.contains(&format!("\x1b[17;1H{BASE}\x1b[K\x1b[3G {ACCENT}›")));
+        assert!(!plain.contains('─'));
+
+        for (color, user, composer) in [
+            (
+                [255; 3],
+                "\x1b[0;48;2;244;244;244m",
+                "\x1b[0;48;2;249;249;249m",
+            ),
+            (
+                [10, 20, 30],
+                "\x1b[0;48;2;39;48;57m",
+                "\x1b[0;48;2;24;34;43m",
+            ),
         ] {
             renderer.set_background(color);
             let frame = renderer.render(&mut chat, size);
-            assert_eq!(frame.matches(&format!("{ACCENT}›{tint} ")).count(), 2);
-            assert!(frame.contains(&format!("●{BASE} \x1b[1;32manswer")));
-            assert!(frame.contains(&format!("{BASE}\x1b[H\x1b[2J")));
+            assert!(frame.contains(&format!("\x1b[3G {ACCENT}›{user} hello")));
+            for row in 9..=11 {
+                assert!(frame.contains(&inset_field(row, 60, user)), "{frame:?}");
+            }
+            assert!(frame.contains(&format!(" {ACCENT}●{BASE} \x1b[1;32manswer")));
+            assert!(frame.contains(&format!("\x1b[15;1H{BASE}\x1b[K{RESET}")));
+            for row in 16..=18 {
+                assert!(frame.contains(&inset_field(row, 60, composer)), "{frame:?}");
+            }
+            assert!(frame.contains(&format!("\x1b[19;1H{BASE}\x1b[K{RESET}")));
+            assert!(frame.contains(&format!("\x1b[20;1H{BASE}\x1b[K  {STRONG}local")));
+            assert!(frame.contains(&format!("\x1b[3G {ACCENT}›{composer} ")));
         }
+
+        chat.input(b"draft");
+        let typed = renderer.render(&mut chat, size);
+        assert!(typed.contains(&format!("\x1b[3G {ACCENT}›\x1b[0;48;2;24;34;43m draft")));
+        assert!(typed.ends_with("\x1b[17;11H\x1b[?25h"));
+        chat.input(b"\x1b[<0;7;17M\x1b[<0;7;17mX");
+        assert_eq!(chat.draft, "dXraft");
+    }
+
+    fn inset_field(row: usize, cols: usize, tint: &str) -> String {
+        format!(
+            "\x1b[{row};1H{BASE}\x1b[K\x1b[3G{tint}{:width$}\x1b[3G",
+            "",
+            width = cols - 4
+        )
     }
 
     #[test]
@@ -2156,14 +2684,14 @@ mod tests {
         assert_eq!(r.render(&mut chat, size).matches('⧉').count(), 2);
         let first = r.viewport.height - r.viewport.total;
         for (offset, col, expected) in [
-            (1, 48, Some(0)),
-            (2, 48, None),
-            (3, 48, None),
-            (4, 47, Some(1)),
-            (4, 50, None),
-            (5, 48, None),
-            (6, 48, None),
-            (7, 48, None),
+            (1, 46, Some(0)),
+            (2, 46, None),
+            (3, 46, None),
+            (4, 45, Some(1)),
+            (4, 49, None),
+            (5, 46, None),
+            (6, 46, None),
+            (7, 46, None),
         ] {
             chat.input(
                 format!(
@@ -2198,11 +2726,11 @@ mod tests {
         chat.messages.push(('●', "test\n".repeat(40)));
         let mut r = Renderer::default();
         assert_eq!(r.render(&mut chat, (40, 15)).matches('⧉').count(), 1);
-        chat.input(b"\x1b[<0;38;1M");
+        chat.input(b"\x1b[<0;36;1M");
         assert_eq!(r.copy_target(&mut chat), Some(1));
         chat.scroll.push(Scroll::Top);
         r.render(&mut chat, (40, 15));
-        chat.input(b"\x1b[<0;38;2M");
+        chat.input(b"\x1b[<0;36;2M");
         assert_eq!(r.copy_target(&mut chat), Some(0));
         assert_eq!(chat.copy_text(0), format!("{pasted}[#image 1]"));
         r.render(&mut chat, (40, 15));
@@ -2267,7 +2795,8 @@ mod tests {
         chat.scroll.push(Scroll::Lines(-1));
         r.render(&mut chat, (60, 24));
         assert!(r.image_at(4, row).is_none());
-        assert_eq!(r.image_at(4, row + 1), Some(Path::new("/tmp/image.png")));
+        assert_eq!(r.image_at(4, row + 1), None);
+        assert_eq!(r.image_at(6, row + 1), Some(Path::new("/tmp/image.png")));
     }
 
     #[test]
@@ -2321,17 +2850,20 @@ mod tests {
         );
         assert_eq!(r.links.len(), 1);
         assert_eq!(r.frame.matches("\x1b[4m").count(), 1);
-        assert!(r.frame.contains(&format!("{RESET}{SURFACE} [#image 1]")));
-        assert_eq!(r.links[0].columns, 11..21);
+        assert!(
+            r.frame
+                .contains(&format!("{RESET}{COMPOSER_SURFACE} [#image 1]"))
+        );
+        assert_eq!(r.links[0].columns, 13..23);
         chat.input(b"\r");
         r.render(&mut chat, (60, 24));
         assert_eq!(r.links.len(), 1);
         assert_eq!(r.frame.matches("\x1b[4m").count(), 1);
         assert!(r.frame.contains(&format!("{RESET}{SURFACE} [#image 1]")));
-        assert_eq!(r.links[0].columns, 7..17);
+        assert_eq!(r.links[0].columns, 9..19);
         let row = r.links[0].row;
-        assert_eq!(r.image_at(17, row), None);
-        chat.input(format!("\x1b[<16;7;{}M", row + 1).as_bytes());
+        assert_eq!(r.image_at(19, row), None);
+        chat.input(format!("\x1b[<16;9;{}M", row + 1).as_bytes());
         let (col, row) = chat.link_click.unwrap();
         assert_eq!(r.image_at(col, row), Some(path));
         r.render(&mut chat, (13, 24));
@@ -2376,12 +2908,17 @@ mod tests {
         chat.input(b"one\ntwo\nthree\nfour\nfive\nsix\nseven\neight");
         let size = (60, 16);
         assert!(r.render(&mut chat, size).contains("↑ 5 lines"));
-        chat.input(b"\x1b[<64;5;13M");
+        let row = chat.composer.area.start + 2;
+        chat.input(format!("\x1b[<64;5;{row}M").as_bytes());
         let frame = r.render(&mut chat, size);
         assert!(frame.contains("↑ 2 lines") && frame.contains("↓ 3 lines"));
-        chat.input(b"\x1b[<0;5;13M\x1b[<0;5;13mX");
-        assert!(chat.draft.contains("fXour"));
-        assert!(r.render(&mut chat, size).ends_with("\x1b[13;6H\x1b[?25h"));
+        let col = TEXT_COL + chat.composer.inset + 1;
+        chat.input(format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}mX").as_bytes());
+        assert!(chat.draft.contains("fXour"), "{:?}", chat.draft);
+        assert!(
+            r.render(&mut chat, size)
+                .ends_with(&format!("\x1b[{row};{}H\x1b[?25h", col + 1))
+        );
         chat.input(b"\x1b[1;129A\x1b[1;129C\x1b[1;129B\x1b[1;129D");
         assert_eq!(chat.cursor, "one\ntwo\nthree\nfX".len());
         chat.input(b"\r");
@@ -2411,7 +2948,9 @@ mod tests {
         let mut r = Renderer::default();
         chat.input("a\nb\nc\nd\ne\n界ab".as_bytes());
         r.render(&mut chat, (80, 24));
-        chat.input(b"\x1b[<0;6;22M\x1b[<0;6;22mX");
+        let row = chat.composer.area.end;
+        let col = TEXT_COL + chat.composer.inset + 2;
+        chat.input(format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}mX").as_bytes());
         r.render(&mut chat, (80, 24));
         assert!(chat.draft.ends_with("界Xab"), "{}", chat.draft);
     }
@@ -2462,7 +3001,11 @@ mod tests {
         chat.input(b"x");
         r.render(&mut chat, size);
         assert_eq!(chat.composer.top, 3);
-        chat.input(b"\x1b[<0;80;22M\x1b[<32;78;18M\x1b[<0;78;18m");
+        let area = chat.composer.area.clone();
+        let bar = thumb(chat.composer.top, 12, area.len());
+        let row = area.start + bar.start + 1;
+        let first = area.start + 1;
+        chat.input(format!("\x1b[<0;78;{row}M\x1b[<32;80;{first}M\x1b[<0;80;{first}m").as_bytes());
         r.render(&mut chat, size);
         assert_eq!(chat.composer.top, 0);
         r.render(&mut chat, (80, 40));
@@ -2472,6 +3015,31 @@ mod tests {
         chat.input(b"\x1b[A\x1b[A\x1b[A");
         r.render(&mut chat, (80, 12));
         assert_eq!(chat.composer.top, 8);
+    }
+
+    #[test]
+    fn composer_hints_hide_for_explicit_lines_and_soft_wraps() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        let size = (70, 24);
+        chat.input(b"One short line");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("Enter send · Ctrl+J newline"));
+        chat.input(b"\nSecond line");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("Second line"));
+        assert!(!frame.contains("Ctrl+J newline"));
+        chat.input(b"\x03");
+        chat.input("a".repeat(65).as_bytes());
+        let frame = renderer.render(&mut chat, size);
+        assert!(!frame.contains("Ctrl+J newline"));
+        assert_eq!(chat.composer.area.len(), 2);
+        assert!(
+            renderer
+                .render(&mut chat, (120, 24))
+                .contains("Ctrl+J newline")
+        );
+        assert_eq!(chat.composer.area.len(), 1);
     }
 
     #[test]
@@ -2571,12 +3139,14 @@ mod tests {
         let mut r = Renderer::default();
         r.set_background([0; 3]);
         let frame = r.render(&mut chat, (10, 12));
-        let (history, composer) = frame.split_once("\x1b[9;1H").unwrap();
-        let fill = format!("{SURFACE}\x1b[K");
-        assert_eq!(history.matches(&fill).count(), 4);
-        assert_eq!(composer.matches(&fill).count(), 3);
+        assert_eq!(frame.matches(&format!("{SURFACE}\x1b[K")).count(), 4);
+        assert_eq!(
+            frame.matches(&format!("{COMPOSER_SURFACE}\x1b[K")).count(),
+            1
+        );
+        assert!(frame.contains(&format!("\x1b[11;1H{BASE}\x1b[K{RESET}")));
         assert!(frame.contains(&format!("\x1b[K {ACCENT}›{SURFACE} abcde")));
-        assert!(frame.contains(&format!("\x1b[K {ACCENT}›{SURFACE} ")));
+        assert!(frame.contains(&format!("\x1b[K {ACCENT}›{COMPOSER_SURFACE} ")));
         assert_eq!(r.history.line(&chat, 0), (' ', ""));
         assert_eq!(r.history.line(&chat, 2), (' ', "界d"));
         assert_eq!(r.history.line(&chat, 3), (' ', ""));
@@ -2584,6 +3154,174 @@ mod tests {
         assert_eq!(r.viewport.total, 3);
         assert_eq!(chat.messages[0].1, "abcde界d");
     }
+    #[test]
+    fn composer_places_usage_below_the_input_and_resets_for_new_session() {
+        let mut chat = Chat::default();
+        chat.status = Some("Review Model".into());
+        chat.context_window = Some(2_000);
+        let mut renderer = Renderer::default();
+        renderer.set_background([0; 3]);
+        let size = (80, 24);
+        let assert_empty = |frame: &str| {
+            assert!(frame.contains(&format!("\x1b[19;1H{BASE}\x1b[K{RESET}")));
+            for row in 20..=22 {
+                assert!(frame.contains(&inset_field(row, size.0, COMPOSER_SURFACE)));
+            }
+            assert!(frame.contains(&format!("\x1b[3G {ACCENT}›")));
+            assert!(frame.contains(&format!("\x1b[23;1H{BASE}\x1b[K{RESET}")));
+            assert!(frame.contains(&format!("\x1b[24;1H{BASE}\x1b[K  {STRONG}Review Model")));
+            assert!(frame.ends_with("\x1b[21;6H\x1b[?25h"));
+            assert!(frame.contains("ctx —"));
+            assert!(!frame.contains(['─', '░']));
+            assert!(!frame.contains("tokens"));
+        };
+        assert_empty(renderer.render(&mut chat, size));
+
+        chat.commit_usage(
+            crate::usage::Usage {
+                input: Some(500),
+                output: Some(20),
+                cached: Some(300),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let populated = renderer.render(&mut chat, size);
+        assert!(populated.contains(&format!("\x1b[18;1H{BASE}\x1b[K{RESET}")));
+        for row in 19..=21 {
+            assert!(populated.contains(&inset_field(row, size.0, COMPOSER_SURFACE)));
+        }
+        assert!(populated.contains(&format!("\x1b[3G {ACCENT}›")));
+        assert!(populated.contains(&format!("\x1b[22;1H{BASE}\x1b[K{RESET}")));
+        assert!(populated.contains(&format!("\x1b[23;1H{BASE}\x1b[K  {STRONG}Review Model")));
+        assert!(populated.contains(&format!(
+            "\x1b[24;1H{BASE}\x1b[K  {ACCENT}↑ {VALUE}500{SECONDARY} · {COMMAND}↓ {VALUE}20{SECONDARY} · {STRONG}520{SECONDARY} tokens"
+        )));
+        assert!(populated.contains(&format!(
+            "\x1b[63Gctx {ACCENT}██{SECONDARY}░░░░░░ {VALUE}25%"
+        )));
+        assert!(populated.contains(&format!(
+            "\x1b[59G{SECONDARY}cache {VALUE}60%{SECONDARY} · {SECONDARY}hit {VALUE}100%"
+        )));
+        assert!(populated.ends_with("\x1b[20;6H\x1b[?25h"));
+        assert!(!populated.contains('─'));
+
+        let narrow = crate::team::strip_ansi(renderer.render(&mut chat, (40, 12)));
+        assert!(narrow.contains("Review Model"));
+        assert!(narrow.contains("ctx 25%"));
+        assert!(narrow.contains("520 tokens"));
+        assert!(!narrow.contains('░'));
+
+        chat.input(b"/new\r");
+        assert!(matches!(
+            chat.session_action,
+            Some(crate::chat::SessionAction::New)
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let session =
+            crate::storage::SessionDir::pending(dir.path(), chrono::Local::now().date_naive());
+        chat.switch_chat(session).unwrap();
+        chat.status = Some("Review Model".into());
+        chat.context_window = Some(2_000);
+        renderer.reset_session(true);
+        assert_empty(renderer.render(&mut chat, size));
+    }
+
+    #[test]
+    fn thinking_and_streaming_leave_a_native_gap_above_the_composer() {
+        let mut chat = Chat::default();
+        chat.status = Some("Review Model".into());
+        chat.input(b"work\r");
+        let mut renderer = Renderer::default();
+        renderer.set_background([0; 3]);
+        for (cols, rows) in [(80, 20), (40, 8)] {
+            let frame = renderer.render(&mut chat, (cols, rows));
+            let top_pad = usize::from(rows >= 12);
+            let gap = rows - 3 - 2 * top_pad;
+            let input = gap + top_pad + 1;
+            assert!(crate::team::strip_ansi(frame).contains("Thinking"));
+            assert!(frame.contains(&format!("\x1b[{gap};1H{BASE}\x1b[K{RESET}")));
+            assert!(frame.contains(&inset_field(input, cols, COMPOSER_SURFACE)));
+            if top_pad > 0 {
+                assert!(frame.contains(&inset_field(gap + 1, cols, COMPOSER_SURFACE)));
+                assert!(frame.contains(&inset_field(input + 1, cols, COMPOSER_SURFACE)));
+            }
+            assert_eq!(renderer.viewport.height, gap - 1);
+        }
+        chat.append_delta("Streaming reply…");
+        let frame = renderer.render(&mut chat, (80, 20));
+        assert!(frame.contains("Streaming reply"));
+        assert!(!frame.contains("Thinking"));
+        assert!(frame.contains(&format!("\x1b[15;1H{BASE}\x1b[K{RESET}")));
+        assert_eq!(renderer.viewport.height, 14);
+    }
+
+    #[test]
+    fn context_meter_fits_without_shortening_the_model_or_effort() {
+        let mut chat = Chat::default();
+        chat.status = Some("(Provider) claude-sonnet-4-profile".into());
+        chat.context_window = Some(200);
+        chat.commit_usage(
+            crate::usage::Usage {
+                input: Some(100),
+                output: Some(4),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let mut frame = String::new();
+        footer(&mut frame, &chat, 58, 24);
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains("(Provider) claude-sonnet-4-profile  default"));
+        assert!(plain.contains("ctx 50%"));
+        assert!(!plain.contains(['█', '░']));
+        frame.clear();
+        footer(&mut frame, &chat, 72, 24);
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains("(Provider) claude-sonnet-4-profile  default"));
+        assert!(plain.contains("ctx ████░░░░ 50%"));
+    }
+
+    #[test]
+    fn usage_drops_separators_before_dropping_counts_in_a_narrow_pane() {
+        let mut chat = Chat::default();
+        chat.context_window = Some(2_000);
+        chat.commit_usage(
+            crate::usage::Usage {
+                input: Some(500),
+                output: Some(20),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let mut frame = String::new();
+        footer(&mut frame, &chat, 36, 24);
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains("↑ 500  ↓ 20  520 tokensctx 25%"), "{plain}");
+        assert!(!plain.contains('·'));
+    }
+
+    #[test]
+    fn composer_drops_provider_before_shortening_model_names() {
+        let mut chat = Chat::default();
+        chat.status = Some("(Long Provider Display Name) claude-sonnet-4-20260601".into());
+        let mut frame = String::new();
+        footer(&mut frame, &chat, 100, 20);
+        assert!(frame.contains(&format!(
+            "{SECONDARY}(Long Provider Display Name) {STRONG}claude-sonnet-4-20260601"
+        )));
+        frame.clear();
+        footer(&mut frame, &chat, 40, 20);
+        assert!(frame.contains(&format!(
+            "{STRONG}claude-sonnet-4-20260601{SECONDARY}  default"
+        )));
+        assert!(!frame.contains("Provider"));
+        frame.clear();
+        footer(&mut frame, &chat, 22, 20);
+        assert!(frame.contains(&format!("{STRONG}claude…01{SECONDARY}  default")));
+        assert_eq!(model_label("(Example) 界界界…🧑‍💻suffix", 7), "界界…ix");
+    }
+
     #[test]
     fn footer_compacts_token_counts_and_keeps_usage_on_the_left() {
         assert_eq!(tokens(999), "999");
@@ -2603,9 +3341,12 @@ mod tests {
         );
         chat.workdir = "~/project".into();
         let mut frame = String::new();
-        assert_eq!(footer(&mut frame, &chat, 180, 20), 1);
-        assert!(frame.contains(&format!("{ACCENT}(Riksa) flash{MUTED} · thinking default · ↑ {BASE}31{MUTED}  ↓ {BASE}32{MUTED} · {BASE}63{MUTED} tokens")));
-        assert!(frame.ends_with(&format!("~/project{RESET}")));
+        assert_eq!(footer(&mut frame, &chat, 180, 20), 2);
+        assert!(frame.contains(&format!(
+            "{SECONDARY}(Riksa) {STRONG}flash{SECONDARY}  default"
+        )));
+        assert!(frame.contains(&format!("{ACCENT}↑ {VALUE}31{SECONDARY} · {COMMAND}↓ {VALUE}32{SECONDARY} · {STRONG}63{SECONDARY} tokens")));
+        assert!(!frame.contains('─'));
         assert!(!frame.contains("cache"));
     }
 
@@ -2623,8 +3364,8 @@ mod tests {
         );
         let mut frame = String::new();
         footer(&mut frame, &chat, 160, 24);
-        let plain = frame.replace(BASE, "").replace(MUTED, "");
-        assert!(!plain.contains("ctx "), "{plain}");
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains("ctx —"), "{plain}");
         assert!(plain.contains("~112 tokens"), "{plain}");
 
         let mut chat = Chat::default();
@@ -2640,8 +3381,8 @@ mod tests {
         );
         frame.clear();
         footer(&mut frame, &chat, 160, 24);
-        let plain = frame.replace(BASE, "").replace(MUTED, "");
-        assert!(plain.contains("ctx 100%"), "{plain}");
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains(" 100%"), "{plain}");
         assert!(plain.contains("123 tokens"), "{plain}");
     }
 
@@ -2667,8 +3408,8 @@ mod tests {
         );
         let mut frame = String::new();
         footer(&mut frame, &chat, 180, 24);
-        let plain = frame.replace(BASE, "").replace(MUTED, "");
-        assert!(plain.contains("ctx 55%"), "{plain}");
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains(" 55%"), "{plain}");
         assert!(plain.contains("cache 80% · hit 100%"), "{plain}");
         let next = Usage {
             input: Some(560),
@@ -2677,8 +3418,8 @@ mod tests {
         chat.update_usage(next, Estimate::fallback(next, None, 50, Default::default()));
         frame.clear();
         footer(&mut frame, &chat, 180, 24);
-        let plain = frame.replace(BASE, "").replace(MUTED, "");
-        assert!(plain.contains("ctx 56%"), "{plain}");
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains(" 56%"), "{plain}");
         assert!(plain.contains("cache 80% · hit 100%"), "{plain}");
         chat.commit_usage(next, Estimate::default());
         assert_eq!(chat.totals.hit_rate(), Some(50.0));
@@ -2698,15 +3439,11 @@ mod tests {
         };
         chat.update_usage(Default::default(), estimate);
 
-        let render = |chat: &mut Chat| {
-            Renderer::default()
-                .render(chat, (140, 20))
-                .replace(BASE, "")
-                .replace(MUTED, "")
-        };
+        let render =
+            |chat: &mut Chat| crate::team::strip_ansi(Renderer::default().render(chat, (140, 20)));
         let live = render(&mut chat);
-        assert!(!live.contains("ctx "));
-        assert!(live.contains("↑ ~2  ↓ ~5 · ~7 tokens · ~10 tok/s"));
+        assert!(live.contains("ctx —"));
+        assert!(live.contains("↑ ~2 · ↓ ~5 · ~7 tokens") && live.contains("~10 tok/s"));
         chat.update_usage(
             crate::usage::Usage {
                 input: Some(31),
@@ -2714,7 +3451,8 @@ mod tests {
             },
             estimate,
         );
-        assert!(render(&mut chat).contains("↑ 31  ↓ ~5 · ~36 tokens · ~10 tok/s"));
+        let partial = render(&mut chat);
+        assert!(partial.contains("↑ 31 · ↓ ~5 · ~36 tokens") && partial.contains("~10 tok/s"));
         chat.finish(Ok(crate::usage::Reply {
             estimate,
             text: "Hi!".into(),
@@ -2726,9 +3464,15 @@ mod tests {
             },
             effort: None,
         }));
-        assert!(render(&mut chat).contains("ctx 3.1% · ↑ 31  ↓ 4 · 35 tokens · 8 tok/s"));
+        let snapshot = render(&mut chat);
+        for field in [" 3.1%", "↑ 31 · ↓ 4 · 35 tokens", "8 tok/s"] {
+            assert!(snapshot.contains(field), "{snapshot}");
+        }
         chat.input(b"again\r");
-        assert!(render(&mut chat).contains("ctx 3.1% · ↑ 31  ↓ 4 · 35 tokens · 8 tok/s"));
+        let snapshot = render(&mut chat);
+        for field in [" 3.1%", "↑ 31 · ↓ 4 · 35 tokens", "8 tok/s"] {
+            assert!(snapshot.contains(field), "{snapshot}");
+        }
         chat.finish(Ok(crate::usage::Reply {
             estimate: Default::default(),
             text: "Done".into(),
@@ -2739,9 +3483,9 @@ mod tests {
             effort: None,
         }));
         let fresh = render(&mut chat);
-        assert!(fresh.contains("↑ 73  ↓ 4 · 77 tokens"), "{fresh}");
+        assert!(fresh.contains("↑ 73 · ↓ 4 · 77 tokens"), "{fresh}");
         assert!(
-            fresh.contains("ctx 4.2%") && !fresh.contains("tok/s"),
+            fresh.contains(" 4.2%") && !fresh.contains("tok/s"),
             "{fresh}"
         );
 
@@ -2763,7 +3507,7 @@ mod tests {
     }
 
     #[test]
-    fn footer_wraps_whole_fields_and_preserves_reported_zeroes() {
+    fn footer_preserves_zero_counts_and_keeps_compact_totals() {
         let mut chat = Chat::default();
         chat.status = Some("(Cloud) model".into());
         chat.workdir = "~/project".into();
@@ -2786,12 +3530,17 @@ mod tests {
             Default::default(),
         );
         frame.clear();
-        assert_eq!(footer(&mut frame, &chat, 100, 24), 1);
-        assert!(frame.contains(&format!("↑ {BASE}100{MUTED}  ↓ {BASE}0{MUTED}")));
+        assert_eq!(footer(&mut frame, &chat, 100, 24), 2);
+        assert!(frame.contains(&format!("{ACCENT}↑ {VALUE}100{SECONDARY} · {COMMAND}↓ {VALUE}0{SECONDARY} · {STRONG}100{SECONDARY} tokens")));
         assert!(!frame.contains("cache"));
         assert!(!frame.contains("total "));
         frame.clear();
-        assert!(footer(&mut frame, &chat, 36, 24) > 1);
+        chat.context_window = Some(2000);
+        assert_eq!(footer(&mut frame, &chat, 24, 24), 2);
+        assert!(frame.contains("default"));
+        let frame = crate::team::strip_ansi(&frame);
+        assert!(frame.contains("100 tokens"));
+        assert!(frame.contains("ctx 5%"));
         assert!(!frame.contains("cache"));
     }
 
@@ -2804,31 +3553,73 @@ mod tests {
         }
         let size = (80, 17);
         r.render(&mut chat, size);
-        assert_eq!(r.viewport.top, 5);
-        chat.input(b"\x1b[<0;80;9M\x1b[<32;73;3M");
+        let height = r.viewport.height;
+        let max = r.viewport.total - height;
+        assert!(max > 0);
+        assert_eq!(r.viewport.top, max);
+        let start = thumb(max, r.viewport.total, height).start;
+        for col in [78, 80] {
+            chat.input(format!("\x1b[<0;{col};{}M\x1b[<32;73;1M", start + 1).as_bytes());
+            r.render(&mut chat, size);
+            assert_eq!(r.viewport.top, max);
+        }
+        chat.input(format!("\x1b[<0;79;{}M\x1b[<32;73;1M", start + 1).as_bytes());
         r.render(&mut chat, size);
         assert_eq!(r.viewport.top, 0);
-        chat.input(b"\x1b[<0;73;3m\x1b[<32;80;12M");
+        chat.input(format!("\x1b[<0;73;1m\x1b[<32;80;{height}M").as_bytes());
         r.render(&mut chat, size);
         assert_eq!(r.viewport.top, 0);
-        chat.input(b"\x1b[<0;80;12M");
+        chat.input(format!("\x1b[<0;79;{height}M").as_bytes());
         r.render(&mut chat, size);
-        assert_eq!(r.viewport.top, 5);
+        assert_eq!(r.viewport.top, max);
         assert!(chat.draft.is_empty());
+    }
+
+    #[test]
+    fn history_scrollbar_keeps_the_user_surface_and_wrapping_intact() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        renderer.set_background([0; 3]);
+        let content = "a".repeat(49);
+        chat.input(format!("{content}\r").as_bytes());
+
+        let frame = renderer.render(&mut chat, (60, 24));
+        assert!(frame.contains(&content));
+        assert!(!frame.contains(&format!("\x1b[59G{BASE}{}", bar_glyph(true))));
+        assert_eq!(renderer.history.width, 49);
+
+        for _ in 0..30 {
+            chat.messages.push(('●', "More history".into()));
+        }
+        chat.scroll.push(Scroll::Top);
+        let frame = renderer.render(&mut chat, (60, 24));
+        assert!(frame.contains(&inset_field(2, 60, SURFACE)));
+        assert!(frame.contains(&content));
+        assert!(frame.contains(&format!("\x1b[59G{BASE}{}", bar_glyph(true))));
+        assert!(frame.contains(&format!("\x1b[56G{SURFACE}{MUTED}⧉")));
+        assert_eq!(renderer.history.width, 49);
+
+        let frame = renderer.render(&mut chat, (27, 24));
+        assert!(!frame.contains(&content));
+        assert!(frame.contains(&format!("\x1b[27G{BASE}{}", bar_glyph(true))));
+        let height = renderer.viewport.height;
+        chat.input(format!("\x1b[<0;27;{height}M").as_bytes());
+        renderer.render(&mut chat, (27, 24));
+        assert_eq!(renderer.viewport.top, renderer.viewport.total - height);
     }
 
     #[test]
     fn footer_reports_last_usage_and_escapes_terminal_controls() {
         let mut chat = Chat::default();
         chat.status = Some("(Cloud) model".into());
-        chat.workdir = "/test/\x1b[2Jdir".into();
+        chat.status = Some("(Cloud) mo\x1b[2Jdel".into());
         chat.context_window = Some(2000);
         let mut r = Renderer::default();
         r.set_background([0; 3]);
         chat.input(b"user\r");
         let frame = r.render(&mut chat, (100, 20));
         assert!(frame.matches(SURFACE).count() >= 2);
-        assert!(!frame.contains("cache") && !frame.contains("—"));
+        assert!(!frame.contains("cache") && frame.contains("ctx —"));
         chat.finish(Ok(crate::usage::Reply {
             estimate: Default::default(),
             text: "hello".into(),
@@ -2841,16 +3632,15 @@ mod tests {
             },
         }));
         let frame = r.render(&mut chat, (100, 20));
-        let frame = frame.replace(BASE, "").replace(MUTED, "");
+        let frame = crate::team::strip_ansi(frame);
         for part in [
-            "ctx 20%",
+            " 20%",
             "↑ 400",
             "↓ 100",
             "500 tokens",
             "cache 20%",
-            "thinking high",
+            "high",
             "(Cloud) model",
-            "dir",
         ] {
             assert!(frame.contains(part), "{part}");
         }
@@ -2894,13 +3684,14 @@ mod tests {
         }));
         let mut frame = String::new();
         footer(&mut frame, &chat, 180, 24);
-        let plain = frame.replace(BASE, "").replace(MUTED, "");
-        assert!(
-            plain.contains(
-                "ctx 26% · ↑ 104K  ↓ 2.4K · 106.4K tokens · 700 tok/s · cache 30% · hit 100%"
-            ),
-            "{plain}"
-        );
+        let plain = crate::team::strip_ansi(&frame);
+        for field in [
+            " 26%",
+            "↑ 104K · ↓ 2.4K · 106.4K tokens",
+            "700 tok/s · cache 30% · hit 100%",
+        ] {
+            assert!(plain.contains(field), "{plain}");
+        }
     }
 
     #[test]
@@ -2926,7 +3717,7 @@ mod tests {
             Default::default(),
         );
         let mut renderer = Renderer::default();
-        let plain = |frame: &str| frame.replace(BASE, "").replace(MUTED, "");
+        let plain = |frame: &str| crate::team::strip_ansi(frame);
         let first = plain(renderer.render(&mut chat, (180, 24)));
         assert!(first.contains("cache 92.2%"), "{first}");
 
@@ -2948,7 +3739,7 @@ mod tests {
         chat.reset_cache();
         assert_eq!(chat.usage.cached, Some(3_800));
         let cleared = plain(renderer.render(&mut chat, (180, 24)));
-        assert!(cleared.contains("↑ 2.3M  ↓ 120"), "{cleared}");
+        assert!(cleared.contains("↑ 2.3M · ↓ 120"), "{cleared}");
         assert!(!cleared.contains("cache "), "{cleared}");
     }
 
@@ -2965,19 +3756,13 @@ mod tests {
         };
         let mut renderer = Renderer::default();
         chat.commit_usage(same_usage, Default::default());
-        let first = renderer
-            .render(&mut chat, (160, 24))
-            .replace(BASE, "")
-            .replace(MUTED, "");
-        assert!(first.contains("↑ 1K  ↓ 200 · 1.2K tokens"), "{first}");
+        let first = crate::team::strip_ansi(renderer.render(&mut chat, (160, 24)));
+        assert!(first.contains("↑ 1K · ↓ 200 · 1.2K tokens"), "{first}");
 
         // Identical per-request usage on the next request must still repaint the footer.
         chat.commit_usage(same_usage, Default::default());
-        let second = renderer
-            .render(&mut chat, (160, 24))
-            .replace(BASE, "")
-            .replace(MUTED, "");
-        assert!(second.contains("↑ 2K  ↓ 400 · 2.4K tokens"), "{second}");
+        let second = crate::team::strip_ansi(renderer.render(&mut chat, (160, 24)));
+        assert!(second.contains("↑ 2K · ↓ 400 · 2.4K tokens"), "{second}");
 
         // Missing provider output marks ↓ and tokens with ~ while leaving ↑ exact.
         chat.finish(Ok(crate::usage::Reply {
@@ -2995,11 +3780,8 @@ mod tests {
             },
             effort: None,
         }));
-        let third = renderer
-            .render(&mut chat, (160, 24))
-            .replace(BASE, "")
-            .replace(MUTED, "");
-        assert!(third.contains("↑ 2.5K  ↓ ~500 · ~3K tokens"), "{third}");
+        let third = crate::team::strip_ansi(renderer.render(&mut chat, (160, 24)));
+        assert!(third.contains("↑ 2.5K · ↓ ~500 · ~3K tokens"), "{third}");
     }
     #[test]
     fn sparse_offsets_across_messages() {
@@ -3063,7 +3845,7 @@ mod tests {
     fn scroll_with_keyboard_and_split_mouse_events() {
         let mut chat = Chat::default();
         let mut r = Renderer::default();
-        chat.input(b"1\r2\r3\r4\r5\r6\r7\r8\rdraft");
+        chat.input(b"1\r2\r3\r4\r5\r6\r7\r8\r9\rdraft");
         let size = (30, 6);
         assert!(r.render(&mut chat, size).contains('┃'));
         assert_eq!(r.viewport.top, 4);
@@ -3076,7 +3858,7 @@ mod tests {
         assert_eq!(r.viewport.top, 0);
         chat.input(b"\x1b[6~");
         r.render(&mut chat, size);
-        assert_eq!(r.viewport.top, 3);
+        assert_eq!(r.viewport.top, 4);
         chat.input(b"\x1b[<65;12;3M");
         r.render(&mut chat, size);
         assert_eq!(r.history.top, None);
@@ -3176,8 +3958,11 @@ mod tests {
             effort: None,
         }));
         let frame = renderer.render(&mut chat, (80, 24));
-        assert!(frame.contains("1 read · 1 command · 1 failed"));
-        assert!(frame.contains("Command failed (exit code 7)") && frame.contains("src/main.rs"));
+        assert!(
+            crate::team::strip_ansi(frame)
+                .contains("1 read · 1 command ▸ · 1 failed · src/main.rs")
+        );
+        assert!(frame.contains("Command failed (exit code 7)"));
         assert_eq!(frame.matches("Done").count(), 1);
         assert_eq!(chat.copy_text(3), "**Done**");
         chat.copy_latest = true;
@@ -3206,10 +3991,12 @@ mod tests {
         chat.status = Some("test".into());
         let mut renderer = Renderer::default();
         let size = (70, 20);
-        assert!(!renderer.render(&mut chat, size).contains("Esc stop"));
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("Enter send · Ctrl+J newline"));
+        assert!(!frame.contains("Esc stop"));
         chat.input(b"hello\r");
         let frame = renderer.render(&mut chat, size);
-        assert!(frame.contains("Enter steer · Esc stop"));
+        assert!(frame.contains("Enter steer · Esc stop · Ctrl+J newline"));
         assert!(!frame.contains("Alt+↑ cancel"));
 
         chat.input(b"first steer\r");
@@ -3217,6 +4004,8 @@ mod tests {
         assert!(frame.contains("Pending steer"));
         assert!(frame.contains("Alt+↑ cancel"));
         assert!(frame.contains("first steer"));
+        let narrow = renderer.render(&mut chat, (50, 20));
+        assert!(narrow.contains("Enter steer · Esc stop"));
 
         chat.input(b"second\nline\r");
         let frame = renderer.render(&mut chat, size);
@@ -3232,7 +4021,7 @@ mod tests {
 
         chat.finish(Err(anyhow::anyhow!("Stopped")));
         let frame = renderer.render(&mut chat, size);
-        assert!(frame.contains("thinking default") && !frame.contains("Esc stop"));
+        assert!(frame.contains("default") && !frame.contains("Esc stop"));
     }
 
     #[test]
@@ -3369,7 +4158,10 @@ mod tests {
         // A new model repaints just as eagerly.
         chat.status = Some("(Acme) m2".to_owned());
         let third = renderer.render(&mut chat, size).to_owned();
-        assert!(third.contains("(Acme) m2"), "{third:?}");
+        assert!(
+            third.contains(&format!("{SECONDARY}(Acme) {STRONG}m2")),
+            "{third:?}"
+        );
         assert!(!third.contains("local"), "{third:?}");
     }
 
@@ -3426,8 +4218,8 @@ mod tests {
         let cframe = cr.render(&mut control, size).to_owned();
         assert_eq!(control.composer.area, area, "same composer region");
         assert_eq!(
-            above_composer(&frame, area.start),
-            above_composer(&cframe, area.start),
+            above_composer(&frame, area.start - 1),
+            above_composer(&cframe, area.start - 1),
             "chat history above the composer is untouched"
         );
     }
@@ -3452,10 +4244,11 @@ mod tests {
                 "rows {rows}: 60% cap, {} > {cap}",
                 area.len()
             );
-            assert!(
-                area.end <= rows - r.footer_lines,
-                "rows {rows}: composer stays above the footer"
+            assert_eq!(
+                area.end + r.footer_lines + 1 + usize::from(rows >= 12),
+                rows
             );
+            assert!(frame.find("local").unwrap() < frame.find("Add provider").unwrap());
             assert!(
                 area.start > 1 + chat.composer.padding,
                 "rows {rows}: history keeps a row above the divider"
@@ -3537,8 +4330,7 @@ mod tests {
                 .providers
                 .insert(format!("provider-{index}"), provider(name));
         }
-        // Long footer wraps on a narrow 28-col screen so `available` is tighter
-        // than `rows * 6 / 10`.
+        // Composer statistics and padding reserve rows above the panel.
         chat.workdir = "/very/long/project/path/that/wraps".into();
         chat.status = Some("(OpenRouter) long-model-name".into());
         open_wizard(&mut chat);
@@ -3563,7 +4355,7 @@ mod tests {
         chat.input(format!("\x1b[<0;3;{delete_row}M").as_bytes());
         let frame = r.render(&mut chat, (60, 24)).to_owned();
         assert!(frame.contains("› Delete provider"), "frame: {frame:?}");
-        // Click below the panel (in the footer): ignored.
+        // Click below the panel in its padding: ignored.
         chat.input(b"\x1b[<0;3;24M");
         let frame = r.render(&mut chat, (60, 24)).to_owned();
         assert!(frame.contains("› Delete provider"));
@@ -3592,26 +4384,26 @@ mod tests {
             );
         }
 
-        // At 120x36 (no scroll), click section heading (ignored) and a setting row.
-        let frame = r.render(&mut chat, (120, 36)).to_owned();
+        // At 120x44 (no scroll), click section heading (ignored) and a setting row.
+        let frame = r.render(&mut chat, (120, 44)).to_owned();
         assert!(frame.contains("why is the sky blue?"));
         let divider = chat.composer.area.start;
         // Row +1 = header, +2 = top gap, +3 = "Compaction" heading, +4 = row 0,
         // +5 = row 1 ("Auto-compact scope").
         chat.input(format!("\x1b[<0;5;{}M", divider + 3).as_bytes());
         assert!(
-            r.render(&mut chat, (120, 36))
+            r.render(&mut chat, (120, 44))
                 .contains("› Auto-compact token limit")
         );
         chat.input(format!("\x1b[<0;5;{}M", divider + 5).as_bytes());
         assert!(
-            r.render(&mut chat, (120, 36))
+            r.render(&mut chat, (120, 44))
                 .contains("› Auto-compact scope")
         );
         // Click above panel and in footer: ignored.
-        chat.input(format!("\x1b[<0;5;{divider}M\x1b[<0;5;36M").as_bytes());
+        chat.input(format!("\x1b[<0;5;{divider}M\x1b[<0;5;44M").as_bytes());
         assert!(
-            r.render(&mut chat, (120, 36))
+            r.render(&mut chat, (120, 44))
                 .contains("› Auto-compact scope")
         );
 
@@ -3746,11 +4538,11 @@ mod tests {
                 .map(|row| history.line(&chat, row).0)
                 .collect();
             if size.1 == 6 {
-                assert_eq!(marks, "◆◆◆›◆");
+                assert_eq!(marks, "◆›◆");
             } else {
-                assert_eq!(marks, " ◆◆◆  ›  ◆ ");
-                assert_eq!(history.start(4), (0, usize::MAX));
-                assert_eq!(history.start(8), (2, 0));
+                assert_eq!(marks, " ◆  ›  ◆ ");
+                assert_eq!(history.start(2), (0, usize::MAX));
+                assert_eq!(history.start(6), (2, 0));
             }
         }
     }
@@ -3858,6 +4650,34 @@ mod tests {
         }
     }
 
+    fn expanded_activity_layout(group: &crate::chat::Activity, pending: usize) -> activity::Rows {
+        let preferences = activity::Preference {
+            expanded: Some(true),
+            earlier: true,
+        };
+        activity::Rows::new(group, pending, false, preferences, None)
+    }
+
+    fn draw_activity(
+        frame: &mut String,
+        group: &crate::chat::Activity,
+        pending: &[crate::chat::Action],
+        row: usize,
+        width: usize,
+        shimmer: shimmer::ShimmerFrame,
+    ) {
+        let layout = expanded_activity_layout(group, pending.len());
+        activity::draw(frame, group, pending, (&layout, row), width, None, shimmer);
+    }
+
+    fn activity_row_is_animated(group: &crate::chat::Activity, pending: usize, row: usize) -> bool {
+        let layout = expanded_activity_layout(group, pending);
+        layout
+            .rows
+            .get(row)
+            .is_some_and(|&row| layout.animation(group, row, pending).0)
+    }
+
     #[test]
     fn activity_renders_received_mail_alignment_truncation_and_round_trip() {
         use crate::{
@@ -3883,12 +4703,14 @@ mod tests {
         let group = Activity {
             actions: vec![
                 Action {
+                    at_ms: None,
                     exec: None,
                     name: "send_message".into(),
                     target: "supervisor/rani".into(),
                     state: ActionState::Succeeded,
                 },
                 Action {
+                    at_ms: None,
                     exec: None,
                     name: "receive_mail".into(),
                     target: "supervisor/rani".into(),
@@ -3915,6 +4737,7 @@ mod tests {
         // Single-row empty wait_agent and legacy wait_agent/team rendering.
         let empty_group = Activity {
             actions: vec![Action {
+                at_ms: None,
                 exec: None,
                 name: "wait_agent".into(),
                 target: "team · no updates".into(),
@@ -3931,12 +4754,14 @@ mod tests {
         let stop_group = Activity {
             actions: vec![
                 Action {
+                    at_ms: None,
                     exec: None,
                     name: "stop_agent".into(),
                     target: "supervisor/worker".into(),
                     state: ActionState::Running,
                 },
                 Action {
+                    at_ms: None,
                     exec: None,
                     name: "stop_agent".into(),
                     target: "supervisor/worker".into(),
@@ -3959,6 +4784,7 @@ mod tests {
         // Narrow widths preserve trailing (failed), +N, and no updates via compact().
         let failed_group = Activity {
             actions: vec![Action {
+                at_ms: None,
                 exec: None,
                 name: "receive_mail".into(),
                 target: "supervisor/long_worker_name (failed)".into(),
@@ -3974,6 +4800,7 @@ mod tests {
 
         let overflow_group = Activity {
             actions: vec![Action {
+                at_ms: None,
                 exec: None,
                 name: "receive_mail".into(),
                 target: "supervisor/a, supervisor/b, supervisor/c +2".into(),
@@ -4042,24 +4869,28 @@ mod tests {
             Activity {
                 actions: vec![
                     Action {
+                        at_ms: None,
                         exec: None,
                         name: "wait_agent".into(),
                         target: "team".into(),
                         state: ActionState::Succeeded,
                     },
                     Action {
+                        at_ms: None,
                         exec: None,
                         name: "receive_mail".into(),
                         target: "supervisor/rani (failed)".into(),
                         state: ActionState::Succeeded,
                     },
                     Action {
+                        at_ms: None,
                         exec: None,
                         name: "complete_agent".into(),
                         target: "supervisor/bima".into(),
                         state: ActionState::Succeeded,
                     },
                     Action {
+                        at_ms: None,
                         exec: None,
                         name: "receive_mail".into(),
                         target: "supervisor/rani, supervisor/bima (completed)".into(),
@@ -4082,6 +4913,7 @@ mod tests {
         );
         let legacy_single = Activity {
             actions: vec![Action {
+                at_ms: None,
                 exec: None,
                 name: restored_group.actions[0].name.clone(),
                 target: restored_group.actions[0].target.clone(),
@@ -4157,6 +4989,7 @@ mod tests {
         // Single running action: only the label shifts across ticks; icon, gap, and target stay fixed.
         let single = Activity {
             actions: vec![Action {
+                at_ms: None,
                 exec: None,
                 name: "exec".into(),
                 target: "cargo test".into(),
@@ -4187,6 +5020,7 @@ mod tests {
         // Empty target falls back to action.name in the target slot and stays unstyled.
         let fallback = Activity {
             actions: vec![Action {
+                at_ms: None,
                 exec: None,
                 name: "context_recall".into(),
                 target: String::new(),
@@ -4204,18 +5038,21 @@ mod tests {
         let grouped = Activity {
             actions: vec![
                 Action {
+                    at_ms: None,
                     exec: None,
                     name: "read".into(),
                     target: "a.rs".into(),
                     state: ActionState::Succeeded,
                 },
                 Action {
+                    at_ms: None,
                     exec: None,
                     name: "wait_agent".into(),
                     target: "team".into(),
                     state: ActionState::Running,
                 },
                 Action {
+                    at_ms: None,
                     exec: None,
                     name: "edit".into(),
                     target: "b.rs".into(),
@@ -4253,18 +5090,21 @@ mod tests {
         let running_group = Activity {
             actions: vec![
                 Action {
+                    at_ms: None,
                     exec: None,
                     name: "read".into(),
                     target: "a.rs".into(),
                     state: ActionState::Succeeded,
                 },
                 Action {
+                    at_ms: None,
                     exec: None,
                     name: "exec".into(),
                     target: "exit 1".into(),
                     state: ActionState::Failed("Failed".into()),
                 },
                 Action {
+                    at_ms: None,
                     exec: None,
                     name: "edit".into(),
                     target: "b.rs".into(),
@@ -4279,11 +5119,15 @@ mod tests {
         assert!(activity_row_is_animated(&running_group, 0, 3));
         assert_eq!(
             render_row(&running_group, 0, 50, 0, ColorLevel::TrueColor),
-            format!(" {ACCENT}⠋{BASE} {MUTED}3 actions · 1 failed{RESET}")
+            format!(
+                " {ACCENT}⠋{BASE} {MUTED}3 actions{RESET} {ACCENT}▾{RESET}{MUTED} · 1 failed{RESET}"
+            )
         );
         assert_eq!(
             render_row(&running_group, 0, 50, 1, ColorLevel::TrueColor),
-            format!(" {ACCENT}⠙{BASE} {MUTED}3 actions · 1 failed{RESET}")
+            format!(
+                " {ACCENT}⠙{BASE} {MUTED}3 actions{RESET} {ACCENT}▾{RESET}{MUTED} · 1 failed{RESET}"
+            )
         );
         assert_eq!(
             render_row(&running_group, 1, 50, 0, ColorLevel::TrueColor),
@@ -4298,12 +5142,14 @@ mod tests {
         let done_group = Activity {
             actions: vec![
                 Action {
+                    at_ms: None,
                     exec: None,
                     name: "read".into(),
                     target: "a.rs".into(),
                     state: ActionState::Succeeded,
                 },
                 Action {
+                    at_ms: None,
                     exec: None,
                     name: "read".into(),
                     target: "b.rs".into(),
@@ -4315,7 +5161,7 @@ mod tests {
         assert!(!activity_row_is_animated(&done_group, 0, 0));
         assert_eq!(
             render_row(&done_group, 0, 50, 0, ColorLevel::TrueColor),
-            format!(" \x1b[32m✓{BASE} {MUTED}2 reads{RESET}")
+            format!(" \x1b[32m✓{BASE} {MUTED}2 reads{RESET} {ACCENT}▾{RESET}")
         );
         assert_eq!(
             render_row(&done_group, 0, 50, 0, ColorLevel::TrueColor),
@@ -4323,7 +5169,9 @@ mod tests {
         );
         assert_eq!(
             render_row(&grouped, 0, 50, 0, ColorLevel::TrueColor),
-            format!(" \x1b[31m!{BASE} {MUTED}1 read · 1 edit · 1 failed{RESET}")
+            format!(
+                " \x1b[31m!{BASE} {MUTED}1 read · 1 edit · 1 action{RESET} {ACCENT}▾{RESET}{MUTED} · 1 failed{RESET}"
+            )
         );
 
         // Narrow truncation slices plain text before inserting ANSI escapes.
@@ -4331,6 +5179,7 @@ mod tests {
         {
             let narrow = Activity {
                 actions: vec![Action {
+                    at_ms: None,
                     exec: None,
                     name: "wait_agent".into(),
                     target: "team".into(),
@@ -4346,6 +5195,7 @@ mod tests {
         // Non-ASCII failure reason uses display width rather than byte length.
         let wide_fail = Activity {
             actions: vec![Action {
+                at_ms: None,
                 exec: None,
                 name: "exec".into(),
                 target: "ok".into(),
@@ -4419,15 +5269,17 @@ mod tests {
         let tick_frame = renderer.render(&mut chat, size).to_owned();
         let tick_plain = crate::team::strip_ansi(&tick_frame);
         assert!(
-            tick_frame.contains(&format!("\x1b[{header_row};1H")),
+            tick_frame.contains(&format!("\x1b[{header_row};3H")),
             "{tick_frame:?}"
         );
         assert!(
-            tick_frame.contains(&format!(" {ACCENT}⠹{BASE} {MUTED}2 actions{RESET}")),
+            tick_frame.contains(&format!(
+                " {ACCENT}⠹{BASE} {MUTED}2 actions{RESET} {ACCENT}▾{RESET}"
+            )),
             "{tick_frame:?}"
         );
         assert!(
-            tick_frame.contains(&format!("\x1b[{running_row};1H")),
+            tick_frame.contains(&format!("\x1b[{running_row};3H")),
             "{tick_frame:?}"
         );
         assert!(tick_plain.contains("Running sleep 1"), "{tick_plain:?}");
@@ -4445,7 +5297,7 @@ mod tests {
         renderer.set_shimmer_tick(3);
         let both = renderer.render(&mut chat, size).to_owned();
         assert!(both.contains("queued draft!"), "{both:?}");
-        assert!(both.contains(&format!("\x1b[{running_row};1H")), "{both:?}");
+        assert!(both.contains(&format!("\x1b[{running_row};3H")), "{both:?}");
 
         // NoColor emits an empty frame on tick-only updates.
         renderer.set_color_level(ColorLevel::NoColor);
@@ -4503,12 +5355,14 @@ mod tests {
             Activity {
                 actions: vec![
                     Action {
+                        at_ms: None,
                         exec: None,
                         name: "stop_agent".into(),
                         target: "worker-a".into(),
                         state: ActionState::Running,
                     },
                     Action {
+                        at_ms: None,
                         exec: None,
                         name: "stop_agent".into(),
                         target: "worker-b".into(),
@@ -4525,6 +5379,32 @@ mod tests {
         let nt_tick = nt_renderer.render(&mut non_tail, (60, 12));
         assert!(crate::team::strip_ansi(nt_tick).contains("Stopping worker-a"));
         assert!(!nt_tick.contains("worker-b") && !nt_tick.contains("2 actions"));
+    }
+
+    #[test]
+    fn chat_rewraps_when_composer_gutters_appear_or_disappear() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        let content = "abcdefghijklmnopqrs";
+        chat.messages.push(('›', content.into()));
+        chat.messages.push(('●', content.into()));
+        chat.waiting = true;
+
+        for (cols, gutter, text_width, wraps) in
+            [(27, 0, 20, false), (28, 2, 17, true), (27, 0, 20, false)]
+        {
+            let frame = renderer.render(&mut chat, (cols, 20));
+            assert_eq!(frame.matches(content).count(), if wraps { 0 } else { 2 });
+            if wraps {
+                assert_eq!(frame.matches(&content[..text_width]).count(), 2);
+            }
+            assert!(
+                crate::team::strip_ansi(frame).contains("Thinking…"),
+                "{frame:?}"
+            );
+            assert_eq!(renderer.history.width, text_width);
+            assert_eq!(renderer.viewport.gutter, gutter);
+        }
     }
 
     #[test]
@@ -4550,7 +5430,8 @@ mod tests {
         let visible_tick = renderer.render(&mut chat, size).to_owned();
         assert!(visible_tick.contains("tail.rs"), "{visible_tick:?}");
         assert!(
-            visible_tick.contains('┃') || visible_tick.contains('│'),
+            visible_tick.contains(&format!("\x1b[39G{BASE}{}", bar_glyph(true)))
+                || visible_tick.contains(&format!("\x1b[39G{BASE}{}", bar_glyph(false))),
             "scrollbar missing on repainted row: {visible_tick:?}"
         );
 
@@ -4571,7 +5452,7 @@ mod tests {
         renderer.set_background([250, 250, 250]);
         renderer.set_accent([240, 198, 116]);
         renderer.set_shimmer_tick(9);
-        renderer.reset_session();
+        renderer.reset_session(false);
         assert_eq!(renderer.shimmer_style.level, ColorLevel::TrueColor);
         assert!(renderer.shimmer_style.light);
         assert_eq!(renderer.shimmer_style.accent, Some([240, 198, 116]));
@@ -4579,17 +5460,18 @@ mod tests {
         assert!(renderer.history.surface.is_some());
 
         let mut chat = Chat::default();
+        chat.input(b"inspect\r");
         chat.progress(Started {
             name: "read".into(),
             target: "x.rs".into(),
         });
-        let light_frame = renderer.render(&mut chat, (60, 12)).to_owned();
+        let light_frame = renderer.render(&mut chat, (60, 20)).to_owned();
         assert!(light_frame.contains("\x1b[22;38;2;"), "{light_frame:?}");
 
         // Calling set_accent with the same RGB keeps the cached size intact.
-        assert_eq!(renderer.size, (60, 12));
+        assert_eq!(renderer.size, (60, 20));
         renderer.set_accent([240, 198, 116]);
-        assert_eq!(renderer.size, (60, 12));
+        assert_eq!(renderer.size, (60, 20));
         renderer.set_accent([200, 150, 80]);
         assert_eq!(renderer.size, (0, 0));
 
@@ -4597,7 +5479,7 @@ mod tests {
         dark.set_color_level(ColorLevel::TrueColor);
         dark.set_background([20, 20, 20]);
         dark.set_accent([240, 198, 116]);
-        let dark_frame = dark.render(&mut chat, (60, 12)).to_owned();
+        let dark_frame = dark.render(&mut chat, (60, 20)).to_owned();
         assert_ne!(light_frame, dark_frame);
         assert!(!shimmer::is_light_rgb([20, 20, 20]));
         assert!(shimmer::is_light_rgb([250, 250, 250]));
@@ -4874,7 +5756,7 @@ mod tests {
         ];
         assert_eq!(
             render_pending(&batch, 0, 60, 2),
-            format!(" {ACCENT}⠹{BASE} {MUTED}2 actions{RESET}")
+            format!(" {ACCENT}⠹{BASE} {MUTED}2 actions{RESET} {ACCENT}▾{RESET}")
         );
         assert_eq!(
             crate::team::strip_ansi(&render_pending(&batch, 1, 60, 2)),
@@ -4904,7 +5786,7 @@ mod tests {
         let size = (60, 12);
         let _ = renderer.render(&mut chat, size);
 
-        // First pending call appears beneath streaming ● (not muted ◦) with its normal label.
+        // Streaming text shows the assistant marker until the call is committed.
         chat.progress(Progress::Calling(vec![StreamingCall {
             index: 0,
             name: "write".into(),
@@ -4988,7 +5870,7 @@ mod tests {
         }]));
         assert_eq!(renderer.render(&mut chat, size), "");
 
-        // Commentary preserves pending_calls (no Thinking… flash); Started switches to ◦ + Writing.
+        // Commentary preserves pending calls, and Started switches to an active Writing row.
         chat.scroll.push(Scroll::Bottom);
         chat.progress(Progress::Commentary("Applying layout update…".into()));
         let comm = crate::team::strip_ansi(renderer.render(&mut chat, size));

@@ -1,6 +1,6 @@
 //! One inline command inspector, with a fixed toolbar and a scrollable body.
 use super::*;
-use crate::chat::{Action, ActionState, ExecDetail, ExecKey};
+use crate::chat::{Action, ActionState, Activity, ExecDetail, ExecKey};
 
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,76 @@ const PANEL_INDENT: &str = "   ";
 const CHAIN_DELAY: Duration = Duration::from_millis(180);
 
 type Key = (usize, usize);
+
+pub(super) fn command_preview(command: &str) -> &str {
+    // Skip a working-directory prefix only when it has a simple operand.
+    let command = command.trim();
+    let Some((directory, remainder)) = command
+        .strip_prefix("cd ")
+        .and_then(|s| s.split_once(" && "))
+    else {
+        return command;
+    };
+    let directory = directory
+        .trim()
+        .strip_prefix("-- ")
+        .unwrap_or(directory.trim());
+    let quoted = ['\'', '"'].into_iter().any(|quote| {
+        directory
+            .strip_prefix(quote)
+            .and_then(|s| s.strip_suffix(quote))
+            .is_some_and(|s| !s.is_empty() && !s.contains(quote))
+    });
+    let bare = !directory.is_empty()
+        && directory
+            .chars()
+            .all(|c| !c.is_whitespace() && !";&|<>()`\\'\"".contains(c));
+    if (quoted || bare) && !remainder.trim().is_empty() {
+        remainder.trim_start()
+    } else {
+        command
+    }
+}
+
+pub(super) fn draw_group_preview(frame: &mut String, group: &Activity, width: usize) {
+    const SEPARATOR: &str = " · ";
+    let width = width.saturating_sub(SEPARATOR.width());
+    if width < 5 {
+        return;
+    }
+    let commands = group
+        .actions
+        .iter()
+        .filter(|action| action.name == "exec")
+        .count();
+    let shell_heavy = commands > group.actions.len() / 2;
+    let target = group
+        .actions
+        .iter()
+        .filter(|action| action.state == ActionState::Succeeded && !action.target.trim().is_empty())
+        .max_by_key(|action| (action.name == "exec") == shell_heavy);
+    let Some(action) = target else {
+        return;
+    };
+    let target = clean(&crate::team::strip_ansi(&action.target));
+    let target = target.lines().next().unwrap_or_default().trim();
+    let preview = if action.name == "exec" {
+        command_preview(target)
+    } else {
+        target
+    };
+    if preview.is_empty() {
+        return;
+    }
+    write!(frame, "{MUTED}{SEPARATOR}{RESET}").unwrap();
+    if preview.width() <= width {
+        frame.push_str(preview);
+    } else if action.name == "exec" {
+        write!(frame, "{}…", prefix(preview, width - 1)).unwrap();
+    } else {
+        frame.push_str(&compact(preview, width));
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Part {
@@ -47,16 +117,9 @@ fn detail(action: &Action) -> Option<&ExecDetail> {
         .then_some(action.exec.as_ref())?
 }
 
-pub(super) fn command_width(cols: usize, width: usize) -> usize {
-    width.saturating_sub(2 * usize::from(copy_column(cols).is_some()))
-}
-
 fn clipped(action: &Action, exec: &ExecDetail, width: usize) -> bool {
-    let label = match &action.state {
-        ActionState::Failed(reason) => reason.as_str(),
-        _ => "Ran",
-    };
-    exec.command.contains('\n') || label.width() + 1 + action.target.width() > width
+    exec.command.contains('\n')
+        || activity::action_label(action).width() + 1 + action.target.width() > width
 }
 
 fn add_lines(lines: &mut Vec<String>, text: &str, width: usize) {
@@ -84,7 +147,7 @@ impl Panel {
         let mut lines = Vec::new();
         let body_width = cols.saturating_sub(PANEL_INDENT.len() + 6).max(1);
         let has_output = !exec.output.is_empty();
-        if clipped(action, exec, command_width(cols, width)) || !has_output {
+        if clipped(action, exec, width.saturating_sub(2)) || !has_output {
             add_lines(&mut lines, &exec.command, body_width);
         }
         let mut divider = None;
@@ -266,20 +329,13 @@ impl Inspector {
         }
     }
 
-    // Map a visual offset back to its action, or to a row inside the inspector.
-    pub(super) fn row(&self, id: usize, tree: bool, offset: usize) -> Result<usize, usize> {
-        let rows = self.rows(id);
-        if rows == 0 {
-            return Ok(offset);
-        }
-        let first = self.selected.unwrap().1 + usize::from(tree) + 1;
-        if offset < first {
-            Ok(offset)
-        } else if offset < first + rows {
-            Err(offset - first)
-        } else {
-            Ok(offset - rows)
-        }
+    pub(super) fn selected_index(&self, id: usize) -> Option<usize> {
+        let (group, index) = self.selected?;
+        (group == id).then_some(index)
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.panel.is_some()
     }
 
     pub(super) fn draw(
@@ -287,9 +343,8 @@ impl Inspector {
         frame: &mut String,
         row: usize,
         style: shimmer::ShimmerStyle,
-        count: usize,
+        continues: bool,
     ) {
-        let continues = self.selected.is_some_and(|(_, index)| index + 1 < count);
         let feedback = self
             .feedback
             .filter(|(key, _, _)| Some(*key) == self.selected)
@@ -308,25 +363,20 @@ impl Inspector {
                 .is_some_and(|p| p.compact() && p.has_output)
     }
 
-    pub(super) fn icon(
-        &self,
-        frame: &mut String,
-        key: Key,
-        action: &Action,
-        cols: usize,
-        width: usize,
-    ) {
-        let Some(exec) = detail(action) else { return };
-        let Some(col) = copy_column(cols) else { return };
-        let arrow = if self.selected == Some(key) {
-            "▾"
+    pub(super) fn arrow(&self, key: Key, action: &Action, width: usize) -> Option<&'static str> {
+        let exec = detail(action)?;
+        if self.selected == Some(key) {
+            Some("▾")
         } else if !exec.output.is_empty() || clipped(action, exec, width) {
-            "▸"
+            Some("▸")
         } else {
-            " "
-        };
-        if !self.show_inline_copy(key) {
-            write!(frame, "\x1b[{}G{MUTED}{arrow}{RESET}", col - 2).unwrap();
+            None
+        }
+    }
+
+    pub(super) fn icon(&self, frame: &mut String, key: Key, action: &Action, col: Option<usize>) {
+        let Some(col) = col else { return };
+        if detail(action).is_none() || !self.show_inline_copy(key) {
             return;
         }
         let icon = match self.feedback {
@@ -334,7 +384,7 @@ impl Inspector {
             Some((k, Part::Command, false)) if k == key => "×",
             _ => "⧉",
         };
-        write!(frame, "\x1b[{}G{MUTED}{arrow} {icon}{RESET}", col - 2).unwrap();
+        write!(frame, "\x1b[{col}G{MUTED}{icon}{RESET}").unwrap();
     }
 }
 
@@ -377,19 +427,25 @@ impl History {
         inspector.epoch = inspector.epoch.wrapping_add(1);
     }
 
-    pub(super) fn reveal_exec(&mut self, chat: &Chat, visible: usize) {
+    pub(super) fn reveal_exec(&mut self, visible: usize) {
         if !std::mem::take(&mut self.inspector.reveal) {
             return;
         }
         let Some((id, index)) = self.inspector.selected else {
             return;
         };
-        let tree = tree_at(chat, id);
+        let Some(offset) = self.activity.get(&id).and_then(|layout| {
+            layout
+                .rows
+                .iter()
+                .position(|row| *row == activity::Row::Action(index))
+        }) else {
+            return;
+        };
         let row = id
             + self.extra.partition_point(|&(msg, _)| msg < id)
             + usize::from(self.padded)
-            + usize::from(tree)
-            + index;
+            + offset;
         let bottom = row + 1 + self.inspector.rows(id);
         let top = self
             .top
@@ -398,13 +454,95 @@ impl History {
     }
 }
 
-fn tree_at(chat: &Chat, id: usize) -> bool {
-    let pending = if merged_pending_id(chat) == Some(id) {
-        chat.pending_calls.len()
-    } else {
-        0
-    };
-    chat.activities[&id].actions.len() + pending > 1
+impl History {
+    fn activity_at(
+        &self,
+        chat: &Chat,
+        visual: usize,
+    ) -> Option<(usize, &activity::Rows, activity::Row)> {
+        if let Some(VirtualRow::Pending(row)) = self.virtual_row(chat, visual) {
+            let layout = &self.pending_activity;
+            return Some((chat.messages.len(), layout, *layout.rows.get(row)?));
+        }
+        let (id, offset) = self.start(visual);
+        let layout = self.activity.get(&id)?;
+        let offset = offset.checked_sub(usize::from(self.padded))?;
+        Some((id, layout, *layout.rows.get(offset)?))
+    }
+
+    fn visible_activity_group(&self, chat: &Chat, view: Viewport) -> Option<usize> {
+        let first = view.height.saturating_sub(view.total);
+        let mut latest = None;
+        let mut inspected = None;
+        for row in (first..view.height).rev() {
+            let Some((id, layout, _)) = self.activity_at(chat, view.top + row - first) else {
+                continue;
+            };
+            if !layout.tree {
+                continue;
+            }
+            if self.activity_focus == Some(id) {
+                return Some(id);
+            }
+            if self.inspector.selected_index(id).is_some() {
+                inspected = Some(id);
+            }
+            latest.get_or_insert(id);
+        }
+        inspected.or(latest)
+    }
+
+    fn focus_activity(&mut self, id: usize, reveal: bool) {
+        let old = self.activity_focus.replace(id);
+        if old != Some(id) {
+            self.activity_dirty = [self.activity_dirty, old, Some(id)]
+                .into_iter()
+                .flatten()
+                .min();
+        }
+        self.activity_reveal = reveal;
+    }
+
+    pub(super) fn reveal_activity(&mut self, visible: usize) {
+        if !std::mem::take(&mut self.activity_reveal) {
+            return;
+        }
+        let Some(id) = self.activity_focus else {
+            return;
+        };
+        let row = if self.activity.contains_key(&id) {
+            id + self.extra.partition_point(|&(msg, _)| msg < id) + usize::from(self.padded)
+        } else {
+            self.indexed + self.extra.len() + usize::from(self.padded)
+        };
+        let top = self.top.unwrap_or_else(|| {
+            (self.indexed + self.extra.len() + self.pending_activity.rows.len())
+                .saturating_sub(visible)
+        });
+        self.top = Some(
+            top.min(row)
+                .max(row.saturating_add(1).saturating_sub(visible)),
+        );
+    }
+
+    fn set_activity_preference(
+        &mut self,
+        id: usize,
+        expanded: Option<bool>,
+        earlier: Option<bool>,
+    ) {
+        let preference = self.activity_preferences.entry(id).or_default();
+        if let Some(expanded) = expanded {
+            preference.expanded = Some(expanded);
+        }
+        if let Some(earlier) = earlier {
+            preference.earlier = earlier;
+            if earlier && preference.expanded == Some(false) {
+                preference.expanded = None;
+            }
+        }
+        self.activity_dirty = Some(self.activity_dirty.map_or(id, |prev| prev.min(id)));
+    }
 }
 
 impl Renderer {
@@ -420,9 +558,11 @@ impl Renderer {
 
     fn exec_input_at(&mut self, chat: &mut Chat, now: Instant) -> Option<CopyRequest> {
         let view = self.viewport;
-        let cols = self.size.0;
+        let cols = self.size.0.saturating_sub(2 * view.gutter);
         let mut selected = self.history.inspector.selected;
         let mut copy = None;
+        let first = view.height.saturating_sub(view.total);
+        let mut group_toggle = None;
         let key = chat.exec_key.take();
         if let Some(key) = key {
             let mut keys = chat.activities.iter().flat_map(|(&id, group)| {
@@ -440,6 +580,55 @@ impl Renderer {
                     .find(|k| selected.is_none_or(|s| *k < s))
                     .or(selected),
                 ExecKey::Newer => keys.find(|k| selected.is_none_or(|s| *k > s)).or(selected),
+                ExecKey::Group | ExecKey::Earlier => {
+                    let target = self
+                        .history
+                        .visible_activity_group(chat, view)
+                        .and_then(|id| {
+                            let layout = self.history.activity.get(&id).or_else(|| {
+                                (id == chat.messages.len())
+                                    .then_some(&self.history.pending_activity)
+                            })?;
+                            layout.tree.then_some((id, layout))
+                        });
+                    if let Some((id, layout)) = target {
+                        if key == ExecKey::Group {
+                            group_toggle = Some((id, Some(!layout.expanded), None));
+                        } else if layout
+                            .rows
+                            .iter()
+                            .any(|row| matches!(row, activity::Row::Earlier(_)))
+                        {
+                            group_toggle = Some((id, None, Some(!layout.earlier)));
+                        }
+                    }
+                    selected
+                }
+                ExecKey::PreviousGroup | ExecKey::NextGroup => {
+                    let focus = self.history.visible_activity_group(chat, view);
+                    let pending = self
+                        .history
+                        .pending_activity
+                        .tree
+                        .then_some(chat.messages.len());
+                    let mut groups = self
+                        .history
+                        .activity
+                        .iter()
+                        .filter_map(|(&id, layout)| layout.tree.then_some(id))
+                        .chain(pending);
+                    let target = match key {
+                        ExecKey::PreviousGroup => groups
+                            .rev()
+                            .find(|id| focus.is_none_or(|focus| *id < focus)),
+                        _ => groups.find(|id| focus.is_none_or(|focus| *id > focus)),
+                    }
+                    .or(focus);
+                    if let Some(id) = target {
+                        self.history.focus_activity(id, true);
+                    }
+                    selected
+                }
                 ExecKey::Output => {
                     copy = Some(Part::Output);
                     selected
@@ -449,9 +638,8 @@ impl Renderer {
         if selected.is_some() && std::mem::take(&mut chat.copy_latest) {
             copy = Some(Part::Command);
         }
-        let first = view.height.saturating_sub(view.total);
         let inspector = &self.history.inspector;
-        let width = command_width(cols, self.history.width);
+        let width = self.history.width;
         let mut inline = None;
         let mut top = inspector.panel.as_ref().map_or(0, |panel| panel.top);
         let mut edge_since = inspector.edge_since;
@@ -470,6 +658,7 @@ impl Renderer {
             now.duration_since(*edge_since.get_or_insert(now)) >= CHAIN_DELAY
         };
         let mut scroll = std::mem::take(&mut chat.scroll);
+        let chat_ref = &*chat;
         scroll.retain(|event| {
             let (col, row, wheel) = match *event {
                 Scroll::Press {
@@ -486,20 +675,29 @@ impl Renderer {
                 }
                 _ => return true,
             };
-            if !(first..view.height).contains(&row) || col >= cols {
-                return true;
-            }
-            let (id, start) = self.history.start(view.top + row - first);
-            let Some(group) = chat.activities.get(&id) else {
+            let Some(col) = col.checked_sub(view.gutter) else {
                 return true;
             };
-            if start == usize::MAX || (self.history.padded && start == 0) {
+            if !(first..view.height).contains(&row) || !(1..cols).contains(&col) {
                 return true;
             }
-            let tree = tree_at(chat, id);
-            let offset = start - usize::from(self.history.padded);
-            match inspector.row(id, tree, offset) {
-                Err(line) if (PANEL_INDENT.len() + 1..=cols - 2).contains(&col) => {
+            let Some((id, layout, row)) =
+                self.history.activity_at(chat_ref, view.top + row - first)
+            else {
+                return true;
+            };
+            match row {
+                activity::Row::Header if wheel.is_none() => {
+                    group_toggle = Some((id, Some(!layout.expanded), None));
+                    false
+                }
+                activity::Row::Earlier(_) if wheel.is_none() => {
+                    group_toggle = Some((id, None, Some(!layout.earlier)));
+                    false
+                }
+                activity::Row::Panel(line)
+                    if (PANEL_INDENT.len() + 1..=cols - 2).contains(&col) =>
+                {
                     let panel = inspector.panel.as_ref().unwrap();
                     if let Some(n) = wheel {
                         return pass_to_chat(panel, n);
@@ -519,9 +717,12 @@ impl Renderer {
                     }
                     false
                 }
-                Ok(row) if wheel.is_none() && row >= usize::from(tree) => {
-                    let index = row - usize::from(tree);
-                    let Some(action) = group.actions.get(index) else {
+                activity::Row::Action(index) if wheel.is_none() => {
+                    let Some(action) = chat_ref
+                        .activities
+                        .get(&id)
+                        .and_then(|group| group.actions.get(index))
+                    else {
                         return true;
                     };
                     let Some(exec) = detail(action) else {
@@ -547,10 +748,32 @@ impl Renderer {
             }
         });
         chat.scroll = scroll;
+        if let Some((id, expanded, earlier)) = group_toggle {
+            self.history.set_activity_preference(id, expanded, earlier);
+            self.history.focus_activity(id, false);
+            if expanded == Some(false) && selected.is_some_and(|key| key.0 == id) {
+                selected = None;
+            }
+        }
+        if selected != self.history.inspector.selected
+            && let Some((id, _)) = selected
+            && self
+                .history
+                .activity
+                .get(&id)
+                .is_some_and(|layout| layout.tree)
+        {
+            self.history.focus_activity(id, false);
+        }
         let inspector = &mut self.history.inspector;
         inspector.edge_since = edge_since;
         if selected != inspector.selected {
-            inspector.dirty_from = inspector.selected.map(|key| key.0);
+            inspector.dirty_from = inspector
+                .selected
+                .into_iter()
+                .chain(selected)
+                .map(|key| key.0)
+                .min();
             inspector.selected = selected;
             inspector.reveal = true;
             inspector.feedback = None;
@@ -585,16 +808,106 @@ mod tests {
     use crate::llm::Progress;
 
     fn command(chat: &mut Chat, command: &str, output: &str) {
+        action(chat, "exec", command, Some(output), None);
+    }
+
+    fn action(
+        chat: &mut Chat,
+        name: &str,
+        target: &str,
+        output: Option<&str>,
+        error: Option<&str>,
+    ) {
         chat.progress(Progress::Started {
-            name: "exec".into(),
-            target: command.into(),
+            name: name.into(),
+            target: target.into(),
         });
-        chat.progress(Progress::ExecOutput(output.into()));
+        if let Some(output) = output {
+            chat.progress(Progress::ExecOutput(output.into()));
+        }
         chat.progress(Progress::Finished {
-            error: None,
+            error: error.map(str::to_owned),
             name: None,
             target: None,
         });
+    }
+
+    #[test]
+    fn collapsed_group_previews_an_actual_command_without_the_directory_prefix() {
+        let mut chat = Chat::default();
+        command(
+            &mut chat,
+            "cd /home/user/nexi-agent && rg -n 'activity' src",
+            "",
+        );
+        command(
+            &mut chat,
+            "cd '/home/user/nexi agent' && sed -n '110,190p' src/view/activity.rs",
+            "",
+        );
+        let mut renderer = Renderer::default();
+        let frame = crate::team::strip_ansi(renderer.render(&mut chat, (90, 20)));
+        assert!(
+            frame.contains("✓ 2 commands ▸ · sed -n '110,190p' src/view/activity.rs"),
+            "{frame}"
+        );
+        assert!(!frame.contains("/home/user"));
+
+        let group = &chat.activities[&0];
+        let rows = activity::Rows::new(group, 0, false, Default::default(), None);
+        let mut header = String::new();
+        activity::draw(
+            &mut header,
+            group,
+            &[],
+            (&rows, 0),
+            24,
+            None,
+            Default::default(),
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&header),
+            " ✓ 2 commands ▸ · sed -n '…"
+        );
+        assert_eq!(
+            command_preview("cd '/tmp/a && b' && rg Cargo"),
+            "cd '/tmp/a && b' && rg Cargo"
+        );
+        assert_eq!(
+            command_preview("cd /tmp; echo done && rg Cargo"),
+            "cd /tmp; echo done && rg Cargo"
+        );
+    }
+
+    #[test]
+    fn mixed_group_previews_a_file_and_gives_failure_information_priority() {
+        let mut chat = Chat::default();
+        action(&mut chat, "read", "src/view/activity.rs", None, None);
+        action(&mut chat, "exec", "cargo check", None, Some("Failed"));
+        let mut renderer = Renderer::default();
+        let frame = crate::team::strip_ansi(renderer.render(&mut chat, (90, 20)));
+        assert!(
+            frame.contains("! 1 read · 1 command ▸ · 1 failed · src/view/activity.rs"),
+            "{frame}"
+        );
+        assert!(frame.contains("Failed cargo check"), "{frame}");
+
+        let group = &chat.activities[&0];
+        let rows = activity::Rows::new(group, 0, false, Default::default(), None);
+        let mut header = String::new();
+        activity::draw(
+            &mut header,
+            group,
+            &[],
+            (&rows, 0),
+            25,
+            None,
+            Default::default(),
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&header),
+            " ! 2 actions ▸ · 1 failed"
+        );
     }
 
     fn press(renderer: &mut Renderer, chat: &mut Chat, col: usize, row: usize) -> Option<String> {
@@ -686,15 +999,13 @@ mod tests {
             (-100, true),
             (-3, false),
         ] {
+            let previous = r.history.inspector.panel.as_ref().unwrap().top;
             chat.scroll.push(Scroll::Wheel { col: 9, row, delta });
             r.exec_input(&mut chat);
             assert!(chat.scroll.is_empty());
-            let frame = r.render(&mut chat, size);
-            assert_eq!(
-                frame.contains("line"),
-                moved,
-                "wheel delta {delta} repainted the panel unexpectedly"
-            );
+            r.render(&mut chat, size);
+            let panel = r.history.inspector.panel.as_ref().unwrap();
+            assert_eq!(panel.top != previous, moved, "wheel delta {delta}");
         }
     }
 
@@ -702,8 +1013,8 @@ mod tests {
     fn panel_edges_pass_wheel_and_page_events_to_history_in_order() {
         let mut chat = Chat::default();
         let mut r = Renderer::default();
-        for _ in 0..40 {
-            command(&mut chat, "true", "");
+        for index in 0..40 {
+            chat.messages.push(('●', format!("History row {index}")));
         }
         command(&mut chat, "seq 1 60", &"line\n".repeat(60));
         let size = (70, 30);
@@ -743,25 +1054,28 @@ mod tests {
     fn tree_clicks_scroll_and_copy_full_text_without_moving_history() {
         let mut chat = Chat::default();
         let mut r = Renderer::default();
+        chat.waiting = true;
         let cmd = "printf 'first'\nprintf 'second'";
         let output = (0..60).map(|n| format!("line {n}\n")).collect::<String>();
         command(&mut chat, cmd, &output);
         command(&mut chat, "true", "");
         let size = (72, 36);
         let frame = r.render(&mut chat, size);
-        assert!(frame.contains("\x1b[68G") && frame.contains("▸ ⧉"));
+        assert!(frame.contains("\x1b[68G"));
+        assert!(crate::team::strip_ansi(frame).contains("Ran ▸ printf 'first'"));
         let first = r.viewport.height - r.viewport.total + 2;
-        assert_eq!(press(&mut r, &mut chat, 70, first).as_deref(), Some(cmd));
-        assert!(press(&mut r, &mut chat, 69, first).is_none());
+        assert_eq!(press(&mut r, &mut chat, 68, first).as_deref(), Some(cmd));
+        assert!(press(&mut r, &mut chat, 67, first).is_none());
+        assert!(press(&mut r, &mut chat, 71, first).is_none());
         assert!(r.history.inspector.selected.is_none());
-        assert!(press(&mut r, &mut chat, 68, first).is_none());
+        assert!(press(&mut r, &mut chat, 8, first).is_none());
         let frame = r.render(&mut chat, size);
-        assert!(frame.contains("▾") && !frame.contains("▾ ⧉"));
+        assert!(crate::team::strip_ansi(frame).contains("Ran ▾ printf 'first'"));
         let guide = format!(" {MUTED}│{BASE} ");
         assert!(frame.contains("├ Output ") && frame.contains("line 0"));
         assert_eq!(frame.matches(&guide).count(), r.history.inspector.rows(0));
         let row = r.viewport.height - r.viewport.total + 2;
-        assert!(press(&mut r, &mut chat, 70, row).is_none());
+        assert!(press(&mut r, &mut chat, 68, row).is_none());
         let top = r.viewport.top;
         chat.input(format!("\x1b[<65;8;{}M", row + 5).as_bytes());
         r.exec_input(&mut chat);
@@ -772,13 +1086,13 @@ mod tests {
                 && !frame.contains("printf 'second'")
         );
         assert_eq!(r.viewport.top, top);
-        assert_eq!(press(&mut r, &mut chat, 51, row + 2).as_deref(), Some(cmd));
+        assert_eq!(press(&mut r, &mut chat, 49, row + 2).as_deref(), Some(cmd));
         assert_eq!(
-            press(&mut r, &mut chat, 65, row + 2).as_deref(),
+            press(&mut r, &mut chat, 63, row + 2).as_deref(),
             Some(output.as_str())
         );
         let next = row + 1 + r.history.inspector.rows(0);
-        assert_eq!(press(&mut r, &mut chat, 70, next).as_deref(), Some("true"));
+        assert_eq!(press(&mut r, &mut chat, 68, next).as_deref(), Some("true"));
         press(&mut r, &mut chat, 8, row);
         assert!(!r.render(&mut chat, size).contains("╭"));
         assert_eq!(r.history.inspector.rows(0), 0);
@@ -796,8 +1110,8 @@ mod tests {
             r.exec_input(&mut chat);
             let frame = r.render(&mut chat, (64, 25));
             assert!(
-                frame.contains("▾ ⧉")
-                    && frame.contains("hi")
+                crate::team::strip_ansi(frame).contains("Ran ▾ echo hi")
+                    && frame.contains("\x1b[60G")
                     && !frame.contains("├ Output ")
                     && !frame.contains("\x1b[31mhi")
             );
@@ -813,11 +1127,11 @@ mod tests {
             assert_eq!(chat.scroll.len(), 1);
             r.render(&mut chat, (64, 25));
             assert_eq!(
-                press(&mut r, &mut chat, 62, row).as_deref(),
+                press(&mut r, &mut chat, 60, row).as_deref(),
                 Some("echo hi")
             );
             assert_eq!(
-                press(&mut r, &mut chat, 60, row + 2).unwrap(),
+                press(&mut r, &mut chat, 58, row + 2).unwrap(),
                 "\x1b[31mhi\x1b[0m\n"
             );
             chat.input(b"\x15");
@@ -829,6 +1143,218 @@ mod tests {
                 r.render(&mut chat, (cols, 18));
             }
         }
+    }
+
+    #[test]
+    fn live_group_limits_recent_rows_and_keeps_failures_visible_when_collapsed() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        chat.waiting = true;
+        command(&mut chat, "early successful command", "");
+        chat.progress(Progress::Started {
+            name: "exec".into(),
+            target: "early failing command".into(),
+        });
+        chat.progress(Progress::Finished {
+            error: Some("Failed".into()),
+            name: None,
+            target: None,
+        });
+        for i in 0..6 {
+            command(&mut chat, &format!("later command {i}"), "");
+        }
+
+        let size = (90, 30);
+        let frame = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert!(frame.contains("8 actions ▾") && frame.contains("2 earlier actions ▸"));
+        assert!(frame.contains("early failing command") && frame.contains("later command 5"));
+        assert!(!frame.contains("early successful command") && !frame.contains("later command 0"));
+
+        // The keyboard variants produce the same visible action rows.
+        for key in ["\x1bi", "\x1b[105;3u", "\x1b[27;3;105~"] {
+            chat.input(key.as_bytes());
+            renderer.exec_input(&mut chat);
+            let frame = crate::team::strip_ansi(renderer.render(&mut chat, size));
+            assert!(
+                frame.contains("2 earlier actions ▾") && frame.contains("early successful command")
+            );
+            chat.input(b"\x1bi");
+            renderer.exec_input(&mut chat);
+            renderer.render(&mut chat, size);
+        }
+
+        chat.append_delta("  \n");
+        renderer.render(&mut chat, size);
+        assert!(renderer.history.activity[&0].expanded);
+        chat.append_delta("Here is the result.");
+        let frame = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert!(frame.contains("8 commands ▸ · 1 failed · later command 5"));
+        assert!(
+            frame.contains("early failing command") && !frame.contains("Ran ▸ later command 5")
+        );
+
+        let view = renderer.viewport;
+        let first = view.height.saturating_sub(view.total);
+        let header = (first..view.height)
+            .find(|row| {
+                renderer
+                    .history
+                    .activity_at(&chat, view.top + row - first)
+                    .is_some_and(|(_, _, row)| row == activity::Row::Header)
+            })
+            .unwrap();
+        assert!(press(&mut renderer, &mut chat, 6, header).is_none());
+        renderer.render(&mut chat, size);
+        assert!(renderer.history.activity[&0].expanded);
+
+        chat.waiting = false;
+        renderer.render(&mut chat, size);
+        assert!(renderer.history.activity[&0].expanded);
+        let mut resumed = Renderer::default();
+        resumed.render(&mut chat, size);
+        assert!(!resumed.history.activity[&0].expanded);
+        assert_eq!(
+            resumed.history.activity[&0].rows,
+            [activity::Row::Header, activity::Row::Action(1)]
+        );
+    }
+
+    #[test]
+    fn earlier_actions_keep_the_group_open_through_narration_and_completion() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        chat.waiting = true;
+        for i in 0..7 {
+            command(&mut chat, &format!("command {i}"), "");
+        }
+        let size = (72, 24);
+        renderer.render(&mut chat, size);
+        chat.input(b"\x1bi");
+        renderer.exec_input(&mut chat);
+        chat.append_delta("The commands finished.");
+        let frame = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert!(frame.contains("7 commands ▾") && frame.contains("command 0"));
+        chat.waiting = false;
+        renderer.render(&mut chat, size);
+        assert!(renderer.history.activity[&0].expanded);
+        assert!(renderer.history.activity[&0].earlier);
+
+        chat.input(b"\x1bi");
+        renderer.exec_input(&mut chat);
+        let frame = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert!(frame.contains("7 commands ▸") && !frame.contains("command 0"));
+
+        chat.input(b"\x1bg");
+        renderer.exec_input(&mut chat);
+        let frame = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert!(frame.contains("7 commands ▾") && frame.contains("2 earlier actions ▸"));
+
+        for _ in 0..2 {
+            chat.input(b"\x1bi");
+            renderer.exec_input(&mut chat);
+            renderer.render(&mut chat, size);
+        }
+        assert!(renderer.history.activity[&0].expanded);
+        assert!(!renderer.history.activity[&0].earlier);
+    }
+
+    #[test]
+    fn group_shortcut_uses_latest_visible_group_after_scrolling_past_focus() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        for name in ["previous command", "older command"] {
+            command(&mut chat, name, "");
+        }
+        for i in 0..40 {
+            chat.messages.push(('●', format!("Narration {i}")));
+        }
+        let latest = chat.messages.len();
+        for name in ["following command", "latest command"] {
+            command(&mut chat, name, "");
+        }
+        let size = (72, 24);
+        renderer.render(&mut chat, size);
+        chat.scroll.push(Scroll::Top);
+        renderer.render(&mut chat, size);
+        chat.input(b"\x1bg");
+        renderer.exec_input(&mut chat);
+        renderer.render(&mut chat, size);
+        assert_eq!(renderer.history.activity_focus, Some(0));
+        assert!(renderer.history.activity[&0].expanded);
+
+        chat.scroll.push(Scroll::Bottom);
+        renderer.render(&mut chat, size);
+        chat.input(b"\x1bg");
+        renderer.exec_input(&mut chat);
+        renderer.render(&mut chat, size);
+        assert_eq!(renderer.history.activity_focus, Some(latest));
+        assert!(renderer.history.activity[&0].expanded);
+        assert!(renderer.history.activity[&latest].expanded);
+    }
+
+    #[test]
+    fn keyboard_focus_moves_between_groups_and_inspection_defers_auto_collapse() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        chat.waiting = true;
+        for name in ["previous command", "older command"] {
+            command(&mut chat, name, "out");
+        }
+        chat.progress(Progress::Commentary("Next step.".into()));
+        for name in ["following command", "latest command"] {
+            command(&mut chat, name, "out");
+        }
+        let size = (72, 24);
+        renderer.render(&mut chat, size);
+        chat.input(b"\x1bp");
+        renderer.exec_input(&mut chat);
+        renderer.render(&mut chat, size);
+        assert_eq!(renderer.history.activity_focus, Some(0));
+        chat.input(b"\x1b[27;3;103~");
+        renderer.exec_input(&mut chat);
+        renderer.render(&mut chat, size);
+        assert!(renderer.history.activity[&0].expanded);
+        chat.input(b"\x1b[110;3u");
+        renderer.exec_input(&mut chat);
+        renderer.render(&mut chat, size);
+        assert_eq!(renderer.history.activity_focus, Some(2));
+
+        chat.input(b"\x0f");
+        renderer.exec_input(&mut chat);
+        let frame = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert!(frame.contains("Ran ▾ latest command"));
+        chat.append_delta("The commands finished.");
+        renderer.render(&mut chat, size);
+        assert_eq!(renderer.history.inspector.selected, Some((2, 1)));
+        assert!(renderer.history.activity[&2].expanded);
+        chat.input(b"\x0f");
+        renderer.exec_input(&mut chat);
+        renderer.render(&mut chat, size);
+        assert!(!renderer.history.activity[&2].expanded);
+    }
+
+    #[test]
+    fn cancellation_leaves_the_stopped_action_in_the_collapsed_group() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        chat.waiting = true;
+        command(&mut chat, "first command", "");
+        chat.progress(Progress::Started {
+            name: "exec".into(),
+            target: "interrupted command".into(),
+        });
+        chat.finish(Err(anyhow::anyhow!("Turn stopped")));
+        let frame = crate::team::strip_ansi(renderer.render(&mut chat, (72, 24)));
+        assert!(frame.contains("2 commands ▸ · 1 stopped · first command"));
+        assert!(
+            frame.contains("Stopped ▸ interrupted command")
+                || frame.contains("Stopped interrupted command")
+        );
+        assert!(!frame.contains("Ran ▸ first command"));
+        assert!(matches!(
+            &chat.activities[&0].actions[1].state,
+            ActionState::Failed(reason) if reason == "Interrupted"
+        ));
     }
 
     #[test]

@@ -46,6 +46,11 @@ impl Default for Registry {
             chat.attachments.clear();
             chat.open_agents();
         });
+        commands.register(
+            "/usage",
+            "Show session token and cache usage",
+            Chat::show_usage,
+        );
         commands.register("/config", "Edit global configuration settings", |chat| {
             let query = chat
                 .draft
@@ -100,6 +105,14 @@ pub(super) struct Menu {
 }
 
 impl Chat {
+    fn show_usage(&mut self) {
+        self.messages.push(('·', crate::view::usage_details(self)));
+        self.scroll.push(super::Scroll::Bottom);
+        self.draft.clear();
+        self.cursor = 0;
+        self.attachments.clear();
+    }
+
     fn name_session(&mut self) {
         let title = self
             .draft
@@ -274,6 +287,47 @@ mod tests {
     }
 
     #[test]
+    fn usage_displays_exact_counts_without_submitting_a_prompt() {
+        let mut chat = Chat {
+            context_window: Some(32_000),
+            status: Some("(Ex\x1b[2Jample) Claude Sonnet".into()),
+            effort: Some("hi\x1b[1mgh".into()),
+            ..Default::default()
+        };
+        chat.sync_cache_target(Some(crate::chat::CacheTarget::new(
+            "example",
+            "family/claude-sonnet-4-20260601",
+            crate::llm::Api::ChatCompletions,
+            "https://name:test-password@example.com/v1?api_key=test-token",
+        )));
+        chat.commit_usage(
+            crate::usage::Usage {
+                input: Some(4_000),
+                output: Some(60),
+                total: Some(4_060),
+                cached: Some(1_000),
+            },
+            Default::default(),
+        );
+        chat.input(b"/usage\r");
+        assert!(chat.draft.is_empty());
+        assert!(chat.submission.is_none());
+        let (role, notice) = &chat.messages[0];
+        assert_eq!(*role, '·');
+        assert!(notice.contains("Model         Claude Sonnet"));
+        assert!(notice.contains("Provider      Example"));
+        assert!(notice.contains("Model ID      family/claude-sonnet-4-20260601"));
+        assert!(notice.contains("Effort        high"));
+        assert!(!notice.contains('\x1b'));
+        for endpoint_value in ["test-password", "test-token", "example.com"] {
+            assert!(!notice.contains(endpoint_value));
+        }
+        assert!(notice.contains("Total tokens  4060"));
+        assert!(notice.contains("Context       12.5% (4000 / 32000)"));
+        assert!(notice.contains("Cached input  25%"));
+    }
+
+    #[test]
     fn runtime_registration_drives_filter_completion_and_dispatch() {
         let mut chat = Chat::default();
         chat.input(b"  /");
@@ -296,7 +350,8 @@ mod tests {
                 "/new",
                 "/plan",
                 "/provider",
-                "/resume"
+                "/resume",
+                "/usage",
             ]
         );
         chat.input(b"pl");

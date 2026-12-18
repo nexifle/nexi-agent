@@ -1354,9 +1354,9 @@ data: [DONE]
         assert_eq!(saw_request_usage, 1);
         let mut frame = String::new();
         crate::view::footer(&mut frame, &chat, 160, 24);
-        let plain = frame.replace("\x1b[0m", "").replace(crate::view::MUTED, "");
-        assert!(plain.contains("ctx 64%"), "{plain}");
-        assert!(plain.contains("↑ 12.4K  ↓ 120 · 12.5K tokens"), "{plain}");
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains(" 64%"), "{plain}");
+        assert!(plain.contains("↑ 12.4K · ↓ 120 · 12.5K tokens"), "{plain}");
         assert_eq!(chat.usage.total, Some(6500));
         assert_eq!(chat.usage.input, Some(6400));
         assert_eq!(chat.usage.output, Some(100));
@@ -1554,9 +1554,9 @@ data: [DONE]
         assert!(drain(&session, &mut chat));
         let mut frame = String::new();
         crate::view::footer(&mut frame, &chat, 180, 24);
-        let plain = frame.replace("\x1b[0m", "").replace(crate::view::MUTED, "");
-        assert!(plain.contains("ctx 9.8%"), "{plain}");
-        assert!(plain.contains("↑ 199.5K  ↓ 1.5K · 201K tokens"), "{plain}");
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains(" 9.8%"), "{plain}");
+        assert!(plain.contains("↑ 199.5K · ↓ 1.5K · 201K tokens"), "{plain}");
     }
 
     #[test]

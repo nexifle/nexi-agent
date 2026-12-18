@@ -8,9 +8,21 @@ cargo run
 
 Without a configuration file, Nexi runs locally and saves messages without sending them to a model. Press Enter to send, Ctrl+D to quit, or Ctrl+C to clear the draft. Ctrl+C exits when the draft is empty.
 
+## Workspace
+
+The chat header groups the project, Git branch, and session title in a breadcrumb. Turn status and elapsed time appear in the Workspace title row while the sidebar is open. At 120 columns or wider, the workspace sidebar opens beside the chat. In a narrower terminal it opens across the full width on demand.
+
+Press **Ctrl+X** to open or focus the workspace. Press it again while focused to hide the workspace. Use **Tab** or **←/→** to switch tabs, **↑/↓** or **Page Up/Down** to navigate, and **Esc** to return to chat. Click the turn status to close the workspace. Click the status in a wide terminal or the **[|]** icon in a narrow terminal to reopen it. You can also click tabs or rows to select them.
+
+- **Activity** shows live and recent tool actions with their status glyphs and, when available, the local time of the latest status change.
+- **Files** shows staged, unstaged, and untracked changes. Line counts load in the background while the tab is visible. Select a file to preview its diff. Press **Enter** or click its preview heading to open the full diff. Use **↑/↓** to scroll and **←/→** to pan. Press **Esc** to go back. Nexi limits displayed patches to 1 MiB of source data.
+- **Agents** shows the supervisor and subagent statuses. Select a subagent and press **Enter** to open its details. **Ctrl+T** and **/agents** also open the agent panel.
+
 ## Markdown in chat
 
 User messages and model replies support headings, bold, italics, strikethrough, block quotes, lists, checkboxes, tables, links, inline code, and code blocks. The composer shows Markdown source and sends the original text to the model. Links show the URL beside the title. Inline code appears in bold on a caramel background. Code blocks preserve indentation and have a distinct background.
+
+Sent prompts appear in tinted Markdown blocks when the terminal reports its background color. The copy icon copies the original prompt.
 
 Nexi parses Markdown with `pulldown-cmark` with default features disabled. The renderer caches parsed messages and reflows tables on resize. Tables follow Markdown column alignment, wrap long cells, and switch to a vertical layout when the columns no longer fit.
 
@@ -196,7 +208,7 @@ By default, omitting `model` or `effort` in `spawn_agent` inherits the invoker's
 
 Agents share the project directory, workspace tools and account permissions, and keep separate conversations. Subagents without an explicit model override in their ancestor chain follow the active model when starting a turn; subagents without an explicit effort override in their model scope follow that model's configured effort (or the active effort when following the active model). `list_agents` reports each agent's effective `model` and `effort`. Coordinate edits to shared files. Calling `stop_agent` force-stops a direct child and recursively stops all of its active or idle descendants, whereas pressing `x` then `y` in `/agents` stops only the selected agent and leaves its children independent. Stopping signals cancellation to abort in-flight provider requests, retries, waits, and shell subprocesses (synchronous file reads, writes, and edits already in progress finish before the worker exits). When a session directory is active, each completed, failed, or stopped subagent writes a detail JSON snapshot (containing its path, status, outcome, effective model and effort, result/error/reason, and new log lines, without credentials) to `<session_dir>/agents/<name>-<uuid>.json` (`0600` inside a `0700` directory); reports and `stop_agent` responses include the file path so callers can inspect it read-only with `read` when needed. Follow the optional `previous_detail` path for earlier log entries. The agent panel shows the combined history.
 
-Nexi sets no limit on team size or delegation depth. Each subagent uses a worker thread and can incur provider charges. The chat footer counts `supervisor`'s usage only. Machine resources and provider limits still apply.
+Nexi sets no limit on team size or delegation depth. Each subagent uses a worker thread and can incur provider charges. The composer shows `supervisor`'s usage only. Machine resources and provider limits still apply.
 
 ### Streaming responses
 
@@ -261,7 +273,7 @@ Nexi accepts OpenAI-style `{"data":[{"id": …}]}` responses from `/models` and 
 
 ### Live configuration updates
 
-Saving in the wizard updates the current session. The footer immediately reflects the model, effort, and context window. The worker receives the updated HTTP client and keeps the conversation history. Disabled models and invalid configurations trigger an error. If the new client fails to initialize, Nexi shows the error in chat and keeps the previous client for retries. Changing the default model affects the next request unless you selected a model with `--model` or `/models`.
+Saving in the wizard updates the current session. The composer immediately reflects the model, effort, and context window. The worker receives the updated HTTP client and keeps the conversation history. Disabled models and invalid configurations trigger an error. If the new client fails to initialize, Nexi shows the error in chat and keeps the previous client for retries. Changing the default model affects the next request unless you selected a model with `--model` or `/models`.
 
 ## Development
 
@@ -312,6 +324,10 @@ The composer grows with the draft. Terminals with 24, 43, and 60 rows allow up t
 
 ## Copying messages
 
+Consecutive tool calls stay grouped until the next reply starts. The active group stays expanded while the agent thinks. It shows the latest five actions and keeps failures and running tools visible. Click **earlier actions** to show the rest. Completed groups collapse automatically, including when you resume a session. Failures and stopped commands stay visible. Click a group header to expand or collapse it manually.
+
+**Alt+P** and **Alt+N** focus the previous and next activity groups. **Alt+G** toggles the visible group with focus, the visible group you are inspecting, or the latest visible group. **Alt+I** toggles earlier actions in an expanded group. Showing earlier actions keeps the group open as the agent replies or finishes.
+
 Click a completed command marked **▸** to inspect it inline. Click again to collapse it. Use **⧉** on the row or **⧉ Command** in the expanded toolbar to copy the full command. The panel shows the command when it was shortened and the captured output when present. Use its copy icons to copy either part. Scroll inside the panel with the mouse wheel or Page Up / Page Down. At either end, keep scrolling in the same direction to scroll the chat after a brief pause. Ctrl+Page Up / Ctrl+Page Down still scroll the chat. Command details are saved in the session transcript and can contain sensitive data. Older transcripts may only have a summary.
 
 **Ctrl+O** opens the latest completed command or closes the panel. **Ctrl+U** and **Ctrl+N** select the previous and next commands. While the panel is open, **Ctrl+G** copies the command and **Ctrl+R** copies its output.
@@ -339,11 +355,11 @@ Hold Shift to select text with the mouse if your terminal supports it.
 
 ## Session status
 
-The footer shows `(Provider) Model`, thinking effort, and session and request statistics on the left. When a request fails or retries, the footer drops its in-flight counts and restores the previous context reading. Nexi uses configured display names when available. Otherwise it shows the provider key and the final segment of the model ID. The working directory stays on the right, with `~` for the home directory. `local` means there is no LLM connection. `default` means the provider controls the effort and has not reported its value.
+The composer shows the active provider and model, thinking effort, and usage below the `›` input. The draft sits in a padded field with a tint derived from the terminal background when available. The model and usage rows align with the field on the native background. The shortcut hints hide when the draft wraps or contains multiple lines. The model row shows a compact context meter when usage is known and space allows. When a request fails or retries, the usage drops its in-flight counts and restores the previous context reading. Nexi uses configured display names when available. Otherwise it shows the provider key and the final segment of the model ID. `local` means there is no LLM connection. `default` means the provider controls the effort and has not reported its value.
 
 | Indicator | Meaning |
 | --- | --- |
-| `ctx` | Most recent provider-reported input divided by configured model capacity, capped at 100%. Hidden until both values are available. |
+| `ctx` | Most recent provider-reported input divided by configured model capacity, capped at 100%. Shows `—` when the configured model has a context window and no provider reading yet. |
 | `↑` / `↓` | Cumulative input and output tokens across all `supervisor` requests in the session (including resubmitted history and the active in-flight request) |
 | `tokens` | Cumulative `↑ + ↓` tokens for the session |
 | `tok/s` | Latest request’s average output tokens per second from the first to the latest output update. Hidden for streams shorter than 50 ms. |
@@ -356,9 +372,9 @@ Each tool follow-up, steer, or mail-superseded round starts a new request. `↑`
 
 A `~` marks estimates. While waiting for usage, Nexi counts the submitted prompt once and estimates streamed text, reasoning, and tool arguments separately. Each whitespace-delimited span uses one token per four UTF-8 bytes, rounded up across chunk boundaries. Provider counts replace estimates as they arrive. If a completed request omits input usage, Nexi estimates that request from its projected body, including protocol overhead and 1,024 tokens per image. A cumulative total stays marked with `~` if any contributing request used an estimate.
 
-Both cache percentages use completed requests with positive reported input. Missing cache reads count as zero. Invalid counts above the input size are excluded. For example, if one of two equal-sized requests reads half its input from cache and the other reads none, the footer shows `cache 25% · hit 50%`. Sessions saved before request counts were tracked start collecting `hit` on their next request.
+Both cache percentages use completed requests with positive reported input. Missing cache reads count as zero. Invalid counts above the input size are excluded. For example, if one of two equal-sized requests reads half its input from cache and the other reads none, the composer shows `cache 25%` and `hit 50%`. Sessions saved before request counts were tracked start collecting `hit` on their next request.
 
-Nexi abbreviates large counts (for example, `125.4K` for 125,400 tokens) and hides zero cache percentages. Statistics appear next to the model and thinking effort and wrap when space runs out. The footer hides below 28 columns or 8 rows.
+Nexi abbreviates large counts (for example, `125.4K` for 125,400 tokens) and hides zero cache percentages in the composer. Narrow panes keep the model, effort, context, and total tokens visible when available. Run `/usage` to see the full model, provider, and effort alongside exact token counts and cache details.
 
 Replace `MODEL-ID` with your model ID and adjust the capacity to match your endpoint. Set `reasoning_effort` only for models that support it. Nexi sends the value to the API.
 
@@ -386,7 +402,7 @@ All keys below are optional. Models without settings inherit provider and built-
 | `description` | Short note about the model, excluded from API requests. |
 | `enabled` | Set to `false` to hide the model. Omitted means enabled; redundant `enabled = true` is pruned on wizard save unless overriding `enabled = false` from a preset. |
 | `api` | Protocol override for this model, either `responses` or `chat-completions`. Defaults to the provider protocol. |
-| `context_window` | Total context capacity used for projection and the footer’s `ctx` indicator. |
+| `context_window` | Total context capacity used for projection and the composer’s `ctx` indicator. |
 | `max_input_tokens`, `max_output_tokens` | Input and output limits. Neither may exceed `context_window`. |
 | `default_output_tokens` | Output limit sent on every request. Defaults to `auto` and must not exceed `max_output_tokens`. |
 | `reasoning_effort` | Legacy effort setting such as `medium`. Still supported. |

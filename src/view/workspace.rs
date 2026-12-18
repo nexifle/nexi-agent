@@ -1,0 +1,1293 @@
+use super::{RESET, pending_actions, shimmer};
+use crate::chat::workspace::{Hit, Layout, Page, Pointer, Tab, Workspace};
+use crate::chat::{Action, ActionState, Chat, clean};
+use crate::team::{Status, tree_order};
+use crate::wizard::fit;
+use std::fmt::Write;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+const FAINT: &str = "\x1b[22;2;39m";
+const NORMAL: &str = "\x1b[22;39m";
+const BOLD: &str = "\x1b[22;1;39m";
+const SELECTED: &str = "\x1b[7m";
+const SIDEBAR_ICON: &str = "[|]";
+const BRAND: &str = " NEXI ";
+const BRAND_INSET: usize = 2;
+
+struct Colors {
+    surface: String,
+    rule: String,
+    brand: &'static str,
+    accent: &'static str,
+    title: &'static str,
+    good: &'static str,
+    warn: &'static str,
+    bad: &'static str,
+}
+
+impl Colors {
+    fn new(style: shimmer::ShimmerStyle, background: Option<[u8; 3]>) -> Self {
+        if style.level == shimmer::ColorLevel::NoColor {
+            return Self {
+                surface: RESET.into(),
+                rule: FAINT.into(),
+                brand: "\x1b[1;7m",
+                accent: BOLD,
+                title: BOLD,
+                good: BOLD,
+                warn: BOLD,
+                bad: BOLD,
+            };
+        }
+        let (surface, rule) =
+            if let (shimmer::ColorLevel::TrueColor, Some(rgb)) = (style.level, background) {
+                let tint = if style.light { 0 } else { 255 };
+                let blend = |amount: u16| {
+                    rgb.map(|channel| ((100 - amount) * u16::from(channel) + amount * tint) / 100)
+                };
+                let [r, g, b] = blend(6);
+                let [rr, rg, rb] = blend(19);
+                (
+                    format!("\x1b[0;48;2;{r};{g};{b}m"),
+                    format!("\x1b[22;38;2;{rr};{rg};{rb}m"),
+                )
+            } else {
+                (RESET.into(), FAINT.into())
+            };
+        Self {
+            surface,
+            rule,
+            brand: "\x1b[1;36;7m",
+            accent: "\x1b[22;1;36m",
+            title: "\x1b[22;1;34m",
+            good: "\x1b[22;32m",
+            warn: "\x1b[22;33m",
+            bad: "\x1b[22;31m",
+        }
+    }
+}
+
+struct Line<'a> {
+    text: String,
+    surface: &'a str,
+    width: usize,
+    used: usize,
+}
+
+impl<'a> Line<'a> {
+    fn new(surface: &'a str, width: usize) -> Self {
+        Self {
+            text: surface.into(),
+            surface,
+            width,
+            used: 0,
+        }
+    }
+
+    fn at(&mut self, col: usize) {
+        let padding = col.min(self.width).saturating_sub(self.used);
+        self.text.extend(std::iter::repeat_n(' ', padding));
+        self.used += padding;
+    }
+
+    fn put(&mut self, style: &str, text: &str, width: usize) {
+        let text = fit(text, width.min(self.width - self.used));
+        self.used += text.width();
+        write!(self.text, "{style}{text}{}", self.surface).unwrap();
+    }
+
+    fn right(&mut self, style: &str, text: &str, padding: usize) {
+        let end = self.width.saturating_sub(padding);
+        self.at(end.saturating_sub(text.width()));
+        self.put(style, text, end.saturating_sub(self.used));
+    }
+
+    fn finish(mut self) -> String {
+        self.at(self.width);
+        self.text.push_str(RESET);
+        self.text
+    }
+}
+
+fn label(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\t' => ' ',
+            '\n' | '\r' => ' ',
+            c if c.is_control() => '�',
+            c => c,
+        })
+        .collect()
+}
+
+fn header_status(chat: &Chat, elapsed: u64, width: usize) -> String {
+    if chat.waiting || chat.retry.is_some() {
+        let state = if chat.retry.is_some() {
+            "Retrying"
+        } else {
+            "Running"
+        };
+        let clock = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
+        [format!("● {state} {clock}"), format!("● {clock}"), clock]
+            .into_iter()
+            .find(|text| text.width() <= width)
+            .unwrap_or_default()
+    } else if "○ Idle".width() <= width {
+        "○ Idle".into()
+    } else {
+        String::new()
+    }
+}
+
+fn header(chat: &Chat, pane: &mut Workspace, colors: &Colors) -> String {
+    let Layout {
+        cols,
+        chat_cols,
+        panel,
+        ..
+    } = pane.layout;
+    let split = panel && chat_cols > 0;
+    let wide = cols >= 120;
+    if panel && !split {
+        return Panel::heading(chat, pane, colors);
+    }
+    let width = if split { chat_cols } else { cols };
+    let mut line = Line::new(&colors.surface, width);
+    line.at(BRAND_INSET);
+    line.put(colors.brand, BRAND, BRAND.width());
+    pane.hits.push(Pointer {
+        row: 0,
+        span: BRAND_INSET + 1..line.used + 1,
+        hit: Hit::Toggle,
+    });
+    if cols < 19 {
+        return line.finish();
+    }
+    let (project, branch) = pane
+        .snapshot
+        .as_ref()
+        .map_or((pane.project.as_str(), None), |snapshot| {
+            (snapshot.project.as_str(), snapshot.branch.as_deref())
+        });
+    line.at(line.used + 2);
+    let project = label(project);
+    let branch = branch.map(|branch| format!(" / {}", label(branch)));
+    let project_end = line.used + project.width();
+    let breadcrumb_end = project_end + branch.as_deref().map_or(0, UnicodeWidthStr::width);
+    let right_edge = width - 2;
+    let icon_width = SIDEBAR_ICON.width();
+    let active = chat.waiting || chat.retry.is_some();
+    let status_room = if split {
+        0
+    } else if wide {
+        right_edge - line.used - 2
+    } else {
+        let room = right_edge.saturating_sub(breadcrumb_end + 2);
+        let compact_clock = right_edge.saturating_sub(project_end + 2).min(7);
+        if active {
+            room.max(compact_clock)
+        } else {
+            room
+        }
+    };
+    let status = header_status(chat, pane.elapsed, status_room);
+    let status_space = if status.is_empty() {
+        0
+    } else {
+        status.width() + 2
+    };
+    let show_icon = !wide && right_edge >= breadcrumb_end + status_space + icon_width + 2;
+    let icon_start = show_icon.then(|| right_edge - icon_width);
+    let right_content_end = icon_start.map_or(right_edge, |start| start - 2);
+    let context_end = right_content_end - status_space;
+    line.put(BOLD, &project, context_end.saturating_sub(line.used));
+    if let Some(branch) = branch
+        && context_end.saturating_sub(line.used) >= branch.width()
+    {
+        line.put(FAINT, &branch, branch.width());
+    }
+    const TITLE_SEPARATOR: &str = "   ›   ";
+    let title_room = context_end.saturating_sub(line.used + TITLE_SEPARATOR.width());
+    if title_room >= 4 {
+        let title = chat.workspace_title();
+        if !title.is_empty() {
+            line.put(FAINT, TITLE_SEPARATOR, TITLE_SEPARATOR.width());
+            line.put(NORMAL, &title, title_room);
+        }
+    }
+
+    if !status.is_empty() {
+        let start = right_content_end - status.width();
+        line.at(start);
+        line.put(
+            if active { colors.accent } else { FAINT },
+            &status,
+            status.width(),
+        );
+        if wide {
+            pane.hits.push(Pointer {
+                row: 0,
+                span: start + 1..right_content_end + 1,
+                hit: Hit::Visibility,
+            });
+        }
+    }
+    if let Some(start) = icon_start {
+        line.at(start);
+        line.put(
+            if pane.focused { colors.accent } else { FAINT },
+            SIDEBAR_ICON,
+            icon_width,
+        );
+        pane.hits.push(Pointer {
+            row: 0,
+            span: start + 1..start + icon_width + 1,
+            hit: Hit::Visibility,
+        });
+    }
+    let mut result = line.finish();
+    if split {
+        result.push_str(&Panel::heading(chat, pane, colors));
+    }
+    result
+}
+
+struct Panel<'a> {
+    lines: Vec<Option<String>>,
+    colors: &'a Colors,
+    width: usize,
+    origin: usize,
+}
+
+impl<'a> Panel<'a> {
+    fn new(layout: Layout, colors: &'a Colors) -> Self {
+        Self {
+            lines: vec![None; layout.rows],
+            colors,
+            width: layout.cols - layout.chat_cols,
+            origin: layout.chat_cols + 1,
+        }
+    }
+
+    fn line(&self) -> Line<'a> {
+        Self::indented_line(self.colors, self.width, self.origin > 1)
+    }
+
+    fn indented_line(colors: &'a Colors, width: usize, split: bool) -> Line<'a> {
+        let mut line = Line::new(&colors.surface, width);
+        if colors.surface == RESET && split {
+            line.put(FAINT, "│", 1);
+        }
+        line.at(if width < 18 { 1 } else { 2 });
+        line
+    }
+
+    fn heading(chat: &Chat, pane: &mut Workspace, colors: &'a Colors) -> String {
+        let Layout {
+            cols, chat_cols, ..
+        } = pane.layout;
+        let width = cols - chat_cols;
+        let mut line = Self::indented_line(colors, width, chat_cols > 0);
+        let title_start = line.used;
+        let right = width.saturating_sub(2);
+        let status = header_status(chat, pane.elapsed, right.saturating_sub(line.used + 11));
+        let status_space = if status.is_empty() {
+            0
+        } else {
+            status.width() + 2
+        };
+        line.put(
+            BOLD,
+            "Workspace",
+            right.saturating_sub(line.used + status_space),
+        );
+        let span = if status.is_empty() {
+            chat_cols + title_start + 1..chat_cols + line.used + 1
+        } else {
+            let color = if chat.waiting || chat.retry.is_some() {
+                colors.accent
+            } else {
+                FAINT
+            };
+            let start = right - status.width();
+            line.right(color, &status, 2);
+            chat_cols + start + 1..cols - 1
+        };
+        pane.hits.push(Pointer {
+            row: 0,
+            span,
+            hit: Hit::Visibility,
+        });
+        line.finish()
+    }
+
+    fn put(&mut self, row: usize, line: Line<'a>) {
+        if let Some(slot) = self.lines.get_mut(row) {
+            *slot = Some(line.finish());
+        }
+    }
+
+    fn text(&mut self, row: usize, style: &str, text: &str) {
+        let mut line = self.line();
+        line.put(style, text, self.width.saturating_sub(line.used + 2));
+        self.put(row, line);
+    }
+
+    fn hit(&self, row: usize, hit: Hit) -> Pointer {
+        Pointer {
+            row,
+            span: self.origin..self.origin + self.width,
+            hit,
+        }
+    }
+
+    fn tabs(&mut self, row: usize, pane: &mut Workspace, agents: usize) {
+        let mut line = self.line();
+        let mut underline = self.line();
+        let left = line.used;
+        let available = self.width.saturating_sub(left + 2);
+        let right = left + available;
+        let mut selected_span = left..left;
+        let names = [
+            "Activity".to_string(),
+            pane.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.file_count)
+                .map_or_else(|| "Files".into(), |count| format!("Files {count}")),
+            format!("Agents {agents}"),
+        ];
+        for (index, (tab, text)) in Tab::ALL.into_iter().zip(names).enumerate() {
+            let start = left + available * index / 3;
+            let end = left + available * (index + 1) / 3;
+            let text = fit(&text, end.saturating_sub(start + usize::from(index < 2)));
+            let width = text.width();
+            let label_start = match index {
+                0 => start,
+                1 => start + (end - start - width) / 2,
+                _ => end - width,
+            };
+            line.at(label_start);
+            let selected = pane.tab == tab;
+            line.put(
+                if selected { self.colors.accent } else { FAINT },
+                &text,
+                width,
+            );
+            if selected {
+                selected_span = label_start..label_start + width;
+            }
+            pane.hits.push(Pointer {
+                row,
+                span: self.origin + start..self.origin + end,
+                hit: Hit::Tab(tab),
+            });
+        }
+        for (style, width) in [
+            (self.colors.rule.as_str(), selected_span.start - left),
+            (self.colors.accent, selected_span.len()),
+            (self.colors.rule.as_str(), right - selected_span.end),
+        ] {
+            if width > 0 {
+                underline.put(style, &"─".repeat(width), width);
+            }
+        }
+        self.put(row, line);
+        self.put(row + 1, underline);
+    }
+
+    fn separator(&mut self, row: usize, start: usize, end: usize) {
+        let mut line = self.line();
+        line.at(start);
+        line.put(
+            FAINT,
+            &"─".repeat(end.saturating_sub(start)),
+            end.saturating_sub(start),
+        );
+        self.put(row, line);
+    }
+
+    fn activity(&mut self, chat: &Chat, pane: &mut Workspace, top: usize, bottom: usize) {
+        let limit = 60;
+        let pending = pending_actions(&chat.pending_calls);
+        let actions: Vec<_> = pending
+            .iter()
+            .rev()
+            .chain(
+                chat.activities
+                    .values()
+                    .rev()
+                    .flat_map(|group| group.actions.iter().rev()),
+            )
+            .take(limit)
+            .collect();
+        pane.activity_page = Page {
+            total: actions.len(),
+            visible: bottom.saturating_sub(top),
+        };
+        pane.activity_top = pane
+            .activity_top
+            .min(actions.len().saturating_sub(pane.activity_page.visible));
+        if actions.is_empty() {
+            self.text(top, BOLD, "No activity yet");
+            if top + 1 < bottom {
+                self.text(top + 1, FAINT, "Tool calls and results will appear here.");
+            }
+        }
+        for (row, action) in (top..bottom).zip(actions.into_iter().skip(pane.activity_top)) {
+            let (icon, color) = match &action.state {
+                ActionState::Running => ("●", self.colors.accent),
+                ActionState::Succeeded => ("✓", self.colors.good),
+                ActionState::Failed(_) => ("×", self.colors.bad),
+            };
+            let mut line = self.line();
+            let name = action_label(action);
+            line.put(color, icon, 1);
+            line.at(line.used + 1);
+            let space = self.width.saturating_sub(line.used + 2);
+            let time = action
+                .at_ms
+                .filter(|_| space >= 19)
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|date| {
+                    date.with_timezone(&chrono::Local)
+                        .format("%H:%M:%S")
+                        .to_string()
+                });
+            let time_space = time.as_ref().map_or(0, |time| time.width() + 2);
+            line.put(NORMAL, &name, space.saturating_sub(time_space));
+            if let Some(time) = time {
+                line.right(FAINT, &time, 2);
+            }
+            self.put(row, line);
+        }
+    }
+
+    fn files(&mut self, pane: &mut Workspace, top: usize, bottom: usize) {
+        let files = pane
+            .snapshot
+            .as_ref()
+            .map_or(&[][..], |snapshot| snapshot.files.as_slice());
+        self.text(top, BOLD, "Working tree");
+        if files.is_empty() {
+            let summary = match &pane.snapshot {
+                None => "Loading Git status…",
+                Some(snapshot) if snapshot.error => "Could not read Git status",
+                Some(snapshot) if snapshot.root.is_none() => "Outside a Git working tree",
+                Some(snapshot) if !snapshot.files_loaded => "Loading Git status…",
+                Some(_) => "No changed files",
+            };
+            self.text(top + 1, FAINT, summary);
+            return;
+        }
+        let mut heading = self.line();
+        heading.put(BOLD, "Working tree", self.width.saturating_sub(3));
+        let (added, removed) = files.iter().fold((0usize, 0usize), |(a, r), file| {
+            (
+                a.saturating_add(file.stats.added),
+                r.saturating_add(file.stats.removed),
+            )
+        });
+        let incomplete = files
+            .iter()
+            .any(|file| file.stats.unknown || file.stats.partial);
+        let suffix = if incomplete { " …" } else { "" };
+        heading.right(
+            self.colors.accent,
+            &format!("+{added}  −{removed}{suffix}"),
+            2,
+        );
+        self.put(top, heading);
+        let visible = (bottom.saturating_sub(top + 4) / 2).clamp(1, 8);
+        let count = files.len();
+        let first = pane.selected_file.saturating_sub(visible - 1);
+        for (index, file) in files.iter().enumerate().skip(first).take(visible) {
+            let row = top + 2 + index - first;
+            if row >= bottom {
+                break;
+            }
+            let mut line = self.line();
+            let selected = pane.selected_file == index;
+            let stats = if file.stats.binary {
+                "Binary".into()
+            } else if file.stats.partial {
+                "Large file".into()
+            } else if file.stats.unknown {
+                "…".into()
+            } else {
+                format!("+{} −{}", file.stats.added, file.stats.removed)
+            };
+            let name_style = if selected { SELECTED } else { NORMAL };
+            let file_style = match file.state {
+                'A' => self.colors.good,
+                'D' | 'U' => self.colors.bad,
+                _ => self.colors.warn,
+            };
+            line.put(file_style, &file.state.to_string(), 1);
+            line.at(line.used + 1);
+            let space = self.width.saturating_sub(line.used + stats.width() + 3);
+            line.put(name_style, &label(&file.path.to_string_lossy()), space);
+            line.right(FAINT, &stats, 2);
+            self.put(row, line);
+            pane.hits.push(self.hit(row, Hit::File(index)));
+        }
+        pane.file_page = Page {
+            total: count,
+            visible,
+        };
+        let preview = top + 3 + count.min(visible);
+        if preview < bottom {
+            self.separator(preview - 1, 2, self.width.saturating_sub(2));
+            self.diff(pane, preview, bottom, false);
+        }
+    }
+
+    fn agents(
+        &mut self,
+        pane: &mut Workspace,
+        roster: &[(usize, String, Status)],
+        top: usize,
+        bottom: usize,
+    ) {
+        let active = roster
+            .iter()
+            .filter(|(_, _, status)| matches!(status, Status::Running | Status::Waiting))
+            .count();
+        self.text(
+            top,
+            BOLD,
+            &format!("{active} active · {} total", roster.len()),
+        );
+        if roster.is_empty() {
+            self.text(top + 1, FAINT, "No agents");
+        }
+        let visible = bottom.saturating_sub(top + 1);
+        let first = pane
+            .selected_agent
+            .saturating_sub(visible.saturating_sub(1));
+        for (index, (_, name, status)) in roster.iter().enumerate().skip(first).take(visible) {
+            let (state, color) = match status {
+                Status::Running => ("Running", self.colors.warn),
+                Status::Waiting => ("Waiting", self.colors.warn),
+                Status::Idle => ("Idle", FAINT),
+                Status::Failed => ("Failed", self.colors.bad),
+                Status::Stopped => ("Stopped", FAINT),
+            };
+            let mut line = self.line();
+            let space = self.width.saturating_sub(line.used + state.width() + 3);
+            line.put(
+                if index == pane.selected_agent {
+                    SELECTED
+                } else {
+                    NORMAL
+                },
+                name,
+                space,
+            );
+            line.right(color, state, 2);
+            let row = top + 1 + index - first;
+            self.put(row, line);
+            pane.hits.push(self.hit(row, Hit::Agent(index)));
+        }
+        pane.agent_page = Page {
+            visible,
+            total: roster.len(),
+        };
+    }
+
+    fn diff(&mut self, pane: &mut Workspace, top: usize, bottom: usize, full: bool) {
+        let Some(file) = pane.selected() else {
+            return;
+        };
+        let filename = label(&file.path.to_string_lossy());
+        let mut title = self.line();
+        title.put(self.colors.title, &filename, self.width.saturating_sub(4));
+        self.put(top, title);
+        if !full {
+            pane.hits.push(self.hit(top, Hit::Diff));
+        }
+        let start = top + 2;
+        let visible = bottom.saturating_sub(start);
+        let diff = pane.diff_result();
+        let mut page = Page { total: 0, visible };
+        if let Some(Some(diff)) = diff {
+            let lines = diff.text.lines();
+            let mut lines = lines
+                .skip_while(|line| {
+                    !full
+                        && (line.starts_with("diff --git ")
+                            || line.starts_with("index ")
+                            || line.starts_with("--- ")
+                            || line.starts_with("+++ "))
+                })
+                .peekable();
+            let notice = "Diff exceeds the display limit";
+            if full {
+                page.total = lines.clone().count() + usize::from(diff.truncated);
+            }
+            if lines.peek().is_none() && !diff.truncated {
+                self.text(start, FAINT, "No text changes");
+            }
+            let first = if full {
+                pane.diff_top.min(page.total.saturating_sub(visible))
+            } else {
+                0
+            };
+            for (row, text) in
+                (start..bottom).zip(lines.chain(diff.truncated.then_some(notice)).skip(first))
+            {
+                let mut line = self.line();
+                let color = match text.as_bytes().first() {
+                    Some(b'+') => self.colors.good,
+                    Some(b'-') => self.colors.bad,
+                    Some(b'@') => FAINT,
+                    _ => NORMAL,
+                };
+                let text = clean(text);
+                let left = if full { pane.diff_left } else { 0 };
+                let text = skip_cells(&text, left);
+                line.put(color, text, self.width.saturating_sub(3));
+                self.put(row, line);
+            }
+        } else {
+            self.text(
+                start,
+                FAINT,
+                if diff.is_none() {
+                    "Loading diff…"
+                } else {
+                    "Could not read diff"
+                },
+            );
+        }
+        if full {
+            pane.diff_page = page;
+            pane.diff_top = pane.diff_top.min(page.total.saturating_sub(page.visible));
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        let blank = self.line().finish();
+        self.lines
+            .drain(..)
+            .map(|line| line.unwrap_or_else(|| blank.clone()))
+            .collect()
+    }
+}
+
+fn action_label(action: &Action) -> String {
+    if action.name == "exec" && !action.target.is_empty() {
+        return label(super::exec::command_preview(&action.target));
+    }
+    let name = match action.name.as_str() {
+        "" => "Preparing tool",
+        "exec" => "Run",
+        "read" => "Read",
+        "edit" => "Edit",
+        "write" => "Write",
+        name => name,
+    };
+    let target = &action.target;
+    if target.is_empty() {
+        label(name)
+    } else {
+        format!("{} {}", label(name), label(target))
+    }
+}
+
+fn skip_cells(text: &str, cells: usize) -> &str {
+    let mut used = 0;
+    for (offset, cluster) in text.grapheme_indices(true) {
+        if used >= cells {
+            return &text[offset..];
+        }
+        used += cluster.width();
+    }
+    ""
+}
+
+fn roster(chat: &Chat, pane: &mut Workspace) -> Vec<(usize, String, Status)> {
+    let Some(team) = &chat.team else {
+        pane.agent_ids.clear();
+        return Vec::new();
+    };
+    let agents = team.snapshot(usize::MAX);
+    let mut roster: Vec<(usize, String, Status)> = Vec::new();
+    if let Some(root) = agents.first() {
+        let state = if chat.waiting {
+            root.status
+        } else {
+            Status::Idle
+        };
+        roster.push((0, label(&root.name), state));
+    }
+    for (id, depth) in tree_order(&agents) {
+        let name = format!("{}└ {}", "  ".repeat(depth.min(8)), label(&agents[id].name));
+        roster.push((id, name, agents[id].status));
+    }
+    let selected = pane.agent_ids.get(pane.selected_agent);
+    pane.selected_agent = roster
+        .iter()
+        .position(|(id, _, _)| Some(id) == selected)
+        .unwrap_or(0);
+    pane.agent_ids = roster.iter().map(|(id, _, _)| *id).collect();
+    roster
+}
+
+pub(super) fn rows(
+    chat: &Chat,
+    pane: &mut Workspace,
+    style: shimmer::ShimmerStyle,
+    background: Option<[u8; 3]>,
+) -> Vec<String> {
+    let layout = pane.layout;
+    pane.hits.clear();
+    let colors = Colors::new(style, background);
+    let header = header(chat, pane, &colors);
+    if !layout.panel {
+        return vec![header];
+    }
+    let mut panel = Panel::new(layout, &colors);
+    let hint = layout.rows - 1;
+    if pane.diff_open {
+        panel.diff(pane, layout.header + 1, hint, true);
+        panel.text(hint, FAINT, "↑↓ scroll   ←→ pan   Esc back");
+        pane.hits.push(panel.hit(hint, Hit::Back));
+    } else {
+        let tab_row = layout.header + 1;
+        panel.tabs(
+            tab_row,
+            pane,
+            chat.team.as_ref().map_or(0, |team| team.count() + 1),
+        );
+        let body = tab_row + if layout.rows >= 11 { 3 } else { 2 };
+        if body < hint {
+            match pane.tab {
+                Tab::Activity => panel.activity(chat, pane, body, hint),
+                Tab::Files => panel.files(pane, body, hint),
+                Tab::Agents => {
+                    let roster = roster(chat, pane);
+                    panel.agents(pane, &roster, body, hint);
+                }
+            }
+        }
+        let text = match (pane.focused, pane.tab) {
+            (false, _) => "Ctrl+X focus workspace",
+            (true, Tab::Files) => "Enter full diff   Esc chat",
+            (true, Tab::Agents) => "Enter agents   Esc chat",
+            (true, Tab::Activity) => "←→ tabs   Esc chat",
+        };
+        panel.text(hint, FAINT, text);
+        pane.hits
+            .push(panel.hit(hint, if pane.focused { Hit::Back } else { Hit::Toggle }));
+    }
+    panel.lines[0] = Some(header);
+    panel.finish()
+}
+
+#[derive(Default)]
+pub(super) struct Frame {
+    pub frame: String,
+    pub layout: Layout,
+    pub background: Option<[u8; 3]>,
+    previous: Vec<String>,
+    cursor: Option<(usize, usize)>,
+}
+
+impl Frame {
+    pub fn draw(&mut self, inner: &str, rows: Vec<String>, reset: bool, focused: bool) {
+        let layout = self.layout;
+        self.frame.clear();
+        let mut dirty = vec![reset; layout.rows];
+        if reset {
+            self.cursor = None;
+        }
+        if layout.chat_cols == 0 && reset {
+            self.frame.push_str("\x1b[?25l\x1b[0m\x1b[H\x1b[2J");
+        }
+        if !inner.is_empty() {
+            self.cursor = None;
+            self.write_chat(inner, &mut dirty);
+        }
+        for (row, text) in rows.iter().enumerate() {
+            if dirty[row] || self.previous.get(row) != Some(text) {
+                if self.frame.is_empty() {
+                    self.frame.push_str("\x1b[?25l");
+                }
+                let col = if row == 0 { 1 } else { layout.chat_cols + 1 };
+                write!(self.frame, "\x1b[{};{col}H{text}", row + 1).unwrap();
+            }
+        }
+        if !focused
+            && !self.frame.is_empty()
+            && let Some((row, col)) = self.cursor
+        {
+            write!(self.frame, "\x1b[{row};{col}H\x1b[?25h").unwrap();
+        }
+        self.previous = rows;
+    }
+
+    // The inner view lays out its rows from 1 and may erase to the right edge.
+    // Translate its cursor and scroll margins and repaint affected sidebar rows.
+    fn write_chat(&mut self, mut inner: &str, dirty: &mut [bool]) {
+        let layout = self.layout;
+        let cursor_visible = inner.ends_with("\x1b[?25h");
+        if cursor_visible {
+            inner = inner.strip_suffix("\x1b[?25h").unwrap();
+        }
+        let mut row = 0;
+        let mut col = 1;
+        while let Some((text, escape)) = inner.split_once('\x1b') {
+            self.frame.push_str(text);
+            if layout.panel && !text.is_empty() {
+                col += text.width();
+            }
+            if let Some(osc) = escape.strip_prefix(']')
+                && let Some((payload, rest)) = osc.split_once("\x1b\\")
+            {
+                write!(self.frame, "\x1b]{payload}\x1b\\").unwrap();
+                inner = rest;
+                continue;
+            }
+            let Some((sequence, end, rest)) = csi(escape) else {
+                self.frame.push('\x1b');
+                inner = escape;
+                continue;
+            };
+            inner = rest;
+            match end {
+                'H' => {
+                    if sequence.is_empty() {
+                        self.frame.push_str("\x1b[H");
+                    } else if let Some((r, c)) = coordinates(sequence) {
+                        row = r + layout.header;
+                        col = c;
+                        write!(self.frame, "\x1b[{row};{col}H").unwrap();
+                    }
+                }
+                'G' => {
+                    if let Ok(next) = sequence.parse::<usize>() {
+                        col = next;
+                    }
+                    write!(self.frame, "\x1b[{sequence}G").unwrap();
+                }
+                'J' if sequence == "2" => {
+                    dirty.fill(true);
+                    self.frame.push_str("\x1b[2J");
+                }
+                'K' if sequence.is_empty() && layout.panel => {
+                    if col <= layout.chat_cols {
+                        write!(self.frame, "\x1b[{}X", layout.chat_cols - col + 1).unwrap();
+                    }
+                }
+                'r' if !sequence.is_empty() => {
+                    if let Some((first, last)) = coordinates(sequence) {
+                        let first = first + layout.header;
+                        let last = last + layout.header;
+                        if layout.panel
+                            && let Some(rows) = dirty.get_mut(first - 1..last)
+                        {
+                            rows.fill(true);
+                        }
+                        write!(self.frame, "\x1b[{first};{last}r").unwrap();
+                    }
+                }
+                _ => write!(self.frame, "\x1b[{sequence}{end}").unwrap(),
+            }
+        }
+        self.frame.push_str(inner);
+        if cursor_visible {
+            self.cursor = Some((row, col));
+        }
+    }
+}
+
+fn coordinates(value: &str) -> Option<(usize, usize)> {
+    let (row, col) = value.split_once(';')?;
+    Some((row.parse().ok()?, col.parse().ok()?))
+}
+
+fn csi(value: &str) -> Option<(&str, char, &str)> {
+    let value = value.strip_prefix('[')?;
+    let (index, end) = value
+        .char_indices()
+        .find(|&(_, ch)| !matches!(ch, '\x20'..='\x3f'))?;
+    matches!(end, '\x40'..='\x7e').then(|| (&value[..index], end, &value[index + 1..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::Renderer;
+    use std::path::PathBuf;
+
+    fn setup() -> (Chat, Renderer) {
+        let mut chat = Chat::default();
+        chat.workspace = Some(Workspace::new(PathBuf::from("/work/nexi")));
+        (chat, Renderer::default())
+    }
+
+    #[test]
+    fn narrow_header_prioritizes_the_project_over_optional_fields() {
+        let chat = Chat::default();
+        let project = "nexi-agent-project";
+        let mut pane = Workspace::new(PathBuf::from(project));
+        pane.snapshot = Some(crate::chat::workspace::Snapshot {
+            project: project.into(),
+            branch: Some("feature/header".into()),
+            root: Some(PathBuf::from(project)),
+            files: Vec::new(),
+            file_count: None,
+            files_loaded: false,
+            error: false,
+        });
+        let colors = Colors::new(shimmer::ShimmerStyle::default(), None);
+        for cols in 31..=60 {
+            pane.layout = pane.layout((cols, 18));
+            let line = crate::team::strip_ansi(&header(&chat, &mut pane, &colors));
+            assert!(line.contains(project), "{cols} columns: {line}");
+            assert_eq!(line.width(), cols);
+            assert!(!line.contains("00:00"), "{line}");
+            if cols <= 40 {
+                assert!(!line.contains("feature/header"), "{line}");
+                assert!(!line.contains(SIDEBAR_ICON), "{line}");
+            }
+            if cols >= 48 {
+                assert!(line.contains(" / feature/header"), "{line}");
+            }
+        }
+
+        let mut chat = chat;
+        chat.waiting = true;
+        pane.elapsed = 42;
+        let snapshot = pane.snapshot.as_mut().unwrap();
+        snapshot.project = "nexi-agent".into();
+        snapshot.branch = Some("main".into());
+        pane.layout = pane.layout((40, 18));
+        let line = crate::team::strip_ansi(&header(&chat, &mut pane, &colors));
+        assert!(line.contains("nexi-agent / main"), "{line}");
+        assert!(line.contains("● 00:42"), "{line}");
+        assert!(!line.contains('›'), "{line}");
+    }
+
+    #[test]
+    fn inset_badge_keeps_the_header_surface_and_excludes_blank_margin_from_clicks() {
+        let (mut chat, mut renderer) = setup();
+        let colors = Colors::new(
+            shimmer::ShimmerStyle {
+                level: shimmer::ColorLevel::TrueColor,
+                ..Default::default()
+            },
+            Some([40, 44, 52]),
+        );
+        for cols in [120, 8] {
+            renderer.render(&mut chat, (cols, 18));
+            let mut pane = chat.workspace.take().unwrap();
+            pane.hits.clear();
+            let rendered = header(&chat, &mut pane, &colors);
+            assert!(rendered.starts_with(&format!("{}  {}{BRAND}", colors.surface, colors.brand)));
+            assert_eq!(
+                pane.hits
+                    .iter()
+                    .find(|hit| hit.hit == Hit::Toggle)
+                    .map(|hit| hit.span.clone()),
+                Some(3..9)
+            );
+            chat.workspace = Some(pane);
+            for col in [1, 2] {
+                chat.input(format!("\x1b[<0;{col};1M").as_bytes());
+                assert!(!chat.workspace_focused());
+            }
+            chat.input(b"\x1b[<0;3;1M");
+            assert!(chat.workspace_focused());
+            chat.input(b"\x1b[<0;8;1M");
+            assert!(!chat.workspace_focused());
+        }
+    }
+
+    #[test]
+    fn wide_header_lays_out_the_breadcrumb_and_sidebar_on_the_same_grid() {
+        let mut chat = Chat::default();
+        chat.input(b"/name Audit the release archives and rebuild the entire distribution for all supported terminal families\r");
+        let mut pane = Workspace::new(PathBuf::from("nexi-agent"));
+        pane.snapshot = Some(crate::chat::workspace::Snapshot {
+            project: "nexi-agent".into(),
+            branch: Some("main".into()),
+            root: Some(PathBuf::from("nexi-agent")),
+            files: Vec::new(),
+            file_count: None,
+            files_loaded: false,
+            error: false,
+        });
+        let colors = Colors::new(shimmer::ShimmerStyle::default(), None);
+        pane.layout = pane.layout((120, 18));
+        let rendered = header(&chat, &mut pane, &colors);
+        assert!(rendered.contains(&format!("{NORMAL}Audit the release")));
+        assert!(!rendered.contains("\x1b[22;1;34m"));
+        let line = crate::team::strip_ansi(&rendered);
+        let (breadcrumb, sidebar) = line.split_once('│').unwrap();
+        assert_eq!(breadcrumb.width(), pane.layout.chat_cols);
+        assert!(
+            breadcrumb.starts_with("   NEXI   nexi-agent / main   ›   Audit the release"),
+            "{line}"
+        );
+        assert!(breadcrumb.trim_end().ends_with('…'), "{line}");
+        assert_eq!(
+            sidebar.split_whitespace().collect::<Vec<_>>(),
+            ["Workspace", "○", "Idle"]
+        );
+        assert!(!line.contains(SIDEBAR_ICON), "{line}");
+        assert!(!line.contains("00:00"), "{line}");
+
+        chat.waiting = true;
+        pane.elapsed = 42;
+        let rendered = header(&chat, &mut pane, &colors);
+        assert!(rendered.contains(&format!("{}● Running 00:42", colors.accent)));
+    }
+
+    #[test]
+    fn workspace_keys_preserve_composer_controls_and_resize() {
+        let (mut chat, mut renderer) = setup();
+        let frame = renderer.render(&mut chat, (122, 24));
+        assert!(frame.contains(BRAND));
+        assert!(frame.contains("No activity yet"));
+        assert_eq!(chat.workspace.as_ref().unwrap().layout.chat_cols, 82);
+        chat.input(b"draft\nline");
+        assert_eq!(&chat.draft, "draft\nline");
+
+        for shortcut in [b"\x18".as_slice(), b"\x1b[120;5u", b"\x1b[27;5;120~"] {
+            chat.input(shortcut);
+            chat.input(b"\t");
+            assert_eq!(chat.workspace.as_ref().unwrap().tab, Tab::Files);
+            chat.input(b"\x1b[Z");
+            assert_eq!(chat.workspace.as_ref().unwrap().tab, Tab::Activity);
+            chat.input(b"\x1b[27u");
+            assert!(!chat.workspace_focused());
+        }
+
+        let frame = renderer.render(&mut chat, (60, 18));
+        assert!(frame.contains(SIDEBAR_ICON));
+        assert_eq!(chat.workspace.as_ref().unwrap().layout.chat_cols, 60);
+        chat.input(b"\x18");
+        let panel = renderer.render(&mut chat, (60, 18));
+        assert!(panel.contains("No activity yet"));
+        assert!(panel.contains("Workspace"));
+        assert!(!panel.contains("\x1b[?25h"));
+        assert_eq!(chat.workspace.as_ref().unwrap().layout.chat_cols, 0);
+
+        chat.input(b"\x1b");
+        assert!(chat.escape_pending());
+        assert!(chat.expire_escape());
+        let frame = renderer.render(&mut chat, (60, 18));
+        assert!(frame.contains("draft"));
+        assert!(frame.ends_with("\x1b[?25h"));
+        assert!(chat.input(b"\x03"));
+        assert!(chat.draft.is_empty());
+        assert!(!chat.input(b"\x04"));
+    }
+
+    #[test]
+    fn wide_status_and_narrow_icon_toggle_only_inside_their_rendered_cells() {
+        let (mut chat, mut renderer) = setup();
+        for (size, shown) in [((120, 24), true), ((60, 18), false)] {
+            renderer.render(&mut chat, size);
+            let pane = chat.workspace.as_ref().unwrap();
+            assert_eq!(pane.layout.panel, shown);
+            let icon = pane
+                .hits
+                .iter()
+                .find(|hit| hit.hit == Hit::Visibility)
+                .unwrap();
+            let span = icon.span.clone();
+            for col in [span.start - 1, span.end] {
+                chat.input(format!("\x1b[<0;{col};1M").as_bytes());
+                renderer.render(&mut chat, size);
+                assert_eq!(chat.workspace.as_ref().unwrap().layout.panel, shown);
+                assert!(!chat.workspace_focused());
+            }
+            chat.input(format!("\x1b[<0;{};1M", span.end - 1).as_bytes());
+            renderer.render(&mut chat, size);
+            assert_eq!(chat.workspace.as_ref().unwrap().layout.panel, !shown);
+            assert_eq!(chat.workspace_focused(), !shown);
+            if shown {
+                chat.input(format!("\x1b[<0;{};1M", span.start).as_bytes());
+                renderer.render(&mut chat, size);
+                assert!(chat.workspace.as_ref().unwrap().layout.panel);
+                assert!(chat.workspace_focused());
+                chat.input(b"\x18");
+                renderer.render(&mut chat, size);
+                assert!(!chat.workspace.as_ref().unwrap().layout.panel);
+            }
+        }
+        chat.input(b"\x18");
+        renderer.render(&mut chat, (60, 18));
+        assert!(!chat.workspace.as_ref().unwrap().layout.panel);
+    }
+
+    #[test]
+    fn selected_tab_accent_and_underline_cover_the_count_in_both_focus_states() {
+        let mut pane = Workspace::new(PathBuf::from("nexi-agent"));
+        pane.layout = pane.layout((120, 18));
+        pane.tab = Tab::Agents;
+        for level in [shimmer::ColorLevel::Ansi16, shimmer::ColorLevel::NoColor] {
+            let style = shimmer::ShimmerStyle {
+                level,
+                ..Default::default()
+            };
+            let colors = Colors::new(style, None);
+            for focused in [false, true] {
+                pane.focused = focused;
+                let mut panel = Panel::new(pane.layout, &colors);
+                panel.tabs(1, &mut pane, 12);
+                let text = panel.lines[1].as_deref().unwrap();
+                let underline = panel.lines[2].as_deref().unwrap();
+                assert!(!text.contains(SELECTED), "{text:?}");
+                assert!(text.contains(&format!("{}Agents 12", colors.accent)));
+                assert!(underline.contains(&format!("{}─────────", colors.accent)));
+                let text = crate::team::strip_ansi(text);
+                let underline = crate::team::strip_ansi(underline);
+                let start = text.split_once("Agents 12").unwrap().0.width();
+                assert_eq!(text.split_once("Activity").unwrap().0.width(), 2);
+                assert_eq!(underline.trim_start_matches('│').find('─'), Some(1));
+                assert_eq!(underline.matches('─').count(), panel.width - 4);
+                assert_eq!(
+                    underline.chars().skip(start).take(9).collect::<String>(),
+                    "─────────"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recent_command_labels_reuse_the_working_directory_prefix_rule() {
+        let mut action = Action {
+            exec: None,
+            at_ms: None,
+            name: "exec".into(),
+            target: "cd '/work/nexi agent' && cargo test".into(),
+            state: ActionState::Succeeded,
+        };
+        assert_eq!(action_label(&action), "cargo test");
+        action.target = "cd /tmp; echo done && cargo test".into();
+        assert_eq!(action_label(&action), "cd /tmp; echo done && cargo test");
+    }
+
+    #[test]
+    fn activity_uses_real_action_times_and_leaves_legacy_rows_undated() {
+        let mut chat = Chat::default();
+        let mut pane = Workspace::new(PathBuf::from("nexi-agent"));
+        pane.layout = pane.layout((162, 18));
+        let old: Action = serde_json::from_str(
+            r#"{"name":"exec","target":"git diff --stat","state":"Succeeded"}"#,
+        )
+        .unwrap();
+        let time = chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
+        let recent = Action {
+            exec: None,
+            at_ms: Some(time.timestamp_millis()),
+            name: "exec".into(),
+            target: "cd /work/nexi-agent && cargo test".into(),
+            state: ActionState::Running,
+        };
+        chat.activities.insert(
+            0,
+            crate::chat::Activity {
+                actions: vec![old, recent],
+                failures: 0,
+            },
+        );
+        let colors = Colors::new(shimmer::ShimmerStyle::default(), None);
+        let mut panel = Panel::new(pane.layout, &colors);
+        panel.activity(&chat, &mut pane, 4, 17);
+        let plain = |row: usize| crate::team::strip_ansi(panel.lines[row].as_deref().unwrap());
+        let timed = plain(4);
+        assert!(timed.starts_with("│ ● cargo test"), "{timed}");
+        let clock = time.with_timezone(&chrono::Local).format("%H:%M:%S");
+        assert!(timed.ends_with(&format!("{clock}  ")), "{timed}");
+        assert_eq!(plain(5).trim_end(), "│ ✓ git diff --stat");
+    }
+
+    #[test]
+    fn mouse_selects_sidebar_tabs_and_translates_chat_rows() {
+        let (mut chat, mut renderer) = setup();
+        renderer.render(&mut chat, (120, 24));
+        let target = chat
+            .workspace
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .find(|hit| hit.hit == Hit::Tab(Tab::Files))
+            .unwrap();
+        chat.input(format!("\x1b[<0;{};{}M", target.span.start, target.row + 1).as_bytes());
+        assert!(chat.workspace_focused());
+        assert_eq!(chat.workspace.as_ref().unwrap().tab, Tab::Files);
+        chat.input(b"\x1b[<64;12;4M");
+        assert!(matches!(
+            chat.scroll.last(),
+            Some(crate::chat::Scroll::Wheel { row: 2, .. })
+        ));
+        chat.input(b"\x1b[<0;12;4M");
+        assert!(!chat.workspace_focused());
+        assert!(matches!(
+            chat.scroll.last(),
+            Some(crate::chat::Scroll::Press { row: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn workspace_title_has_one_blank_row_before_tabs_in_split_and_overlay() {
+        let (mut chat, mut renderer) = setup();
+        for size in [(122, 18), (54, 6)] {
+            renderer.render(&mut chat, size);
+            if size.0 < 120 {
+                chat.input(b"\x18");
+                renderer.render(&mut chat, size);
+            }
+            let mut pane = chat.workspace.take().unwrap();
+            let lines = rows(&chat, &mut pane, shimmer::ShimmerStyle::default(), None);
+            let plain = |index: usize| crate::team::strip_ansi(&lines[index]);
+            assert!(plain(0).contains("Workspace"));
+            assert!(plain(1).trim_matches(['│', ' ']).is_empty());
+            assert!(plain(2).contains("Activity"));
+            assert!(plain(3).contains('─'));
+            assert!(plain(if size.1 < 11 { 4 } else { 5 }).contains("No activity yet"));
+            let agents = pane
+                .hits
+                .iter()
+                .find(|hit| hit.hit == Hit::Tab(Tab::Agents))
+                .unwrap();
+            assert_eq!(agents.row, 2);
+            let col = agents.span.start;
+            chat.workspace = Some(pane);
+            chat.input(format!("\x1b[<0;{col};2M").as_bytes());
+            assert_eq!(chat.workspace.as_ref().unwrap().tab, Tab::Activity);
+            chat.input(format!("\x1b[<0;{col};3M").as_bytes());
+            assert_eq!(chat.workspace.as_ref().unwrap().tab, Tab::Agents);
+            chat.input(b"\x1b[Z\x1b[Z\x1b[27u");
+        }
+    }
+
+    #[test]
+    fn frame_holds_chat_erasure_inside_its_columns_and_translates_margins() {
+        let mut frame = Frame {
+            layout: Layout {
+                cols: 120,
+                rows: 20,
+                header: 1,
+                chat_cols: 80,
+                panel: true,
+            },
+            ..Frame::default()
+        };
+        frame.draw(
+            "\x1b[1;15r\x1b[2S\x1b[r\x1b[2;1H\x1b[Kchat\x1b[K\x1b[18;4H\x1b[?25h",
+            vec!["header".into()],
+            false,
+            false,
+        );
+        assert!(frame.frame.contains("\x1b[2;16r\x1b[2S\x1b[r"));
+        assert!(frame.frame.contains("\x1b[3;1H\x1b[80Xchat\x1b[76X"));
+        assert!(frame.frame.ends_with("\x1b[19;4H\x1b[?25h"));
+    }
+}
