@@ -787,7 +787,7 @@ pub(super) fn rows(
         if body < hint {
             match pane.tab {
                 Tab::Activity => {
-                    let bottom = panel.commands(pane, &commands, body, hint);
+                    let bottom = panel.commands(pane, &commands, body, hint, style);
                     panel.activity(chat, pane, body, bottom);
                 }
                 Tab::Files => panel.files(pane, body, hint),
@@ -826,22 +826,36 @@ pub(super) struct Frame {
     cursor: Option<(usize, usize)>,
 }
 
+// Pad or clip to an exact terminal column, including when it splits a wide glyph.
+fn fit_cells(line: &mut String, width: usize) {
+    let mut used = line.width();
+    if used > width {
+        used = 0;
+        for (i, g) in line.grapheme_indices(true) {
+            if used + g.width() > width {
+                line.truncate(i);
+                break;
+            }
+            used += g.width();
+        }
+    }
+    line.extend(std::iter::repeat_n(' ', width - used));
+}
+
 impl Frame {
-    pub fn capture(&mut self, layout: Layout, inner: &str, rows: Vec<String>) {
+    pub fn capture(&mut self, layout: Layout, inner: &str, rows: Option<&[String]>) {
         let mut snapshot = Self {
             layout,
             backdrop: vec![String::new(); layout.rows],
             ..Default::default()
         };
         snapshot.write_chat(inner, &mut vec![false; layout.rows]);
+        let rows = rows.unwrap_or(&self.previous);
         for (row, (line, panel)) in snapshot.backdrop.iter_mut().zip(rows).enumerate() {
             if row > 0 {
-                line.extend(std::iter::repeat_n(
-                    ' ',
-                    layout.chat_cols.saturating_sub(line.width()),
-                ));
+                fit_cells(line, layout.chat_cols);
             }
-            line.push_str(&crate::team::strip_ansi(&panel));
+            line.push_str(&crate::team::strip_ansi(panel));
         }
         self.backdrop = snapshot.backdrop;
     }
@@ -892,11 +906,21 @@ impl Frame {
             self.frame.push_str(text);
             if layout.panel && !text.is_empty() {
                 if let Some(line) = self.backdrop.get_mut(row.wrapping_sub(1)) {
-                    line.extend(std::iter::repeat_n(
-                        ' ',
-                        col.saturating_sub(1 + line.width()),
-                    ));
+                    // Repainting at an earlier cursor position overwrites cells;
+                    // it must not shift the remaining text or the sidebar.
+                    let start = col.saturating_sub(1);
+                    let end = start + text.width();
+                    let suffix = if end < line.width() {
+                        Some((line.width(), skip_cells(line, end).to_owned()))
+                    } else {
+                        None
+                    };
+                    fit_cells(line, start);
                     line.push_str(text);
+                    if let Some((width, tail)) = suffix {
+                        fit_cells(line, width - tail.width());
+                        line.push_str(&tail);
+                    }
                 }
                 col += text.width();
             }
@@ -931,9 +955,13 @@ impl Frame {
                 }
                 'J' if sequence == "2" => {
                     dirty.fill(true);
+                    self.backdrop.iter_mut().for_each(String::clear);
                     self.frame.push_str("\x1b[2J");
                 }
                 'K' if sequence.is_empty() && layout.panel => {
+                    if let Some(line) = self.backdrop.get_mut(row.wrapping_sub(1)) {
+                        fit_cells(line, col.saturating_sub(1));
+                    }
                     if col <= layout.chat_cols {
                         write!(self.frame, "\x1b[{}X", layout.chat_cols - col + 1).unwrap();
                     }
@@ -983,6 +1011,32 @@ mod tests {
         let mut chat = Chat::default();
         chat.workspace = Some(Workspace::new(PathBuf::from("/work/nexi")));
         (chat, Renderer::default())
+    }
+
+    #[test]
+    fn backdrop_keeps_the_last_sidebar_at_its_exact_column_after_chat_repaints() {
+        let layout = Layout {
+            cols: 18,
+            rows: 3,
+            header: 1,
+            chat_cols: 8,
+            panel: true,
+        };
+        let mut frame = Frame {
+            previous: vec![
+                "header".into(),
+                "\x1b[32mtimed out \x1b[0m".into(),
+                "completed ".into(),
+            ],
+            ..Default::default()
+        };
+        frame.capture(
+            layout,
+            "\x1b[1;1H12345678\x1b[1;1Hagain\x1b[2;1H1234567界\x1b[0m",
+            None,
+        );
+        assert_eq!(frame.backdrop[1], "again678timed out ");
+        assert_eq!(frame.backdrop[2], "1234567 completed ");
     }
 
     #[test]

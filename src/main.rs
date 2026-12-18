@@ -53,7 +53,7 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = termios::tcsetattr(stdin(), OptionalActions::Now, &self.0);
         let _ = stdout().write_all(
-            b"\x1b[0m\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[<u\x1b[>4m\x1b[?1049l",
+            b"\x1b[0m\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[<u\x1b[>4m\x1b[?1049l",
         );
         let _ = stdout().flush();
     }
@@ -257,6 +257,7 @@ fn main() -> anyhow::Result<()> {
     let mut clipboard = None;
     let mut feedback_until = None;
     let mut previous_size = None;
+    let mut motion = false;
     let mut command_revision = 0;
     let mut buffer = [0u8; 4096];
     loop {
@@ -393,6 +394,13 @@ fn main() -> anyhow::Result<()> {
             feedback_until = None;
             renderer.feedback = None;
             renderer.exec_feedback(None);
+            if let Some(detail) = chat
+                .workspace
+                .as_mut()
+                .and_then(|p| p.background.detail.as_mut())
+            {
+                detail.copy_feedback = None;
+            }
             previous_size = None;
         }
         let animate_shimmer = should_tick_shimmer(&chat, color_level);
@@ -409,13 +417,27 @@ fn main() -> anyhow::Result<()> {
         let dimensions = (size.ws_col as usize, size.ws_row as usize);
         if previous_size != Some(dimensions) {
             let frame = renderer.render(&mut chat, dimensions);
-            if !frame.is_empty() {
+            let track = chat
+                .workspace
+                .as_ref()
+                .is_some_and(chat::workspace::Workspace::tracks_motion);
+            if track != motion {
+                // Any-event tracking supersedes button tracking in xterm and tmux.
+                stdout().write_all(if track {
+                    b"\x1b[?1003h"
+                } else {
+                    b"\x1b[?1003l\x1b[?1002h"
+                })?;
+            }
+            if track != motion || !frame.is_empty() {
+                motion = track;
                 stdout().write_all(frame.as_bytes())?;
                 stdout().flush()?;
             }
             previous_size = Some(dimensions);
         }
-        let count = if chat.waiting
+        let count = if feedback_until.is_some()
+            || chat.waiting
             || chat.escape_pending()
             || chat.composer_panel_busy()
             || animate_shimmer
@@ -429,6 +451,15 @@ fn main() -> anyhow::Result<()> {
                 previous_size = None;
             }
         } else {
+            if motion
+                && chat.idle_input()
+                && let Some(changed) = chat.motion(&buffer[..count])
+            {
+                if changed {
+                    previous_size = None;
+                }
+                continue;
+            }
             let before = chat.messages.len();
             let keep_running = read_input(&stdin(), &mut chat, &buffer[..count])?;
             if chat.messages.len() != before
@@ -540,15 +571,28 @@ fn main() -> anyhow::Result<()> {
             }
             let exec_copy = renderer.exec_input(&mut chat);
             let message = renderer.copy_target(&mut chat);
-            if let Some(text) = exec_copy
-                .as_ref()
-                .map(|request| request.text.clone())
+            let command = chat
+                .workspace
+                .as_mut()
+                .and_then(|p| p.background.detail.as_mut())
+                .and_then(|d| std::mem::take(&mut d.copy_requested).then(|| d.command.clone()));
+            let copying_command = command.is_some();
+            if let Some(text) = command
+                .or_else(|| exec_copy.as_ref().map(|request| request.text.clone()))
                 .or_else(|| message.map(|id| chat.copy_text(id)))
             {
                 let handle = clipboard.get_or_insert_with(arboard::Clipboard::new);
                 let success = handle.as_mut().is_ok_and(|c| c.set_text(text).is_ok());
                 if !success {
                     clipboard = None;
+                }
+                if copying_command
+                    && let Some(detail) = chat
+                        .workspace
+                        .as_mut()
+                        .and_then(|p| p.background.detail.as_mut())
+                {
+                    detail.copy_feedback = Some(success);
                 }
                 renderer.feedback = message.map(|id| (id, success));
                 renderer.exec_feedback(exec_copy.as_ref().map(|request| (request, success)));

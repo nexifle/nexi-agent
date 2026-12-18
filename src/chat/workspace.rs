@@ -346,6 +346,7 @@ impl Workspace {
     }
 
     pub fn escape(&mut self) -> bool {
+        self.background.clear_pointer();
         if self.background.confirming.take().is_some() || self.background.detail.take().is_some() {
             return true;
         }
@@ -395,6 +396,7 @@ impl Workspace {
         if !self.focused {
             return false;
         }
+        self.background.clear_pointer();
         if self.background.confirming.is_some() {
             return true;
         }
@@ -447,6 +449,7 @@ impl Workspace {
         if !self.focused || self.diff_open {
             return false;
         }
+        self.background.clear_pointer();
         if self.background.detail.is_none() && self.background.confirming.is_none() {
             self.tab.cycle(-1);
         }
@@ -472,6 +475,9 @@ impl Workspace {
     }
 
     pub fn key(&mut self, byte: u8) -> (bool, Option<usize>) {
+        if byte != 27 {
+            self.background.clear_pointer();
+        }
         if self.focused
             && self.tab == Tab::Activity
             && !matches!(byte, 3 | 4 | 27)
@@ -494,16 +500,94 @@ impl Workspace {
         (true, None)
     }
 
-    pub fn pointer(&mut self, pointer: Scroll) -> Option<Scroll> {
+    pub fn tracks_motion(&self) -> bool {
+        self.layout.panel
+            && (self.background.detail.is_some()
+                || self
+                    .hits
+                    .iter()
+                    .any(|p| matches!(p.hit, Hit::Background(_))))
+    }
+
+    fn hit(&self, col: usize, row: usize) -> Option<Hit> {
+        self.hits
+            .iter()
+            .find(|hit| hit.row == row && hit.span.contains(&col))
+            .map(|target| target.hit)
+    }
+
+    // Hover never transfers keyboard focus or changes the target of X/Enter.
+    pub(super) fn hover(&mut self, col: usize, row: usize) -> bool {
+        if let Some(detail) = &mut self.background.detail {
+            let hovered = detail.over_close(col, row);
+            let copy = detail.over_copy(col, row) && self.background.confirming.is_none();
+            let changed = detail.close_hovered != hovered || detail.copy_hovered != copy;
+            detail.close_hovered = hovered;
+            detail.copy_hovered = copy;
+            return changed;
+        }
+        let hovered = match self.hit(col, row) {
+            Some(Hit::Background(index)) if self.background.confirming.is_none() => Some(index),
+            _ => None,
+        };
+        std::mem::replace(&mut self.background.hovered, hovered) != hovered
+    }
+
+    pub(super) fn pointer(
+        &mut self,
+        mouse: &super::Mouse,
+        event: Option<Scroll>,
+    ) -> Option<Scroll> {
+        if mouse.is_motion() {
+            self.hover(mouse.col, mouse.row);
+            return None;
+        }
+        let pointer = event?;
+        if let Some(index) = self.background.pressed {
+            match pointer {
+                Scroll::Release => {
+                    self.background.pressed = None;
+                    if mouse.button == 0
+                        && self.hit(mouse.col, mouse.row) == Some(Hit::Background(index))
+                    {
+                        self.background.open(index);
+                    }
+                    return None;
+                }
+                Scroll::Drag(_) => return None,
+                _ => self.background.clear_pointer(),
+            }
+        }
         let layout = self.layout;
+        if let Some(detail) = &mut self.background.detail {
+            match pointer {
+                Scroll::Press {
+                    col,
+                    row,
+                    ctrl: false,
+                } if detail.over_close(col, row) => {
+                    self.background.confirming = None;
+                    self.background.detail = None;
+                }
+                Scroll::Press {
+                    col,
+                    row,
+                    ctrl: false,
+                } if detail.over_copy(col, row) && self.background.confirming.is_none() => {
+                    detail.copy_requested = true;
+                }
+                Scroll::Wheel { delta, .. } if self.background.confirming.is_none() => {
+                    detail.scroll(delta)
+                }
+                _ => {}
+            }
+            return None;
+        }
         if self.background.confirming.is_some() {
             return None;
         }
-        if let Some(detail) = &mut self.background.detail {
-            if let Scroll::Wheel { delta, .. } = pointer {
-                detail.scroll(delta);
-            }
-            return None;
+        if matches!(pointer, Scroll::Press { .. }) {
+            self.background.clear_pointer();
         }
         match pointer {
             Scroll::Press { col, row, ctrl }
@@ -512,11 +596,7 @@ impl Workspace {
                 if ctrl {
                     return None;
                 }
-                let hit = self
-                    .hits
-                    .iter()
-                    .find(|hit| hit.row == row && hit.span.contains(&col));
-                match hit.map(|target| target.hit) {
+                match self.hit(col, row) {
                     Some(Hit::Toggle) => self.toggle(),
                     Some(Hit::Visibility) => {
                         self.focused = !layout.panel;
@@ -529,7 +609,7 @@ impl Workspace {
                     }
                     Some(Hit::Background(index)) => {
                         self.focused = true;
-                        self.background.open(index);
+                        self.background.pressed = Some(index);
                     }
                     Some(Hit::File(index)) => {
                         self.focused = true;
@@ -554,11 +634,8 @@ impl Workspace {
             Scroll::Wheel { col, row, delta }
                 if row < layout.header || layout.panel && col > layout.chat_cols =>
             {
-                if self.tab == Tab::Activity
-                    && self.background.has_entries()
-                    && row >= self.background.first_row
-                {
-                    self.background.select(delta);
+                if matches!(self.hit(col, row), Some(Hit::Background(_))) {
+                    self.background.scroll(row, delta);
                 } else if row >= layout.header {
                     self.move_row(delta);
                 }

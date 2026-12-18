@@ -272,32 +272,65 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
         _ => None,
     }
 }
-fn pointer(sequence: &[u8], wheel_lines: isize) -> Option<Scroll> {
-    let params = sequence.strip_prefix(b"\x1b[<")?;
-    let (&end, params) = params.split_last()?;
-    let mut fields = std::str::from_utf8(params).ok()?.split(';');
-    let button = fields.next()?;
-    let col = fields.next()?.parse::<u16>().ok()? as usize;
-    let row = (fields.next()?.parse::<u16>().ok()? as usize).checked_sub(1)?;
-    match (end, button) {
-        (b'm', _) => Some(Scroll::Release),
-        (b'M', "0" | "16") => Some(Scroll::Press {
+
+struct Mouse {
+    button: u8,
+    end: u8,
+    col: usize,
+    row: usize,
+}
+
+impl Mouse {
+    fn parse(sequence: &[u8]) -> Option<Self> {
+        let params = sequence.strip_prefix(b"\x1b[<")?;
+        let (&end, params) = params.split_last()?;
+        let mut fields = std::str::from_utf8(params).ok()?.split(';');
+        let button = fields.next()?.parse().ok()?;
+        let col = fields.next()?.parse::<u16>().ok()? as usize;
+        let row = (fields.next()?.parse::<u16>().ok()? as usize).checked_sub(1)?;
+        if fields.next().is_some() || col == 0 {
+            return None;
+        }
+        Some(Self {
+            end,
+            button,
             col,
             row,
-            ctrl: button == "16",
-        }),
-        (b'M', "32") => Some(Scroll::Drag(row)),
-        (b'M', "64") => Some(Scroll::Wheel {
+        })
+    }
+
+    fn is_motion(&self) -> bool {
+        // Motion without a pressed button, ignoring Shift, Alt and Ctrl.
+        self.end == b'M' && self.button & !(4 | 8 | 16) == 35
+    }
+
+    fn action(&self, wheel_lines: isize) -> Option<Scroll> {
+        let Self {
+            end,
+            button,
             col,
             row,
-            delta: -wheel_lines,
-        }),
-        (b'M', "65") => Some(Scroll::Wheel {
-            col,
-            row,
-            delta: wheel_lines,
-        }),
-        _ => None,
+        } = *self;
+        match (end, button) {
+            (b'm', _) => Some(Scroll::Release),
+            (b'M', 0 | 16) => Some(Scroll::Press {
+                col,
+                row,
+                ctrl: button == 16,
+            }),
+            (b'M', 32) => Some(Scroll::Drag(row)),
+            (b'M', 64) => Some(Scroll::Wheel {
+                col,
+                row,
+                delta: -wheel_lines,
+            }),
+            (b'M', 65) => Some(Scroll::Wheel {
+                col,
+                row,
+                delta: wheel_lines,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -729,6 +762,17 @@ impl Chat {
 
     pub fn idle_input(&self) -> bool {
         self.paste.is_none() && self.pending.is_empty()
+    }
+
+    // A complete motion report can skip the main loop's expensive redraw when
+    // the pointer stays on the same target. Split reports use the normal parser.
+    pub fn motion(&mut self, bytes: &[u8]) -> Option<bool> {
+        let mouse = Mouse::parse(bytes).filter(Mouse::is_motion)?;
+        Some(
+            self.workspace
+                .as_mut()
+                .is_some_and(|pane| pane.hover(mouse.col, mouse.row)),
+        )
     }
 
     pub fn insert_paste(&mut self, bytes: Vec<u8>) {
@@ -1610,6 +1654,11 @@ impl Chat {
                     }
                     byte = control;
                 } else {
+                    // A mouse report immediately following Escape is not an Alt key.
+                    if self.pending == b"\x1b\x1b[<" {
+                        self.pending.remove(0);
+                        self.escape();
+                    }
                     let seq = self.pending.as_slice();
                     // Alt+B doubles as word-left when there is no command to move.
                     if (seq == b"\x1bb" || matches!(modified_key(seq), Some((b'b' | b'B', 2))))
@@ -1668,23 +1717,26 @@ impl Chat {
                         b"\x1b[" | b"\x1bO" | b"\x1b\x1b[" | b"\x1b\x1bO" => continue,
                         b"\x1b[200~" => self.paste = Some(Vec::new()),
                         seq if seq.starts_with(b"\x1b[<") && matches!(byte, b'M' | b'm') => {
-                            let wheel = isize::from(self.config.scroll_lines.max(1));
+                            let Some(mouse) = Mouse::parse(seq) else {
+                                self.pending.clear();
+                                continue;
+                            };
+                            let event = mouse.action(isize::from(self.config.scroll_lines.max(1)));
                             if let Some(p) = &mut self.picker {
-                                if let Some(Scroll::Wheel { delta, .. }) = pointer(seq, wheel) {
+                                if let Some(Scroll::Wheel { delta, .. }) = event {
                                     p.navigate(Command::Vertical(delta));
                                 }
                                 self.pending.clear();
                                 continue;
                             }
                             if self.panel.is_some() {
-                                self.panel_pointer(pointer(seq, wheel));
+                                self.panel_pointer(event);
                                 self.pending.clear();
                                 continue;
                             }
-                            let event = pointer(seq, wheel);
-                            let event = match (&mut self.workspace, event) {
-                                (Some(pane), Some(event)) => pane.pointer(event),
-                                (_, event) => event,
+                            let event = match &mut self.workspace {
+                                Some(pane) => pane.pointer(&mouse, event),
+                                None => event,
                             };
                             match event {
                                 Some(Scroll::Press {

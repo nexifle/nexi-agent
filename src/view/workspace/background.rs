@@ -1,5 +1,6 @@
 use super::*;
 use crate::commands::{Info, Status as State};
+use shimmer::ColorLevel::{self, *};
 
 fn duration(ms: u64) -> String {
     let seconds = ms / 1000;
@@ -18,15 +19,15 @@ impl Panel<'_> {
         commands: &[Info],
         top: usize,
         bottom: usize,
+        style: shimmer::ShimmerStyle,
     ) -> usize {
         let room = bottom.saturating_sub(top);
         if commands.is_empty() || room == 0 {
             return bottom;
         }
         let visible = (room / 2).max(1).min(commands.len());
-        let first = pane.background.selected.saturating_sub(visible - 1);
         let start = bottom - visible;
-        pane.background.first_row = start;
+        let first = pane.background.window(start, visible);
         if room > 1 {
             let running = commands
                 .iter()
@@ -34,7 +35,7 @@ impl Panel<'_> {
                 .count();
             self.text(
                 start - 1,
-                BOLD,
+                self.colors.accent,
                 &format!("Background Commands ({running} running)"),
             );
         }
@@ -47,26 +48,75 @@ impl Panel<'_> {
                 _ => FAINT,
             };
             let state = format!("{} {}", info.status, duration(info.elapsed_ms));
-            let style = if pane.background.selected == index {
-                SELECTED
-            } else {
-                NORMAL
-            };
+            let pointer = pane.background.pressed.or(pane.background.hovered);
+            let selected = pointer.is_none() && pane.background.selected == index;
+            let hovered = pointer == Some(index);
+            let pressed = pane.background.pressed == Some(index);
+            if pressed || hovered || selected {
+                // Fill the row, including the space between the command and status.
+                // Keep the sidebar divider and outer padding on the panel surface.
+                let highlight = if pressed {
+                    "\x1b[0;1;7m"
+                } else {
+                    match (style.level, style.light, hovered) {
+                        (TrueColor, false, true) => "\x1b[0;48;2;62;86;99m",
+                        (TrueColor, false, false) => "\x1b[0;48;2;43;63;77m",
+                        (TrueColor, true, true) => "\x1b[0;48;2;180;213;224m",
+                        (TrueColor, true, false) => "\x1b[0;48;2;209;228;236m",
+                        (Ansi256, false, true) => "\x1b[0;48;5;24m",
+                        (Ansi256, false, false) => "\x1b[0;48;5;236m",
+                        (Ansi256, true, true) => "\x1b[0;48;5;152m",
+                        (Ansi256, true, false) => "\x1b[0;48;5;254m",
+                        (_, _, true) => "\x1b[0;4;7m",
+                        (_, _, false) => "\x1b[0;7m",
+                    }
+                };
+                line.text.push_str(highlight);
+                line.surface = highlight;
+            }
+            // In reverse video a foreground change would split the row fill.
+            let reversed =
+                pressed || (hovered || selected) && matches!(style.level, NoColor | Ansi16);
+            if self.width >= 24 {
+                line.put(
+                    if reversed { "" } else { self.colors.accent },
+                    if selected { "› " } else { "  " },
+                    2,
+                );
+            }
             let command = safe(super::super::exec::command_preview(&info.command));
             let space = self.width.saturating_sub(line.used + state.width() + 3);
             let owner = info.owner.rsplit('/').next().unwrap_or_default();
             let owner = fit(&safe(owner), space / 2);
-            line.put(style, &format!("{owner}  {command}"), space);
-            line.right(color, &state, 2);
+            line.put(
+                if reversed { "" } else { NORMAL },
+                &format!("{owner}  {command}"),
+                space,
+            );
+            line.right(if reversed { "" } else { color }, &state, 2);
+            line.text.push_str(&self.colors.surface);
             self.put(row, line);
             pane.hits.push(self.hit(row, Hit::Background(index)));
         }
-        start.saturating_sub(1)
+        // Leave a blank row between the last activity and the section title.
+        start.saturating_sub(2).max(top)
     }
 }
 
 pub(in crate::view) fn has_margins(screen: Layout) -> bool {
     screen.cols >= 76 && screen.rows >= 18
+}
+
+const CLOSE: &str = " × ";
+
+enum Part {
+    Title(State, bool),
+    Command(bool, Option<bool>),
+    Metadata,
+    Heading,
+    Output,
+    Footer,
+    Confirm,
 }
 
 struct Dialog {
@@ -78,11 +128,11 @@ struct Dialog {
     backdrop: &'static str,
     surface: &'static str,
     outline: bool,
+    level: ColorLevel,
 }
 
 impl Dialog {
     fn new(screen: Layout, level: shimmer::ColorLevel) -> Self {
-        use shimmer::ColorLevel::*;
         let (backdrop, surface) = match level {
             TrueColor => (
                 "\x1b[0;38;2;85;90;101;48;2;10;11;14m",
@@ -104,6 +154,7 @@ impl Dialog {
             height: screen.rows - 2 * top,
             backdrop,
             surface,
+            level,
             outline: matches!(level, Ansi16 | NoColor),
         }
     }
@@ -128,7 +179,51 @@ impl Dialog {
         line.at(end);
     }
 
-    fn row(&self, row: usize, text: &str, bold: bool, base: &str) -> String {
+    fn close_col(&self) -> Option<usize> {
+        (self.width >= 10).then(|| self.left + self.width - 2 - CLOSE.width())
+    }
+
+    fn copy_width(&self) -> usize {
+        if self.width >= 26 {
+            10
+        } else if self.width >= 14 {
+            3
+        } else {
+            0
+        }
+    }
+
+    fn command_width(&self) -> usize {
+        let button = self.copy_width();
+        self.width - 4 - if button > 0 { button + 2 } else { 0 }
+    }
+
+    fn ink(&self, part: &Part) -> &'static str {
+        if self.level == NoColor {
+            return match part {
+                Part::Metadata => FAINT,
+                Part::Confirm => SELECTED,
+                Part::Output => NORMAL,
+                _ => BOLD,
+            };
+        }
+        match part {
+            Part::Title(State::Completed, _) => "\x1b[1;32m",
+            Part::Title(State::TimedOut | State::Failed, _) | Part::Confirm => "\x1b[1;31m",
+            Part::Title(State::Running, _) | Part::Heading => "\x1b[1;36m",
+            Part::Title(..) => "\x1b[1;33m",
+            Part::Metadata => match self.level {
+                TrueColor => "\x1b[38;2;151;164;183m",
+                Ansi256 => "\x1b[38;5;247m",
+                _ => FAINT,
+            },
+            Part::Command(..) => "\x1b[1m",
+            Part::Footer => "\x1b[36m",
+            Part::Output => "",
+        }
+    }
+
+    fn row(&self, row: usize, text: &str, part: Part, base: &str) -> String {
         let mut line = Line::new(self.backdrop, self.screen.cols);
         if !(self.top..self.top + self.height).contains(&row) {
             self.margin(&mut line, base, self.screen.cols);
@@ -156,8 +251,64 @@ impl Dialog {
             if self.outline {
                 line.put("", "│", 1);
             }
+            // Inset the output by one cell on both sides. The remaining cell
+            // of padding keeps its text aligned with the title and footer.
+            let output = matches!(part, Part::Heading | Part::Output);
+            if output && !self.outline {
+                line.at(self.left + 1);
+                line.surface = match self.level {
+                    TrueColor => "\x1b[0;38;2;213;219;228;48;2;18;21;27m",
+                    Ansi256 => "\x1b[0;38;5;252;48;5;233m",
+                    _ => unreachable!(),
+                };
+                line.text.push_str(line.surface);
+            }
             line.at(self.left + 2);
-            line.put(if bold { "\x1b[1m" } else { "" }, text, self.width - 4);
+            let width = self.width - 4;
+            if let Part::Title(_, hovered) = part
+                && let Some(col) = self.close_col()
+            {
+                line.put(
+                    self.ink(&part),
+                    text,
+                    width.saturating_sub(CLOSE.width() + 1),
+                );
+                line.at(col);
+                let button = match (self.level, hovered) {
+                    (_, true) => "\x1b[1;7m",
+                    (TrueColor, _) => "\x1b[1;48;2;55;63;76m",
+                    (Ansi256, _) => "\x1b[1;48;5;238m",
+                    _ => BOLD,
+                };
+                line.put(button, CLOSE, CLOSE.width());
+            } else if let Part::Command(hovered, feedback) = part
+                && self.copy_width() > 0
+            {
+                line.put(self.ink(&part), text, self.command_width());
+                line.at(self.left + self.width - 2 - self.copy_width());
+                let label = match (self.copy_width(), feedback) {
+                    (3, None) => " ⧉ ",
+                    (3, Some(true)) => " ✓ ",
+                    (3, Some(false)) => " ! ",
+                    (_, None) => "  ⧉ Copy  ",
+                    (_, Some(true)) => " ✓ Copied ",
+                    (_, Some(false)) => " ! Failed ",
+                };
+                let ink = match (self.level, feedback, hovered) {
+                    (NoColor, _, true) | (_, None, true) => "\x1b[1;7m",
+                    (NoColor, _, _) => BOLD,
+                    (_, Some(true), _) => "\x1b[1;32m",
+                    (_, Some(false), _) => "\x1b[1;31m",
+                    (_, None, _) => "\x1b[1;36m",
+                };
+                line.put(ink, label, self.copy_width());
+            } else {
+                line.put(self.ink(&part), text, width);
+            }
+            if output && !self.outline {
+                line.at(self.left + self.width - 1);
+                line.text.push_str(self.surface);
+            }
             if self.outline {
                 line.at(self.left + self.width - 1);
                 line.put("", "│", 1);
@@ -179,6 +330,11 @@ pub(super) fn detail(
 ) -> Vec<String> {
     let dialog = Dialog::new(pane.layout, level);
     let detail = pane.background.detail.as_mut().unwrap();
+    detail.close = None;
+    detail.copy = None;
+    if detail.command.is_empty() {
+        detail.command.clone_from(&info.command);
+    }
     if dialog.width < 6 || dialog.height < 5 {
         return (0..pane.layout.rows)
             .map(|row| {
@@ -190,6 +346,15 @@ pub(super) fn detail(
             })
             .collect();
     }
+    let start = dialog.top + 1;
+    detail.close = dialog
+        .close_col()
+        .map(|col| (start, col + 1..col + 1 + CLOSE.width()));
+    let title_gap = usize::from(dialog.height >= 14);
+    if dialog.height >= 6 && dialog.copy_width() > 0 {
+        let right = dialog.left + dialog.width - 2 + 1;
+        detail.copy = Some((start + 1 + title_gap, right - dialog.copy_width()..right));
+    }
     let mut header = Vec::new();
     let code = info
         .exit_code
@@ -200,6 +365,9 @@ pub(super) fn detail(
         info.status,
         duration(info.elapsed_ms)
     ));
+    if title_gap > 0 {
+        header.push(String::new());
+    }
     if dialog.height >= 6 {
         header.push(format!("$ {}", safe(&info.command)));
     }
@@ -218,10 +386,9 @@ pub(super) fn detail(
     if dialog.height >= 8 {
         header.push(format!("Cwd: {}", safe(&info.cwd.to_string_lossy())));
     }
-    if dialog.height >= 10 {
-        header.push("─".repeat(dialog.width - 4));
-    }
-    let visible = dialog.height - header.len() - 3;
+    let heading = dialog.height >= 9;
+    let gap = usize::from(dialog.height >= 12);
+    let visible = dialog.height - header.len() - 3 - usize::from(heading) - 2 * gap;
     let top = (!detail.follow).then_some(detail.top);
     let output = match chat
         .command_registry
@@ -253,32 +420,63 @@ pub(super) fn detail(
     let footer = if let Some(id) = pane.background.confirming.as_ref() {
         format!("Force stop {id}? [y/N]")
     } else {
-        format!("{mode} · Esc back{stop} · ↑↓ scroll · ←→ pan")
+        format!("{mode} · Esc back{stop} · C copy · ↑↓ scroll · ←→ pan")
     };
-    let start = dialog.top + 1;
-    let body = start + header.len();
+    let body = start + header.len() + gap + usize::from(heading);
+    let total = detail.page.total;
+    let range = if total == 0 {
+        "Output".to_owned()
+    } else {
+        format!(
+            "Output  {}–{} of {total}",
+            detail.top + 1,
+            (detail.top + visible).min(total)
+        )
+    };
+    let width = dialog.width - 4;
+    let end = body + visible;
     (0..pane.layout.rows)
         .map(|row| {
             let base = backdrop.get(row).map_or("", String::as_str);
-            if row == body + visible {
-                return dialog.row(row, &footer, true, base);
+            if row == end + gap {
+                let part = if pane.background.confirming.is_some() {
+                    Part::Confirm
+                } else {
+                    Part::Footer
+                };
+                return dialog.row(row, &footer, part, base);
             }
-            if (start..body).contains(&row) {
-                // Pan clipped metadata along with the log. Short fields and the
-                // rule stay put, so command identity remains visible when possible.
+            if heading && row + 1 == body {
+                return dialog.row(row, &range, Part::Heading, base);
+            }
+            if (start..start + header.len()).contains(&row) {
                 let text = &header[row - start];
-                let offset = detail
-                    .left
-                    .min(text.width().saturating_sub(dialog.width - 4));
-                return dialog.row(row, skip_cells(text, offset), row == start, base);
+                let part = match row - start {
+                    0 => Part::Title(info.status, detail.close_hovered),
+                    n if n == 1 + title_gap => {
+                        Part::Command(detail.copy_hovered, detail.copy_feedback)
+                    }
+                    _ => Part::Metadata,
+                };
+                let width = if matches!(part, Part::Command(..)) {
+                    dialog.command_width()
+                } else {
+                    width
+                };
+                let offset = if row == start {
+                    0
+                } else {
+                    detail.left.min(text.width().saturating_sub(width))
+                };
+                return dialog.row(row, skip_cells(text, offset), part, base);
             }
-            if (body..body + visible).contains(&row)
-                && let Some(text) = output.get(row - body)
-            {
-                let text = safe(text);
-                return dialog.row(row, skip_cells(&text, detail.left), false, base);
+            if (body..end).contains(&row) {
+                let text = output
+                    .get(row - body)
+                    .map_or_else(String::new, |text| safe(text));
+                return dialog.row(row, skip_cells(&text, detail.left), Part::Output, base);
             }
-            dialog.row(row, "", false, base)
+            dialog.row(row, "", Part::Metadata, base)
         })
         .collect()
 }
@@ -292,7 +490,6 @@ mod tests {
 
     #[test]
     fn backdrop_and_border_stay_on_exact_cells_for_wide_content_and_resize() {
-        use shimmer::ColorLevel::*;
         for level in [NoColor, Ansi16, Ansi256, TrueColor] {
             for (cols, rows) in [(6, 5), (35, 12), (76, 18), (127, 29), (160, 40)] {
                 let dialog = Dialog::new(
@@ -308,7 +505,8 @@ mod tests {
                     "界e\u{301}🦀".repeat(60)
                 ));
                 for row in 0..rows {
-                    let rendered = dialog.row(row, &text, true, &"a".repeat(cols));
+                    let rendered =
+                        dialog.row(row, &text, Part::Command(false, None), &"a".repeat(cols));
                     let plain = strip_ansi(&rendered);
                     assert_eq!(plain.width(), cols, "{plain:?}");
                     assert!(!rendered.contains("\x1b[2J"));
@@ -358,7 +556,7 @@ mod tests {
             shimmer::ColorLevel::TrueColor,
         );
         let base = format!("{}界{}界{}", "a".repeat(9), "b".repeat(118), "c".repeat(9));
-        let row = dialog.row(dialog.top, "", false, &base);
+        let row = dialog.row(dialog.top, "", Part::Metadata, &base);
         assert_eq!(
             row,
             format!(
@@ -402,6 +600,8 @@ mod tests {
         for text in [
             "Workspace",
             "NEXI",
+            "Output  ",
+            CLOSE,
             "row-70",
             "Following",
             "PID:",
@@ -427,9 +627,10 @@ mod tests {
             assert!(frame.contains("row-70"));
         }
         renderer.render(&mut chat, (45, 16));
-        chat.input(b"\x1b[C\x1b[C\x1b[C");
+        // The fixed copy button reduces the width available for the command.
+        chat.input(&b"\x1b[C".repeat(5));
         assert!(renderer.render(&mut chat, (45, 16)).contains("done"));
-        chat.input(b"\x1b[D\x1b[D\x1b[D");
+        chat.input(&b"\x1b[D".repeat(5));
         chat.input(b"\x1b[H\x1b[<0;1;1M\x1b[<0;1;1m");
         for size in [(50, 14), (4, 3), (76, 18), (160, 40)] {
             let frame = renderer.render(&mut chat, size);
@@ -443,6 +644,141 @@ mod tests {
         let pane = chat.workspace.as_ref().unwrap();
         assert!(pane.focused && pane.background.detail.is_none());
         assert_eq!(chat.draft, "draft");
+    }
+
+    #[test]
+    fn activity_gap_mouse_feedback_and_dialog_close_follow_the_rendered_cells() {
+        let (mut chat, mut renderer) = setup();
+        renderer.set_color_level(TrueColor);
+        let size = (150, 24);
+        let job = chat
+            .command_registry
+            .run(
+                ROOT_NAME,
+                "echo example",
+                Path::new("."),
+                true,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        chat.command_registry
+            .wait(ROOT_NAME, &job.id, Some(5000), &Default::default())
+            .unwrap();
+        let action = || Action {
+            name: "exec".into(),
+            target: "true".into(),
+            state: ActionState::Succeeded,
+            exec: None,
+            at_ms: None,
+        };
+        chat.activities.insert(
+            0,
+            crate::chat::Activity {
+                actions: std::iter::repeat_with(action).take(30).collect(),
+                failures: 0,
+            },
+        );
+        let list = renderer.render(&mut chat, size);
+        assert!(list.contains("\x1b[0;48;2;43;63;77m"));
+        let pane = chat.workspace.as_ref().unwrap();
+        let first = pane.background.first_row;
+        let (x, y) = (pane.layout.chat_cols + 5, first + 1);
+        assert_eq!(5 + pane.activity_page.visible + 2, first);
+        chat.input(format!("\x1b[<35;{x};{y}M").as_bytes());
+        assert!(
+            renderer
+                .render(&mut chat, size)
+                .contains("\x1b[0;48;2;62;86;99m")
+        );
+        chat.input(format!("\x1b[<0;{x};{y}M").as_bytes());
+        assert!(renderer.render(&mut chat, size).contains("\x1b[0;1;7m"));
+        chat.input(format!("\x1b[<0;{x};{y}m").as_bytes());
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("Output  1–1 of 1"));
+        assert!(!frame.contains(&"─".repeat(size.0 / 2)));
+        let dialog = Dialog::new(chat.workspace.as_ref().unwrap().layout, TrueColor);
+        let inset = "\x1b[0;38;2;213;219;228;48;2;18;21;27m";
+        assert!(frame.contains(&format!("{} {inset} example", dialog.surface)));
+        assert!(frame.contains(&format!(
+            "{inset} {}{} {}",
+            " ".repeat(dialog.width - 4 - "example".len()),
+            dialog.surface,
+            dialog.backdrop
+        )));
+        assert!(frame.contains(CLOSE));
+        let (row, span) = chat
+            .workspace
+            .as_ref()
+            .unwrap()
+            .background
+            .detail
+            .as_ref()
+            .unwrap()
+            .close
+            .clone()
+            .unwrap();
+        let (x, y) = (span.start + 1, row + 1);
+        chat.input(format!("\x1b[<35;{x};{y}M").as_bytes());
+        assert!(renderer.render(&mut chat, size).contains("\x1b[1;7m × "));
+        chat.input(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+        assert!(chat.workspace.as_ref().unwrap().background.detail.is_none());
+        assert_eq!(chat.draft, "draft");
+    }
+
+    #[test]
+    fn copy_button_keeps_the_original_command_and_shows_feedback() {
+        let (mut chat, mut renderer) = setup();
+        let command = format!("echo {}\necho end", "界".repeat(45));
+        let job = chat
+            .command_registry
+            .run(
+                ROOT_NAME,
+                &command,
+                Path::new("."),
+                true,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        chat.command_registry
+            .wait(ROOT_NAME, &job.id, Some(5000), &Default::default())
+            .unwrap();
+        let size = (122, 24);
+        renderer.render(&mut chat, size);
+        chat.input(b"\x18\r");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("⧉ Copy"));
+        let bg = &chat.workspace.as_ref().unwrap().background;
+        let detail = bg.detail.as_ref().unwrap();
+        let (row, span) = detail.copy.clone().unwrap();
+        assert_eq!(row, detail.close.as_ref().unwrap().0 + 2);
+        let (x, y) = (span.start + 2, row + 1);
+        chat.input(format!("\x1b[<35;{x};{y}M\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+        let detail = chat
+            .workspace
+            .as_mut()
+            .unwrap()
+            .background
+            .detail
+            .as_mut()
+            .unwrap();
+        assert!(detail.copy_hovered && std::mem::take(&mut detail.copy_requested));
+        assert_eq!(detail.command, command);
+        detail.copy_feedback = Some(true);
+        assert!(renderer.render(&mut chat, size).contains("✓ Copied"));
+        chat.input(b"c");
+        let detail = chat
+            .workspace
+            .as_mut()
+            .unwrap()
+            .background
+            .detail
+            .as_mut()
+            .unwrap();
+        assert!(detail.copy_requested);
+        detail.copy_feedback = Some(false);
+        assert!(renderer.render(&mut chat, size).contains("! Failed"));
     }
 
     #[test]
@@ -536,7 +872,24 @@ mod tests {
             .iter()
             .find(|hit| hit.hit == Hit::Background(0))
             .unwrap();
-        chat.input(format!("\x1b[<0;{};{}M", hit.span.start, hit.row + 1).as_bytes());
+        let (x, y) = (hit.span.start, hit.row + 1);
+        chat.input(format!("\x1b[<0;{x};{y}M").as_bytes());
+        let mut pane = chat.workspace.take().unwrap();
+        let lines = rows(
+            &chat,
+            &mut pane,
+            shimmer::ShimmerStyle {
+                level: TrueColor,
+                ..Default::default()
+            },
+            None,
+            &[],
+        );
+        assert!(lines[y - 1].contains("\x1b[0;1;7m"));
+        assert!(!lines[y].contains("48;2;43;63;77m"));
+        assert!(!strip_ansi(&lines[y]).contains('›'));
+        chat.workspace = Some(pane);
+        chat.input(format!("\x1b[<0;{x};{y}m").as_bytes());
         chat.input(b"x\x1b[27u");
         assert!(chat.workspace.as_ref().unwrap().background.detail.is_some());
         chat.input(b"xY");

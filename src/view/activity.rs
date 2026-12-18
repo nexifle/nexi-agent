@@ -25,7 +25,6 @@ pub(super) struct Rows {
     pub earlier: bool,
     pub active: bool,
     pub focused: bool,
-    pub foreground: bool,
 }
 
 impl Rows {
@@ -81,7 +80,6 @@ impl Rows {
             earlier: pref.earlier,
             active,
             focused: false,
-            foreground: false,
         }
     }
 
@@ -116,18 +114,6 @@ pub(super) fn active_id(chat: &Chat) -> Option<usize> {
         .iter()
         .all(|(role, text)| *role == '●' && text.trim().is_empty())
         .then_some(id)
-}
-
-fn background_hint(width: usize, tmux: bool) -> &'static str {
-    match (width, tmux) {
-        (32.., false) => " (Ctrl+B) Run in background",
-        (32.., true) => " (Alt+B) Run in background",
-        (22.., false) => " (Ctrl+B) Background",
-        (22.., true) => " (Alt+B) Background",
-        (9.., false) => " (Ctrl+B)",
-        (8.., true) => " (Alt+B)",
-        _ => "",
-    }
 }
 
 pub(super) fn draw(
@@ -257,16 +243,6 @@ pub(super) fn draw(
             let arrow = arrow.filter(|_| width >= label.width() + 2);
             let remaining =
                 width.saturating_sub(label.width() + 1 + 2 * usize::from(arrow.is_some()));
-            let hint = if layout.foreground
-                && !is_pending
-                && action.name == "exec"
-                && action.state == Running
-            {
-                background_hint(remaining, std::env::var_os("TMUX").is_some())
-            } else {
-                ""
-            };
-            let remaining = remaining.saturating_sub(hint.width());
             let visible_label = prefix(label, width);
             match &action.state {
                 Running => shimmer::write_shimmer(frame, visible_label, shimmer),
@@ -286,9 +262,6 @@ pub(super) fn draw(
                 } else {
                     frame.push_str(&compact(target, remaining));
                 }
-            }
-            if !hint.is_empty() {
-                write!(frame, "{ACCENT}{hint}").unwrap();
             }
             frame.push_str(RESET);
         }

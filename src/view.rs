@@ -807,13 +807,6 @@ impl History {
             self.activity_epoch = self.activity_epoch.wrapping_add(1);
         }
         self.pending_activity = pending_layout;
-        if let Some(layout) = active.and_then(|id| self.activity.get_mut(&id)) {
-            let foreground = chat.command_registry.foreground(crate::team::ROOT_NAME);
-            if layout.foreground != foreground {
-                layout.foreground = foreground;
-                self.activity_epoch = self.activity_epoch.wrapping_add(1);
-            }
-        }
     }
 
     fn virtual_tail_count(&self, chat: &Chat) -> (usize, usize) {
@@ -1605,6 +1598,7 @@ pub struct Renderer {
     steer_height: usize,
     menu_height: usize,
     hidden: (usize, usize),
+    background_hint: &'static str,
     effort: Option<String>,
     /// Session label the last footer was built from. Part of the cache key: a
     /// runtime drop to local mode (status -> `None`) must repaint `local`.
@@ -1778,6 +1772,22 @@ fn draw_suggestions(
     }
 }
 
+fn background_hint(width: usize, tmux: bool) -> &'static str {
+    let hints = if tmux {
+        ["(Alt+B) Run in background", "(Alt+B) Background", "Alt+B"]
+    } else {
+        [
+            "(Ctrl+B) Run in background",
+            "(Ctrl+B) Background",
+            "Ctrl+B",
+        ]
+    };
+    hints
+        .into_iter()
+        .find(|hint| hint.len() <= width)
+        .unwrap_or("")
+}
+
 fn composer_limit(rows: usize) -> usize {
     match rows {
         0..=5 => 1,
@@ -1877,7 +1887,8 @@ impl Renderer {
             .map_or_else(crate::chat::workspace::Layout::default, |pane| {
                 pane.layout(size)
             });
-        let changed = self.workspace.layout != layout;
+        let previous_layout = self.workspace.layout;
+        let changed = previous_layout != layout;
         self.workspace.layout = layout;
         if changed {
             self.size = (0, 0);
@@ -1916,14 +1927,20 @@ impl Renderer {
                 self.frame.clear();
             }
             let mut pane = chat.workspace.take().unwrap();
-            let rows = workspace::rows(
-                chat,
-                &mut pane,
-                self.shimmer_style,
-                self.workspace.background,
-                &[],
-            );
-            self.workspace.capture(base, &self.frame, rows);
+            // Preserve the actual list position, timestamp and focus hints from
+            // before the click. Only lay out a new sidebar after a resize.
+            let rows = if previous_layout == base {
+                None
+            } else {
+                Some(workspace::rows(
+                    chat,
+                    &mut pane,
+                    self.shimmer_style,
+                    self.workspace.background,
+                    &[],
+                ))
+            };
+            self.workspace.capture(base, &self.frame, rows.as_deref());
             pane.layout = layout;
             pane.background.detail = detail;
             chat.workspace = Some(pane);
@@ -2044,7 +2061,15 @@ impl Renderer {
             self.status.clone_from(&chat.status);
             self.context_window = chat.context_window;
         }
-        let pad = usize::from(rows >= 12 || (!choices_open && chat.waiting && rows >= 6));
+        // The shortcut belongs to the composer, even when the running action is offscreen.
+        let hint = if editing && chat.command_registry.foreground(crate::team::ROOT_NAME) {
+            background_hint(cols - 2 * gutter - 1, std::env::var_os("TMUX").is_some())
+        } else {
+            ""
+        };
+        let pad = usize::from(
+            rows >= 12 || (!choices_open && chat.waiting && rows >= 6) || !hint.is_empty(),
+        );
         let field_pad = usize::from(rows >= 12 && cols >= 16 && !choices_open);
         let panel_cap = {
             // At most 60% of the terminal, with room for the context,
@@ -2068,6 +2093,7 @@ impl Renderer {
         };
         let spacer = usize::from(
             !choices_open
+                && rows > height + pad + 1
                 && (self.footer_lines > 0 || (panel_height.is_none() && draft.len() > height)),
         );
         let divider = rows - self.footer_lines - height - field_pad - spacer;
@@ -2182,6 +2208,7 @@ impl Renderer {
             && !choices_open
             && panel_height.is_none()
             && !layout_changed
+            && self.background_hint == hint
             && self.hidden == hidden
             && viewport.only_animated_changed(self.viewport)
             && self
@@ -2252,11 +2279,20 @@ impl Renderer {
         }
         let composer_surface = self.composer_surface.as_deref().unwrap_or(BASE);
         let surface = if choices_open { BASE } else { composer_surface };
-        if layout_changed || self.hidden != hidden {
+        if layout_changed || self.hidden != hidden || self.background_hint != hint {
             self.hidden = hidden;
+            self.background_hint = hint;
             if pad > 0 {
                 let gap_row = divider - field_pad;
                 write!(frame, "\x1b[{gap_row};1H{BASE}\x1b[K{RESET}").unwrap();
+                if !hint.is_empty() {
+                    let color = if self.shimmer_style.level == shimmer::ColorLevel::NoColor {
+                        "\x1b[1m"
+                    } else {
+                        ACCENT
+                    };
+                    write!(frame, "\x1b[{}G{color}{hint}{RESET}", gutter + 2).unwrap();
+                }
             }
             if field_pad > 0 {
                 paint_inset_row(frame, divider, cols, gutter, surface);
@@ -3298,6 +3334,86 @@ mod tests {
         assert!(!frame.contains("Thinking"));
         assert!(frame.contains(&format!("\x1b[15;1H{BASE}\x1b[K{RESET}")));
         assert_eq!(renderer.viewport.height, 14);
+    }
+
+    #[test]
+    fn background_hint_fits_narrow_chat_panes() {
+        for (tmux, key) in [(false, "Ctrl+B"), (true, "Alt+B")] {
+            for width in 7..=32 {
+                let hint = background_hint(width, tmux);
+                assert!(hint.contains(key) && hint.width() <= width);
+            }
+            assert_eq!(background_hint(7, tmux), key);
+            assert_eq!(background_hint(20, tmux), format!("({key}) Background"));
+            assert_eq!(
+                background_hint(32, tmux),
+                format!("({key}) Run in background")
+            );
+        }
+    }
+
+    #[test]
+    fn foreground_hint_tracks_the_composer_not_the_activity() {
+        use crate::team::ROOT_NAME;
+        use std::time::{Duration, Instant};
+
+        let mut chat = Chat::default();
+        chat.status = Some("model".into());
+        chat.input(b"work\r");
+        chat.progress(crate::llm::Progress::Started {
+            name: "exec".into(),
+            target: "sleep 30".into(),
+        });
+        let mut renderer = Renderer::default();
+        let size = (80, 20);
+        let key = if std::env::var_os("TMUX").is_some() {
+            "Alt+B"
+        } else {
+            "Ctrl+B"
+        };
+        assert!(!renderer.render(&mut chat, size).contains(key));
+        let commands = chat.command_registry.clone();
+        let worker = std::thread::spawn(move || {
+            commands.run(
+                ROOT_NAME,
+                "sleep 30",
+                Path::new("."),
+                false,
+                Some(5000),
+                Default::default(),
+            )
+        });
+        let start = Instant::now();
+        while !chat.command_registry.foreground(ROOT_NAME) {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // A foreground change must bypass the shimmer-only fast path.
+        renderer.set_shimmer_tick(1);
+        let gap = format!("\x1b[15;1H{BASE}\x1b[K{RESET}");
+        let hint = format!("{gap}\x1b[4G{ACCENT}({key}) Run in background{RESET}");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains(&hint));
+        assert_eq!(frame.matches(key).count(), 1);
+        renderer.set_shimmer_tick(2);
+        assert!(!renderer.render(&mut chat, size).contains(&gap));
+
+        chat.input(b"draft\nsecond line");
+        let tiny = renderer.render(&mut chat, (8, 3));
+        assert!(tiny.contains(&format!("\x1b[2;1H{BASE}\x1b[K{RESET}\x1b[2G{ACCENT}{key}")));
+        assert_eq!(renderer.viewport.height, 1);
+        chat.input(b"\x03");
+        chat.append_delta(&"streaming\n".repeat(30));
+        let frame = renderer.render(&mut chat, size);
+        assert!(!frame.contains("sleep 30"));
+        assert!(frame.contains(&hint));
+        assert!(chat.command_registry.background(ROOT_NAME));
+        worker.join().unwrap().unwrap();
+        chat.command_registry.shutdown();
+        renderer.set_shimmer_tick(3);
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains(&gap) && !frame.contains(key));
     }
 
     #[test]
