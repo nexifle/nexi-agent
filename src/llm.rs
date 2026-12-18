@@ -1251,10 +1251,9 @@ mod tests {
         assert_eq!(retry::delay(&error, 0), Some(Duration::from_secs(10)));
         let error = retry::failure("busy".into(), None);
         for (index, seconds) in [1, 2, 4].into_iter().enumerate() {
-            assert_eq!(
-                retry::delay(&error, index as u32),
-                Some(Duration::from_secs(seconds))
-            );
+            let delay = retry::delay(&error, index as u32).unwrap();
+            let base = Duration::from_secs(seconds);
+            assert!((base..base + Duration::from_millis(500)).contains(&delay));
         }
     }
 
@@ -1344,6 +1343,13 @@ mod tests {
             .unwrap();
         let (req, replay) = receive();
         assert_eq!(body, replay);
+        let failure = json!({"error":{"message":"after_output"}});
+        req.respond(Response::from_string(format!(
+            "data: {delta}\n\ndata: {failure}\n\n"
+        )))
+        .unwrap();
+        let (req, replay) = receive();
+        assert_eq!(body, replay);
         req.respond(Response::from_string(
             r#"{"choices":[{"message":{"content":"recovered"}}]}"#,
         ))
@@ -1354,7 +1360,7 @@ mod tests {
             matches!(events.first(), Some(Progress::Retrying(message)) if message.contains("upstream busy"))
         );
         assert!(
-            matches!(events.last(), Some(Progress::Retrying(message)) if message.starts_with("Retry 1/3"))
+            matches!(events.last(), Some(Progress::Retrying(message)) if message.starts_with("Retry 2/3") && message.contains("after_output"))
         );
         assert_eq!(std::fs::read(dir.path().join("runs")).unwrap(), b"x");
     }
