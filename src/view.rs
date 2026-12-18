@@ -2370,24 +2370,34 @@ impl Renderer {
             return frame;
         }
         let command = chat.command_range();
-        let hints: &[&str] = match (chat.waiting, chat.steers.is_empty()) {
-            (true, false) => &[
-                "Enter steer · Alt+↑ cancel · Esc stop · Ctrl+J newline",
-                "Enter steer · Alt+↑ cancel · Esc stop",
-                "Enter steer · Esc stop",
-                "Esc stop",
-            ],
-            (true, true) => &[
-                "Enter steer · Esc stop · Ctrl+J newline",
-                "Enter steer · Esc stop",
-                "Esc stop",
-            ],
-            (false, _) if command.is_some() || count > 0 => &[],
-            (false, _) => &[
-                "Enter send · Ctrl+J newline",
-                "Ctrl+J newline",
-                "Enter send",
-            ],
+        // While the composer browses the global prompt history the hint shows
+        // how far back the visible prompt is.
+        let browsing = chat
+            .history_position()
+            .map(|(index, total)| format!("↑↓ history {index}/{total}"));
+        let browsing_hint = [browsing.as_deref().unwrap_or_default()];
+        let hints: &[&str] = if browsing.is_some() {
+            &browsing_hint
+        } else {
+            match (chat.waiting, chat.steers.is_empty()) {
+                (true, false) => &[
+                    "Enter steer · Alt+↑ cancel · Esc stop · Ctrl+J newline",
+                    "Enter steer · Alt+↑ cancel · Esc stop",
+                    "Enter steer · Esc stop",
+                    "Esc stop",
+                ],
+                (true, true) => &[
+                    "Enter steer · Esc stop · Ctrl+J newline",
+                    "Enter steer · Esc stop",
+                    "Esc stop",
+                ],
+                (false, _) if command.is_some() || count > 0 => &[],
+                (false, _) => &[
+                    "Enter send · Ctrl+J newline",
+                    "Ctrl+J newline",
+                    "Enter send",
+                ],
+            }
         };
         for i in first..first + height {
             let end = draft.get(i + 1).copied().unwrap_or(chat.draft.len());
@@ -3120,6 +3130,31 @@ mod tests {
                 .contains("Ctrl+J newline")
         );
         assert_eq!(chat.composer.area.len(), 1);
+    }
+
+    #[test]
+    fn composer_hint_shows_the_position_in_the_prompt_history() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        let size = (70, 24);
+        chat.input(b"older\rnewer\r");
+        assert!(
+            renderer
+                .render(&mut chat, size)
+                .contains("Enter send · Ctrl+J newline")
+        );
+        chat.input(b"\x1b[A");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("↑↓ history 1/2"));
+        assert!(frame.contains("newer"));
+        assert!(!frame.contains("Enter send"));
+        chat.input(b"\x1b[A");
+        assert!(renderer.render(&mut chat, size).contains("↑↓ history 2/2"));
+        // Leaving the history restores the ordinary composer hints.
+        chat.input(b"\x1b[B\x1b[B");
+        let frame = renderer.render(&mut chat, size);
+        assert!(frame.contains("Enter send · Ctrl+J newline"));
+        assert!(!frame.contains("history"));
     }
 
     #[test]

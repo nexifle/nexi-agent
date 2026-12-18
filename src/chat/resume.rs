@@ -254,6 +254,9 @@ impl Chat {
         next.config = std::mem::take(&mut self.config);
         next.config_path = std::mem::take(&mut self.config_path);
         next.commands = std::mem::take(&mut self.commands);
+        // Prompt history is global: it outlives the conversation, so `/new`
+        // and `/resume` keep the prompts of every session and stay persistent.
+        next.history = std::mem::take(&mut self.history);
         next.backspace_is_bs = self.backspace_is_bs;
         next.background = self.background;
         next.workspace = self.workspace.take();
@@ -461,6 +464,45 @@ mod tests {
             .unwrap();
         assert_eq!(resumed.copy_text(0), "first prompt");
         assert_eq!(resumed.copy_text(1), "second prompt");
+    }
+
+    #[test]
+    fn switching_sessions_keeps_the_shared_prompt_history() {
+        let root = tempfile::tempdir().unwrap();
+        let history = root.path().join("prompt-history.json");
+        let mut chat = new_chat(root.path());
+        chat.history = crate::chat::history::PromptHistory::load(&history);
+        chat.composer.width = 40;
+        chat.input(b"first prompt\r");
+        chat.save_chat().unwrap();
+
+        // `/resume` swaps the conversation, never the prompt history.
+        let mut other = new_chat(root.path());
+        other.input(b"other prompt\r");
+        other.save_chat().unwrap();
+        let resumed = other.directory.as_ref().unwrap().path().to_owned();
+        drop(other);
+        chat.switch_chat(SessionDir::resume(resumed).unwrap())
+            .unwrap();
+        chat.input(b"\x1b[A");
+        assert_eq!(chat.draft, "first prompt");
+        chat.input(b"\r");
+
+        // `/new` starts a fresh conversation, not a fresh history, and the
+        // prompts keep going to the shared file.
+        chat.switch_chat(SessionDir::pending(
+            root.path(),
+            chrono::Local::now().date_naive(),
+        ))
+        .unwrap();
+        chat.input(b"\x1b[A");
+        assert_eq!(chat.draft, "first prompt");
+        chat.input(b"\x03third prompt\r");
+        let reopened = crate::chat::history::PromptHistory::load(&history);
+        assert_eq!(
+            reopened.entries(),
+            ["third prompt".to_owned(), "first prompt".to_owned()]
+        );
     }
 
     #[test]

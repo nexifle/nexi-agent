@@ -229,6 +229,8 @@ fn main() -> anyhow::Result<()> {
     let terminal = Terminal::enter(color_level)?;
     let mut chat = Chat::default();
     chat.restore_chat(directory)?;
+    // Prompt history is global: every session of this user shares it.
+    chat.history = chat::history::PromptHistory::open();
     chat.model_override = start.pinned;
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
     let cwd = std::env::current_dir()?;

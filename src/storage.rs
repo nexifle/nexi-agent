@@ -33,11 +33,16 @@ pub struct SessionDir {
     images: usize,
 }
 
+/// Per-user state directory, relative to the home directory. Sessions and the
+/// global prompt history live here.
+pub const ROOT: &str = ".nexi-agent";
+
 impl SessionDir {
     pub fn open() -> Result<Self> {
         let root = env::home_dir()
             .context("Could not determine the home directory")?
-            .join(".nexi-agent/sessions");
+            .join(ROOT)
+            .join("sessions");
         Ok(Self::pending(&root, Local::now().date_naive()))
     }
 

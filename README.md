@@ -327,6 +327,8 @@ Press **Ctrl+Z** to undo or **Ctrl+Y** to redo. **Ctrl+Shift+Z** also works when
 
 In a multiline draft, ↑ and ↓ move between visual lines, including soft wraps. Scroll over the composer or drag its scrollbar to read other lines without moving the cursor. Typing brings the cursor back into view.
 
+↑ and ↓ also walk the global prompt history. Nexi keeps the newest 200 prompts sent from any session or working directory in `~/.nexi-agent/prompt-history.json` (mode `0600`, unencrypted like the session files). Sending a prompt that is already stored moves it to the front instead of repeating it. Every submit reads the file and merges under an exclusive lock on `~/.nexi-agent/prompt-history.lock`, so Nexi processes running side by side add to the same list instead of overwriting each other; a running process picks up the other's prompts on its next submit or restart. On the first visual row ↑ recalls the previous prompt, and on the last row ↓ walks forward again and finally restores the draft you were typing. In a multiline draft the arrows move the cursor between rows first, so keep pressing ↑ until the cursor reaches the first row. While the composer shows a stored prompt the hint reads `↑↓ history 2/200`; **Esc** puts your draft back, and editing a recalled prompt makes it the draft. Only the text that reaches the model is stored: images and pasted attachments stay behind. Slash commands are not added to the list. When there is nothing left to recall, ↑ and ↓ scroll the chat as before.
+
 Click text to position the cursor. Indicators such as `↑ 2 lines` and `↓ 3 lines` count hidden lines above and below the composer, including soft wraps.
 
 | Terminal height in rows | Maximum composer text rows |
@@ -358,7 +360,7 @@ A scrollbar appears on the right when history exceeds the chat area. The compose
 
 | Control | Action |
 | --- | --- |
-| ↑ / ↓ | Scroll one chat row when the draft is empty or fits on one line |
+| ↑ / ↓ | Browse the prompt history at the draft edges, otherwise scroll one chat row |
 | Mouse wheel | Scroll `scroll_lines` rows (default 3) on terminals with SGR mouse support |
 | Click or drag the scrollbar | Jump to a position or drag with the left mouse button |
 | Home / End | Move to the start or end of the current visual line, including soft wraps |

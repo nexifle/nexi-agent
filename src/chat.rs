@@ -1,5 +1,7 @@
 #[path = "chat/agents.rs"]
 pub mod agents;
+#[path = "chat/history.rs"]
+pub mod history;
 #[path = "chat/picker.rs"]
 pub mod picker;
 #[path = "chat/resume.rs"]
@@ -373,6 +375,16 @@ pub struct Composer {
     preferred_column: Option<usize>,
 }
 
+/// Composer state while it shows a stored prompt: the position in the global
+/// history and the live draft, attachments included, to put back afterwards.
+struct Browse {
+    /// Index into [`history::PromptHistory`], counted from the newest prompt.
+    index: usize,
+    draft: String,
+    cursor: usize,
+    attachments: Vec<Attachment>,
+}
+
 const PASTE_END: &[u8] = b"\x1b[201~";
 
 // Only these ranges represent attachments. Typed text that looks like a
@@ -654,6 +666,12 @@ pub struct Chat {
     pub draft: String,
     pub cursor: usize,
     pub composer: Composer,
+    /// Prompts submitted in any session, newest first. The composer browses
+    /// it with the arrow keys.
+    pub history: history::PromptHistory,
+    /// Position in [`Chat::history`] while the composer shows a stored prompt,
+    /// plus the draft to restore when the browse leaves the history.
+    browse: Option<Browse>,
     pub commands: slash::Registry,
     pub(crate) command_registry: crate::commands::Registry,
     menu: slash::Menu,
@@ -709,6 +727,9 @@ impl Chat {
             cursor: self.cursor,
         };
         self.menu = slash::Menu::default();
+        // Editing a recalled prompt turns it into the live draft: the stashed
+        // draft is gone and the arrows no longer browse the history.
+        self.browse = None;
         self.draft.replace_range(range, text);
         self.cursor = end;
         inverse
@@ -881,6 +902,97 @@ impl Chat {
             }
         }
         pos
+    }
+
+    /// Whether the composer shows a prompt from the global history instead of
+    /// the live draft.
+    pub fn browsing(&self) -> bool {
+        self.browse.is_some()
+    }
+
+    /// Position of the prompt on screen inside the global history, counted
+    /// from one, with the number of prompts kept. `None` while the composer
+    /// shows the live draft.
+    pub fn history_position(&self) -> Option<(usize, usize)> {
+        Some((self.browse.as_ref()?.index + 1, self.history.len()))
+    }
+
+    /// Arrow keys move the cursor inside the draft. On the first visual row ↑
+    /// and on the last one ↓ browse the global prompt history instead, so a
+    /// multiline draft keeps cursor movement until the cursor reaches an edge.
+    fn arrow(&mut self, step: isize) {
+        let width = if self.composer.width == 0 {
+            usize::MAX
+        } else {
+            self.composer.width
+        };
+        let mut rows = Vec::new();
+        draft_rows(&self.draft, width, &mut rows);
+        let current = rows.partition_point(|&i| i <= self.cursor) - 1;
+        let edge = if step < 0 {
+            current == 0
+        } else {
+            current + 1 == rows.len()
+        };
+        if edge && self.history_step(step) {
+            return;
+        }
+        self.vertical(step);
+    }
+
+    /// Move through the global prompt history. `false` leaves the key its
+    /// other meaning: scrolling the chat, or nothing on a multiline draft.
+    fn history_step(&mut self, step: isize) -> bool {
+        if self.history.is_empty() {
+            return false;
+        }
+        let index = match &self.browse {
+            // Down from the newest prompt returns to the draft being typed.
+            Some(browse) if step > 0 && browse.index == 0 => {
+                self.restore_browse();
+                return true;
+            }
+            // Up is a negative step and walks towards older prompts.
+            Some(browse) => match browse.index.checked_add_signed(-step) {
+                Some(index) => index,
+                None => return false,
+            },
+            None if step > 0 => return false,
+            None => 0,
+        };
+        let Some(text) = self.history.entry(index).map(str::to_owned) else {
+            return false;
+        };
+        // The draft the user was typing waits in the browse state.
+        let mut browse = self.browse.take().unwrap_or_else(|| Browse {
+            index,
+            draft: std::mem::take(&mut self.draft),
+            cursor: self.cursor,
+            attachments: std::mem::take(&mut self.attachments),
+        });
+        browse.index = index;
+        // A recalled prompt is an ordinary edit, so Ctrl+Z still undoes it.
+        let inverse = self.replace(0..self.draft.len(), &text, Vec::new());
+        self.undo.push(inverse);
+        self.redo = History::default();
+        self.typing = false;
+        self.composer.manual = false;
+        self.composer.preferred_column = None;
+        self.browse = Some(browse);
+        true
+    }
+
+    /// Put the draft that was in the composer before the browse back.
+    fn restore_browse(&mut self) {
+        let Some(browse) = self.browse.take() else {
+            return;
+        };
+        self.draft = browse.draft;
+        self.cursor = browse.cursor;
+        self.attachments = browse.attachments;
+        self.menu = slash::Menu::default();
+        self.composer.manual = false;
+        self.composer.preferred_column = None;
     }
 
     fn vertical(&mut self, step: isize) {
@@ -1311,7 +1423,7 @@ impl Chat {
             Command::Delete => self.edit(self.cursor..self.right(), ""),
             Command::DeleteWord => self.edit(self.cursor..self.word_right(), ""),
             Command::Vertical(step) if self.move_suggestion(step) => return,
-            Command::Vertical(step) => return self.vertical(step),
+            Command::Vertical(step) => return self.arrow(step),
             Command::Page(step) => {
                 let page = self.composer.area.len().saturating_sub(1).max(1);
                 return self.vertical(step * page as isize);
@@ -1404,6 +1516,9 @@ impl Chat {
                     return;
                 }
             }
+            // Slash commands are not prompts: they end the browse without
+            // entering the history.
+            self.browse = None;
             self.slash();
             return;
         }
@@ -1412,6 +1527,8 @@ impl Chat {
                 return;
             }
             if !self.draft.trim().is_empty() && self.status.is_some() {
+                let prompt = self.prompt();
+                self.history.record(&prompt.text);
                 self.next_steer_id += 1;
                 self.steers.push(PendingSteer {
                     id: self.next_steer_id,
@@ -1423,6 +1540,7 @@ impl Chat {
             self.undo = History::default();
             self.redo = History::default();
             self.typing = false;
+            self.browse = None;
             self.attachments.clear();
             self.draft.clear();
             self.cursor = 0;
@@ -1436,12 +1554,15 @@ impl Chat {
                 // Keep the last snapshot visible until the next delta or reply.
                 self.waiting = true;
             }
+            let prompt = self.prompt();
+            self.history.record(&prompt.text);
             let attachments = std::mem::take(&mut self.attachments);
             self.push_user(message.to_owned(), attachments);
         }
         self.undo = History::default();
         self.redo = History::default();
         self.typing = false;
+        self.browse = None;
         self.attachments.clear();
         self.draft.clear();
         self.cursor = 0;
@@ -1467,6 +1588,7 @@ impl Chat {
             self.cursor = 0;
             self.attachments.clear();
         }
+        self.browse = None;
         self.composer.manual = false;
     }
 
@@ -1533,6 +1655,9 @@ impl Chat {
             return true;
         } else if self.suggestions().next().is_some() {
             self.menu.dismissed = true;
+        } else if self.browsing() {
+            // Esc drops the recalled prompt and the draft comes back.
+            self.restore_browse();
         } else if self.waiting {
             self.stop_requested = true;
             self.stopping = true;
@@ -1891,6 +2016,153 @@ mod tests {
         chat.input(b"\x1b[B");
         assert_eq!(chat.cursor, chat.draft.len());
         assert_eq!(chat.draft, "run timeout now");
+    }
+
+    #[test]
+    fn arrow_keys_browse_the_global_prompt_history_at_the_draft_edges() {
+        let mut chat = Chat::default();
+        chat.composer.width = 40;
+        for prompt in ["first", "second", "third"] {
+            chat.input(prompt.as_bytes());
+            chat.input(b"\r");
+        }
+        assert_eq!(
+            (chat.history.len(), chat.history.entry(0)),
+            (3, Some("third"))
+        );
+
+        // The draft being typed waits while the arrows walk back in time.
+        chat.input(b"draft");
+        chat.input(b"\x1b[A");
+        assert_eq!((chat.draft.as_str(), chat.cursor), ("third", 5));
+        assert_eq!(chat.history_position(), Some((1, 3)));
+        chat.input(b"\x1b[A\x1b[A");
+        assert_eq!(chat.draft, "first");
+        assert_eq!(chat.history_position(), Some((3, 3)));
+        // The oldest prompt is the end of the list: the chat scrolls instead.
+        let scroll = chat.scroll.len();
+        chat.input(b"\x1b[A");
+        assert_eq!(chat.draft, "first");
+        assert_eq!(chat.scroll.len(), scroll + 1);
+
+        // Down walks forward again and puts the waiting draft back.
+        chat.input(b"\x1b[B\x1b[B\x1b[B");
+        assert_eq!((chat.draft.as_str(), chat.cursor), ("draft", 5));
+        assert_eq!(chat.history_position(), None);
+        assert!(!chat.browsing());
+    }
+
+    #[test]
+    fn history_arrows_wait_until_the_cursor_reaches_a_draft_edge() {
+        let mut chat = Chat::default();
+        chat.composer.width = 40;
+        chat.input(b"recalled\r");
+        chat.input(b"one\ntwo\nthree");
+        // Inside the draft the arrows still move the cursor between lines.
+        chat.input(b"\x1b[A");
+        assert_eq!(&chat.draft[..chat.cursor], "one\ntwo");
+        chat.input(b"\x1b[A");
+        assert_eq!(&chat.draft[..chat.cursor], "one");
+        assert!(!chat.browsing());
+        // Only the first row hands the arrow to the global history.
+        chat.input(b"\x1b[A");
+        assert_eq!(chat.draft, "recalled");
+        chat.input(b"\x1b[B");
+        assert_eq!(chat.draft, "one\ntwo\nthree");
+        assert_eq!(chat.cursor, 3);
+    }
+
+    #[test]
+    fn history_keeps_the_waiting_draft_attachments_and_records_prompt_text() {
+        let mut chat = Chat::default();
+        chat.composer.width = 40;
+        chat.input(b"first prompt\r");
+        chat.input(b"see ");
+        chat.attach("[#image 1]", Body::Image("one.png".into()));
+        chat.input(b" this");
+        chat.input(b"\x1b[A");
+        assert_eq!(chat.draft, "first prompt");
+        assert!(chat.attachments.is_empty());
+        chat.input(b"\x1b[B");
+        assert_eq!(chat.draft, "see [#image 1] this");
+        assert_eq!(chat.attachments.len(), 1);
+        assert_eq!(chat.attachments[0].range, 4..14);
+        // The image label stays out of the history.
+        chat.input(b"\r");
+        assert_eq!(chat.history.entry(0), Some("see  this"));
+    }
+
+    #[test]
+    fn escape_and_editing_end_the_prompt_history_browse() {
+        let mut chat = Chat::default();
+        chat.composer.width = 40;
+        chat.input(b"kept\r");
+        chat.input(b"\x1b[A");
+        assert_eq!((chat.draft.as_str(), chat.cursor), ("kept", 4));
+        chat.input(b"\x1b");
+        assert!(chat.expire_escape());
+        assert_eq!(chat.draft, "");
+        assert!(!chat.browsing());
+
+        chat.input(b"typed");
+        chat.input(b"\x1b[A");
+        assert_eq!(chat.draft, "kept");
+        // Editing turns the recalled prompt into the live draft, so the
+        // stashed text is gone and Down no longer walks the history.
+        chat.input(b"!");
+        assert_eq!(chat.draft, "kept!");
+        assert!(!chat.browsing());
+        chat.input(b"\x1b[B");
+        assert_eq!((chat.draft.as_str(), chat.cursor), ("kept!", 5));
+    }
+
+    #[test]
+    fn slash_commands_and_blank_drafts_stay_out_of_the_prompt_history() {
+        let mut chat = Chat::default();
+        chat.composer.width = 40;
+        chat.input(b"   \r");
+        chat.input(b"/usage\r");
+        assert!(chat.history.is_empty());
+
+        // A slash command ends a browse instead of joining the list.
+        chat.input(b"prompt\r");
+        chat.input(b"\x1b[A");
+        assert_eq!(chat.draft, "prompt");
+        chat.input(b"\r");
+        assert_eq!(chat.history.entries(), ["prompt".to_owned()]);
+    }
+
+    #[test]
+    fn steer_prompts_join_the_history() {
+        let mut chat = Chat {
+            status: Some("test".into()),
+            waiting: true,
+            ..Default::default()
+        };
+        chat.composer.width = 40;
+        chat.input(b"change course\r");
+        assert_eq!(chat.steers.len(), 1);
+        assert_eq!(chat.history.entry(0), Some("change course"));
+    }
+
+    #[test]
+    fn prompt_history_is_shared_by_every_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("prompt-history.json");
+        let mut first = Chat {
+            history: history::PromptHistory::load(&path),
+            ..Default::default()
+        };
+        first.composer.width = 40;
+        first.input(b"shared prompt\r");
+
+        let mut second = Chat {
+            history: history::PromptHistory::load(&path),
+            ..Default::default()
+        };
+        second.composer.width = 40;
+        second.input(b"\x1b[A");
+        assert_eq!(second.draft, "shared prompt");
     }
 
     #[test]
