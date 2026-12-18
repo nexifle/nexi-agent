@@ -1342,6 +1342,7 @@ impl Member {
             Progress::Compaction(message) => message.to_owned(),
             Progress::Superseded => String::new(),
             Progress::Calling(_)
+            | Progress::ExecOutput(_)
             | Progress::Steered { .. }
             | Progress::Received(_)
             | Progress::Completed(_)

@@ -99,13 +99,29 @@ pub fn draft_rows(text: &str, width: usize, rows: &mut Vec<usize>) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scroll {
     Lines(isize),
-    Wheel { row: usize, delta: isize },
+    Wheel {
+        col: usize,
+        row: usize,
+        delta: isize,
+    },
     Page(isize),
+    PanelPage(isize),
     Top,
     Bottom,
-    Press { col: usize, row: usize, ctrl: bool },
+    Press {
+        col: usize,
+        row: usize,
+        ctrl: bool,
+    },
     Drag(usize),
     Release,
+}
+
+pub enum ExecKey {
+    Toggle,
+    Older,
+    Newer,
+    Output,
 }
 
 enum Command {
@@ -217,7 +233,7 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
         (8 | 127, 2 | 4) => Some(23), // Ctrl+W
         (b'a'..=b'z' | b'A'..=b'Z', 4) => Some(key & 0x1f),
         (b'z' | b'Z' | 26, 5) => Some(25), // Ctrl+Shift+Z maps to Ctrl+Y
-        (3 | 4 | 7 | 10 | 11 | 16 | 20 | 22 | 23 | 25 | 26, 4) => Some(key),
+        (3 | 4 | 7 | 10 | 11 | 14 | 15 | 16 | 18 | 20 | 21 | 22 | 23 | 25 | 26, 4) => Some(key),
         _ => None,
     }
 }
@@ -237,10 +253,12 @@ fn pointer(sequence: &[u8], wheel_lines: isize) -> Option<Scroll> {
         }),
         (b'M', "32") => Some(Scroll::Drag(row)),
         (b'M', "64") => Some(Scroll::Wheel {
+            col,
             row,
             delta: -wheel_lines,
         }),
         (b'M', "65") => Some(Scroll::Wheel {
+            col,
             row,
             delta: wheel_lines,
         }),
@@ -416,7 +434,15 @@ pub enum ActionState {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+pub struct ExecDetail {
+    pub command: String,
+    pub output: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Action {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec: Option<ExecDetail>,
     pub name: String,
     pub target: String,
     pub state: ActionState,
@@ -527,6 +553,7 @@ pub struct Chat {
     pub messages: Vec<(char, String)>,
     message_attachments: BTreeMap<usize, Vec<Attachment>>,
     pub copy_latest: bool,
+    pub exec_key: Option<ExecKey>,
     pub link_click: Option<(usize, usize)>,
     pub scroll: Vec<Scroll>,
     pub status: Option<String>,
@@ -983,8 +1010,23 @@ impl Chat {
                 group.actions.push(Action {
                     name: clean(&crate::team::strip_ansi(&name)).replace('\n', " "),
                     target: first_line_clean(&target),
+                    exec: (name == "exec").then_some(ExecDetail {
+                        command: target,
+                        output: String::new(),
+                    }),
                     state: ActionState::Running,
                 });
+            }
+            Progress::ExecOutput(output) => {
+                if let Some(exec) = self
+                    .activities
+                    .values_mut()
+                    .next_back()
+                    .and_then(|group| group.actions.last_mut())
+                    .and_then(|action| action.exec.as_mut())
+                {
+                    exec.output = output;
+                }
             }
             Progress::Finished {
                 error,
@@ -1011,6 +1053,7 @@ impl Chat {
         }
         let group = self.activities.entry(self.messages.len() - 1).or_default();
         group.actions.push(Action {
+            exec: None,
             name: name.to_owned(),
             target: sanitize_action_target(target),
             state: ActionState::Succeeded,
@@ -1146,7 +1189,7 @@ impl Chat {
             }
             Command::HistoryPage(step) => return self.scroll.push(Scroll::Page(step)),
             Command::Page(step) if self.composer.max_top == 0 => {
-                return self.scroll.push(Scroll::Page(step));
+                return self.scroll.push(Scroll::PanelPage(step));
             }
             Command::DraftStart if self.draft.is_empty() => return self.scroll.push(Scroll::Top),
             Command::DraftEnd if self.draft.is_empty() => return self.scroll.push(Scroll::Bottom),
@@ -1591,6 +1634,10 @@ impl Chat {
                 20 => self.open_agents(),
                 9 => self.complete_slash(),
                 7 => self.copy_latest = true,
+                15 => self.exec_key = Some(ExecKey::Toggle),
+                21 => self.exec_key = Some(ExecKey::Older),
+                14 => self.exec_key = Some(ExecKey::Newer),
+                18 => self.exec_key = Some(ExecKey::Output),
                 3 => self.edit(0..self.draft.len(), ""),
                 26 => self.restore(true),
                 25 => self.restore(false),
@@ -2874,8 +2921,16 @@ mod tests {
         assert_eq!(
             chat.scroll,
             vec![
-                Scroll::Wheel { row: 0, delta: 7 },
-                Scroll::Wheel { row: 0, delta: -7 },
+                Scroll::Wheel {
+                    col: 1,
+                    row: 0,
+                    delta: 7
+                },
+                Scroll::Wheel {
+                    col: 1,
+                    row: 0,
+                    delta: -7
+                },
             ]
         );
 

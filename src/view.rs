@@ -2,6 +2,8 @@
 mod agents;
 #[path = "view/choices.rs"]
 mod choices;
+#[path = "view/exec.rs"]
+mod exec;
 #[path = "view/resume.rs"]
 mod resume;
 #[path = "view/shimmer.rs"]
@@ -315,6 +317,7 @@ fn pending_actions(calls: &[crate::llm::StreamingCall]) -> Vec<crate::chat::Acti
                 (false, Some(size)) => format!("{} · {size}", call.target),
             };
             crate::chat::Action {
+                exec: None,
                 name: if call.name_ready {
                     call.name.clone()
                 } else {
@@ -450,6 +453,7 @@ fn draw_activity(
 
 #[derive(Default)]
 struct History {
+    inspector: exec::Inspector,
     surface: Option<String>,
     width: usize,
     padded: bool,
@@ -493,10 +497,13 @@ impl History {
             anchor = self.top.map(|i| self.start(i));
             if let Some((id, offset)) = &mut anchor
                 && self.padded != padded
-                && has_padding(chat.messages[*id].0)
+                && chat
+                    .messages
+                    .get(*id)
+                    .is_some_and(|(mark, _)| has_padding(*mark))
             {
                 *offset = if padded {
-                    *offset + 1
+                    offset.saturating_add(1)
                 } else {
                     offset.saturating_sub(1)
                 };
@@ -519,7 +526,12 @@ impl History {
                     )
                 })
             });
-        if self.stream != stream {
+        let dirty = self.inspector.dirty_from.take();
+        if let Some(id) = dirty {
+            self.indexed = self.indexed.min(id);
+            self.parsed = self.parsed.min(id);
+        }
+        if self.stream != stream || dirty.is_some() {
             for &(id, _, _) in self.stream.iter().chain(stream.iter()) {
                 self.indexed = self.indexed.min(id);
                 self.parsed = self.parsed.min(id);
@@ -562,7 +574,8 @@ impl History {
                     0
                 };
                 // The implicit row is either the first activity row or top padding.
-                let rows = activity_row_count(group.actions.len() + pending);
+                let rows =
+                    activity_row_count(group.actions.len() + pending) + self.inspector.rows(id);
                 self.extra
                     .extend((1..rows + usize::from(pad)).map(|row| (id, row)));
                 if pad {
@@ -659,7 +672,7 @@ impl History {
         let composer = &mut chat.composer;
         for action in chat.scroll.drain(..) {
             match action {
-                Scroll::Wheel { row, delta } if draft_area.contains(&row) => {
+                Scroll::Wheel { row, delta, .. } if draft_area.contains(&row) => {
                     composer.top = composer
                         .top
                         .saturating_add_signed(delta)
@@ -701,7 +714,7 @@ impl History {
             }
             top = match action {
                 Scroll::Lines(n) | Scroll::Wheel { delta: n, .. } => top.saturating_add_signed(n),
-                Scroll::Page(n) => {
+                Scroll::Page(n) | Scroll::PanelPage(n) => {
                     top.saturating_add_signed(n * height.saturating_sub(1).max(1) as isize)
                 }
                 Scroll::Top => 0,
@@ -946,6 +959,7 @@ enum VirtualRow {
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Viewport {
+    exec_epoch: u64,
     top: usize,
     total: usize,
     height: usize,
@@ -959,7 +973,8 @@ struct Viewport {
 
 impl Viewport {
     fn same_content(self, other: Self) -> bool {
-        other.height == self.height
+        other.exec_epoch == self.exec_epoch
+            && other.height == self.height
             && other.total == self.total
             && other.waiting == self.waiting
             && other.retry_epoch == self.retry_epoch
@@ -1029,6 +1044,13 @@ impl Viewport {
                     chat.pending_calls.len()
                 } else {
                     0
+                };
+                let Ok(offset) =
+                    history
+                        .inspector
+                        .row(id, group.actions.len() + row_pending_len > 1, offset)
+                else {
+                    continue;
                 };
                 let should_paint = (animate
                     && activity_row_is_animated(group, row_pending_len, offset))
@@ -1168,7 +1190,26 @@ impl Viewport {
                         } else {
                             &[]
                         };
-                        draw_activity(frame, group, pending, offset, history.width, shimmer);
+                        let tree = group.actions.len() + pending.len() > 1;
+                        match history.inspector.row(id, tree, offset) {
+                            Err(line) => history.inspector.draw(frame, line, shimmer.style),
+                            Ok(row) => {
+                                let action = row
+                                    .checked_sub(usize::from(tree))
+                                    .and_then(|i| group.actions.get(i).map(|a| (i, a)));
+                                let width = if action.is_some_and(|(_, a)| a.exec.is_some()) {
+                                    exec::command_width(cols, history.width)
+                                } else {
+                                    history.width
+                                };
+                                draw_activity(frame, group, pending, row, width, shimmer);
+                                if let Some((index, action)) = action {
+                                    history
+                                        .inspector
+                                        .icon(frame, (id, index), action, cols, width);
+                                }
+                            }
+                        }
                     }
                 } else if user {
                     write!(frame, "{surface}\x1b[K").unwrap();
@@ -1741,14 +1782,17 @@ impl Renderer {
                 ..Default::default()
             };
         }
+        self.history.layout_exec(chat, cols, visible, chat_width);
         self.history
             .update(chat, chat_width, rows >= 8 && cols >= 10 && visible > 1);
+        self.history.reveal_exec(chat, visible);
         let (top, total) = self
             .history
             .position(chat, visible, divider..divider + height);
         let first = chat.composer.top;
         let bar = thumb(first, draft.len(), height);
         let viewport = Viewport {
+            exec_epoch: self.history.inspector.epoch,
             top,
             total,
             height: visible,
@@ -3838,11 +3882,13 @@ mod tests {
         let group = Activity {
             actions: vec![
                 Action {
+                    exec: None,
                     name: "send_message".into(),
                     target: "supervisor/rani".into(),
                     state: ActionState::Succeeded,
                 },
                 Action {
+                    exec: None,
                     name: "receive_mail".into(),
                     target: "supervisor/rani".into(),
                     state: ActionState::Succeeded,
@@ -3868,6 +3914,7 @@ mod tests {
         // Single-row empty wait_agent and legacy wait_agent/team rendering.
         let empty_group = Activity {
             actions: vec![Action {
+                exec: None,
                 name: "wait_agent".into(),
                 target: "team · no updates".into(),
                 state: ActionState::Succeeded,
@@ -3883,11 +3930,13 @@ mod tests {
         let stop_group = Activity {
             actions: vec![
                 Action {
+                    exec: None,
                     name: "stop_agent".into(),
                     target: "supervisor/worker".into(),
                     state: ActionState::Running,
                 },
                 Action {
+                    exec: None,
                     name: "stop_agent".into(),
                     target: "supervisor/worker".into(),
                     state: ActionState::Succeeded,
@@ -3909,6 +3958,7 @@ mod tests {
         // Narrow widths preserve trailing (failed), +N, and no updates via compact().
         let failed_group = Activity {
             actions: vec![Action {
+                exec: None,
                 name: "receive_mail".into(),
                 target: "supervisor/long_worker_name (failed)".into(),
                 state: ActionState::Succeeded,
@@ -3923,6 +3973,7 @@ mod tests {
 
         let overflow_group = Activity {
             actions: vec![Action {
+                exec: None,
                 name: "receive_mail".into(),
                 target: "supervisor/a, supervisor/b, supervisor/c +2".into(),
                 state: ActionState::Succeeded,
@@ -3990,21 +4041,25 @@ mod tests {
             Activity {
                 actions: vec![
                     Action {
+                        exec: None,
                         name: "wait_agent".into(),
                         target: "team".into(),
                         state: ActionState::Succeeded,
                     },
                     Action {
+                        exec: None,
                         name: "receive_mail".into(),
                         target: "supervisor/rani (failed)".into(),
                         state: ActionState::Succeeded,
                     },
                     Action {
+                        exec: None,
                         name: "complete_agent".into(),
                         target: "supervisor/bima".into(),
                         state: ActionState::Succeeded,
                     },
                     Action {
+                        exec: None,
                         name: "receive_mail".into(),
                         target: "supervisor/rani, supervisor/bima (completed)".into(),
                         state: ActionState::Succeeded,
@@ -4026,6 +4081,7 @@ mod tests {
         );
         let legacy_single = Activity {
             actions: vec![Action {
+                exec: None,
                 name: restored_group.actions[0].name.clone(),
                 target: restored_group.actions[0].target.clone(),
                 state: ActionState::Succeeded,
@@ -4100,6 +4156,7 @@ mod tests {
         // Single running action: only the label shifts across ticks; icon, gap, and target stay fixed.
         let single = Activity {
             actions: vec![Action {
+                exec: None,
                 name: "exec".into(),
                 target: "cargo test".into(),
                 state: ActionState::Running,
@@ -4129,6 +4186,7 @@ mod tests {
         // Empty target falls back to action.name in the target slot and stays unstyled.
         let fallback = Activity {
             actions: vec![Action {
+                exec: None,
                 name: "context_recall".into(),
                 target: String::new(),
                 state: ActionState::Running,
@@ -4145,16 +4203,19 @@ mod tests {
         let grouped = Activity {
             actions: vec![
                 Action {
+                    exec: None,
                     name: "read".into(),
                     target: "a.rs".into(),
                     state: ActionState::Succeeded,
                 },
                 Action {
+                    exec: None,
                     name: "wait_agent".into(),
                     target: "team".into(),
                     state: ActionState::Running,
                 },
                 Action {
+                    exec: None,
                     name: "edit".into(),
                     target: "b.rs".into(),
                     state: ActionState::Failed("Failed".into()),
@@ -4191,16 +4252,19 @@ mod tests {
         let running_group = Activity {
             actions: vec![
                 Action {
+                    exec: None,
                     name: "read".into(),
                     target: "a.rs".into(),
                     state: ActionState::Succeeded,
                 },
                 Action {
+                    exec: None,
                     name: "exec".into(),
                     target: "exit 1".into(),
                     state: ActionState::Failed("Failed".into()),
                 },
                 Action {
+                    exec: None,
                     name: "edit".into(),
                     target: "b.rs".into(),
                     state: ActionState::Running,
@@ -4233,11 +4297,13 @@ mod tests {
         let done_group = Activity {
             actions: vec![
                 Action {
+                    exec: None,
                     name: "read".into(),
                     target: "a.rs".into(),
                     state: ActionState::Succeeded,
                 },
                 Action {
+                    exec: None,
                     name: "read".into(),
                     target: "b.rs".into(),
                     state: ActionState::Succeeded,
@@ -4264,6 +4330,7 @@ mod tests {
         {
             let narrow = Activity {
                 actions: vec![Action {
+                    exec: None,
                     name: "wait_agent".into(),
                     target: "team".into(),
                     state: ActionState::Running,
@@ -4278,6 +4345,7 @@ mod tests {
         // Non-ASCII failure reason uses display width rather than byte length.
         let wide_fail = Activity {
             actions: vec![Action {
+                exec: None,
                 name: "exec".into(),
                 target: "ok".into(),
                 state: ActionState::Failed("éé".into()),
@@ -4434,11 +4502,13 @@ mod tests {
             Activity {
                 actions: vec![
                     Action {
+                        exec: None,
                         name: "stop_agent".into(),
                         target: "worker-a".into(),
                         state: ActionState::Running,
                     },
                     Action {
+                        exec: None,
                         name: "stop_agent".into(),
                         target: "worker-b".into(),
                         state: ActionState::Succeeded,

@@ -351,6 +351,7 @@ fn main() -> anyhow::Result<()> {
         if feedback_until.is_some_and(|end| std::time::Instant::now() >= end) {
             feedback_until = None;
             renderer.feedback = None;
+            renderer.exec_feedback(None);
             previous_size = None;
         }
         let animate_shimmer = should_tick_shimmer(&chat, color_level);
@@ -484,15 +485,20 @@ fn main() -> anyhow::Result<()> {
             if let Some(accent) = chat.accent.take() {
                 renderer.set_accent(accent);
             }
-            if let Some(id) = renderer.copy_target(&mut chat) {
+            let exec_copy = renderer.exec_input(&mut chat);
+            let message = renderer.copy_target(&mut chat);
+            if let Some(text) = exec_copy
+                .as_ref()
+                .map(|request| request.text.clone())
+                .or_else(|| message.map(|id| chat.copy_text(id)))
+            {
                 let handle = clipboard.get_or_insert_with(arboard::Clipboard::new);
-                let success = handle
-                    .as_mut()
-                    .is_ok_and(|c| c.set_text(chat.copy_text(id)).is_ok());
+                let success = handle.as_mut().is_ok_and(|c| c.set_text(text).is_ok());
                 if !success {
                     clipboard = None;
                 }
-                renderer.feedback = Some((id, success));
+                renderer.feedback = message.map(|id| (id, success));
+                renderer.exec_feedback(exec_copy.as_ref().map(|request| (request, success)));
                 feedback_until =
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
             }

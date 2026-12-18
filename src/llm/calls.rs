@@ -19,7 +19,7 @@ pub struct StreamingCall {
     pub bytes: usize,
 }
 
-/// Progress is local to the transcript. Never forward file contents or tool output.
+/// Progress is local to the transcript. Keep command output out of team logs.
 #[derive(Debug, PartialEq)]
 pub enum Progress {
     Compaction(&'static str),
@@ -36,6 +36,7 @@ pub enum Progress {
         name: String,
         target: String,
     },
+    ExecOutput(String),
     Finished {
         error: Option<String>,
         name: Option<&'static str>,
@@ -308,6 +309,26 @@ fn extract_partial_json_string(raw: &str, key: &str) -> Option<String> {
             Some(&b',') => i += 1,
             _ => return None,
         }
+    }
+}
+
+// ExecOutcome exposes the model-facing text only. Remove its directory,
+// status and process reminder without stripping lines from the command body.
+fn exec_body(text: &str) -> &str {
+    let Some((body, _)) = text
+        .strip_suffix("\nNext call starts a new process.")
+        .and_then(|text| text.rsplit_once('\n'))
+    else {
+        return text;
+    };
+    let body = body
+        .strip_prefix("Working directory: ")
+        .and_then(|text| text.split_once('\n'))
+        .map_or(body, |(_, body)| body);
+    if body == "(no output)" || body.trim().is_empty() {
+        ""
+    } else {
+        body
     }
 }
 
@@ -663,6 +684,9 @@ impl Calls {
                     None => (None, None),
                 }
             };
+            if call.name == "exec" {
+                notify(Progress::ExecOutput(exec_body(result.content()).to_owned()))?;
+            }
             notify(Progress::Finished {
                 error,
                 name,
@@ -813,6 +837,20 @@ mod tests {
                 target: None,
             }
         );
+    }
+
+    #[test]
+    fn command_details_exclude_exec_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        for (cmd, expected) in [
+            ("true", ""),
+            ("printf 'hello\\n'", "hello\n"),
+            ("printf error >&2; exit 1", "error"),
+        ] {
+            let result = tools.call("cmd", "exec", &json!({"command":cmd}).to_string());
+            assert_eq!(exec_body(result.content()), expected);
+        }
     }
 
     #[test]

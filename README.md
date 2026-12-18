@@ -306,7 +306,11 @@ The composer grows with the draft. Terminals with 24, 43, and 60 rows allow up t
 
 ## Copying messages
 
-Click **⧉** at the top right of a user message or model reply. For about 1.5 seconds the icon shows **✓** on success or **×** on failure. **Ctrl+G** copies the bottommost visible message, even when the terminal is narrower than 16 columns and hides the icons.
+Click a completed command marked **▸** to inspect it inline. Click again to collapse it. Use **⧉** on the row or **⧉ Command** in the expanded toolbar to copy the full command. The panel shows the command when it was shortened and the captured output when present. Use its copy icons to copy either part. Scroll inside the panel with the mouse wheel or Page Up / Page Down. At either end, scrolling further in the same direction scrolls the chat. Ctrl+Page Up / Ctrl+Page Down still scroll the chat. Command details are saved in the session transcript and can contain sensitive data. Older transcripts may only have a summary.
+
+**Ctrl+O** opens the latest completed command or closes the panel. **Ctrl+U** and **Ctrl+N** select the previous and next commands. While the panel is open, **Ctrl+G** copies the command and **Ctrl+R** copies its output.
+
+Click **⧉** at the top right of a user message or model reply. For about 1.5 seconds the icon shows **✓** on success or **×** on failure. With the command panel closed, **Ctrl+G** copies the bottommost visible message, even when the terminal is narrower than 16 columns and hides the icons.
 
 Nexi copies the original Markdown and full text attachments. Images remain labels such as `[#image 1]`. Copying requires access to the desktop clipboard where Nexi runs.
 
