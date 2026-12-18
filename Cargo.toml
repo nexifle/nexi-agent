@@ -25,6 +25,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 rust-agent-tool = { version = "0.2.0", features = ["runner"] }
 futures-executor = "0.3.34"
 tempfile = "3.27.0"
+ring = "0.17"
 
 [dev-dependencies]
 tiny_http = "0.12"

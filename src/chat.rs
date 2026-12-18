@@ -540,6 +540,7 @@ impl CacheTarget {
 
 #[derive(Default)]
 pub struct Chat {
+    journal: resume::Transcript,
     pub picker: Option<picker::Picker>,
     pub model_override: Option<String>,
     pub selection: Option<picker::Selection>,
@@ -918,6 +919,9 @@ impl Chat {
     pub fn progress(&mut self, event: crate::llm::Progress) {
         use crate::llm::Progress;
         self.retry = None;
+        if let Some(id) = self.streaming {
+            self.journal.changed(id);
+        }
         match event {
             Progress::Compaction(message) => self.retry = Some(message.to_owned()),
             Progress::Calling(calls) => {
@@ -1006,6 +1010,7 @@ impl Chat {
                 if self.last_activity().is_none() {
                     self.messages.push(('◆', String::new()));
                 }
+                self.journal.changed(self.messages.len() - 1);
                 let group = self.activities.entry(self.messages.len() - 1).or_default();
                 group.actions.push(Action {
                     name: clean(&crate::team::strip_ansi(&name)).replace('\n', " "),
@@ -1018,6 +1023,9 @@ impl Chat {
                 });
             }
             Progress::ExecOutput(output) => {
+                if let Some(&id) = self.activities.keys().next_back() {
+                    self.journal.changed(id);
+                }
                 if let Some(exec) = self
                     .activities
                     .values_mut()
@@ -1051,6 +1059,7 @@ impl Chat {
         if self.last_activity().is_none() {
             self.messages.push(('◆', String::new()));
         }
+        self.journal.changed(self.messages.len() - 1);
         let group = self.activities.entry(self.messages.len() - 1).or_default();
         group.actions.push(Action {
             exec: None,
@@ -1061,10 +1070,11 @@ impl Chat {
     }
 
     fn finish_action(&mut self, error: Option<&str>, name: Option<&str>, target: Option<&str>) {
-        if let Some(group) = self.activities.values_mut().next_back()
+        if let Some((&id, group)) = self.activities.iter_mut().next_back()
             && let Some(action) = group.actions.last_mut()
             && action.state == ActionState::Running
         {
+            self.journal.changed(id);
             if let Some(name) = name {
                 action.name = name.to_owned();
             }
@@ -1082,6 +1092,7 @@ impl Chat {
             self.messages.push(('●', String::new()));
             self.messages.len() - 1
         });
+        self.journal.changed(id);
         self.messages[id].1.push_str(&clean(text));
     }
 
@@ -1106,6 +1117,7 @@ impl Chat {
                     .map(|level| level.as_str().to_owned())
                     .or(reply.effort);
                 if let Some(id) = partial {
+                    self.journal.changed(id);
                     self.messages[id].1 = clean(&reply.text);
                 } else {
                     self.messages.push(('●', clean(&reply.text)));

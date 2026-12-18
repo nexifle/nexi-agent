@@ -682,7 +682,10 @@ impl Engine {
                 self.compact_recent();
                 continue;
             }
-            let turn: Vec<SavedEvent> = serde_json::from_slice(&line)?;
+            let turn: Vec<SavedEvent> = crate::storage::record::decode(
+                path.parent().context("Missing session directory")?,
+                &line,
+            )?;
             for event in turn {
                 for o in &event.observations {
                     revision = revision.max(o.revision);
@@ -708,9 +711,9 @@ impl Engine {
     }
 
     pub(super) fn persist(&mut self, start: usize) -> Result<()> {
-        if self.journal.is_none() {
+        let Some(path) = &self.journal else {
             return Ok(());
-        }
+        };
         let mut turn = Vec::new();
         for i in start..self.len() {
             let entry = &self.entries[i];
@@ -738,7 +741,13 @@ impl Engine {
         if let Some(last) = turn.last_mut() {
             last.window = Some(self.window);
         }
-        let mut line = serde_json::to_vec(&turn)?;
+        if turn.is_empty() {
+            return Ok(());
+        }
+        let mut line = crate::storage::record::encode(
+            path.parent().context("Missing session directory")?,
+            &turn,
+        )?;
         line.push(b'\n');
         self.append_record(&line)
     }
@@ -1444,6 +1453,32 @@ fn budget(client: &Llm, body: &Value) -> Budget {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_large_turns_share_data_and_replay_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context-0.jsonl");
+        let mut engine = Engine::new().unwrap();
+        engine.attach(&path).unwrap();
+        engine.persist(0).unwrap();
+        assert!(!path.exists());
+        let text = "long response".repeat(4096);
+        for start in 0..2 {
+            engine
+                .ingest(&Message::Assistant(text.clone()), &[])
+                .unwrap();
+            engine.persist(start).unwrap();
+        }
+        assert!(path.metadata().unwrap().len() < 1024);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let mut restored = Engine::new().unwrap();
+        restored.attach(&path).unwrap();
+        for id in 1..=2 {
+            assert!(
+                matches!(restored.read(id).unwrap().0, Message::Assistant(body) if body == text)
+            );
+        }
+    }
+
     #[test]
     fn journal_recovers_complete_turns_with_stable_ids_and_compaction_boundaries() {
         let dir = tempfile::tempdir().unwrap();

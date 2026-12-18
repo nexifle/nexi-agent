@@ -2446,6 +2446,16 @@ impl Config {
     }
 
     fn save_text(path: &Path, text: &str) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = path.symlink_metadata()
+            && meta.is_file()
+            && meta.nlink() == 1
+            && meta.mode() & 0o7777 == 0o600
+            && meta.len() == text.len() as u64
+            && fs::read(path).is_ok_and(|old| old == text.as_bytes())
+        {
+            return Ok(());
+        }
         let parent = non_empty_parent(path);
         fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
         let name = path

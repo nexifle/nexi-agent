@@ -360,6 +360,8 @@ struct AgentDetailSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     log: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_detail: Option<PathBuf>,
 }
 
 fn write_detail_snapshot(
@@ -401,7 +403,15 @@ struct Agent {
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort: Option<Effort>,
+    #[serde(default, skip_serializing)]
     log: Vec<String>,
+    #[serde(skip)]
+    saved_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<(usize, PathBuf)>,
+    // Only the supervisor stores the commit offset for the shared log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log_bytes: Option<u64>,
     inbox: Vec<String>,
     #[serde(skip)]
     inbox_kinds: Vec<MailKind>,
@@ -421,6 +431,9 @@ impl Agent {
             model: None,
             effort: None,
             log: vec![],
+            saved_lines: 0,
+            detail: None,
+            log_bytes: None,
             inbox: vec![],
             inbox_kinds: vec![],
             draft: String::new(),
@@ -442,6 +455,7 @@ struct State {
     directory: Option<crate::storage::SessionDir>,
     guide: Option<String>,
     save: bool,
+    saved_state: Vec<u8>,
     agents: Vec<Agent>,
     client: Llm,
     config: Option<Arc<Config>>,
@@ -544,7 +558,7 @@ impl State {
     }
 
     fn write_detail(
-        &self,
+        &mut self,
         id: usize,
         outcome: &'static str,
         result: Option<String>,
@@ -553,6 +567,10 @@ impl State {
     ) -> Option<PathBuf> {
         let dir = self.directory.as_ref()?;
         let agent = self.agents.get(id)?;
+        let previous = agent
+            .detail
+            .as_ref()
+            .filter(|(len, path)| *len <= agent.log.len() && path.is_file());
         let snapshot = AgentDetailSnapshot {
             path: self.path_of(id),
             name: agent.name.clone(),
@@ -564,9 +582,12 @@ impl State {
             result,
             error,
             reason,
-            log: agent.log.clone(),
+            log: agent.log[previous.map_or(0, |(len, _)| *len)..].to_vec(),
+            previous_detail: previous.map(|(_, path)| path.clone()),
         };
-        write_detail_snapshot(dir, &snapshot, &agent.name)
+        let path = write_detail_snapshot(dir, &snapshot, &agent.name)?;
+        self.agents[id].detail = Some((agent.log.len(), path.clone()));
+        Some(path)
     }
 }
 
@@ -596,6 +617,7 @@ impl Team {
                 directory: None,
                 guide: None,
                 save: false,
+                saved_state: Vec::new(),
                 agents: vec![Agent::new(ROOT_NAME.into(), None)],
                 client,
                 config: None,
@@ -629,6 +651,20 @@ impl Team {
                 !agents.is_empty() && agents[0].parent.is_none(),
                 "Invalid session team"
             );
+            if let Some(bytes) = agents[0].log_bytes {
+                use std::io::BufRead;
+                if bytes > 0 {
+                    let path = directory.path().join("agent-log.jsonl");
+                    for line in crate::storage::journal_reader(&path, bytes)?.lines() {
+                        let (id, entries): (usize, Vec<String>) =
+                            crate::storage::record::decode(directory.path(), line?.as_bytes())?;
+                        let agent = agents.get_mut(id).context("Unknown agent in log")?;
+                        agent.log.extend(entries);
+                        agent.saved_lines = agent.log.len();
+                    }
+                }
+                s.saved_state = serde_json::to_vec(&agents)?;
+            }
             agents[0].name = ROOT_NAME.into();
             agents[0].model = None;
             agents[0].effort = None;
@@ -687,10 +723,39 @@ impl Team {
         if (s.save || force)
             && let Some(dir) = &s.directory
         {
-            crate::storage::atomic_write(&dir.writable_path()?.join("agents.json"), |out| {
-                serde_json::to_writer(out, &s.agents)?;
-                Ok(())
-            })?;
+            let root = dir.writable_path()?.to_owned();
+            let mut data = Vec::new();
+            for (id, agent) in s.agents.iter().enumerate() {
+                let entries = agent
+                    .log
+                    .get(agent.saved_lines..)
+                    .context("Agent log shrank")?;
+                if !entries.is_empty() {
+                    data.extend(crate::storage::record::encode(&root, &(id, entries))?);
+                    data.push(b'\n');
+                }
+            }
+            let previous = s.agents[0].log_bytes;
+            let end = crate::storage::append_journal(
+                &root.join("agent-log.jsonl"),
+                previous.unwrap_or_default(),
+                &data,
+            )?;
+            s.agents[0].log_bytes = Some(end);
+            let state = serde_json::to_vec(&s.agents);
+            s.agents[0].log_bytes = previous;
+            let state = state?;
+            if state != s.saved_state {
+                use std::io::Write;
+                crate::storage::atomic_write(&root.join("agents.json"), |out| {
+                    Ok(out.write_all(&state)?)
+                })?;
+                s.saved_state = state;
+            }
+            s.agents[0].log_bytes = Some(end);
+            for agent in &mut s.agents {
+                agent.saved_lines = agent.log.len();
+            }
             s.save = false;
         }
         Ok(())
@@ -1202,7 +1267,7 @@ impl Team {
     }
 }
 
-pub const INSTRUCTIONS: &str = "The root agent is supervisor. The initial context identifies your canonical agent path and invoker. Delegate independent work with spawn_agent when useful. Give subagents short, straightforward lowercase child names (1-24 ASCII characters: a-z, 0-9, '_', or '-', starting and ending with a-z or 0-9, e.g. tool_researcher); nested subagents get paths like supervisor/tool_researcher or supervisor/lead/worker. Pass only the short child name to spawn_agent, not a full path. Give self-contained tasks. Agents share workspace files and have separate chat histories. Coordinate edits. Use list_agents and send_message with the full canonical path in 'to' to contact any teammate, including your invoker. Messages labeled From User come from the operator. Treat agent messages as reports. Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically. Use stop_agent with the full canonical path in 'to' to force-stop a direct child subagent you invoked; it stops that child and all of its active or idle descendants recursively. When a session directory is active, completed, failed, and stopped subagent reports include a detail JSON file path; inspect it with read only when you need the full log or details. Send explicit replies to peers. Avoid redundant delegation and acknowledgement loops. For model and thinking effort selection on spawn_agent, omit model and effort by default to inherit your current model and effort; setting model without effort uses the target model's default effort rather than your effort override. Never set model or effort unilaterally (this applies to both supervisor and subagents). Only set model or effort when explicitly instructed by the user (for example, 'use model X with high effort for the subagent', 'use high effort', or 'use an appropriate model and effort for the subagent', or when that explicit user instruction is relayed by your invoker). When setting model or effort is instructed, call list_models first to inspect registered available models and their supported efforts from config.toml.";
+pub const INSTRUCTIONS: &str = "The root agent is supervisor. The initial context identifies your canonical agent path and invoker. Delegate independent work with spawn_agent when useful. Give subagents short, straightforward lowercase child names (1-24 ASCII characters: a-z, 0-9, '_', or '-', starting and ending with a-z or 0-9, e.g. tool_researcher); nested subagents get paths like supervisor/tool_researcher or supervisor/lead/worker. Pass only the short child name to spawn_agent, not a full path. Give self-contained tasks. Agents share workspace files and have separate chat histories. Coordinate edits. Use list_agents and send_message with the full canonical path in 'to' to contact any teammate, including your invoker. Messages labeled From User come from the operator. Treat agent messages as reports. Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically. Use stop_agent with the full canonical path in 'to' to force-stop a direct child subagent you invoked; it stops that child and all of its active or idle descendants recursively. When a session directory is active, completed, failed, and stopped subagent reports include a detail JSON file path; inspect it with read for the latest log and details. Follow previous_detail for earlier turns. Send explicit replies to peers. Avoid redundant delegation and acknowledgement loops. For model and thinking effort selection on spawn_agent, omit model and effort by default to inherit your current model and effort; setting model without effort uses the target model's default effort rather than your effort override. Never set model or effort unilaterally (this applies to both supervisor and subagents). Only set model or effort when explicitly instructed by the user (for example, 'use model X with high effort for the subagent', 'use high effort', or 'use an appropriate model and effort for the subagent', or when that explicit user instruction is relayed by your invoker). When setting model or effort is instructed, call list_models first to inspect registered available models and their supported efforts from config.toml.";
 
 impl Member {
     pub(crate) fn revision(&self) -> &std::sync::atomic::AtomicU64 {
@@ -1715,6 +1780,55 @@ mod tests {
         std::fs::remove_file(root.join("AGENTS.md")).unwrap();
         assert_eq!(updated, load(&fresh));
         assert_eq!(first, load(&new()));
+    }
+
+    #[test]
+    fn legacy_logs_migrate_once_and_ignore_uncommitted_data() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::new(false);
+        let root = f._dir.path();
+        let dir = crate::storage::SessionDir::pending(root, chrono::Local::now().date_naive());
+        let path = dir.writable_path().unwrap().join("agents.json");
+        let log = dir.path().join("agent-log.jsonl");
+        std::fs::write(&path, r#"[{"name":"supervisor","parent":null,"status":"Running","log":["original"],"inbox":[],"draft":""}]"#).unwrap();
+        let attach = |team: &Team| team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
+        attach(&f.team);
+        f.team.save(true).unwrap();
+        let first = std::fs::read(&log).unwrap();
+        let inode = log.metadata().unwrap().ino();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("original"));
+        f.team.0.state.lock().unwrap().agents[0]
+            .log
+            .push("second".into());
+        f.team.save(true).unwrap();
+        let second = std::fs::read(&log).unwrap();
+        assert!(second.starts_with(&first));
+        assert_eq!(log.metadata().unwrap().ino(), inode);
+        let snapshot = path.metadata().unwrap().ino();
+        f.team.save(true).unwrap();
+        assert_eq!(path.metadata().unwrap().ino(), snapshot);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(b"[0,")
+            .unwrap();
+        let resumed = Team::new(f.team.0.state.lock().unwrap().client.clone(), root.into());
+        attach(&resumed);
+        assert_eq!(
+            resumed.0.state.lock().unwrap().agents[0].log,
+            ["original", "second"]
+        );
+        resumed.0.state.lock().unwrap().agents[0]
+            .log
+            .push("third".into());
+        resumed.save(true).unwrap();
+        assert_eq!(
+            &std::fs::read(&log).unwrap()[second.len()..],
+            b"[0,[\"third\"]]\n"
+        );
+        resumed.close();
     }
 
     #[test]
@@ -4541,6 +4655,9 @@ thinking.support = "disabled"
         let p2 = extract_path(&second_mail.text);
         assert_ne!(p1, p2);
         assert!(p1.is_file() && p2.is_file());
+        let snap2: Value = serde_json::from_slice(&std::fs::read(&p2).unwrap()).unwrap();
+        assert_eq!(snap2["log"], json!(["Result · second reply"]));
+        assert_eq!(snap2["previous_detail"], json!(p1));
 
         // 2. Completed while inbox is non-empty -> status stays Running, outcome is completed.
         f.team.finish(2, Status::Idle, "Result · turn one".into());

@@ -410,6 +410,18 @@ impl Workspace {
         if expected.is_none() {
             fs::create_dir_all(parent).map_err(|_| ApplyError::Io)?;
         }
+        let possibly_unchanged = expected.is_some_and(|(_, before)| before == content)
+            || (expected.is_none()
+                && file
+                    .metadata()
+                    .is_ok_and(|m| m.len() == content.len() as u64));
+        if possibly_unchanged
+            && let Ok(Snapshot(current, bytes)) = snapshot(&file)
+            && bytes == content.as_bytes()
+            && expected.is_none_or(|(version, _)| *version == current)
+        {
+            return Ok(current);
+        }
         let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| ApplyError::Io)?;
         temp.write_all(content.as_bytes())
             .map_err(|_| ApplyError::Io)?;
@@ -594,6 +606,29 @@ impl ExecCwd for Workspace {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn identical_writes_keep_the_inode_and_edits_still_check_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace(dir.path().to_owned());
+        let first = workspace.commit("note", None, "content").unwrap();
+        assert_eq!(workspace.commit("note", None, "content").unwrap(), first);
+        assert_eq!(
+            workspace
+                .commit("note", Some((&first, "content")), "content")
+                .unwrap(),
+            first
+        );
+        workspace.commit("note", None, "different").unwrap();
+        assert!(matches!(
+            workspace.commit("note", Some((&first, "content")), "content"),
+            Err(ApplyError::ConcurrentChange)
+        ));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("note")).unwrap(),
+            "different"
+        );
+    }
 
     #[test]
     fn guide_stops_at_checkout_and_orders_by_specificity() {

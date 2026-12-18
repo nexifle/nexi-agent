@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+#[path = "storage/record.rs"]
+pub mod record;
+use anyhow::{Context, Result, ensure};
 use arboard::{Clipboard, ImageData};
 use chrono::{Local, NaiveDate};
 use std::{
@@ -155,6 +157,41 @@ impl Summary {
     }
 }
 
+/// The small atomic snapshot commits a byte offset. A failed save may leave
+/// an uncommitted suffix, which readers ignore and the next writer removes.
+pub fn append_journal(path: &Path, committed: u64, data: &[u8]) -> Result<u64> {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    if data.is_empty() {
+        return Ok(committed);
+    }
+    let mut file = OpenOptions::new()
+        .create(committed == 0)
+        .append(true)
+        .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.nlink() == 1, "Invalid journal file");
+    ensure!(meta.len() >= committed, "Incomplete journal");
+    if meta.len() > committed {
+        file.set_len(committed)?;
+    }
+    file.write_all(data)?;
+    Ok(committed + data.len() as u64)
+}
+
+pub fn journal_reader(
+    path: &Path,
+    committed: u64,
+) -> Result<std::io::BufReader<std::io::Take<fs::File>>> {
+    use std::io::Read;
+    ensure!(path.symlink_metadata()?.is_file(), "Invalid journal file");
+    let file = fs::File::open(path)?;
+    ensure!(file.metadata()?.len() >= committed, "Incomplete journal");
+    Ok(std::io::BufReader::new(file.take(committed)))
+}
+
 pub fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<&fs::File>) -> Result<()>,
@@ -203,6 +240,15 @@ impl SessionDir {
                     continue;
                 }
                 let path = dir.path().join("chat.jsonl");
+                if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    continue;
+                }
+                let metadata = dir.path().join("metadata.json");
+                let path = if metadata.try_exists()? {
+                    metadata
+                } else {
+                    path
+                };
                 if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
                     continue;
                 }

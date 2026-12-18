@@ -318,6 +318,7 @@ fn main() -> anyhow::Result<()> {
         // failed client rebuild here, which must reach the chat as an error.
         if let Some(session) = &session {
             // Batch queued deltas into one frame while keeping input responsive.
+            let mut save = false;
             for _ in 0..512 {
                 let Some(event) = session.poll()? else { break };
                 match event {
@@ -325,7 +326,7 @@ fn main() -> anyhow::Result<()> {
                         let before = chat.messages.len();
                         chat.progress(progress);
                         if chat.messages.len() != before {
-                            chat.save_chat()?;
+                            save = true;
                         }
                     }
                     session::Event::Delta(text, usage, estimate) => {
@@ -342,10 +343,13 @@ fn main() -> anyhow::Result<()> {
                         if let Some(prompt) = chat.submission.take() {
                             session.send(prompt)?;
                         }
-                        chat.save_chat()?;
+                        save = true;
                     }
                 }
                 previous_size = None;
+            }
+            if save {
+                chat.save_chat()?;
             }
         }
         if feedback_until.is_some_and(|end| std::time::Instant::now() >= end) {
@@ -816,6 +820,7 @@ mod tests {
         drop(persisted);
 
         // Resuming a legacy/3a1778a session with cache_target: None adopts without wiping cache.
+        std::fs::remove_file(session_path.join("metadata.json")).unwrap();
         let file = session_path.join("chat.jsonl");
         let lines: Vec<String> = std::fs::read_to_string(&file)
             .unwrap()

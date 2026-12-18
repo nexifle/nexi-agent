@@ -856,6 +856,7 @@ dependencies = [
  "png",
  "pulldown-cmark",
  "reqwest",
+ "ring",
  "rust-agent-tool",
  "rustix",
  "serde",

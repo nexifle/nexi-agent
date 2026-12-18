@@ -1,9 +1,9 @@
 use super::*;
-use crate::storage::{Summary, atomic_write};
+use crate::storage::{Summary, append_journal, atomic_write, journal_reader};
 use anyhow::{Context, Result, ensure};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, Write};
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 enum SavedUsage {
     Current(Usage, Estimate, SessionUsage, Option<CacheTarget>),
@@ -68,6 +68,31 @@ fn topic(text: &str) -> Option<String> {
     None
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Metadata {
+    #[serde(flatten)]
+    summary: Summary,
+    usage: SavedUsage,
+    bytes: u64,
+}
+
+// The initial rows keep the legacy format. Subsequent indexed rows replace
+// mutable messages (streaming replies and tool groups) or extend the transcript.
+type Row = ((char, String), Option<Vec<Attachment>>, Option<Activity>);
+
+#[derive(Default)]
+pub(super) struct Transcript {
+    bytes: u64,
+    unchanged: usize,
+    metadata: Vec<u8>,
+}
+
+impl Transcript {
+    pub(super) fn changed(&mut self, index: usize) {
+        self.unchanged = self.unchanged.min(index);
+    }
+}
+
 impl Chat {
     fn session_title(&self, opening: &str) -> String {
         if let Some(title) = &self.manual_title {
@@ -97,7 +122,7 @@ impl Chat {
         crate::wizard::fit(fallback, 60)
     }
 
-    pub fn save_chat(&self) -> Result<()> {
+    pub fn save_chat(&mut self) -> Result<()> {
         let Some(dir) = &self.directory else {
             return Ok(());
         };
@@ -111,9 +136,9 @@ impl Chat {
             .chars()
             .take(180)
             .collect::<String>();
-        let summary = Summary {
+        let mut summary = Summary {
             cwd: std::env::current_dir()?,
-            updated: chrono::Local::now().timestamp_millis(),
+            updated: 0,
             title: self.session_title(&opening),
             manual_title: self.manual_title.is_some(),
             opening,
@@ -122,28 +147,65 @@ impl Chat {
             model: self.status.clone(),
             path: Default::default(),
         };
-        atomic_write(&dir.writable_path()?.join("chat.jsonl"), |out| {
-            serde_json::to_writer(&mut *out, &summary)?;
-            writeln!(out)?;
-            let cache_target = self.cache_target.as_ref().map(CacheTarget::sanitized);
-            serde_json::to_writer(
-                &mut *out,
-                &(self.usage, self.estimate, self.totals, cache_target),
-            )?;
-            writeln!(out)?;
-            for (i, message) in self.messages.iter().enumerate() {
-                serde_json::to_writer(
-                    &mut *out,
-                    &(
-                        message,
-                        self.message_attachments.get(&i),
-                        self.activities.get(&i),
-                    ),
-                )?;
-                writeln!(out)?;
+        let usage = SavedUsage::Current(
+            self.usage,
+            self.estimate,
+            self.totals,
+            self.cache_target.as_ref().map(CacheTarget::sanitized),
+        );
+        let metadata = serde_json::to_vec(&(&summary, &usage))?;
+        let start = self.journal.unchanged.min(self.messages.len());
+        if start == self.messages.len() && self.journal.metadata == metadata {
+            return Ok(());
+        }
+        summary.updated = chrono::Local::now().timestamp_millis();
+        let root = dir.writable_path()?;
+        let path = root.join("chat.jsonl");
+        let mut data = Vec::new();
+        let initial = self.journal.bytes == 0;
+        if initial {
+            serde_json::to_writer(&mut data, &summary)?;
+            data.push(b'\n');
+            serde_json::to_writer(&mut data, &usage)?;
+            data.push(b'\n');
+        }
+        for i in start..self.messages.len() {
+            let row = (
+                &self.messages[i],
+                self.message_attachments.get(&i),
+                self.activities.get(&i),
+            );
+            if initial {
+                data.extend(crate::storage::record::encode(root, &row)?);
+            } else {
+                data.extend(crate::storage::record::encode(root, &(i, row))?);
             }
-            Ok(())
-        })
+            data.push(b'\n');
+        }
+        let bytes = if initial {
+            atomic_write(&path, |out| Ok(out.write_all(&data)?))?;
+            data.len() as u64
+        } else {
+            let end = append_journal(&path, self.journal.bytes, &data)?;
+            atomic_write(&root.join("metadata.json"), |out| {
+                serde_json::to_writer(
+                    out,
+                    &Metadata {
+                        summary,
+                        usage,
+                        bytes: end,
+                    },
+                )?;
+                Ok(())
+            })?;
+            end
+        };
+        self.journal = Transcript {
+            bytes,
+            unchanged: self.messages.len(),
+            metadata,
+        };
+        Ok(())
     }
 
     // Only replace the active conversation after the new one loads successfully.
@@ -164,38 +226,76 @@ impl Chat {
     pub fn restore_chat(&mut self, dir: SessionDir) -> Result<()> {
         let path = dir.path().join("chat.jsonl");
         if path.try_exists()? {
-            let mut lines = BufReader::new(std::fs::File::open(path)?).lines();
-            let summary: Summary =
-                serde_json::from_str(&lines.next().context("Missing session header")??)?;
+            let meta_path = dir.path().join("metadata.json");
+            let meta = if meta_path.try_exists()? {
+                Some(serde_json::from_reader::<_, Metadata>(
+                    std::fs::File::open(meta_path)?,
+                )?)
+            } else {
+                None
+            };
+            let mut bytes = match &meta {
+                Some(value) => value.bytes,
+                None => path.metadata()?.len(),
+            };
+            let mut lines = journal_reader(&path, bytes)?.lines();
+            let header = lines.next().context("Missing session header")??;
+            let usage_line = lines.next().context("Missing usage")??;
+            let base: Summary = serde_json::from_str(&header)?;
+            let base_count = base.messages;
+            let indexed = meta.is_some();
+            let (mut summary, saved_usage) = match meta {
+                Some(value) => (value.summary, value.usage),
+                None => (base, serde_json::from_str(&usage_line)?),
+            };
             ensure!(
                 summary.cwd == std::env::current_dir()?,
                 "Session belongs to another working directory"
             );
-            let (usage, estimate, totals, cache_target) =
-                match serde_json::from_str(&lines.next().context("Missing usage")??)? {
-                    SavedUsage::Current(usage, estimate, totals, cache_target) => (
-                        usage,
-                        estimate,
-                        totals,
-                        cache_target.map(|target| target.sanitized()),
-                    ),
-                    SavedUsage::V2(usage, estimate, totals) => (usage, estimate, totals, None),
-                    SavedUsage::Legacy(usage, estimate) => (
-                        usage,
-                        estimate,
-                        SessionUsage::from_request(usage, estimate),
-                        None,
-                    ),
-                };
+            summary.updated = 0;
+            let metadata = serde_json::to_vec(&(&summary, &saved_usage))?;
+            let (usage, estimate, totals, cache_target) = match saved_usage {
+                SavedUsage::Current(usage, estimate, totals, cache_target) => (
+                    usage,
+                    estimate,
+                    totals,
+                    cache_target.map(|target| target.sanitized()),
+                ),
+                SavedUsage::V2(usage, estimate, totals) => (usage, estimate, totals, None),
+                SavedUsage::Legacy(usage, estimate) => (
+                    usage,
+                    estimate,
+                    SessionUsage::from_request(usage, estimate),
+                    None,
+                ),
+            };
             let mut messages = Vec::new();
             let mut attachments = BTreeMap::new();
             let mut activities = BTreeMap::new();
-            for line in lines {
-                let ((mark, text), items, group): (
-                    (char, String),
-                    Option<Vec<Attachment>>,
-                    Option<Activity>,
-                ) = serde_json::from_str(&line?)?;
+            let mut rows = Vec::<Row>::new();
+            let mut base_bytes = header.len() + usage_line.len() + 2;
+            for _ in 0..base_count {
+                let line = lines.next().context("Incomplete session")??;
+                base_bytes += line.len() + 1;
+                rows.push(crate::storage::record::decode(dir.path(), line.as_bytes())?);
+            }
+            if indexed {
+                for line in lines {
+                    let (id, row): (usize, Row) =
+                        crate::storage::record::decode(dir.path(), line?.as_bytes())?;
+                    ensure!(id <= rows.len(), "Invalid transcript index");
+                    if id == rows.len() {
+                        rows.push(row);
+                    } else {
+                        rows[id] = row;
+                    }
+                }
+                rows.truncate(summary.messages);
+            } else {
+                // A crash before the first metadata commit may leave extra rows.
+                bytes = bytes.min(base_bytes as u64);
+            }
+            for ((mark, text), items, group) in rows {
                 ensure!(
                     clean(&text) == text && !mark.is_control(),
                     "Invalid session text"
@@ -237,6 +337,11 @@ impl Chat {
                 messages.push((mark, text));
             }
             ensure!(messages.len() == summary.messages, "Incomplete session");
+            self.journal = Transcript {
+                bytes,
+                unchanged: messages.len(),
+                metadata,
+            };
             self.manual_title = summary.manual_title.then_some(summary.title);
             self.messages = messages;
             self.activities = activities;
@@ -271,6 +376,74 @@ mod tests {
             directory: Some(SessionDir::pending(root, chrono::Local::now().date_naive())),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn transcript_appends_updates_and_recovers_only_committed_rows() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"first prompt\r");
+        chat.save_chat().unwrap();
+        let dir = chat.directory.as_ref().unwrap().path().to_owned();
+        let path = dir.join("chat.jsonl");
+        let first = std::fs::read(&path).unwrap();
+        let inode = path.metadata().unwrap().ino();
+        chat.append_delta("partial");
+        chat.save_chat().unwrap();
+        chat.append_delta(" answer");
+        chat.save_chat().unwrap();
+        let meta = dir.join("metadata.json");
+        let snapshot = meta.metadata().unwrap().ino();
+        chat.save_chat().unwrap();
+        assert_eq!(meta.metadata().unwrap().ino(), snapshot);
+        assert_eq!(path.metadata().unwrap().ino(), inode);
+        let committed = std::fs::read(&path).unwrap();
+        assert!(committed.starts_with(&first));
+        drop(chat);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"[2,")
+            .unwrap();
+        let mut chat = Chat::default();
+        chat.restore_chat(SessionDir::resume(dir.clone()).unwrap())
+            .unwrap();
+        assert_eq!(chat.messages[1].1, "partial answer");
+        chat.messages.push(('›', "next".into()));
+        chat.save_chat().unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&committed));
+        drop(chat);
+        let mut chat = Chat::default();
+        chat.restore_chat(SessionDir::resume(dir).unwrap()).unwrap();
+        assert_eq!(chat.messages[2].1, "next");
+    }
+
+    #[test]
+    fn transcript_write_volume_grows_linearly() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        let dir = chat.directory.as_ref().unwrap().path().to_owned();
+        let mut metadata_bytes = 0;
+        let mut rewrite_bytes = 0;
+        for i in 0..100 {
+            chat.messages
+                .push(('›', format!("message {i} {}", "x".repeat(10_000))));
+            chat.save_chat().unwrap();
+            if i > 0 {
+                metadata_bytes += dir.join("metadata.json").metadata().unwrap().len();
+            }
+            rewrite_bytes += chat
+                .messages
+                .iter()
+                .map(|(_, text)| text.len() as u64)
+                .sum::<u64>();
+        }
+        let written = metadata_bytes + dir.join("chat.jsonl").metadata().unwrap().len();
+        eprintln!("Journal and metadata bytes {written}, repeated message bytes {rewrite_bytes}");
+        assert!(written < 1_200_000);
+        assert!(written * 40 < rewrite_bytes);
     }
 
     #[test]
