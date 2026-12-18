@@ -17,9 +17,18 @@ pub enum Paste {
     Image { number: usize, path: PathBuf },
 }
 
+struct SessionLock(fs::File);
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // Closing alone can leave the lock held by a child between fork and exec.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionDir {
-    lock: std::sync::Arc<std::sync::Mutex<Option<fs::File>>>,
+    lock: std::sync::Arc<std::sync::Mutex<Option<SessionLock>>>,
     path: PathBuf,
     images: usize,
 }
@@ -286,11 +295,11 @@ impl SessionDir {
         Self::resume(info.path)
     }
 
-    fn acquire_lock(path: &Path) -> Result<fs::File> {
+    fn acquire_lock(path: &Path) -> Result<SessionLock> {
         let lock = fs::File::open(path)?;
         lock.try_lock()
             .context("Session is already open or cannot be locked")?;
-        Ok(lock)
+        Ok(SessionLock(lock))
     }
 
     pub fn resume(path: PathBuf) -> Result<Self> {
@@ -319,6 +328,24 @@ impl SessionDir {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn last_session_owner_releases_lock_even_with_an_inherited_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = SessionDir::pending(root.path(), Local::now().date_naive());
+        let other = dir.clone();
+        let path = dir.writable_path().unwrap().to_owned();
+        // Simulate a child holding a duplicate between fork and exec.
+        let inherited = {
+            let lock = dir.lock.lock().unwrap();
+            lock.as_ref().unwrap().0.try_clone().unwrap()
+        };
+        drop(dir);
+        assert!(SessionDir::resume(path.clone()).is_err());
+        drop(other);
+        let _resumed = SessionDir::resume(path).unwrap();
+        drop(inherited);
+    }
 
     #[test]
     fn startup_prunes_only_empty_week_old_session_directories() {
