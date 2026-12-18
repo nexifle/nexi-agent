@@ -653,7 +653,6 @@ impl Team {
             s.agents = agents;
         }
         let restore = |id: usize, tools: &mut Tools| -> Result<()> {
-            tools.set_extra_read_root(directory.path().join(AGENTS_DIR));
             let revision = tools
                 .context
                 .get_mut()
@@ -931,7 +930,6 @@ impl Team {
         let id = s.agents.len();
         let mut tools = Tools::new(&self.0.root)?;
         if let Some(dir) = &s.directory {
-            tools.set_extra_read_root(dir.path().join(AGENTS_DIR));
             tools
                 .context
                 .get_mut()

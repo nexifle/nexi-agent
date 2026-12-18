@@ -313,7 +313,6 @@ fn extract_partial_json_string(raw: &str, key: &str) -> Option<String> {
 
 fn prepare_reads(
     root: &std::path::Path,
-    extra_read_root: Option<&std::path::Path>,
     calls: &[Call],
 ) -> Vec<Option<super::tools::PreparedRead>> {
     // Each workspace snapshot can hold up to 32 MiB. Any other tool is a barrier.
@@ -330,7 +329,7 @@ fn prepare_reads(
             .iter()
             .map(|call| {
                 std::thread::Builder::new().spawn_scoped(scope, move || {
-                    Tools::prepare_read(root, extra_read_root, &call.arguments)
+                    Tools::prepare_read(root, &serde_json::from_str(&call.arguments).ok()?)
                 })
             })
             .collect();
@@ -606,12 +605,7 @@ impl Calls {
             if prepared.len() == 0 {
                 batch_revision = tools.revision().load(std::sync::atomic::Ordering::SeqCst);
                 if parallel {
-                    prepared = prepare_reads(
-                        &tools.root,
-                        tools.extra_read_root.as_deref(),
-                        &calls[index..],
-                    )
-                    .into_iter();
+                    prepared = prepare_reads(&tools.root, &calls[index..]).into_iter();
                 }
             }
             let (result, exit, mail) = match prepared.next().flatten() {
@@ -1429,7 +1423,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_reads_mix_workspace_and_extra_read_root() {
+    fn parallel_reads_mix_workspace_and_external_files() {
         let ws = tempfile::tempdir().unwrap();
         let sess = tempfile::tempdir().unwrap();
         let agents = sess.path().join("agents");
@@ -1440,8 +1434,7 @@ mod tests {
         let escape = agents.join("../agents.json");
         std::fs::write(sess.path().join("agents.json"), "[]").unwrap();
 
-        let mut tools = Tools::new(ws.path()).unwrap();
-        tools.set_extra_read_root(agents);
+        let tools = Tools::new(ws.path()).unwrap();
 
         let mut calls = Calls::default();
         for (id, path) in [
@@ -1466,7 +1459,9 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(errors, [None, None, Some("Path blocked".into())]);
+        assert_eq!(errors, [None, None, None]);
+        let external = body["input"][5]["output"].as_str().unwrap();
+        assert!(external.contains("[]") && !external.contains("Revision: "));
         let ws_out = body["input"][3]["output"].as_str().unwrap();
         let detail_out = body["input"][4]["output"].as_str().unwrap();
         assert!(ws_out.contains("workspace body"));
