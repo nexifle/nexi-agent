@@ -427,13 +427,7 @@ fn draw_activity(
     } else {
         &action.target
     };
-    let label_width = label.width();
-    let gap = if tree && width >= 24 {
-        8usize.saturating_sub(label_width).max(1)
-    } else {
-        1
-    };
-    let remaining = width.saturating_sub(label_width + gap);
+    let remaining = width.saturating_sub(label.width() + 1);
     let visible_label = prefix(label, width);
     match &action.state {
         Running => shimmer::write_shimmer(frame, visible_label, shimmer),
@@ -441,7 +435,7 @@ fn draw_activity(
         Succeeded => write!(frame, "{MUTED}{visible_label}{RESET}").unwrap(),
     }
     if remaining > 0 && !target.is_empty() {
-        frame.push_str(&" ".repeat(gap));
+        frame.push(' ');
         if target.width() <= remaining {
             frame.push_str(target)
         } else if action.name == "exec" {
@@ -4367,7 +4361,7 @@ mod tests {
             tick_frame.contains(&format!("\x1b[{running_row};1H")),
             "{tick_frame:?}"
         );
-        assert!(tick_plain.contains("Running"), "{tick_plain:?}");
+        assert!(tick_plain.contains("Running sleep 1"), "{tick_plain:?}");
         assert!(tick_frame.contains("sleep 1"), "{tick_frame:?}");
         assert!(tick_frame.contains("\x1b[?25h"), "{tick_frame:?}");
         assert!(!tick_frame.contains("\x1b[2J"), "{tick_frame:?}");
@@ -4402,7 +4396,7 @@ mod tests {
         assert!(!chat.has_running_tool());
         assert!(chat.is_thinking());
         let finished = renderer.render(&mut chat, size).to_owned();
-        assert!(finished.contains("Ran") && finished.contains("sleep 1"));
+        assert!(crate::team::strip_ansi(&finished).contains("Ran sleep 1"));
         assert!(crate::team::strip_ansi(&finished).contains("Thinking…"));
         renderer.set_shimmer_tick(5);
         let thinking_tick = renderer.render(&mut chat, size).to_owned();
