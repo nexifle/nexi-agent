@@ -7,7 +7,7 @@ mod http;
 #[path = "llm/retry.rs"]
 mod retry;
 use calls::Calls;
-pub use calls::Progress;
+pub use calls::{Progress, StreamingCall};
 use tools::Tools;
 #[path = "llm/compact.rs"]
 mod compact;
@@ -725,8 +725,14 @@ impl Llm {
                 // Discard incomplete tool arguments before replaying the same request.
                 let mut calls = Calls::default();
                 // Each request already includes the projected history and tool results.
-                let result =
-                    self.request_once(&mut body, mode, &mut calls, &mut emit, &tools.cancel);
+                let result = self.request_once(
+                    &mut body,
+                    mode,
+                    &mut calls,
+                    &mut emit,
+                    &mut progress,
+                    &tools.cancel,
+                );
                 match result {
                     Ok(reply) => break (reply, calls),
                     Err(error) => {
@@ -850,10 +856,11 @@ impl Llm {
         mode: Tristate,
         calls: &mut Calls,
         emit: impl FnMut(&str, Usage) -> Result<()>,
+        progress: impl FnMut(Progress) -> Result<()>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Reply> {
         let session = http::Session::new(&self.runtime, cancel);
-        let result = self.request_inner(body, mode, calls, emit, &session);
+        let result = self.request_inner(body, mode, calls, emit, progress, &session);
         // The stream and JSON parsers wrap reader errors as retryable failures.
         // Never retry a user cancellation.
         session.check()?;
@@ -866,6 +873,7 @@ impl Llm {
         mode: Tristate,
         calls: &mut Calls,
         emit: impl FnMut(&str, Usage) -> Result<()>,
+        progress: impl FnMut(Progress) -> Result<()>,
         session: &http::Session<'_>,
     ) -> Result<Reply> {
         let response = loop {
@@ -949,7 +957,7 @@ impl Llm {
         }
         if body.get("stream").is_some() && !matches!(reader.fill_buf()?.first(), Some(b'{' | b'['))
         {
-            let mut reply = stream::read_with_calls(reader, self.api, calls, emit)?;
+            let mut reply = stream::read_with_calls(reader, self.api, calls, emit, progress)?;
             reply.effort = reply.effort.or_else(|| self.effort.clone());
             return Ok(reply);
         }

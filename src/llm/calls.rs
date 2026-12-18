@@ -8,6 +8,17 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
+/// Transcript-safe summary of a tool call whose arguments are still streaming.
+/// Never carries raw argument JSON, file contents, or tool output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamingCall {
+    pub index: u64,
+    pub name: String,
+    pub name_ready: bool,
+    pub target: String,
+    pub bytes: usize,
+}
+
 /// Progress is local to the transcript. Never forward file contents or tool output.
 #[derive(Debug, PartialEq)]
 pub enum Progress {
@@ -19,6 +30,8 @@ pub enum Progress {
     },
     Superseded,
     Retrying(String),
+    /// In-flight tool call preview while provider arguments are still streaming.
+    Calling(Vec<StreamingCall>),
     Started {
         name: String,
         target: String,
@@ -46,8 +59,256 @@ struct Call {
 #[derive(Default)]
 pub(super) struct Calls {
     chat: BTreeMap<u64, Call>,
+    responses_pending: BTreeMap<u64, Call>,
     output: Vec<Value>,
     reasoning: String,
+}
+
+const MAX_PARTIAL_TARGET_BYTES: usize = 4096;
+
+enum TargetSpec {
+    Field(&'static str),
+    Literal(&'static str),
+}
+
+fn target_spec(name: &str) -> TargetSpec {
+    match name {
+        "exec" => TargetSpec::Field("command"),
+        "context_recall" => TargetSpec::Field("ref"),
+        "context_record" => TargetSpec::Field("entity"),
+        "spawn_agent" => TargetSpec::Field("name"),
+        "send_message" | "stop_agent" => TargetSpec::Field("to"),
+        "list_agents" | "wait_agent" => TargetSpec::Literal("team"),
+        "list_models" => TargetSpec::Literal("models"),
+        _ => TargetSpec::Field("path"),
+    }
+}
+
+fn skip_ws(bytes: &[u8], i: &mut usize) {
+    while matches!(bytes.get(*i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        *i += 1;
+    }
+}
+
+fn parse_hex4(bytes: &[u8], i: usize) -> Option<u16> {
+    let slice = bytes.get(i..i + 4)?;
+    let text = std::str::from_utf8(slice).ok()?;
+    u16::from_str_radix(text, 16).ok()
+}
+
+fn skip_json_string_rest(bytes: &[u8], i: &mut usize) -> bool {
+    while let Some(&byte) = bytes.get(*i) {
+        if byte == b'"' {
+            *i += 1;
+            return true;
+        }
+        if byte == b'\\' {
+            if *i + 1 >= bytes.len() {
+                return false;
+            }
+            *i += 2;
+        } else {
+            *i += 1;
+        }
+    }
+    false
+}
+
+fn read_json_string(
+    raw: &str,
+    i: &mut usize,
+    cap: usize,
+    stop_at_newline: bool,
+) -> (String, bool, bool) {
+    let bytes = raw.as_bytes();
+    debug_assert_eq!(bytes.get(*i), Some(&b'"'));
+    *i += 1;
+    let mut out = String::new();
+    while *i < bytes.len() {
+        let byte = bytes[*i];
+        if byte == b'"' {
+            *i += 1;
+            return (out, true, false);
+        }
+        let ch = if byte == b'\\' {
+            let Some(&esc) = bytes.get(*i + 1) else {
+                return (out, false, false);
+            };
+            match esc {
+                b'"' => {
+                    *i += 2;
+                    '"'
+                }
+                b'\\' => {
+                    *i += 2;
+                    '\\'
+                }
+                b'/' => {
+                    *i += 2;
+                    '/'
+                }
+                b'b' => {
+                    *i += 2;
+                    '\u{0008}'
+                }
+                b'f' => {
+                    *i += 2;
+                    '\u{000c}'
+                }
+                b'n' => {
+                    *i += 2;
+                    '\n'
+                }
+                b'r' => {
+                    *i += 2;
+                    '\r'
+                }
+                b't' => {
+                    *i += 2;
+                    '\t'
+                }
+                b'u' => {
+                    let Some(code) = parse_hex4(bytes, *i + 2) else {
+                        return (out, false, false);
+                    };
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if bytes.get(*i + 6) != Some(&b'\\') || bytes.get(*i + 7) != Some(&b'u') {
+                            return (out, false, false);
+                        }
+                        let Some(low) = parse_hex4(bytes, *i + 8) else {
+                            return (out, false, false);
+                        };
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return (out, false, false);
+                        }
+                        let scalar = 0x1_0000
+                            + ((u32::from(code) - 0xD800) << 10)
+                            + (u32::from(low) - 0xDC00);
+                        let Some(combined) = char::from_u32(scalar) else {
+                            return (out, false, false);
+                        };
+                        *i += 12;
+                        combined
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return (out, false, false);
+                    } else {
+                        let Some(decoded) = char::from_u32(u32::from(code)) else {
+                            return (out, false, false);
+                        };
+                        *i += 6;
+                        decoded
+                    }
+                }
+                _ => return (out, false, false),
+            }
+        } else {
+            let ch = raw[*i..].chars().next().unwrap();
+            *i += ch.len_utf8();
+            ch
+        };
+        if stop_at_newline && matches!(ch, '\n' | '\r') {
+            return (out, false, true);
+        }
+        if out.len() + ch.len_utf8() > cap {
+            if stop_at_newline {
+                return (out, false, true);
+            }
+            return (out, skip_json_string_rest(bytes, i), true);
+        }
+        out.push(ch);
+    }
+    (out, false, false)
+}
+
+fn skip_json_value(bytes: &[u8], i: &mut usize) -> bool {
+    skip_ws(bytes, i);
+    match bytes.get(*i) {
+        None => false,
+        Some(&b'"') => {
+            *i += 1;
+            skip_json_string_rest(bytes, i)
+        }
+        Some(&b'{' | &b'[') => {
+            let mut depth = 0usize;
+            while let Some(&byte) = bytes.get(*i) {
+                match byte {
+                    b'"' => {
+                        *i += 1;
+                        if !skip_json_string_rest(bytes, i) {
+                            return false;
+                        }
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        *i += 1;
+                        if depth == 0 {
+                            return true;
+                        }
+                    }
+                    _ => *i += 1,
+                }
+            }
+            false
+        }
+        Some(_) => {
+            let start = *i;
+            while let Some(&byte) = bytes.get(*i) {
+                if matches!(byte, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                *i += 1;
+            }
+            *i > start
+        }
+    }
+}
+
+/// Extract a depth-1 JSON string value (even while the JSON object or string
+/// is still incomplete), stopping cleanly before incomplete escapes/surrogates,
+/// at the first newline, or at [`MAX_PARTIAL_TARGET_BYTES`].
+fn extract_partial_json_string(raw: &str, key: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b'"') {
+            return None;
+        }
+        let (found, closed, truncated) = read_json_string(raw, &mut i, key.len(), false);
+        if !closed {
+            return None;
+        }
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_ws(bytes, &mut i);
+        if !truncated && found == key {
+            if bytes.get(i) != Some(&b'"') {
+                return None;
+            }
+            let (value, _, _) = read_json_string(raw, &mut i, MAX_PARTIAL_TARGET_BYTES, true);
+            return (!value.is_empty()).then_some(value);
+        }
+        if !skip_json_value(bytes, &mut i) {
+            return None;
+        }
+        skip_ws(bytes, &mut i);
+        match bytes.get(i) {
+            Some(&b',') => i += 1,
+            _ => return None,
+        }
+    }
 }
 
 fn prepare_reads(
@@ -81,22 +342,119 @@ fn prepare_reads(
 }
 
 impl Calls {
-    pub fn chat_delta(&mut self, part: &Value) {
+    pub fn chat_delta(&mut self, part: &Value) -> bool {
         if let Some(text) = part["reasoning_content"].as_str() {
             self.reasoning.push_str(text)
         }
-        if let Some(items) = part["tool_calls"].as_array() {
-            for (pos, item) in items.iter().enumerate() {
-                let index = item["index"].as_u64().unwrap_or(pos as u64);
-                let call = self.chat.entry(index).or_default();
-                call.id.push_str(item["id"].as_str().unwrap_or_default());
-                let function = &item["function"];
-                call.name
-                    .push_str(function["name"].as_str().unwrap_or_default());
-                call.arguments
-                    .push_str(function["arguments"].as_str().unwrap_or_default());
-            }
+        let Some(items) = part["tool_calls"].as_array() else {
+            return false;
+        };
+        let mut updated = false;
+        for (pos, item) in items.iter().enumerate() {
+            let index = item["index"].as_u64().unwrap_or(pos as u64);
+            let call = self.chat.entry(index).or_default();
+            call.id.push_str(item["id"].as_str().unwrap_or_default());
+            let function = &item["function"];
+            call.name
+                .push_str(function["name"].as_str().unwrap_or_default());
+            call.arguments
+                .push_str(function["arguments"].as_str().unwrap_or_default());
+            updated = true;
         }
+        updated
+    }
+
+    fn find_response_call_mut(&mut self, chunk: &Value) -> Option<&mut Call> {
+        if let Some(index) = chunk["output_index"].as_u64()
+            && self.responses_pending.contains_key(&index)
+        {
+            return self.responses_pending.get_mut(&index);
+        }
+        let item_id = chunk["item_id"].as_str().filter(|id| !id.is_empty())?;
+        self.responses_pending
+            .values_mut()
+            .find(|call| call.id == item_id)
+    }
+
+    pub fn response_item_added(&mut self, chunk: &Value) -> bool {
+        let item = &chunk["item"];
+        if item["type"] != "function_call" {
+            return false;
+        }
+        let index = chunk["output_index"]
+            .as_u64()
+            .unwrap_or(self.responses_pending.len() as u64);
+        let call = self.responses_pending.entry(index).or_default();
+        if let Some(id) = item["id"].as_str().or_else(|| item["call_id"].as_str()) {
+            call.id = id.to_owned();
+        }
+        if let Some(name) = item["name"].as_str() {
+            call.name = name.to_owned();
+        }
+        if let Some(arguments) = item["arguments"].as_str() {
+            call.arguments = arguments.to_owned();
+        }
+        true
+    }
+
+    pub fn response_arguments_delta(&mut self, chunk: &Value) -> bool {
+        let Some(delta) = chunk["delta"].as_str() else {
+            return false;
+        };
+        let Some(call) = self.find_response_call_mut(chunk) else {
+            return false;
+        };
+        call.arguments.push_str(delta);
+        true
+    }
+
+    pub fn response_arguments_done(&mut self, chunk: &Value) -> bool {
+        let Some(arguments) = chunk["arguments"].as_str() else {
+            return false;
+        };
+        let Some(call) = self.find_response_call_mut(chunk) else {
+            return false;
+        };
+        if call.name.is_empty()
+            && let Some(name) = chunk["name"].as_str()
+        {
+            call.name = name.to_owned();
+        }
+        call.arguments = arguments.to_owned();
+        true
+    }
+
+    pub fn streaming_calls(&self) -> Vec<StreamingCall> {
+        let (map, always_ready) = if !self.chat.is_empty() {
+            (&self.chat, false)
+        } else {
+            (&self.responses_pending, true)
+        };
+        map.iter()
+            .filter(|(_, call)| {
+                !call.id.is_empty() || !call.name.is_empty() || !call.arguments.is_empty()
+            })
+            .map(|(&index, call)| {
+                let name_ready = always_ready || !call.arguments.is_empty();
+                let target = if name_ready && !call.name.is_empty() {
+                    match target_spec(&call.name) {
+                        TargetSpec::Literal(value) => value.to_owned(),
+                        TargetSpec::Field(field) => {
+                            extract_partial_json_string(&call.arguments, field).unwrap_or_default()
+                        }
+                    }
+                } else {
+                    String::new()
+                };
+                StreamingCall {
+                    index,
+                    name: call.name.clone(),
+                    name_ready,
+                    target,
+                    bytes: call.arguments.len(),
+                }
+            })
+            .collect()
     }
 
     pub fn finished_item(&mut self, item: &Value) {
@@ -105,7 +463,9 @@ impl Calls {
 
     pub fn collect(&mut self, api: Api, body: &Value) {
         match api {
-            Api::ChatCompletions => self.chat_delta(&body["choices"][0]["message"]),
+            Api::ChatCompletions => {
+                self.chat_delta(&body["choices"][0]["message"]);
+            }
             Api::Responses => {
                 if let Some(items) = body["output"].as_array()
                     && !items.is_empty()
@@ -232,22 +592,14 @@ impl Calls {
                 ));
                 continue;
             }
-            let field = match call.name.as_str() {
-                "exec" => "command",
-                "context_recall" => "ref",
-                "context_record" => "entity",
-                "spawn_agent" => "name",
-                "send_message" | "stop_agent" => "to",
-                _ => "path",
-            };
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+            let target = match target_spec(&call.name) {
+                TargetSpec::Literal(value) => value.to_owned(),
+                TargetSpec::Field(field) => args[field].as_str().unwrap_or_default().to_owned(),
+            };
             notify(Progress::Started {
                 name: call.name.clone(),
-                target: match call.name.as_str() {
-                    "list_agents" | "wait_agent" => "team".into(),
-                    "list_models" => "models".into(),
-                    _ => args[field].as_str().unwrap_or_default().to_owned(),
-                },
+                target,
             })?;
             // Keep Started/Finished paired: the transcript marks the last
             // started action as finished. Only snapshot I/O runs ahead.
@@ -1121,5 +1473,207 @@ mod tests {
         assert!(ws_out.starts_with("Revision: "), "{ws_out}");
         assert!(detail_out.contains("\"stopped\""), "{detail_out}");
         assert!(!detail_out.contains("Revision: "), "{detail_out}");
+    }
+
+    #[test]
+    fn extract_partial_json_string_handles_escapes_nesting_and_limits() {
+        assert_eq!(
+            extract_partial_json_string(r#"{"path": "src/main.rs"}"#, "path").as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(
+            extract_partial_json_string(r#"  { "path" : "src/ma"#, "path").as_deref(),
+            Some("src/ma")
+        );
+        assert_eq!(
+            extract_partial_json_string(
+                r#"{"command": "echo \"hi\" \\ / \b\f\t \u00e9 \uD83D\uDE00"}"#,
+                "command"
+            )
+            .as_deref(),
+            Some("echo \"hi\" \\ / \u{0008}\u{000c}\t é 😀")
+        );
+        // Incomplete trailing escapes and incomplete/lone surrogates are dropped cleanly.
+        assert_eq!(
+            extract_partial_json_string(r#"{"path": "abc\"#, "path").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            extract_partial_json_string(r#"{"path": "abc\u00"#, "path").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            extract_partial_json_string(r#"{"path": "abc\uD83D"#, "path").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            extract_partial_json_string(r#"{"path": "abc\uD83D\uDE"#, "path").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            extract_partial_json_string(r#"{"path": "abc\uD83D"}"#, "path").as_deref(),
+            Some("abc")
+        );
+        // Content before path stays None until path arrives; braces inside skipped strings ignored.
+        assert_eq!(
+            extract_partial_json_string(r#"{"content": "fn f() { \"path\": \"fake\" }"#, "path"),
+            None
+        );
+        assert_eq!(
+            extract_partial_json_string(
+                r#"{"content": "fn f() { \"path\": \"fake\" }", "path": "real.rs"}"#,
+                "path"
+            )
+            .as_deref(),
+            Some("real.rs")
+        );
+        // Nested "path" inside objects/arrays is skipped.
+        assert_eq!(
+            extract_partial_json_string(
+                r#"{"edits": [{"path": "nested.rs"}], "meta": {"path": "deep.rs"}, "path": "top.rs"}"#,
+                "path"
+            )
+            .as_deref(),
+            Some("top.rs")
+        );
+        // Multibyte key sharing a prefix with `key` does not match.
+        assert_eq!(
+            extract_partial_json_string(r#"{"path😀": "wrong", "path": "right"}"#, "path")
+                .as_deref(),
+            Some("right")
+        );
+        // Missing, empty, non-string, or leading-newline values return None.
+        assert_eq!(extract_partial_json_string(r#"{"path": ""}"#, "path"), None);
+        assert_eq!(
+            extract_partial_json_string(r#"{"path": 123}"#, "path"),
+            None
+        );
+        assert_eq!(
+            extract_partial_json_string(r#"{"path": null}"#, "path"),
+            None
+        );
+        assert_eq!(
+            extract_partial_json_string(r#"{"other": "x"}"#, "path"),
+            None
+        );
+        assert_eq!(extract_partial_json_string(r#"["path"]"#, "path"), None);
+        assert_eq!(
+            extract_partial_json_string(r#"{"command": "\nsecond"}"#, "command"),
+            None
+        );
+        // Stops at first newline and caps huge strings on a UTF-8 char boundary.
+        assert_eq!(
+            extract_partial_json_string(r#"{"command": "echo hi\necho bye"}"#, "command")
+                .as_deref(),
+            Some("echo hi")
+        );
+        assert_eq!(
+            extract_partial_json_string(r#"{"command": "line1\rline2"}"#, "command").as_deref(),
+            Some("line1")
+        );
+        let huge = format!("{{\"command\": \"{}\"}}", "界".repeat(2000));
+        let extracted = extract_partial_json_string(&huge, "command").unwrap();
+        assert!(extracted.len() <= MAX_PARTIAL_TARGET_BYTES);
+        assert_eq!(extracted.len(), (MAX_PARTIAL_TARGET_BYTES / 3) * 3);
+    }
+
+    #[test]
+    fn streaming_calls_tracks_chat_completions_and_responses_independently() {
+        // ChatCompletions: empty slot filtered, split name -> name_ready flips on first arg byte,
+        // multi-index sorted, literal targets preserved.
+        let mut chat = Calls::default();
+        assert!(chat.chat_delta(&json!({"tool_calls": [{}]})));
+        assert!(chat.streaming_calls().is_empty());
+        assert!(chat.chat_delta(&json!({
+            "tool_calls": [{"index": 0, "id": "c0", "function": {"name": "wr", "arguments": ""}}]
+        })));
+        assert_eq!(
+            chat.streaming_calls(),
+            vec![StreamingCall {
+                index: 0,
+                name: "wr".into(),
+                name_ready: false,
+                target: String::new(),
+                bytes: 0,
+            }]
+        );
+        chat.chat_delta(&json!({
+            "tool_calls": [
+                {"index": 1, "id": "c1", "function": {"name": "wait_agent", "arguments": "{}"}},
+                {"index": 0, "function": {"name": "ite", "arguments": "{\"path\":\"src/"}}
+            ]
+        }));
+        assert_eq!(
+            chat.streaming_calls(),
+            vec![
+                StreamingCall {
+                    index: 0,
+                    name: "write".into(),
+                    name_ready: true,
+                    target: "src/".into(),
+                    bytes: 13,
+                },
+                StreamingCall {
+                    index: 1,
+                    name: "wait_agent".into(),
+                    name_ready: true,
+                    target: "team".into(),
+                    bytes: 2,
+                },
+            ]
+        );
+
+        // Responses: output_item.added, delta by item_id fallback, done by output_index;
+        // output and pending() remain untouched until output_item.done / collect.
+        let mut resp = Calls::default();
+        assert!(!resp.response_item_added(&json!({
+            "output_index": 0,
+            "item": {"type": "message", "id": "msg_1"}
+        })));
+        assert!(resp.response_item_added(&json!({
+            "output_index": 1,
+            "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "list_models", "arguments": ""}
+        })));
+        assert!(resp.response_item_added(&json!({
+            "output_index": 2,
+            "item": {"type": "function_call", "id": "fc_2", "call_id": "call_2", "name": "edit", "arguments": ""}
+        })));
+        assert!(resp.response_arguments_delta(&json!({
+            "item_id": "fc_2",
+            "delta": "{\"path\":\"src/lib.rs\""
+        })));
+        assert_eq!(
+            resp.streaming_calls(),
+            vec![
+                StreamingCall {
+                    index: 1,
+                    name: "list_models".into(),
+                    name_ready: true,
+                    target: "models".into(),
+                    bytes: 0,
+                },
+                StreamingCall {
+                    index: 2,
+                    name: "edit".into(),
+                    name_ready: true,
+                    target: "src/lib.rs".into(),
+                    bytes: 20,
+                },
+            ]
+        );
+        assert!(resp.response_arguments_done(&json!({
+            "output_index": 2,
+            "arguments": "{\"path\":\"src/lib.rs\",\"edits\":[]}"
+        })));
+        assert_eq!(resp.streaming_calls()[1].bytes, 32);
+        assert!(!resp.pending());
+        assert!(resp.output.is_empty());
+        resp.finished_item(&json!({
+            "type": "function_call",
+            "call_id": "call_2",
+            "name": "edit",
+            "arguments": "{\"path\":\"src/lib.rs\",\"edits\":[]}"
+        }));
+        assert!(resp.pending());
     }
 }

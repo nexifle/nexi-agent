@@ -1,8 +1,55 @@
 //! Read server-sent events independently of HTTP chunk and UTF-8 boundaries.
-use super::{Api, Calls, Reply, Usage};
+use super::{Api, Calls, Progress, Reply, StreamingCall, Usage};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::io::BufRead;
+use std::time::{Duration, Instant};
+
+const CALL_THROTTLE: Duration = Duration::from_millis(100);
+const CALL_BYTE_STEP: usize = 1024;
+
+#[derive(Default)]
+struct CallThrottle {
+    last: Vec<StreamingCall>,
+    last_emit: Option<Instant>,
+}
+
+impl CallThrottle {
+    fn emit(
+        &mut self,
+        next: Vec<StreamingCall>,
+        now: Instant,
+        progress: &mut impl FnMut(Progress) -> Result<()>,
+    ) -> Result<()> {
+        if next.is_empty() {
+            return Ok(());
+        }
+        let changed = self.last.len() != next.len()
+            || self.last.iter().zip(&next).any(|(a, b)| {
+                a.index != b.index
+                    || a.name != b.name
+                    || a.name_ready != b.name_ready
+                    || a.target != b.target
+            });
+        let should_emit = match self.last_emit {
+            None => true,
+            Some(_) if changed => true,
+            Some(previous) => {
+                let prev_bytes: usize = self.last.iter().map(|c| c.bytes).sum();
+                let next_bytes: usize = next.iter().map(|c| c.bytes).sum();
+                next_bytes != prev_bytes
+                    && (now.saturating_duration_since(previous) >= CALL_THROTTLE
+                        || next_bytes.abs_diff(prev_bytes) >= CALL_BYTE_STEP)
+            }
+        };
+        if should_emit {
+            self.last.clone_from(&next);
+            self.last_emit = Some(now);
+            progress(Progress::Calling(next))?;
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 fn read(
@@ -10,7 +57,7 @@ fn read(
     api: Api,
     emit: impl FnMut(&str, Usage) -> Result<()>,
 ) -> Result<Reply> {
-    read_with_calls(reader, api, &mut Calls::default(), emit)
+    read_with_calls(reader, api, &mut Calls::default(), emit, |_| Ok(()))
 }
 
 pub(super) fn read_with_calls(
@@ -18,6 +65,7 @@ pub(super) fn read_with_calls(
     api: Api,
     calls: &mut Calls,
     mut emit: impl FnMut(&str, Usage) -> Result<()>,
+    mut progress: impl FnMut(Progress) -> Result<()>,
 ) -> Result<Reply> {
     let mut reply = Reply {
         estimate: Default::default(),
@@ -28,6 +76,7 @@ pub(super) fn read_with_calls(
     let mut data = String::new();
     let mut event = String::new();
     let mut finished = false;
+    let mut throttle = CallThrottle::default();
     for line in reader.lines().chain(std::iter::once(Ok(String::new()))) {
         let line = line.context("Failed to read response stream")?;
         let line = line.trim_start_matches('\u{feff}');
@@ -83,6 +132,7 @@ pub(super) fn read_with_calls(
                 .filter(|v| !v.is_null())
                 .unwrap_or(&chunk["usage"]),
         );
+        let mut call_updated = false;
         let delta = match api {
             Api::ChatCompletions => {
                 let choice = &chunk["choices"][0];
@@ -94,13 +144,25 @@ pub(super) fn read_with_calls(
                     finished = true;
                 }
                 let part = &choice["delta"];
-                calls.chat_delta(part);
+                call_updated = calls.chat_delta(part);
                 part["content"]
                     .as_str()
                     .or_else(|| part["refusal"].as_str())
             }
             Api::Responses => match kind {
                 "response.output_text.delta" | "response.refusal.delta" => chunk["delta"].as_str(),
+                "response.output_item.added" => {
+                    call_updated = calls.response_item_added(&chunk);
+                    None
+                }
+                "response.function_call_arguments.delta" => {
+                    call_updated = calls.response_arguments_delta(&chunk);
+                    None
+                }
+                "response.function_call_arguments.done" => {
+                    call_updated = calls.response_arguments_done(&chunk);
+                    None
+                }
                 "response.output_item.done" => {
                     // Some compatible endpoints omit the final output array.
                     calls.finished_item(&chunk["item"]);
@@ -130,6 +192,9 @@ pub(super) fn read_with_calls(
             reply.usage.merge(usage);
             reply.text.push_str(text);
             emit(text, reply.usage)?;
+        }
+        if call_updated {
+            throttle.emit(calls.streaming_calls(), Instant::now(), &mut progress)?;
         }
         event.clear();
     }
@@ -284,5 +349,139 @@ data: {"type":"response.completed","response":{"usage":{"output_tokens":2}}}
             let error = read(stream.as_bytes(), api, |_, _| Ok(())).err().unwrap();
             assert!(error.to_string().contains(reason), "{error}");
         }
+    }
+
+    #[test]
+    fn streaming_calls_throttle_and_propagate_errors() {
+        // Deterministic throttle check: immediate on new slot/name/target,
+        // suppressed on small byte-only updates, flushed at >= 1024 B or >= 100 ms.
+        let mut throttle = CallThrottle::default();
+        let mut emitted = 0usize;
+        let t0 = Instant::now();
+        let call = |index, name: &str, name_ready, target: &str, bytes| StreamingCall {
+            index,
+            name: name.into(),
+            name_ready,
+            target: target.into(),
+            bytes,
+        };
+        let mut send = |items, now| {
+            throttle
+                .emit(items, now, &mut |_| {
+                    emitted += 1;
+                    Ok(())
+                })
+                .unwrap();
+            emitted
+        };
+        assert_eq!(send(vec![], t0), 0);
+        assert_eq!(send(vec![call(0, "wr", false, "", 0)], t0), 1);
+        assert_eq!(
+            send(
+                vec![call(0, "write", true, "a.rs", 20)],
+                t0 + Duration::from_millis(5),
+            ),
+            2
+        );
+        // Small byte-only update inside throttle window is suppressed.
+        assert_eq!(
+            send(
+                vec![call(0, "write", true, "a.rs", 500)],
+                t0 + Duration::from_millis(20),
+            ),
+            2
+        );
+        // Reaching >= 1024 new bytes flushes immediately.
+        assert_eq!(
+            send(
+                vec![call(0, "write", true, "a.rs", 1100)],
+                t0 + Duration::from_millis(30),
+            ),
+            3
+        );
+        // Reaching >= 100 ms flushes a small byte delta.
+        assert_eq!(
+            send(
+                vec![call(0, "write", true, "a.rs", 1120)],
+                t0 + Duration::from_millis(130),
+            ),
+            4
+        );
+        // Identical snapshot (same bytes) does not emit even after 100 ms.
+        assert_eq!(
+            send(
+                vec![call(0, "write", true, "a.rs", 1120)],
+                t0 + Duration::from_millis(300),
+            ),
+            4
+        );
+        // New slot flushes immediately.
+        assert_eq!(
+            send(
+                vec![
+                    call(0, "write", true, "a.rs", 1120),
+                    call(1, "read", true, "b.rs", 16),
+                ],
+                t0 + Duration::from_millis(305),
+            ),
+            5
+        );
+
+        // End-to-end Responses stream emits Calling without populating calls.pending()
+        // until output_item.done / response.completed, and never emits empty Calling.
+        let responses_sse = concat!(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c_1\",\"name\":\"write\",\"arguments\":\"\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\\\"src/a.rs\\\",\\\"content\\\":\\\"hi\\\"\"}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":\"{\\\"path\\\":\\\"src/a.rs\\\",\\\"content\\\":\\\"hi\\\"}\"}\n\n",
+        );
+        let mut calls = Calls::default();
+        let mut seen = Vec::new();
+        let err = read_with_calls(
+            responses_sse.as_bytes(),
+            Api::Responses,
+            &mut calls,
+            |_, _| Ok(()),
+            |event| {
+                seen.push(event);
+                Ok(())
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("ended before completion"));
+        assert!(!calls.pending());
+        assert!(seen.iter().all(|event| match event {
+            Progress::Calling(items) => !items.is_empty(),
+            _ => false,
+        }));
+        assert_eq!(
+            seen,
+            vec![
+                Progress::Calling(vec![call(0, "write", true, "", 0)]),
+                Progress::Calling(vec![call(0, "write", true, "src/a.rs", 33)]),
+            ]
+        );
+
+        // Empty tool_calls object never emits Calling(vec![]), and errors abort immediately.
+        let chat_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        );
+        let mut events = 0usize;
+        let abort = read_with_calls(
+            chat_sse.as_bytes(),
+            Api::ChatCompletions,
+            &mut Calls::default(),
+            |_, _| Ok(()),
+            |_| {
+                events += 1;
+                anyhow::bail!("cancelled")
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(events, 1);
+        assert!(abort.to_string().contains("cancelled"));
     }
 }

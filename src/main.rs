@@ -23,7 +23,7 @@ use std::io::{self, IsTerminal, Write, stdin, stdout};
 struct Terminal(Termios);
 
 impl Terminal {
-    fn enter() -> io::Result<Self> {
+    fn enter(color_level: view::shimmer::ColorLevel) -> io::Result<Self> {
         if !stdin().is_terminal() || !stdout().is_terminal() {
             return Err(io::Error::other("Run nexi in an interactive terminal."));
         }
@@ -37,15 +37,11 @@ impl Terminal {
         let terminal = Self(original);
         // Request distinct modified Enter keys via xterm modifyOtherKeys and Kitty.
         stdout().write_all(b"\x1b[?1049h\x1b[?2004h\x1b[>4;1m\x1b[>1u\x1b[?1006h\x1b[?1002h")?;
-        // Query only when we can render the returned RGB accurately. Never wait
-        // for a response or change the terminal's configured palette.
-        if matches!(
-            std::env::var("COLORTERM").as_deref(),
-            Ok("truecolor" | "24bit")
-        ) || std::env::var("TERM")
-            .is_ok_and(|term| term.ends_with("-direct") || term == "xterm-kitty")
-        {
-            stdout().write_all(b"\x1b]11;?\x1b\\")?;
+        // Query background (OSC 11) and ANSI yellow/accent (OSC 4;3) only when
+        // we can render the returned RGB accurately. Never wait for a response
+        // or change the terminal's configured palette.
+        if color_level == view::shimmer::ColorLevel::TrueColor {
+            stdout().write_all(b"\x1b]11;?\x1b\\\x1b]4;3;?\x1b\\")?;
         }
         stdout().flush()?;
         Ok(terminal)
@@ -207,13 +203,20 @@ fn apply_selection(
     Ok(())
 }
 
+fn should_tick_shimmer(chat: &Chat, color_level: view::shimmer::ColorLevel) -> bool {
+    color_level.is_animated()
+        && chat.has_animated_indicator()
+        && !view::has_fullscreen_overlay(chat)
+}
+
 fn main() -> anyhow::Result<()> {
     let mut directory = storage::SessionDir::open()?;
     let start = session::Session::load(&mut directory)?;
     let mut session = start.session;
     let loaded_config = start.config;
     let loaded_path = start.path;
-    let terminal = Terminal::enter()?;
+    let color_level = view::shimmer::ColorLevel::from_env();
+    let terminal = Terminal::enter(color_level)?;
     let mut chat = Chat::default();
     chat.restore_chat(directory)?;
     chat.model_override = start.pinned;
@@ -237,6 +240,8 @@ fn main() -> anyhow::Result<()> {
     }
     sync_session_state(&mut chat, session.as_ref())?;
     let mut renderer = view::Renderer::default();
+    renderer.set_color_level(color_level);
+    let mut shimmer_clock = view::shimmer::ShimmerClock::default();
     // X11 owns clipboard data only while the handle stays alive.
     let mut clipboard = None;
     let mut feedback_until = None;
@@ -348,15 +353,31 @@ fn main() -> anyhow::Result<()> {
             renderer.feedback = None;
             previous_size = None;
         }
+        let animate_shimmer = should_tick_shimmer(&chat, color_level);
+        if animate_shimmer {
+            if let Some(tick) = shimmer_clock.advance(std::time::Instant::now()) {
+                renderer.set_shimmer_tick(tick);
+                previous_size = None;
+            }
+        } else {
+            shimmer_clock.reset();
+            renderer.set_shimmer_tick(0);
+        }
         let size = termios::tcgetwinsize(stdout())?;
         let dimensions = (size.ws_col as usize, size.ws_row as usize);
         if previous_size != Some(dimensions) {
             let frame = renderer.render(&mut chat, dimensions);
-            stdout().write_all(frame.as_bytes())?;
-            stdout().flush()?;
+            if !frame.is_empty() {
+                stdout().write_all(frame.as_bytes())?;
+                stdout().flush()?;
+            }
             previous_size = Some(dimensions);
         }
-        let count = if chat.waiting || chat.escape_pending() || chat.composer_panel_busy() {
+        let count = if chat.waiting
+            || chat.escape_pending()
+            || chat.composer_panel_busy()
+            || animate_shimmer
+        {
             wait_input(&stdin(), &mut buffer[..])?.unwrap_or_default()
         } else {
             rustix::io::read(stdin(), &mut buffer[..])?
@@ -438,6 +459,7 @@ fn main() -> anyhow::Result<()> {
                     session = next.session;
                     sync_session_state(&mut chat, session.as_ref())?;
                     renderer.reset_session();
+                    shimmer_clock.reset();
                     feedback_until = None;
                     Ok(())
                 };
@@ -458,6 +480,9 @@ fn main() -> anyhow::Result<()> {
             }
             if let Some(bg) = chat.background.take() {
                 renderer.set_background(bg);
+            }
+            if let Some(accent) = chat.accent.take() {
+                renderer.set_accent(accent);
             }
             if let Some(id) = renderer.copy_target(&mut chat) {
                 let handle = clipboard.get_or_insert_with(arboard::Clipboard::new);
@@ -819,5 +844,60 @@ mod tests {
         assert_eq!(adopted.totals.cached, Some(750));
         assert_eq!(adopted.totals.actual_input, Some(1_000));
         assert_eq!(adopted.cache_target().unwrap().provider_key, "acme");
+    }
+
+    #[test]
+    fn shimmer_tick_helper_respects_state_color_and_overlays() {
+        use view::shimmer::ColorLevel;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = storage::SessionDir::pending(temp.path(), chrono::Local::now().date_naive());
+        let mut chat = Chat::default();
+        chat.restore_chat(dir).unwrap();
+
+        assert!(!should_tick_shimmer(&chat, ColorLevel::TrueColor));
+
+        // Thinking… (waiting with no streaming, retry, or running tool) animates.
+        chat.waiting = true;
+        assert!(should_tick_shimmer(&chat, ColorLevel::TrueColor));
+        assert!(!should_tick_shimmer(&chat, ColorLevel::NoColor));
+        // Retry pauses animation; streaming pauses animation; idle pauses animation.
+        chat.retry = Some("Retrying (1/3)".into());
+        assert!(!should_tick_shimmer(&chat, ColorLevel::TrueColor));
+        chat.retry = None;
+        chat.append_delta("partial");
+        assert!(!should_tick_shimmer(&chat, ColorLevel::TrueColor));
+        chat.streaming = None;
+        chat.waiting = false;
+        assert!(!should_tick_shimmer(&chat, ColorLevel::TrueColor));
+
+        chat.progress(llm::Progress::Started {
+            name: "read".into(),
+            target: "src/main.rs".into(),
+        });
+        assert!(!should_tick_shimmer(&chat, ColorLevel::NoColor));
+        assert!(should_tick_shimmer(&chat, ColorLevel::Ansi16));
+        assert!(should_tick_shimmer(&chat, ColorLevel::Ansi256));
+        assert!(should_tick_shimmer(&chat, ColorLevel::TrueColor));
+
+        // Inline /models picker keeps chat history visible, so shimmer continues ticking.
+        chat.input(b"/models\r");
+        assert!(
+            chat.picker
+                .as_ref()
+                .and_then(|picker| picker.inline_command())
+                .is_some()
+        );
+        assert!(should_tick_shimmer(&chat, ColorLevel::TrueColor));
+        chat.picker = None;
+
+        // Fullscreen /resume picker and /agents panel pause shimmer ticks.
+        chat.input(b"/resume\r");
+        assert!(chat.picker.is_some());
+        assert!(!should_tick_shimmer(&chat, ColorLevel::TrueColor));
+        chat.picker = None;
+        chat.input(b"/agents\r");
+        assert!(chat.panel.is_some());
+        assert!(!should_tick_shimmer(&chat, ColorLevel::TrueColor));
     }
 }

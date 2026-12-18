@@ -108,6 +108,7 @@ mod tests {
                     Tristate::Auto,
                     &mut Calls::default(),
                     |_, _| Ok(()),
+                    |_| Ok(()),
                     &flag,
                 );
                 tx.send(result.err().unwrap()).unwrap();

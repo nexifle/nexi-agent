@@ -4,6 +4,8 @@ mod agents;
 mod choices;
 #[path = "view/resume.rs"]
 mod resume;
+#[path = "view/shimmer.rs"]
+pub(crate) mod shimmer;
 use crate::chat::{Chat, Scroll, clean, draft_rows, prefix, wrap, wrap_words};
 use crate::markdown::{self, Document};
 use std::collections::BTreeMap;
@@ -47,6 +49,19 @@ pub(crate) fn placeholder(chat: &Chat) -> &'static str {
 
 fn decimal(value: f64) -> String {
     format!("{value:.1}").trim_end_matches(".0").to_owned()
+}
+
+fn format_bytes(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value < KB {
+        format!("{bytes} B")
+    } else if value < MB {
+        format!("{} KB", decimal(value / KB))
+    } else {
+        format!("{} MB", decimal(value / MB))
+    }
 }
 
 fn tokens(count: u64) -> String {
@@ -219,7 +234,88 @@ fn wrap_message(mark: char, text: &str, width: usize, start: impl FnMut(usize)) 
     }
 }
 
-fn draw_activity(frame: &mut String, group: &crate::chat::Activity, row: usize, width: usize) {
+pub(crate) fn has_fullscreen_overlay(chat: &Chat) -> bool {
+    chat.panel.is_some()
+        || chat
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.inline_command().is_none())
+}
+
+fn spinner_glyph(shimmer: shimmer::ShimmerFrame) -> &'static str {
+    let tick = if shimmer.style.level.is_animated() {
+        shimmer.tick
+    } else {
+        0
+    };
+    shimmer::spinner(tick)
+}
+
+fn write_gutter(frame: &mut String, color: &str, icon: &str) {
+    write!(frame, " {color}{icon}{BASE} ").unwrap();
+}
+
+fn activity_row_is_animated(group: &crate::chat::Activity, row: usize) -> bool {
+    if row == usize::MAX {
+        return false;
+    }
+    let tree = group.actions.len() > 1;
+    if tree && row == 0 {
+        return group.running();
+    }
+    group
+        .actions
+        .get(row - usize::from(tree))
+        .is_some_and(|action| action.state == crate::chat::ActionState::Running)
+}
+
+fn activity_row_count(count: usize) -> usize {
+    count + usize::from(count > 1)
+}
+
+fn pending_activity(calls: &[crate::llm::StreamingCall]) -> crate::chat::Activity {
+    let actions = calls
+        .iter()
+        .map(|call| {
+            let show_size = call.bytes >= 256
+                && ((call.name_ready && matches!(call.name.as_str(), "write" | "edit"))
+                    || call.target.is_empty());
+            let size = show_size.then(|| format_bytes(call.bytes));
+            let mut parts: Vec<&str> = Vec::new();
+            if call.name_ready && !call.name.is_empty() {
+                parts.push(&call.name);
+            }
+            if !call.target.is_empty() {
+                parts.push(&call.target);
+            }
+            if let Some(size) = &size {
+                parts.push(size);
+            }
+            crate::chat::Action {
+                name: if call.name_ready {
+                    call.name.clone()
+                } else {
+                    String::new()
+                },
+                target: parts.join(" · "),
+                state: crate::chat::ActionState::Running,
+            }
+        })
+        .collect();
+    crate::chat::Activity {
+        actions,
+        failures: 0,
+    }
+}
+
+fn draw_activity(
+    frame: &mut String,
+    group: &crate::chat::Activity,
+    row: usize,
+    width: usize,
+    shimmer: shimmer::ShimmerFrame,
+    preparing: bool,
+) {
     // The sentinel offset marks the blank padding rows around the block.
     if row == usize::MAX {
         return;
@@ -230,8 +326,14 @@ fn draw_activity(frame: &mut String, group: &crate::chat::Activity, row: usize, 
     let failed = "\x1b[31m";
     let success = "\x1b[32m";
     if tree && row == 0 {
+        if preparing {
+            let title = format!("{count} actions · preparing");
+            write_gutter(frame, ACCENT, spinner_glyph(shimmer));
+            write!(frame, "{MUTED}{}{RESET}", prefix(&title, width)).unwrap();
+            return;
+        }
         let (icon, color) = if group.running() {
-            ("…", ACCENT)
+            (spinner_glyph(shimmer), ACCENT)
         } else if group.failures > 0 {
             ("!", failed)
         } else {
@@ -266,26 +368,22 @@ fn draw_activity(frame: &mut String, group: &crate::chat::Activity, row: usize, 
             }
         }
         title.push_str(&failure_note);
-        write!(
-            frame,
-            " {color}{icon}{BASE} {MUTED}{}{RESET}",
-            prefix(&title, width)
-        )
-        .unwrap();
+        write_gutter(frame, color, icon);
+        write!(frame, "{MUTED}{}{RESET}", prefix(&title, width)).unwrap();
         return;
     }
     let index = row - usize::from(tree);
     let action = &group.actions[index];
     let (icon, color) = match &action.state {
-        Running => ('…', ACCENT),
-        Failed(_) => ('×', failed),
-        Succeeded => ('✓', success),
+        Running => (spinner_glyph(shimmer), ACCENT),
+        Failed(_) => ("×", failed),
+        Succeeded => ("✓", success),
     };
     if tree {
-        let branch = if index + 1 == count { '└' } else { '├' };
-        write!(frame, " {MUTED}{branch}{BASE} ").unwrap();
+        let branch = if index + 1 == count { "└" } else { "├" };
+        write_gutter(frame, MUTED, branch);
     } else {
-        write!(frame, " {color}{icon}{BASE} ").unwrap();
+        write_gutter(frame, color, icon);
     }
     let (active, done) = match action.name.as_str() {
         "read" => ("Reading", "Read"),
@@ -301,24 +399,34 @@ fn draw_activity(frame: &mut String, group: &crate::chat::Activity, row: usize, 
         "complete_agent" => ("Completing", "Completed"),
         _ => ("Calling", "Called"),
     };
-    let (label, tint) = match &action.state {
-        Running => (active, ACCENT),
-        Failed(reason) => (reason.as_str(), failed),
-        Succeeded => (done, MUTED),
+    let label = if preparing {
+        "Preparing"
+    } else {
+        match &action.state {
+            Running => active,
+            Failed(reason) => reason.as_str(),
+            Succeeded => done,
+        }
     };
-    let target = if action.target.is_empty() {
+    let target = if action.target.is_empty() && !preparing {
         &action.name
     } else {
         &action.target
     };
+    let label_width = label.width();
     let gap = if tree && width >= 24 {
-        8usize.saturating_sub(label.len()).max(1)
+        8usize.saturating_sub(label_width).max(1)
     } else {
         1
     };
-    let remaining = width.saturating_sub(label.len() + gap);
-    write!(frame, "{tint}{}{RESET}", prefix(label, width)).unwrap();
-    if remaining > 0 {
+    let remaining = width.saturating_sub(label_width + gap);
+    let visible_label = prefix(label, width);
+    match &action.state {
+        Running => shimmer::write_shimmer(frame, visible_label, shimmer),
+        Failed(_) => write!(frame, "{failed}{visible_label}{RESET}").unwrap(),
+        Succeeded => write!(frame, "{MUTED}{visible_label}{RESET}").unwrap(),
+    }
+    if remaining > 0 && !target.is_empty() {
         frame.push_str(&" ".repeat(gap));
         if target.width() <= remaining {
             frame.push_str(target)
@@ -433,8 +541,7 @@ impl History {
             }
             if let Some(group) = chat.activities.get(&id) {
                 // The implicit row is either the first activity row or top padding.
-                let count = group.actions.len();
-                let rows = count + usize::from(count > 1);
+                let rows = activity_row_count(group.actions.len());
                 self.extra
                     .extend((1..rows + usize::from(pad)).map(|row| (id, row)));
                 if pad {
@@ -480,28 +587,49 @@ impl History {
             self.top = Some(anchor.0 + self.extra.partition_point(|&line| line <= anchor));
         }
     }
+    fn virtual_tail_count(&self, chat: &Chat) -> (usize, usize) {
+        let rows = if !chat.pending_calls.is_empty() {
+            activity_row_count(chat.pending_calls.len())
+        } else if chat.is_waiting_row() {
+            1
+        } else {
+            return (0, 0);
+        };
+        let sep = usize::from(self.padded && !self.last_row_blank_on_base(chat));
+        (sep, rows)
+    }
+
+    fn virtual_row(&self, chat: &Chat, i: usize) -> Option<VirtualRow> {
+        let base = self.indexed + self.extra.len();
+        let rel = i.checked_sub(base)?;
+        let (sep, rows) = self.virtual_tail_count(chat);
+        if rel < sep {
+            return Some(VirtualRow::Separator);
+        }
+        let row = rel - sep;
+        if row >= rows {
+            return None;
+        }
+        if !chat.pending_calls.is_empty() {
+            Some(VirtualRow::Pending(row))
+        } else {
+            Some(VirtualRow::Waiting)
+        }
+    }
+
     fn position(
         &mut self,
         chat: &mut Chat,
         height: usize,
         draft_area: std::ops::Range<usize>,
     ) -> (usize, usize) {
-        // The waiting ("Thinking...") row is a virtual row after the
-        // last message. In padded mode it needs one blank row above it,
-        // but a block that already ends with a blank separator row on
-        // the base background (the trailing sentinel of an activity
-        // block, or the bottom padding of an assistant/notice block)
-        // provides it, so only add a row when the last virtual row is
-        // not already such a blank. A user bubble's bottom padding is
-        // painted on the surface background, so it does not count: the
-        // waiting row still needs its own base-background blank above
-        // it, or it sticks to the grey bubble.
-        let waiting = chat.waiting
-            && chat.streaming.is_none()
-            && !chat.last_activity().is_some_and(|(_, g)| g.running());
-        let last_blank = waiting && self.padded && self.last_row_blank_on_base(chat);
-        let sep = usize::from(waiting && self.padded && !last_blank);
-        let total = self.indexed + self.extra.len() + usize::from(waiting) + sep;
+        // The waiting ("Thinking...") row or transient pending_calls block sits
+        // as a virtual tail after the last message. In padded mode it needs one
+        // blank row above it unless the block above already ends in a
+        // base-background blank row (a user bubble's tinted bottom padding does
+        // not count).
+        let (sep, tail) = self.virtual_tail_count(chat);
+        let total = self.indexed + self.extra.len() + sep + tail;
         let max = total.saturating_sub(height);
         let mut top = self.top.unwrap_or(max).min(max);
         let composer = &mut chat.composer;
@@ -637,20 +765,12 @@ impl History {
     }
 
     fn line<'a>(&'a self, chat: &'a Chat, i: usize) -> (char, &'a str) {
-        // In padded mode the waiting row may carry its own blank
-        // separator (see `position`); when the block above already
-        // ends in a base-background blank row, that row doubles as the
-        // separator and no extra row is counted, so the waiting index
-        // falls through to the virtual-row case below.
-        let waiting = chat.waiting
-            && chat.streaming.is_none()
-            && !chat.last_activity().is_some_and(|(_, g)| g.running());
-        if self.padded
-            && waiting
-            && !self.last_row_blank_on_base(chat)
-            && i == self.indexed + self.extra.len()
-        {
-            return (' ', "");
+        if let Some(virtual_row) = self.virtual_row(chat, i) {
+            return match virtual_row {
+                VirtualRow::Separator => (' ', ""),
+                VirtualRow::Waiting => ('…', ""),
+                VirtualRow::Pending(_) => ('◆', ""),
+            };
         }
         let (id, start) = self.start(i);
         let Some((mark, text)) = chat.messages.get(id) else {
@@ -765,6 +885,41 @@ fn linked_text<'a>(
     draw(frame, written..text.len());
 }
 
+fn draw_waiting_row(
+    frame: &mut String,
+    retry: Option<&str>,
+    width: usize,
+    shimmer: shimmer::ShimmerFrame,
+) {
+    if let Some(message) = retry {
+        write_gutter(frame, ACCENT, "◦");
+        write!(frame, "{MUTED}{}{RESET}", prefix(message, width)).unwrap();
+        return;
+    }
+    write_gutter(frame, ACCENT, spinner_glyph(shimmer));
+    shimmer::write_shimmer(frame, prefix("Thinking…", width), shimmer);
+    frame.push_str(RESET);
+}
+
+fn bar_glyph(active: bool) -> &'static str {
+    if active {
+        "\x1b[33m┃\x1b[0m"
+    } else {
+        "\x1b[2m│\x1b[0m"
+    }
+}
+
+fn draw_bar_cell(frame: &mut String, cols: usize, active: bool) {
+    write!(frame, "\x1b[{cols}G{BASE}{}", bar_glyph(active)).unwrap();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VirtualRow {
+    Separator,
+    Waiting,
+    Pending(usize),
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Viewport {
     top: usize,
@@ -774,18 +929,108 @@ struct Viewport {
     retry_epoch: usize,
     stream: Option<(usize, usize)>,
     feedback: Option<(usize, bool)>,
+    shimmer_tick: u64,
+    pending_epoch: u64,
 }
 
 impl Viewport {
+    fn same_content(self, other: Self) -> bool {
+        other.height == self.height
+            && other.total == self.total
+            && other.waiting == self.waiting
+            && other.retry_epoch == self.retry_epoch
+            && other.stream == self.stream
+            && other.feedback == self.feedback
+    }
+
+    fn only_animated_changed(self, previous: Self) -> bool {
+        self.same_content(previous)
+            && previous.top == self.top
+            && (previous.shimmer_tick != self.shimmer_tick
+                || previous.pending_epoch != self.pending_epoch)
+    }
+
+    fn draw_animated_rows(
+        self,
+        cols: usize,
+        history: &History,
+        chat: &Chat,
+        frame: &mut String,
+        shimmer: shimmer::ShimmerFrame,
+        pending_changed: bool,
+    ) -> bool {
+        let animate = shimmer.style.level.is_animated();
+        if (!animate && !pending_changed) || !chat.has_animated_indicator() {
+            return false;
+        }
+        let blank = self.height.saturating_sub(self.total);
+        let bar = thumb(self.top, self.total, self.height);
+        let mut pending_group = None;
+        let mut painted = false;
+        for row in blank..self.height {
+            let index = self.top + row - blank;
+            if let Some(virtual_row) = history.virtual_row(chat, index) {
+                match virtual_row {
+                    VirtualRow::Separator => continue,
+                    VirtualRow::Waiting if chat.retry.is_none() && (animate || pending_changed) => {
+                        write!(frame, "\x1b[{};1H{BASE}", row + 1).unwrap();
+                        draw_waiting_row(frame, None, history.width, shimmer);
+                    }
+                    VirtualRow::Pending(pending_row) => {
+                        write!(frame, "\x1b[{};1H{BASE}", row + 1).unwrap();
+                        let group = pending_group
+                            .get_or_insert_with(|| pending_activity(&chat.pending_calls));
+                        draw_activity(frame, group, pending_row, history.width, shimmer, true);
+                    }
+                    VirtualRow::Waiting => continue,
+                }
+            } else {
+                if !animate {
+                    continue;
+                }
+                let (id, start) = history.start(index);
+                let Some(group) = chat.activities.get(&id) else {
+                    continue;
+                };
+                if start == usize::MAX || (history.padded && start == 0) {
+                    continue;
+                }
+                let offset = start - usize::from(history.padded);
+                if !activity_row_is_animated(group, offset) {
+                    continue;
+                }
+                write!(frame, "\x1b[{};1H{BASE}", row + 1).unwrap();
+                draw_activity(frame, group, offset, history.width, shimmer, false);
+            }
+            frame.push_str("\x1b[K");
+            if !bar.is_empty() {
+                draw_bar_cell(frame, cols, bar.contains(&row));
+            }
+            painted = true;
+        }
+        painted
+    }
+
     fn draw(
         self,
         previous: Self,
         cols: usize,
         history: &History,
         chat: &Chat,
-        frame: &mut String,
-        links: &mut Vec<ImageLink>,
+        (frame, links): (&mut String, &mut Vec<ImageLink>),
+        shimmer: shimmer::ShimmerFrame,
     ) {
+        if self.only_animated_changed(previous) {
+            self.draw_animated_rows(
+                cols,
+                history,
+                chat,
+                frame,
+                shimmer,
+                previous.pending_epoch != self.pending_epoch,
+            );
+            return;
+        }
         let surface = history.surface.as_deref().unwrap_or(BASE);
         let Self {
             top, total, height, ..
@@ -795,12 +1040,9 @@ impl Viewport {
         let old_bar = thumb(previous.top, previous.total, previous.height);
         // Repaint the old and new top rows so a clipped message keeps one copy icon.
         let delta = top as isize - previous.top as isize;
-        let shift = previous.height == height
-            && previous.total == total
-            && previous.waiting == self.waiting
-            && previous.retry_epoch == self.retry_epoch
-            && previous.stream == self.stream
-            && previous.feedback == self.feedback
+        let shift = self.same_content(previous)
+            && previous.shimmer_tick == self.shimmer_tick
+            && previous.pending_epoch == self.pending_epoch
             && delta != 0
             && delta.unsigned_abs() < height;
         if shift {
@@ -821,6 +1063,7 @@ impl Viewport {
         } else {
             links.clear();
         }
+        let mut pending_group = None;
         for row in 0..height {
             let old = row.wrapping_add_signed(delta);
             if shift && old < height && old != 0 && row != 0 {
@@ -834,6 +1077,23 @@ impl Viewport {
                     continue;
                 }
                 let index = top + row - blank;
+                if let Some(virtual_row) = history.virtual_row(chat, index) {
+                    match virtual_row {
+                        VirtualRow::Separator => {}
+                        VirtualRow::Waiting => {
+                            draw_waiting_row(frame, chat.retry.as_deref(), history.width, shimmer);
+                        }
+                        VirtualRow::Pending(pending_row) => {
+                            let group = pending_group
+                                .get_or_insert_with(|| pending_activity(&chat.pending_calls));
+                            draw_activity(frame, group, pending_row, history.width, shimmer, true);
+                        }
+                    }
+                    if !bar.is_empty() {
+                        draw_bar_cell(frame, cols, bar.contains(&row));
+                    }
+                    continue;
+                }
                 let (mark, text) = history.line(chat, index);
                 let text = text.trim_end_matches(' ');
                 let (id, start) = history.start(index);
@@ -843,33 +1103,11 @@ impl Viewport {
                     .and_then(|d| d.indents.get(&offset))
                     .copied()
                     .unwrap_or(0);
-                // The padded waiting separator has no message behind it;
-                // the bare clear above is its whole rendering.
-                if mark == ' ' && chat.messages.get(id).is_none() {
-                    if bar.is_empty() {
-                        continue;
-                    }
-                    write!(frame, "\x1b[{cols}G").unwrap();
-                    frame.push_str(BASE);
-                    frame.push_str(if bar.contains(&row) {
-                        "\x1b[33m┃\x1b[0m"
-                    } else {
-                        "\x1b[2m│\x1b[0m"
-                    });
-                    continue;
-                }
                 let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
                 if let Some(group) = chat.activities.get(&id) {
                     if mark == '◆' {
-                        draw_activity(frame, group, offset, history.width);
+                        draw_activity(frame, group, offset, history.width, shimmer, false);
                     }
-                } else if mark == '…' {
-                    write!(
-                        frame,
-                        " {ACCENT}◦{BASE} {MUTED}{}{RESET}",
-                        prefix(chat.retry.as_deref().unwrap_or("Thinking…"), history.width)
-                    )
-                    .unwrap();
                 } else if user {
                     write!(frame, "{surface}\x1b[K").unwrap();
                     if mark == '›' {
@@ -921,12 +1159,68 @@ impl Viewport {
                 write!(frame, "\x1b[{cols}G").unwrap();
             }
             frame.push_str(BASE);
-            frame.push_str(if bar.contains(&row) {
-                "\x1b[33m┃\x1b[0m"
-            } else {
-                "\x1b[2m│\x1b[0m"
-            });
+            frame.push_str(bar_glyph(bar.contains(&row)));
         }
+    }
+}
+
+#[derive(Default)]
+struct ChromeCache {
+    draft: String,
+    cursor: usize,
+    composer_top: usize,
+    steers: Vec<String>,
+    suggestion: usize,
+    suggestion_count: usize,
+    empty_providers: bool,
+    draft_images: Vec<(Range<usize>, PathBuf)>,
+}
+
+impl ChromeCache {
+    fn matches(
+        &self,
+        chat: &Chat,
+        composer_top: usize,
+        suggestion: usize,
+        suggestion_count: usize,
+    ) -> bool {
+        self.draft == chat.draft
+            && self.cursor == chat.cursor
+            && self.composer_top == composer_top
+            && self.suggestion == suggestion
+            && self.suggestion_count == suggestion_count
+            && self.empty_providers == chat.config.providers.is_empty()
+            && self
+                .steers
+                .iter()
+                .map(String::as_str)
+                .eq(chat.steers.iter().map(|steer| steer.draft.as_str()))
+            && self
+                .draft_images
+                .iter()
+                .map(|(range, path)| (range, path.as_path()))
+                .eq(chat.images(None))
+    }
+
+    fn update(
+        &mut self,
+        chat: &Chat,
+        composer_top: usize,
+        suggestion: usize,
+        suggestion_count: usize,
+    ) {
+        self.draft.clone_from(&chat.draft);
+        self.cursor = chat.cursor;
+        self.composer_top = composer_top;
+        self.suggestion = suggestion;
+        self.suggestion_count = suggestion_count;
+        self.empty_providers = chat.config.providers.is_empty();
+        self.steers.clear();
+        self.steers
+            .extend(chat.steers.iter().map(|steer| steer.draft.clone()));
+        self.draft_images.clear();
+        self.draft_images
+            .extend(chat.images(None).map(|(r, p)| (r.clone(), p.to_path_buf())));
     }
 }
 
@@ -936,6 +1230,10 @@ pub struct Renderer {
     links: Vec<ImageLink>,
     frame: String,
     agents_frame: Option<agents::PanelFrame>,
+    resume_frame: Option<String>,
+    shimmer_style: shimmer::ShimmerStyle,
+    shimmer_tick: u64,
+    chrome: Option<ChromeCache>,
     draft: Vec<usize>,
     size: (usize, usize),
     viewport: Viewport,
@@ -1135,12 +1433,34 @@ fn composer_limit(rows: usize) -> usize {
 impl Renderer {
     pub fn reset_session(&mut self) {
         let surface = self.history.surface.take();
+        let shimmer_style = self.shimmer_style;
         *self = Self::default();
         self.history.surface = surface;
+        self.shimmer_style = shimmer_style;
     }
+
+    pub fn set_color_level(&mut self, level: shimmer::ColorLevel) {
+        if self.shimmer_style.level != level {
+            self.shimmer_style.level = level;
+            self.size = (0, 0);
+        }
+    }
+
+    pub fn set_shimmer_tick(&mut self, tick: u64) {
+        self.shimmer_tick = tick;
+    }
+
+    pub fn set_accent(&mut self, rgb: [u8; 3]) {
+        if self.shimmer_style.accent != Some(rgb) {
+            self.shimmer_style.accent = Some(rgb);
+            self.size = (0, 0);
+        }
+    }
+
     // Match Codex's user message and composer tint, preserving the terminal foreground.
     pub fn set_background(&mut self, [r, g, b]: [u8; 3]) {
-        let light = 299 * r as u32 + 587 * g as u32 + 114 * b as u32 > 128_000;
+        let light = shimmer::is_light_rgb([r, g, b]);
+        self.shimmer_style.light = light;
         let [r, g, b] = [r, g, b].map(|c| {
             let c = u16::from(c);
             if light {
@@ -1195,32 +1515,48 @@ impl Renderer {
         let mut resized = self.size != size || self.choices_open != choices_open;
         self.choices_open = choices_open;
         self.size = size;
-        frame.push_str("\x1b[?25l");
         let too_small = cols < 8 || rows < 3;
         let fullscreen_picker = chat.picker.is_some() && !choices_open;
         if !too_small && !fullscreen_picker && chat.panel.is_some() {
+            self.resume_frame = None;
+            self.chrome = None;
             self.links.clear();
+            frame.push_str("\x1b[?25l");
             let next = agents::draw(chat, cols, rows);
             next.paint(frame, self.agents_frame.as_ref().filter(|_| !resized));
             self.agents_frame = Some(next);
             return frame;
         }
-        if self.agents_frame.take().is_some() {
-            resized = true; // Restore the underlying screen after leaving the panel.
+        if !too_small && fullscreen_picker {
+            self.agents_frame = None;
+            self.chrome = None;
+            self.links.clear();
+            let mut next = String::new();
+            resume::draw(&mut next, chat, cols, rows);
+            if !resized && self.resume_frame.as_deref() == Some(next.as_str()) {
+                return frame;
+            }
+            frame.push_str("\x1b[?25l");
+            frame.push_str(&next);
+            self.resume_frame = Some(next);
+            return frame;
+        }
+        if self.agents_frame.take().is_some() || self.resume_frame.take().is_some() {
+            resized = true; // Restore the underlying screen after leaving the overlay.
         }
         if resized {
+            self.chrome = None;
             self.links.clear();
+            frame.push_str("\x1b[?25l");
             frame.push_str(BASE);
             frame.push_str("\x1b[H\x1b[2J");
             frame.push_str(RESET);
         }
         if too_small {
-            return frame;
-        }
-        if fullscreen_picker {
-            self.size = (0, 0);
-            self.links.clear();
-            resume::draw(frame, chat, cols, rows);
+            self.chrome = None;
+            if frame.is_empty() {
+                frame.push_str("\x1b[?25l");
+            }
             return frame;
         }
         let width = cols - TEXT_COL;
@@ -1231,9 +1567,7 @@ impl Renderer {
         let column = TEXT_COL + chat.draft[draft[line]..chat.cursor].width();
         let old_lines = self.footer_lines;
         let totals = chat.displayed_totals();
-        if let Some(picker) = &mut chat.picker {
-            self.footer_lines = choices::draw(frame, picker, cols, rows);
-        } else if resized
+        let footer_dirty = resized
             || self.viewport.waiting != chat.waiting
             || self.pending_steers != chat.steers.len()
             || self.running_agents != chat.running_agents
@@ -1242,8 +1576,16 @@ impl Renderer {
             || self.totals != totals
             || self.effort != chat.effort
             || self.status != chat.status
-            || self.context_window != chat.context_window
-        {
+            || self.context_window != chat.context_window;
+        if let Some(picker) = &mut chat.picker {
+            if frame.is_empty() {
+                frame.push_str("\x1b[?25l");
+            }
+            self.footer_lines = choices::draw(frame, picker, cols, rows);
+        } else if footer_dirty {
+            if frame.is_empty() {
+                frame.push_str("\x1b[?25l");
+            }
             self.pending_steers = chat.steers.len();
             self.running_agents = chat.running_agents;
             self.footer_lines = footer(frame, chat, cols, rows);
@@ -1349,7 +1691,58 @@ impl Renderer {
             retry_epoch: chat.retry_epoch,
             stream: self.history.stream,
             feedback: self.feedback,
+            shimmer_tick: self.shimmer_tick,
+            pending_epoch: chat.pending_epoch,
         };
+        let shimmer = shimmer::ShimmerFrame {
+            tick: self.shimmer_tick,
+            style: self.shimmer_style,
+        };
+        let hidden = if panel_height.is_some() {
+            // The panel renders its own headers and hints: no draft markers.
+            (0, 0)
+        } else {
+            (first, chat.composer.max_top - first)
+        };
+        let selected_suggestion = chat.selected_suggestion();
+        if !footer_dirty
+            && !choices_open
+            && panel_height.is_none()
+            && !layout_changed
+            && self.hidden == hidden
+            && viewport.only_animated_changed(self.viewport)
+            && self
+                .chrome
+                .as_ref()
+                .is_some_and(|cached| cached.matches(chat, first, selected_suggestion, count))
+        {
+            let pending_changed = self.viewport.pending_epoch != viewport.pending_epoch;
+            self.viewport = viewport;
+            frame.push_str("\x1b[?25l");
+            if !viewport.draw_animated_rows(
+                cols,
+                &self.history,
+                chat,
+                frame,
+                shimmer,
+                pending_changed,
+            ) {
+                frame.clear();
+                return frame;
+            }
+            if (first..first + height).contains(&line) {
+                write!(
+                    frame,
+                    "\x1b[{};{column}H\x1b[?25h",
+                    divider + 1 + line - first
+                )
+                .unwrap();
+            }
+            return frame;
+        }
+        if frame.is_empty() {
+            frame.push_str("\x1b[?25l");
+        }
         // Draft rows are always redrawn. History links move with retained scroll rows.
         self.links.retain(|link| link.row < self.viewport.height);
         if resized || self.viewport != viewport {
@@ -1358,7 +1751,14 @@ impl Renderer {
             } else {
                 self.viewport
             };
-            viewport.draw(previous, cols, &self.history, chat, frame, &mut self.links);
+            viewport.draw(
+                previous,
+                cols,
+                &self.history,
+                chat,
+                (frame, &mut self.links),
+                shimmer,
+            );
             self.viewport = viewport;
         }
         let surface = self.history.surface.as_deref().unwrap_or(BASE);
@@ -1366,12 +1766,6 @@ impl Renderer {
         if layout_changed && pad > 0 {
             write!(frame, "\x1b[{sep_row};1H{BASE}\x1b[K{RESET}").unwrap();
         }
-        let hidden = if panel_height.is_some() {
-            // The panel renders its own headers and hints: no draft markers.
-            (0, 0)
-        } else {
-            (first, chat.composer.max_top - first)
-        };
         if layout_changed || self.hidden != hidden {
             self.hidden = hidden;
             if pad > 0 {
@@ -1412,6 +1806,7 @@ impl Renderer {
             draw_suggestions(frame, chat, visible + 1, menu_height, cols, count);
         }
         if let Some(panel) = &mut chat.composer_panel {
+            self.chrome = None;
             // The panel replaces the whole composer block: background and
             // erase-to-eol per row, no prompt gutter, no placeholder, no
             // caret. Its own lines already carry header/hints/status.
@@ -1504,6 +1899,16 @@ impl Renderer {
                 write!(frame, "\x1b[{cols}G{MUTED}{glyph}").unwrap();
             }
             frame.push_str(RESET);
+        }
+        if choices_open {
+            self.chrome = None;
+        } else {
+            self.chrome.get_or_insert_with(ChromeCache::default).update(
+                chat,
+                first,
+                selected_suggestion,
+                count,
+            );
         }
         if choices_open || !(first..first + height).contains(&line) {
             return frame;
@@ -2587,20 +2992,22 @@ mod tests {
             target: "src/main.rs".into(),
         });
         let frame = renderer.render(&mut chat, (80, 24));
-        assert!(frame.contains("Reading") && !frame.contains("Thinking"));
+        let plain = crate::team::strip_ansi(frame);
+        assert!(plain.contains("Reading") && !plain.contains("Thinking"));
         assert_eq!(frame.matches("Checking files").count(), 1);
         chat.progress(Finished {
             error: None,
             name: None,
             target: None,
         });
-        assert!(renderer.render(&mut chat, (80, 24)).contains("Thinking"));
+        assert!(crate::team::strip_ansi(renderer.render(&mut chat, (80, 24))).contains("Thinking"));
         chat.progress(Started {
             name: "exec".into(),
             target: "git status\x1b[2J\nprivate".into(),
         });
         let frame = renderer.render(&mut chat, (80, 24));
-        assert!(frame.contains("Running") && frame.contains("git status"));
+        let plain = crate::team::strip_ansi(frame);
+        assert!(plain.contains("Running") && frame.contains("git status"));
         assert!(!frame.contains("private") && !frame.contains("\x1b[2J"));
         chat.progress(Finished {
             error: Some("Command failed (exit code 7)".into()),
@@ -3308,7 +3715,14 @@ mod tests {
 
         let row_text = |group: &Activity, row: usize, width: usize| -> String {
             let mut buf = String::new();
-            draw_activity(&mut buf, group, row, width);
+            draw_activity(
+                &mut buf,
+                group,
+                row,
+                width,
+                shimmer::ShimmerFrame::default(),
+                false,
+            );
             crate::team::strip_ansi(&buf)
         };
 
@@ -3527,5 +3941,884 @@ mod tests {
             "{:?}",
             row_text(restored_group, 4, 80)
         );
+    }
+
+    fn has_balanced_csi(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 0x1b {
+                if bytes.get(i + 1) != Some(&b'[') {
+                    return false;
+                }
+                i += 2;
+                while i < bytes.len() && !(b'@'..=b'~').contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[test]
+    fn draw_activity_shimmers_only_running_labels_and_handles_truncation() {
+        use crate::chat::{Action, ActionState, Activity};
+        use shimmer::{ColorLevel, ShimmerFrame, ShimmerStyle};
+
+        let render_row = |group: &Activity, row: usize, width: usize, tick: u64, level| {
+            let mut out = String::new();
+            draw_activity(
+                &mut out,
+                group,
+                row,
+                width,
+                ShimmerFrame {
+                    tick,
+                    style: ShimmerStyle {
+                        level,
+                        light: false,
+                        accent: Some([240, 198, 116]),
+                    },
+                },
+                false,
+            );
+            out
+        };
+
+        // Single running action: only the label shifts across ticks; icon, gap, and target stay fixed.
+        let single = Activity {
+            actions: vec![Action {
+                name: "exec".into(),
+                target: "cargo test".into(),
+                state: ActionState::Running,
+            }],
+            failures: 0,
+        };
+        let s0 = render_row(&single, 0, 40, 0, ColorLevel::TrueColor);
+        let s1 = render_row(&single, 0, 40, 1, ColorLevel::TrueColor);
+        let s3 = render_row(&single, 0, 40, 3, ColorLevel::TrueColor);
+        assert_ne!(s0, s1);
+        assert_ne!(s0, s3);
+        let expected_suffix = format!("\x1b[22;39m cargo test{RESET}");
+        assert!(s0.starts_with(&format!(" {ACCENT}⠋{BASE} ")), "{s0:?}");
+        assert!(s1.starts_with(&format!(" {ACCENT}⠙{BASE} ")), "{s1:?}");
+        assert!(s3.starts_with(&format!(" {ACCENT}⠸{BASE} ")), "{s3:?}");
+        assert!(s0.ends_with(&expected_suffix), "{s0:?}");
+        assert!(s1.ends_with(&expected_suffix), "{s1:?}");
+        assert!(s3.ends_with(&expected_suffix), "{s3:?}");
+        assert_eq!(crate::team::strip_ansi(&s0), " ⠋ Running cargo test");
+
+        // NoColor keeps the spinner at static ⠋ and emits plain label text without ANSI.
+        let nc0 = render_row(&single, 0, 40, 0, ColorLevel::NoColor);
+        let nc3 = render_row(&single, 0, 40, 3, ColorLevel::NoColor);
+        assert_eq!(nc0, nc3);
+        assert_eq!(nc0, format!(" {ACCENT}⠋{BASE} Running cargo test{RESET}"));
+
+        // Empty target falls back to action.name in the target slot and stays unstyled.
+        let fallback = Activity {
+            actions: vec![Action {
+                name: "context_recall".into(),
+                target: String::new(),
+                state: ActionState::Running,
+            }],
+            failures: 0,
+        };
+        let fb = render_row(&fallback, 0, 40, 0, ColorLevel::TrueColor);
+        assert!(
+            fb.ends_with(&format!("\x1b[22;39m context_recall{RESET}")),
+            "{fb:?}"
+        );
+
+        // Grouped activity with non-tail Running action: header and succeeded/failed siblings stay static.
+        let grouped = Activity {
+            actions: vec![
+                Action {
+                    name: "read".into(),
+                    target: "a.rs".into(),
+                    state: ActionState::Succeeded,
+                },
+                Action {
+                    name: "wait_agent".into(),
+                    target: "team".into(),
+                    state: ActionState::Running,
+                },
+                Action {
+                    name: "edit".into(),
+                    target: "b.rs".into(),
+                    state: ActionState::Failed("Failed".into()),
+                },
+            ],
+            failures: 1,
+        };
+        assert!(!grouped.running());
+        assert!(grouped.has_running());
+        assert_eq!(
+            render_row(&grouped, 0, 50, 0, ColorLevel::TrueColor),
+            render_row(&grouped, 0, 50, 4, ColorLevel::TrueColor)
+        );
+        assert_eq!(
+            render_row(&grouped, 1, 50, 0, ColorLevel::TrueColor),
+            render_row(&grouped, 1, 50, 4, ColorLevel::TrueColor)
+        );
+        let mid0 = render_row(&grouped, 2, 50, 0, ColorLevel::TrueColor);
+        let mid4 = render_row(&grouped, 2, 50, 4, ColorLevel::TrueColor);
+        assert_ne!(mid0, mid4);
+        assert!(mid0.starts_with(&format!(" {MUTED}├{BASE} ")), "{mid0:?}");
+        assert!(
+            mid0.ends_with(&format!("\x1b[22;39m team{RESET}")),
+            "{mid0:?}"
+        );
+        assert_eq!(
+            render_row(&grouped, 3, 50, 0, ColorLevel::TrueColor),
+            render_row(&grouped, 3, 50, 4, ColorLevel::TrueColor)
+        );
+        assert!(!activity_row_is_animated(&grouped, 0));
+
+        // Grouped running activity: header spinner rotates in ACCENT while title stays static MUTED;
+        // branch chars and completed/failed siblings stay untouched.
+        let running_group = Activity {
+            actions: vec![
+                Action {
+                    name: "read".into(),
+                    target: "a.rs".into(),
+                    state: ActionState::Succeeded,
+                },
+                Action {
+                    name: "exec".into(),
+                    target: "exit 1".into(),
+                    state: ActionState::Failed("Failed".into()),
+                },
+                Action {
+                    name: "edit".into(),
+                    target: "b.rs".into(),
+                    state: ActionState::Running,
+                },
+            ],
+            failures: 1,
+        };
+        assert!(activity_row_is_animated(&running_group, 0));
+        assert!(!activity_row_is_animated(&running_group, 1));
+        assert!(!activity_row_is_animated(&running_group, 2));
+        assert!(activity_row_is_animated(&running_group, 3));
+        assert_eq!(
+            render_row(&running_group, 0, 50, 0, ColorLevel::TrueColor),
+            format!(" {ACCENT}⠋{BASE} {MUTED}3 actions · 1 failed{RESET}")
+        );
+        assert_eq!(
+            render_row(&running_group, 0, 50, 1, ColorLevel::TrueColor),
+            format!(" {ACCENT}⠙{BASE} {MUTED}3 actions · 1 failed{RESET}")
+        );
+        assert_eq!(
+            render_row(&running_group, 1, 50, 0, ColorLevel::TrueColor),
+            render_row(&running_group, 1, 50, 1, ColorLevel::TrueColor)
+        );
+        let tail0 = render_row(&running_group, 3, 50, 0, ColorLevel::TrueColor);
+        let tail1 = render_row(&running_group, 3, 50, 1, ColorLevel::TrueColor);
+        assert!(tail0.starts_with(&format!(" {MUTED}└{BASE} ")), "{tail0:?}");
+        assert_ne!(tail0, tail1);
+
+        // Completed/failed group headers switch to ✓/! and stop animating.
+        let done_group = Activity {
+            actions: vec![
+                Action {
+                    name: "read".into(),
+                    target: "a.rs".into(),
+                    state: ActionState::Succeeded,
+                },
+                Action {
+                    name: "read".into(),
+                    target: "b.rs".into(),
+                    state: ActionState::Succeeded,
+                },
+            ],
+            failures: 0,
+        };
+        assert!(!activity_row_is_animated(&done_group, 0));
+        assert_eq!(
+            render_row(&done_group, 0, 50, 0, ColorLevel::TrueColor),
+            format!(" \x1b[32m✓{BASE} {MUTED}2 reads{RESET}")
+        );
+        assert_eq!(
+            render_row(&done_group, 0, 50, 0, ColorLevel::TrueColor),
+            render_row(&done_group, 0, 50, 3, ColorLevel::TrueColor)
+        );
+        assert_eq!(
+            render_row(&grouped, 0, 50, 0, ColorLevel::TrueColor),
+            format!(" \x1b[31m!{BASE} {MUTED}1 read · 1 edit · 1 failed{RESET}")
+        );
+
+        // Narrow truncation slices plain text before inserting ANSI escapes.
+        for (width, expected) in [(0, " ⠙ "), (1, " ⠙ W"), (4, " ⠙ Wait"), (7, " ⠙ Waiting")]
+        {
+            let narrow = Activity {
+                actions: vec![Action {
+                    name: "wait_agent".into(),
+                    target: "team".into(),
+                    state: ActionState::Running,
+                }],
+                failures: 0,
+            };
+            let out = render_row(&narrow, 0, width, 1, ColorLevel::TrueColor);
+            assert!(has_balanced_csi(&out), "width={width} {out:?}");
+            assert_eq!(crate::team::strip_ansi(&out), expected, "width={width}");
+        }
+
+        // Non-ASCII failure reason uses display width rather than byte length.
+        let wide_fail = Activity {
+            actions: vec![Action {
+                name: "exec".into(),
+                target: "ok".into(),
+                state: ActionState::Failed("éé".into()),
+            }],
+            failures: 1,
+        };
+        let wf = crate::team::strip_ansi(&render_row(&wide_fail, 0, 5, 0, ColorLevel::Ansi16));
+        assert_eq!(wf, " × éé ok");
+    }
+
+    #[test]
+    fn shimmer_fast_path_repaints_only_visible_running_rows_and_respects_state() {
+        use crate::chat::{Action, ActionState, Activity};
+        use crate::llm::Progress::*;
+        use shimmer::ColorLevel;
+
+        let mut chat = Chat::default();
+        chat.status = Some("model-x".into());
+        chat.workdir = "/tmp/demo".into();
+        chat.input(b"hello world\r");
+        chat.progress(Commentary("Earlier note".into()));
+        chat.progress(Started {
+            name: "read".into(),
+            target: "done.rs".into(),
+        });
+        chat.progress(Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+        chat.progress(Started {
+            name: "exec".into(),
+            target: "sleep 1".into(),
+        });
+        chat.input(b"queued draft");
+
+        let mut renderer = Renderer::default();
+        renderer.set_color_level(ColorLevel::TrueColor);
+        let size = (80, 20);
+        let initial = renderer.render(&mut chat, size).to_owned();
+        assert!(initial.contains("Earlier note") && initial.contains("queued draft"));
+        assert!(chat.has_running_tool());
+
+        // Find the exact 1-based animated rows (running group header + running action).
+        let blank = renderer
+            .viewport
+            .height
+            .saturating_sub(renderer.viewport.total);
+        let animated_rows: Vec<usize> = (blank..renderer.viewport.height)
+            .filter(|&row| {
+                let index = renderer.viewport.top + row - blank;
+                let (id, start) = renderer.history.start(index);
+                chat.activities.get(&id).is_some_and(|group| {
+                    start != usize::MAX
+                        && (!renderer.history.padded || start > 0)
+                        && activity_row_is_animated(
+                            group,
+                            start - usize::from(renderer.history.padded),
+                        )
+                })
+            })
+            .map(|row| row + 1)
+            .collect();
+        assert_eq!(animated_rows.len(), 2, "{animated_rows:?}");
+        let (header_row, running_row) = (animated_rows[0], animated_rows[1]);
+
+        // Tick-only update repaints only the running header + running row and restores the cursor.
+        renderer.set_shimmer_tick(2);
+        let tick_frame = renderer.render(&mut chat, size).to_owned();
+        let tick_plain = crate::team::strip_ansi(&tick_frame);
+        assert!(
+            tick_frame.contains(&format!("\x1b[{header_row};1H")),
+            "{tick_frame:?}"
+        );
+        assert!(
+            tick_frame.contains(&format!(" {ACCENT}⠹{BASE} {MUTED}2 actions{RESET}")),
+            "{tick_frame:?}"
+        );
+        assert!(
+            tick_frame.contains(&format!("\x1b[{running_row};1H")),
+            "{tick_frame:?}"
+        );
+        assert!(tick_plain.contains("Running"), "{tick_plain:?}");
+        assert!(tick_frame.contains("sleep 1"), "{tick_frame:?}");
+        assert!(tick_frame.contains("\x1b[?25h"), "{tick_frame:?}");
+        assert!(!tick_frame.contains("\x1b[2J"), "{tick_frame:?}");
+        assert!(!tick_frame.contains("Earlier note"), "{tick_frame:?}");
+        assert!(!tick_frame.contains("done.rs"), "{tick_frame:?}");
+        assert!(!tick_frame.contains("queued draft"), "{tick_frame:?}");
+        assert!(!tick_frame.contains("model-x"), "{tick_frame:?}");
+        assert!(!tick_frame.contains("/tmp/demo"), "{tick_frame:?}");
+
+        // Simultaneous draft edit + shimmer tick still repaints the composer.
+        chat.input(b"!");
+        renderer.set_shimmer_tick(3);
+        let both = renderer.render(&mut chat, size).to_owned();
+        assert!(both.contains("queued draft!"), "{both:?}");
+        assert!(both.contains(&format!("\x1b[{running_row};1H")), "{both:?}");
+
+        // NoColor emits an empty frame on tick-only updates.
+        renderer.set_color_level(ColorLevel::NoColor);
+        let _ = renderer.render(&mut chat, size);
+        renderer.set_shimmer_tick(4);
+        assert_eq!(renderer.render(&mut chat, size), "");
+        renderer.set_color_level(ColorLevel::TrueColor);
+        let _ = renderer.render(&mut chat, size);
+
+        // Finishing the tool stops tool shimmer; while chat.waiting is true,
+        // Thinking… takes over and animates, then stops when retry/idle starts.
+        chat.progress(Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+        assert!(!chat.has_running_tool());
+        assert!(chat.is_thinking());
+        let finished = renderer.render(&mut chat, size).to_owned();
+        assert!(finished.contains("Ran") && finished.contains("sleep 1"));
+        assert!(crate::team::strip_ansi(&finished).contains("Thinking…"));
+        renderer.set_shimmer_tick(5);
+        let thinking_tick = renderer.render(&mut chat, size).to_owned();
+        let thinking_plain = crate::team::strip_ansi(&thinking_tick);
+        assert!(thinking_plain.contains("⠴ Thinking…"), "{thinking_plain:?}");
+        assert!(!thinking_tick.contains("sleep 1"), "{thinking_tick:?}");
+        assert!(
+            !thinking_tick.contains("queued draft!"),
+            "{thinking_tick:?}"
+        );
+
+        // Same for Running -> Failed, then idle makes subsequent ticks empty.
+        chat.progress(Started {
+            name: "exec".into(),
+            target: "false".into(),
+        });
+        let _ = renderer.render(&mut chat, size);
+        chat.progress(Finished {
+            error: Some("boom".into()),
+            name: None,
+            target: None,
+        });
+        let failed = renderer.render(&mut chat, size).to_owned();
+        assert!(failed.contains("boom") && failed.contains("false"));
+        chat.waiting = false;
+        let _ = renderer.render(&mut chat, size);
+        renderer.set_shimmer_tick(6);
+        assert_eq!(renderer.render(&mut chat, size), "");
+
+        // Non-tail running row in a grouped block is also repainted while header/sibling stay untouched.
+        let mut non_tail = Chat::default();
+        non_tail.messages.push(('◆', String::new()));
+        non_tail.activities.insert(
+            0,
+            Activity {
+                actions: vec![
+                    Action {
+                        name: "stop_agent".into(),
+                        target: "worker-a".into(),
+                        state: ActionState::Running,
+                    },
+                    Action {
+                        name: "stop_agent".into(),
+                        target: "worker-b".into(),
+                        state: ActionState::Succeeded,
+                    },
+                ],
+                failures: 0,
+            },
+        );
+        let mut nt_renderer = Renderer::default();
+        nt_renderer.set_color_level(ColorLevel::TrueColor);
+        let _ = nt_renderer.render(&mut non_tail, (60, 12));
+        nt_renderer.set_shimmer_tick(1);
+        let nt_tick = nt_renderer.render(&mut non_tail, (60, 12));
+        assert!(crate::team::strip_ansi(nt_tick).contains("Stopping worker-a"));
+        assert!(!nt_tick.contains("worker-b") && !nt_tick.contains("2 actions"));
+    }
+
+    #[test]
+    fn shimmer_fast_path_skips_offscreen_rows_and_keeps_scrollbar() {
+        use crate::llm::Progress::Started;
+        use shimmer::ColorLevel;
+
+        let mut chat = Chat::default();
+        for i in 0..30 {
+            chat.messages.push(('●', format!("line {i}")));
+        }
+        chat.progress(Started {
+            name: "read".into(),
+            target: "tail.rs".into(),
+        });
+        let mut renderer = Renderer::default();
+        renderer.set_color_level(ColorLevel::TrueColor);
+        let size = (40, 10);
+        let _ = renderer.render(&mut chat, size);
+
+        // Visible at bottom with a scrollbar: tick repaints the running row and keeps the bar glyph.
+        renderer.set_shimmer_tick(1);
+        let visible_tick = renderer.render(&mut chat, size).to_owned();
+        assert!(visible_tick.contains("tail.rs"), "{visible_tick:?}");
+        assert!(
+            visible_tick.contains('┃') || visible_tick.contains('│'),
+            "scrollbar missing on repainted row: {visible_tick:?}"
+        );
+
+        // Scroll to the top so the running row is offscreen: tick emits an empty frame.
+        chat.scroll.push(Scroll::Top);
+        let _ = renderer.render(&mut chat, size);
+        renderer.set_shimmer_tick(2);
+        assert_eq!(renderer.render(&mut chat, size), "");
+    }
+
+    #[test]
+    fn reset_session_preserves_color_level_accent_and_background_polarity() {
+        use crate::llm::Progress::Started;
+        use shimmer::ColorLevel;
+
+        let mut renderer = Renderer::default();
+        renderer.set_color_level(ColorLevel::TrueColor);
+        renderer.set_background([250, 250, 250]);
+        renderer.set_accent([240, 198, 116]);
+        renderer.set_shimmer_tick(9);
+        renderer.reset_session();
+        assert_eq!(renderer.shimmer_style.level, ColorLevel::TrueColor);
+        assert!(renderer.shimmer_style.light);
+        assert_eq!(renderer.shimmer_style.accent, Some([240, 198, 116]));
+        assert_eq!(renderer.shimmer_tick, 0);
+        assert!(renderer.history.surface.is_some());
+
+        let mut chat = Chat::default();
+        chat.progress(Started {
+            name: "read".into(),
+            target: "x.rs".into(),
+        });
+        let light_frame = renderer.render(&mut chat, (60, 12)).to_owned();
+        assert!(light_frame.contains("\x1b[22;38;2;"), "{light_frame:?}");
+
+        // Calling set_accent with the same RGB keeps the cached size intact.
+        assert_eq!(renderer.size, (60, 12));
+        renderer.set_accent([240, 198, 116]);
+        assert_eq!(renderer.size, (60, 12));
+        renderer.set_accent([200, 150, 80]);
+        assert_eq!(renderer.size, (0, 0));
+
+        let mut dark = Renderer::default();
+        dark.set_color_level(ColorLevel::TrueColor);
+        dark.set_background([20, 20, 20]);
+        dark.set_accent([240, 198, 116]);
+        let dark_frame = dark.render(&mut chat, (60, 12)).to_owned();
+        assert_ne!(light_frame, dark_frame);
+        assert!(!shimmer::is_light_rgb([20, 20, 20]));
+        assert!(shimmer::is_light_rgb([250, 250, 250]));
+    }
+
+    #[test]
+    fn thinking_row_shimmers_with_spinner_while_retry_stays_static() {
+        use shimmer::{ColorLevel, ShimmerFrame, ShimmerStyle};
+
+        let style = ShimmerStyle {
+            level: ColorLevel::TrueColor,
+            light: false,
+            accent: Some([240, 198, 116]),
+        };
+        for (tick, glyph) in shimmer::SPINNER.into_iter().enumerate() {
+            let mut row = String::new();
+            draw_waiting_row(
+                &mut row,
+                None,
+                40,
+                ShimmerFrame {
+                    tick: tick as u64,
+                    style,
+                },
+            );
+            assert!(
+                row.starts_with(&format!(" {ACCENT}{glyph}{BASE} ")),
+                "tick={tick} {row:?}"
+            );
+            assert_eq!(crate::team::strip_ansi(&row), format!(" {glyph} Thinking…"));
+        }
+
+        // Retry rows keep the steady ◦ glyph and MUTED text across ticks.
+        let mut r0 = String::new();
+        let mut r3 = String::new();
+        draw_waiting_row(
+            &mut r0,
+            Some("Retry 1/3"),
+            40,
+            ShimmerFrame { tick: 0, style },
+        );
+        draw_waiting_row(
+            &mut r3,
+            Some("Retry 1/3"),
+            40,
+            ShimmerFrame { tick: 3, style },
+        );
+        assert_eq!(r0, r3);
+        assert_eq!(r0, format!(" {ACCENT}◦{BASE} {MUTED}Retry 1/3{RESET}"));
+
+        // NoColor keeps Thinking… plain and unstyled.
+        let mut plain = String::new();
+        draw_waiting_row(
+            &mut plain,
+            None,
+            40,
+            ShimmerFrame {
+                tick: 0,
+                style: ShimmerStyle {
+                    level: ColorLevel::NoColor,
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(plain, format!(" {ACCENT}⠋{BASE} Thinking…{RESET}"));
+
+        // Viewport tick-only fast path repaints only the Thinking… row (and "" when offscreen/retry).
+        let mut chat = Chat::default();
+        for i in 0..25 {
+            chat.messages.push(('●', format!("msg {i}")));
+        }
+        chat.waiting = true;
+        let mut renderer = Renderer::default();
+        renderer.set_color_level(ColorLevel::TrueColor);
+        let size = (40, 10);
+        let _ = renderer.render(&mut chat, size);
+
+        renderer.set_shimmer_tick(1);
+        let tick1 = renderer.render(&mut chat, size).to_owned();
+        assert!(
+            crate::team::strip_ansi(&tick1).contains("⠙ Thinking…"),
+            "{tick1:?}"
+        );
+        assert!(!tick1.contains("msg 24") && !tick1.contains("\x1b[2J"));
+        assert!(tick1.contains('┃') || tick1.contains('│'));
+
+        // Retry stops tick-only repaints.
+        chat.progress(crate::llm::Progress::Retrying("Retry 1/3".into()));
+        let retry_frame = renderer.render(&mut chat, size).to_owned();
+        assert!(retry_frame.contains(&format!("{ACCENT}◦{BASE} {MUTED}Retry 1/3")));
+        renderer.set_shimmer_tick(2);
+        assert_eq!(renderer.render(&mut chat, size), "");
+
+        // Clear retry, scroll offscreen: tick-only returns empty.
+        chat.retry = None;
+        chat.scroll.push(Scroll::Top);
+        let _ = renderer.render(&mut chat, size);
+        renderer.set_shimmer_tick(3);
+        assert_eq!(renderer.render(&mut chat, size), "");
+    }
+
+    #[test]
+    fn fullscreen_overlays_do_not_flicker_on_shimmer_tick() {
+        use crate::llm::Progress::Started;
+        use crate::storage::SessionDir;
+        use shimmer::ColorLevel;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::pending(temp.path(), chrono::Local::now().date_naive());
+        let mut chat = Chat::default();
+        chat.restore_chat(dir).unwrap();
+        chat.messages.push(('●', "background".into()));
+        chat.progress(Started {
+            name: "exec".into(),
+            target: "sleep 5".into(),
+        });
+        let mut renderer = Renderer::default();
+        renderer.set_color_level(ColorLevel::TrueColor);
+        let size = (60, 16);
+        let _ = renderer.render(&mut chat, size);
+
+        // /agents overlay returns empty on tick-only render and restores chat on close.
+        chat.input(b"/agents\r");
+        assert!(has_fullscreen_overlay(&chat));
+        let _ = renderer.render(&mut chat, size);
+        renderer.set_shimmer_tick(1);
+        assert_eq!(renderer.render(&mut chat, size), "");
+        chat.panel = None;
+        assert!(renderer.render(&mut chat, size).contains("background"));
+
+        // /resume overlay returns empty on tick-only render and restores chat on close.
+        chat.input(b"/resume\r");
+        assert!(has_fullscreen_overlay(&chat));
+        let _ = renderer.render(&mut chat, size);
+        renderer.set_shimmer_tick(2);
+        assert_eq!(renderer.render(&mut chat, size), "");
+        chat.picker = None;
+        assert!(renderer.render(&mut chat, size).contains("background"));
+    }
+
+    #[test]
+    fn format_bytes_and_pending_activity_rendering_rules() {
+        use crate::llm::StreamingCall;
+        use shimmer::{ColorLevel, ShimmerFrame, ShimmerStyle};
+
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(256), "256 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1 KB");
+        assert_eq!(format_bytes(2458), "2.4 KB");
+        assert_eq!(format_bytes(1_048_576), "1 MB");
+        assert_eq!(format_bytes(1_572_864), "1.5 MB");
+
+        let style = ShimmerStyle {
+            level: ColorLevel::TrueColor,
+            light: false,
+            accent: Some([240, 198, 116]),
+        };
+        let render_pending = |calls: &[StreamingCall], row: usize, width: usize, tick: u64| {
+            let group = pending_activity(calls);
+            let mut out = String::new();
+            draw_activity(
+                &mut out,
+                &group,
+                row,
+                width,
+                ShimmerFrame { tick, style },
+                true,
+            );
+            out
+        };
+        let call = |index, name: &str, name_ready, target: &str, bytes| StreamingCall {
+            index,
+            name: name.into(),
+            name_ready,
+            target: target.into(),
+            bytes,
+        };
+
+        // Split/unready name is suppressed; size shown only once >= 256 B.
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(&[call(0, "wr", false, "", 12)], 0, 60, 0)),
+            " ⠋ Preparing"
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(&[call(0, "wr", false, "", 512)], 0, 60, 0)),
+            " ⠋ Preparing 512 B"
+        );
+
+        // write/edit show size >= 256 B; empty-target tools show size >= 256 B; non-empty exec omits it.
+        let write0 = render_pending(&[call(0, "write", true, "src/app.rs", 2458)], 0, 60, 0);
+        let write1 = render_pending(&[call(0, "write", true, "src/app.rs", 2458)], 0, 60, 1);
+        assert_ne!(write0, write1);
+        assert_eq!(
+            crate::team::strip_ansi(&write0),
+            " ⠋ Preparing write · src/app.rs · 2.4 KB"
+        );
+        assert!(
+            write0.ends_with(&format!("\x1b[22;39m write · src/app.rs · 2.4 KB{RESET}")),
+            "{write0:?}"
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(
+                &[call(0, "write", true, "", 2048)],
+                0,
+                60,
+                0
+            )),
+            " ⠋ Preparing write · 2 KB"
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(&[call(0, "write", true, "", 12)], 0, 60, 0)),
+            " ⠋ Preparing write"
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(&[call(0, "exec", true, "", 512)], 0, 60, 0)),
+            " ⠋ Preparing exec · 512 B"
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(
+                &[call(0, "exec", true, "cargo test", 4096)],
+                0,
+                60,
+                0
+            )),
+            " ⠋ Preparing exec · cargo test"
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(
+                &[call(0, "read", true, "src/main.rs", 300)],
+                0,
+                60,
+                0
+            )),
+            " ⠋ Preparing read · src/main.rs"
+        );
+
+        // exec tail-truncates while write head-truncates preserving the trailing size suffix.
+        let narrow_exec = crate::team::strip_ansi(&render_pending(
+            &[call(
+                0,
+                "exec",
+                true,
+                "very_long_command_that_must_truncate",
+                4096,
+            )],
+            0,
+            24,
+            0,
+        ));
+        assert!(narrow_exec.ends_with('…'), "{narrow_exec:?}");
+        let narrow_write = crate::team::strip_ansi(&render_pending(
+            &[call(
+                0,
+                "write",
+                true,
+                "src/deeply/nested/layout_preview.rs",
+                2458,
+            )],
+            0,
+            28,
+            0,
+        ));
+        assert!(narrow_write.ends_with("2.4 KB"), "{narrow_write:?}");
+
+        // Grouped pending batch shows "{count} actions · preparing" in static MUTED + spinner.
+        let batch = [
+            call(0, "write", true, "a.rs", 1024),
+            call(1, "wait_agent", true, "team", 2),
+        ];
+        assert_eq!(
+            render_pending(&batch, 0, 60, 2),
+            format!(" {ACCENT}⠹{BASE} {MUTED}2 actions · preparing{RESET}")
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(&batch, 1, 60, 2)),
+            " ├ Preparing write · a.rs · 1 KB"
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(&batch, 2, 60, 2)),
+            " └ Preparing wait_agent · team"
+        );
+    }
+
+    #[test]
+    fn pending_calls_render_below_streaming_text_fast_path_and_skip_copy() {
+        use crate::llm::{Progress, StreamingCall};
+        use shimmer::ColorLevel;
+
+        let mut chat = Chat::default();
+        chat.status = Some("model-x".into());
+        for i in 0..20 {
+            chat.messages.push(('●', format!("history {i}")));
+        }
+        chat.waiting = true;
+        chat.append_delta("Applying layout update…");
+
+        let mut renderer = Renderer::default();
+        renderer.set_color_level(ColorLevel::TrueColor);
+        let size = (60, 12);
+        let _ = renderer.render(&mut chat, size);
+
+        // First pending call appears beneath streaming ● (not muted ◦).
+        chat.progress(Progress::Calling(vec![StreamingCall {
+            index: 0,
+            name: "write".into(),
+            name_ready: true,
+            target: "src/a.rs".into(),
+            bytes: 1024,
+        }]));
+        let frame = renderer.render(&mut chat, size).to_owned();
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains("● Applying layout update…"), "{plain:?}");
+        assert!(!plain.contains("◦ Applying layout update…"), "{plain:?}");
+        assert!(
+            plain.contains("⠋ Preparing write · src/a.rs · 1 KB"),
+            "{plain:?}"
+        );
+        assert!(!plain.contains("Thinking…"), "{plain:?}");
+
+        // Virtual pending rows are ignored by copy_row and copy_target.
+        let pending_index = renderer.viewport.total - 1;
+        let (pid, pstart) = renderer.history.start(pending_index);
+        assert!(!renderer.history.copy_row(&chat, pid, pstart, 0));
+        chat.copy_latest = true;
+        assert_eq!(
+            renderer.copy_target(&mut chat),
+            Some(chat.messages.len() - 1)
+        );
+
+        // pending_epoch-only update repaints only the virtual pending row with scrollbar intact.
+        chat.progress(Progress::Calling(vec![StreamingCall {
+            index: 0,
+            name: "write".into(),
+            name_ready: true,
+            target: "src/a.rs".into(),
+            bytes: 2458,
+        }]));
+        let epoch_tick = renderer.render(&mut chat, size).to_owned();
+        let epoch_plain = crate::team::strip_ansi(&epoch_tick);
+        assert!(
+            epoch_plain.contains("Preparing write · src/a.rs · 2.4 KB"),
+            "{epoch_plain:?}"
+        );
+        assert!(!epoch_tick.contains("Applying layout update…"));
+        assert!(!epoch_tick.contains("history 19"));
+        assert!(!epoch_tick.contains("model-x"));
+        assert!(!epoch_tick.contains("\x1b[2J"));
+        assert!(epoch_tick.contains('┃') || epoch_tick.contains('│'));
+
+        // shimmer_tick-only update rotates spinner and skips other rows.
+        renderer.set_shimmer_tick(1);
+        let shimmer_tick = renderer.render(&mut chat, size).to_owned();
+        assert!(crate::team::strip_ansi(&shimmer_tick).contains("⠙ Preparing"));
+        assert!(!shimmer_tick.contains("Applying layout update…"));
+
+        // Under NoColor, pending_epoch updates still repaint the new text, while tick-only is empty.
+        renderer.set_color_level(ColorLevel::NoColor);
+        let _ = renderer.render(&mut chat, size);
+        renderer.set_shimmer_tick(2);
+        assert_eq!(renderer.render(&mut chat, size), "");
+        chat.progress(Progress::Calling(vec![StreamingCall {
+            index: 0,
+            name: "write".into(),
+            name_ready: true,
+            target: "src/a.rs".into(),
+            bytes: 4096,
+        }]));
+        let nc_update = renderer.render(&mut chat, size).to_owned();
+        assert!(nc_update.contains("Preparing write · src/a.rs · 4 KB"));
+        assert!(!nc_update.contains("Applying layout update…"));
+        renderer.set_color_level(ColorLevel::TrueColor);
+        let _ = renderer.render(&mut chat, size);
+
+        // Scrolled offscreen: pending_epoch and shimmer_tick updates emit empty frames.
+        chat.scroll.push(Scroll::Top);
+        let _ = renderer.render(&mut chat, size);
+        renderer.set_shimmer_tick(3);
+        assert_eq!(renderer.render(&mut chat, size), "");
+        chat.progress(Progress::Calling(vec![StreamingCall {
+            index: 0,
+            name: "write".into(),
+            name_ready: true,
+            target: "src/a.rs".into(),
+            bytes: 8192,
+        }]));
+        assert_eq!(renderer.render(&mut chat, size), "");
+
+        // Commentary preserves pending_calls (no Thinking… flash); Started switches to ◦ + Writing.
+        chat.scroll.push(Scroll::Bottom);
+        chat.progress(Progress::Commentary("Applying layout update…".into()));
+        let comm = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert!(comm.contains("Preparing write · src/a.rs · 8 KB"));
+        assert!(!comm.contains("Thinking…"));
+        chat.progress(Progress::Started {
+            name: "write".into(),
+            target: "src/a.rs".into(),
+        });
+        let started = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert!(started.contains("◦ Applying layout update…"), "{started:?}");
+        assert!(started.contains("Writing src/a.rs"), "{started:?}");
+        assert!(!started.contains("Preparing"));
     }
 }

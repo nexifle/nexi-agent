@@ -255,6 +255,16 @@ pub fn clean(text: &str) -> String {
         .collect()
 }
 
+fn first_line_clean(raw: &str) -> String {
+    let stripped = crate::team::strip_ansi(raw);
+    let mut lines = stripped.trim().lines();
+    let mut label = clean(lines.next().unwrap_or_default());
+    if lines.next().is_some() {
+        label.push_str(" …");
+    }
+    label
+}
+
 fn sanitize_action_target(raw: &str) -> String {
     let stripped = crate::team::strip_ansi(raw);
     let cleaned = clean(&stripped).replace('\n', " ");
@@ -382,9 +392,9 @@ impl History {
     }
 }
 
-// OSC 11 returns one to four hex digits per component, terminated by BEL or ST.
-fn parse_background(reply: &[u8]) -> Option<[u8; 3]> {
-    let rgb = std::str::from_utf8(reply.strip_prefix(b"\x1b]11;rgb:")?).ok()?;
+// OSC 11 and OSC 4;3 return one to four hex digits per component, terminated by BEL or ST.
+fn parse_osc_rgb(reply: &[u8], prefix: &[u8]) -> Option<[u8; 3]> {
+    let rgb = std::str::from_utf8(reply.strip_prefix(prefix)?).ok()?;
     let mut components = rgb.split('/');
     let mut color = [0; 3];
     for channel in &mut color {
@@ -423,6 +433,10 @@ impl Activity {
         self.actions
             .last()
             .is_some_and(|a| a.state == ActionState::Running)
+    }
+
+    pub fn has_running(&self) -> bool {
+        self.actions.iter().any(|a| a.state == ActionState::Running)
     }
 }
 
@@ -508,6 +522,8 @@ pub struct Chat {
     pub team: Option<crate::team::Team>,
     pub running_agents: usize,
     pub activities: BTreeMap<usize, Activity>,
+    pub pending_calls: Vec<crate::llm::StreamingCall>,
+    pub pending_epoch: u64,
     pub messages: Vec<(char, String)>,
     message_attachments: BTreeMap<usize, Vec<Attachment>>,
     pub copy_latest: bool,
@@ -553,6 +569,7 @@ pub struct Chat {
     pub backspace_is_bs: bool,
     pending: Vec<u8>,
     pub background: Option<[u8; 3]>,
+    pub accent: Option<[u8; 3]>,
     paste: Option<Vec<u8>>,
     attachments: Vec<Attachment>,
     undo: History,
@@ -799,6 +816,32 @@ impl Chat {
         self.activities.get(&id).map(|group| (id, group))
     }
 
+    pub fn has_running_tool(&self) -> bool {
+        self.activities.values().rev().any(Activity::has_running)
+    }
+
+    pub fn is_waiting_row(&self) -> bool {
+        self.waiting
+            && self.streaming.is_none()
+            && self.pending_calls.is_empty()
+            && !self.last_activity().is_some_and(|(_, g)| g.running())
+    }
+
+    pub fn is_thinking(&self) -> bool {
+        self.is_waiting_row() && self.retry.is_none()
+    }
+
+    pub fn has_animated_indicator(&self) -> bool {
+        self.has_running_tool() || self.is_thinking() || !self.pending_calls.is_empty()
+    }
+
+    fn clear_pending_calls(&mut self) {
+        if !self.pending_calls.is_empty() {
+            self.pending_calls.clear();
+            self.pending_epoch = self.pending_epoch.wrapping_add(1);
+        }
+    }
+
     pub fn displayed_totals(&self) -> SessionUsage {
         self.totals.plus(self.in_flight)
     }
@@ -847,7 +890,22 @@ impl Chat {
         self.retry = None;
         match event {
             Progress::Compaction(message) => self.retry = Some(message.to_owned()),
+            Progress::Calling(calls) => {
+                let sanitized: Vec<_> = calls
+                    .into_iter()
+                    .map(|mut call| {
+                        call.name = clean(&crate::team::strip_ansi(&call.name)).replace('\n', " ");
+                        call.target = first_line_clean(&call.target);
+                        call
+                    })
+                    .collect();
+                if self.pending_calls != sanitized {
+                    self.pending_calls = sanitized;
+                    self.pending_epoch = self.pending_epoch.wrapping_add(1);
+                }
+            }
             Progress::Superseded | Progress::Retrying(_) => {
+                self.clear_pending_calls();
                 // Only the live tail can be discarded: attachments and activities
                 // refer to earlier messages by index.
                 if let Some(id) = self.streaming.take()
@@ -862,6 +920,7 @@ impl Chat {
                 }
             }
             Progress::Commentary(text) => {
+                // Keep pending_calls across Commentary so Thinking… does not flash before Started.
                 // The completed round is authoritative even for buffered responses.
                 let text = clean(text.trim());
                 if let Some(id) = self.streaming.take() {
@@ -871,6 +930,7 @@ impl Chat {
                 }
             }
             Progress::Steered { reply, ids } => {
+                self.clear_pending_calls();
                 if let Some(text) = reply {
                     let text = clean(&text);
                     if let Some(id) = self.streaming.take() {
@@ -894,19 +954,15 @@ impl Chat {
                 }
             }
             Progress::Started { name, target } => {
+                self.clear_pending_calls();
                 self.streaming = None;
                 if self.last_activity().is_none() {
                     self.messages.push(('◆', String::new()));
                 }
                 let group = self.activities.entry(self.messages.len() - 1).or_default();
-                let mut lines = target.trim().lines();
-                let mut label = clean(lines.next().unwrap_or_default());
-                if lines.next().is_some() {
-                    label.push_str(" …");
-                }
                 group.actions.push(Action {
-                    name: clean(&name).replace('\n', " "),
-                    target: label,
+                    name: clean(&crate::team::strip_ansi(&name)).replace('\n', " "),
+                    target: first_line_clean(&target),
                     state: ActionState::Running,
                 });
             }
@@ -914,9 +970,18 @@ impl Chat {
                 error,
                 name,
                 target,
-            } => self.finish_action(error.as_deref(), name, target.as_deref()),
-            Progress::Received(summary) => self.push_activity_action("receive_mail", &summary),
-            Progress::Completed(summary) => self.push_activity_action("complete_agent", &summary),
+            } => {
+                self.clear_pending_calls();
+                self.finish_action(error.as_deref(), name, target.as_deref());
+            }
+            Progress::Received(summary) => {
+                self.clear_pending_calls();
+                self.push_activity_action("receive_mail", &summary);
+            }
+            Progress::Completed(summary) => {
+                self.clear_pending_calls();
+                self.push_activity_action("complete_agent", &summary);
+            }
         }
     }
 
@@ -959,6 +1024,7 @@ impl Chat {
     }
 
     fn detach_turn(&mut self) -> Option<usize> {
+        self.clear_pending_calls();
         // Cancellation can skip a tool's Finished event.
         self.finish_action(Some("Interrupted"), None, None);
         self.retry = None;
@@ -1374,7 +1440,9 @@ impl Chat {
                     if byte != 7 {
                         self.pending.pop();
                     }
-                    self.background = parse_background(&self.pending).or(self.background);
+                    self.background =
+                        parse_osc_rgb(&self.pending, b"\x1b]11;rgb:").or(self.background);
+                    self.accent = parse_osc_rgb(&self.pending, b"\x1b]4;3;rgb:").or(self.accent);
                     self.pending.clear();
                     continue;
                 }
@@ -2414,6 +2482,72 @@ mod tests {
     }
 
     #[test]
+    fn osc_background_and_accent_replies_parse_concatenated_and_split() {
+        assert_eq!(
+            parse_osc_rgb(b"\x1b]11;rgb:1818/1818/1818", b"\x1b]11;rgb:"),
+            Some([24, 24, 24])
+        );
+        assert_eq!(
+            parse_osc_rgb(b"\x1b]4;3;rgb:f0f0/c6c6/7474", b"\x1b]4;3;rgb:"),
+            Some([240, 198, 116])
+        );
+        assert_eq!(
+            parse_osc_rgb(b"\x1b]4;2;rgb:f0f0/c6c6/7474", b"\x1b]4;3;rgb:"),
+            None
+        );
+        assert_eq!(parse_osc_rgb(b"\x1b]4;3;rgb:f0/c6", b"\x1b]4;3;rgb:"), None);
+        assert_eq!(
+            parse_osc_rgb(b"\x1b]4;3;rgb:f0/c6/74/00", b"\x1b]4;3;rgb:"),
+            None
+        );
+        assert_eq!(
+            parse_osc_rgb(b"\x1b]4;3;rgb:zzzz/00/00", b"\x1b]4;3;rgb:"),
+            None
+        );
+
+        let pairs = [
+            (
+                b"\x1b]11;rgb:1818/1818/1818\x1b\\\x1b]4;3;rgb:f0f0/c6c6/7474\x1b\\".as_slice(),
+                Some([24, 24, 24]),
+                Some([240, 198, 116]),
+            ),
+            (
+                b"\x1b]11;rgb:f5/f5/f5\x07\x1b]4;3;rgb:a0/60/10\x07".as_slice(),
+                Some([245, 245, 245]),
+                Some([160, 96, 16]),
+            ),
+            (
+                b"\x1b]4;3;rgb:f/c/7\x1b\\\x1b]11;rgb:1000/2000/3000\x07".as_slice(),
+                Some([15, 31, 47]),
+                Some([255, 204, 119]),
+            ),
+        ];
+        for (payload, expected_bg, expected_accent) in pairs {
+            // Concatenated in a single read surrounded by typed characters.
+            let mut single = Chat::default();
+            let mut combined = Vec::with_capacity(payload.len() + 2);
+            combined.push(b'x');
+            combined.extend_from_slice(payload);
+            combined.push(b'y');
+            assert!(single.input(&combined));
+            assert_eq!(single.background, expected_bg);
+            assert_eq!(single.accent, expected_accent);
+            assert_eq!(single.draft, "xy");
+
+            // Split byte-by-byte across reads, then followed by an invalid reply.
+            let mut split = Chat::default();
+            for &byte in &combined {
+                assert!(split.input(&[byte]));
+            }
+            assert!(split.input(b"\x1b]4;3;rgb:bad\x07\x1b]11;rgb:12345/0/0\x1b\\"));
+            assert_eq!(split.background, expected_bg);
+            assert_eq!(split.accent, expected_accent);
+            assert_eq!(split.draft, "xy");
+            assert!(split.idle_input());
+        }
+    }
+
+    #[test]
     fn extended_exit_keys() {
         for seq in [
             "\x1b[99;5u",
@@ -2957,5 +3091,101 @@ models = [{ id = "m", context_window = 200000 }]
             "supervisor/bima"
         );
         assert!(chat.activities[&last_id].actions[2].state == ActionState::Succeeded);
+    }
+
+    #[test]
+    fn pending_streaming_calls_sanitize_replace_waiting_and_clear_on_transitions() {
+        use crate::llm::{Progress, StreamingCall};
+
+        let sample = |target: &str, bytes| StreamingCall {
+            index: 0,
+            name: "wr\x1b[31mite\n".into(),
+            name_ready: true,
+            target: target.into(),
+            bytes,
+        };
+        let mut chat = Chat {
+            waiting: true,
+            ..Default::default()
+        };
+        assert!(chat.is_waiting_row() && chat.is_thinking() && chat.has_animated_indicator());
+
+        chat.progress(Progress::Calling(vec![sample(
+            "  src/app.rs\x1b[2J\nignored  ",
+            512,
+        )]));
+        assert_eq!(chat.pending_epoch, 1);
+        assert_eq!(chat.messages.len(), 0);
+        assert!(chat.activities.is_empty());
+        assert_eq!(chat.pending_calls.len(), 1);
+        assert_eq!(chat.pending_calls[0].name, "write ");
+        assert_eq!(chat.pending_calls[0].target, "src/app.rs …");
+        assert!(!chat.is_waiting_row() && !chat.is_thinking() && chat.has_animated_indicator());
+
+        // Identical sanitized snapshot does not bump pending_epoch.
+        chat.progress(Progress::Calling(vec![sample("src/app.rs\nignored", 512)]));
+        assert_eq!(chat.pending_epoch, 1);
+
+        // Keeps has_animated_indicator true even while assistant text is streaming.
+        chat.append_delta("Applying...");
+        assert!(chat.streaming.is_some());
+        assert!(chat.has_animated_indicator());
+
+        // Preserved across Commentary so Thinking… does not flash before Started.
+        chat.progress(Progress::Commentary("Applying...".into()));
+        assert!(chat.streaming.is_none());
+        assert_eq!(chat.pending_calls.len(), 1);
+        assert!(!chat.is_waiting_row());
+
+        // Every clearing transition wipes pending_calls and bumps pending_epoch once.
+        for event in [
+            Progress::Started {
+                name: "write".into(),
+                target: "src/app.rs".into(),
+            },
+            Progress::Finished {
+                error: None,
+                name: None,
+                target: None,
+            },
+            Progress::Retrying("retry".into()),
+            Progress::Superseded,
+            Progress::Steered {
+                reply: None,
+                ids: vec![],
+            },
+            Progress::Received("worker".into()),
+            Progress::Completed("worker".into()),
+        ] {
+            chat.progress(Progress::Calling(vec![StreamingCall {
+                index: 0,
+                name: "exec".into(),
+                name_ready: true,
+                target: "ls".into(),
+                bytes: 16,
+            }]));
+            let epoch = chat.pending_epoch;
+            chat.progress(event);
+            assert!(chat.pending_calls.is_empty());
+            assert_eq!(chat.pending_epoch, epoch + 1);
+        }
+
+        // Clearing when already empty does not bump pending_epoch.
+        let epoch = chat.pending_epoch;
+        chat.progress(Progress::Superseded);
+        assert_eq!(chat.pending_epoch, epoch);
+
+        // detach_turn (via finish) also clears pending_calls.
+        chat.progress(Progress::Calling(vec![StreamingCall {
+            index: 0,
+            name: "exec".into(),
+            name_ready: true,
+            target: "ls".into(),
+            bytes: 16,
+        }]));
+        let epoch = chat.pending_epoch;
+        chat.finish(Err(anyhow::anyhow!("Stopped")));
+        assert!(chat.pending_calls.is_empty());
+        assert_eq!(chat.pending_epoch, epoch + 1);
     }
 }

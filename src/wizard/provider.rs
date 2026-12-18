@@ -26,6 +26,7 @@ use crate::config::{
     ModelSettings, Pricing, Provider, RequestFormat, Thinking, Tristate, validate_base_url,
 };
 use crate::llm::Api;
+use crate::view::shimmer::spinner;
 use reqwest::{
     blocking::Client,
     header::{HeaderMap, HeaderName, HeaderValue},
@@ -97,10 +98,6 @@ const CRUMB: &str = "Providers / Add";
 
 /// Breadcrumb of the model-fetch page.
 const FETCH_CRUMB: &str = "Providers / Add / Models";
-
-/// Spinner frames. The frame shown is a pure function of the wizard's tick
-/// counter, never of wall-clock time, so tests can assert the exact glyph.
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Timeout of the model-list request. Short on purpose: the page is
 /// interactive and a hung server must not freeze the user forever.
@@ -961,11 +958,6 @@ fn thousands(value: u64) -> String {
         out.push(digit);
     }
     out
-}
-
-/// Spinner glyph for a given tick. Deterministic by construction.
-fn spinner(tick: u64) -> &'static str {
-    SPINNER[(tick % SPINNER.len() as u64) as usize]
 }
 
 /// Read-only viewport of a [`MultiSelect`] (`components::MultiSelect::view`

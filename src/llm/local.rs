@@ -38,7 +38,14 @@ pub(super) fn summarize(
             member.check()?;
         }
         let mut calls = Calls::default();
-        match client.request_once(&mut body, mode, &mut calls, |_, _| Ok(()), &tools.cancel) {
+        match client.request_once(
+            &mut body,
+            mode,
+            &mut calls,
+            |_, _| Ok(()),
+            |_| Ok(()),
+            &tools.cancel,
+        ) {
             Ok(reply) => {
                 ensure!(
                     !calls.pending(),

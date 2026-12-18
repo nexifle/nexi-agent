@@ -1343,7 +1343,8 @@ impl Member {
         self.log(match progress {
             Progress::Compaction(message) => message.to_owned(),
             Progress::Superseded => String::new(),
-            Progress::Steered { .. }
+            Progress::Calling(_)
+            | Progress::Steered { .. }
             | Progress::Received(_)
             | Progress::Completed(_)
             | Progress::Finished { error: None, .. } => return self.check(),
@@ -4112,6 +4113,15 @@ thinking.support = "disabled"
         }
         let log_before = f.team.0.state.lock().unwrap().agents[1].log.clone();
         worker
+            .record_progress(Progress::Calling(vec![crate::llm::StreamingCall {
+                index: 0,
+                name: "write".into(),
+                name_ready: true,
+                target: "src/app.rs".into(),
+                bytes: 512,
+            }]))
+            .unwrap();
+        worker
             .record_progress(Progress::Received("supervisor".into()))
             .unwrap();
         worker
@@ -4151,6 +4161,7 @@ thinking.support = "disabled"
 
         // Stopped member still returns an error from record_progress.
         f.team.stop(1);
+        assert!(worker.record_progress(Progress::Calling(vec![])).is_err());
         assert!(
             worker
                 .record_progress(Progress::Received("supervisor".into()))
