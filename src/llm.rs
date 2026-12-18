@@ -1844,6 +1844,10 @@ mod tests {
                 "write",
                 "edit",
                 "exec",
+                "list_commands",
+                "command_output",
+                "stop_command",
+                "wait_command",
                 "context_recall",
                 "context_record"
             ]

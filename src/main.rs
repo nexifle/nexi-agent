@@ -5,6 +5,7 @@ mod cases_b2;
 #[cfg(test)]
 mod cases_b3;
 mod chat;
+mod commands;
 mod config;
 mod llm;
 mod markdown;
@@ -142,6 +143,15 @@ fn sync_session_state(chat: &mut Chat, session: Option<&session::Session>) -> an
     chat.effort = session.and_then(|s| s.effort());
     chat.context_window = session.and_then(|s| s.context_window());
     chat.team = session.map(|s| s.team.clone());
+    chat.command_registry = session
+        .map(|s| s.team.background().clone())
+        .unwrap_or_default();
+    if session.is_none()
+        && let Some(directory) = &chat.directory
+    {
+        // History is still inspectable after a model is removed or disabled.
+        chat.command_registry.attach(directory)?;
+    }
     if chat.sync_cache_target(session.map(|s| s.cache_target())) {
         chat.save_chat()?;
     }
@@ -247,6 +257,7 @@ fn main() -> anyhow::Result<()> {
     let mut clipboard = None;
     let mut feedback_until = None;
     let mut previous_size = None;
+    let mut command_revision = 0;
     let mut buffer = [0u8; 4096];
     loop {
         if let Some(pane) = &mut chat.workspace
@@ -308,8 +319,15 @@ fn main() -> anyhow::Result<()> {
             sync_session_state(&mut chat, None)?;
             previous_size = None;
         }
-        chat.team = session.as_ref().map(|s| s.team.clone());
+        let revision = chat.command_registry.revision();
+        if command_revision != revision {
+            command_revision = revision;
+            previous_size = None;
+        }
         if let Some(team) = &chat.team {
+            for (owner, message) in chat.command_registry.drain_completions() {
+                team.background_completed(&owner, message);
+            }
             team.save(false)?;
             if let Some(count) = team.running_count_if_changed() {
                 if chat.panel.is_some()
@@ -357,6 +375,14 @@ fn main() -> anyhow::Result<()> {
                         save = true;
                     }
                 }
+                previous_size = None;
+            }
+            // The worker consumes mail at protocol boundaries while busy. If
+            // completion raced with its final reply, start one idle turn for
+            // all remaining notices without interrupting the user's draft.
+            if !chat.waiting && session.team.pending_background() {
+                session.wake_for_commands()?;
+                chat.waiting = true;
                 previous_size = None;
             }
             if save {
@@ -416,6 +442,17 @@ fn main() -> anyhow::Result<()> {
                     team.save(chat.waiting || chat.running_agents > 0)?;
                 }
                 return Ok(());
+            }
+            if let Some(id) = chat
+                .workspace
+                .as_mut()
+                .and_then(|pane| pane.background.stop_requested.take())
+                && let Err(error) = chat.command_registry.stop(team::ROOT_NAME, &id)
+            {
+                chat.messages.push((
+                    '!',
+                    chat::clean(&format!("Could not stop command: {error}")),
+                ));
             }
             if let Some(selection) = chat.selection.take() {
                 match apply_selection(&mut chat, &mut session, selection) {

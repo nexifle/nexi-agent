@@ -20,7 +20,7 @@ use std::{
 /// One message to the worker thread.
 enum Command {
     Compact(Sender<Result<bool>>),
-    Prompt(u64, Prompt),
+    Prompt(u64, Option<Prompt>),
     /// Replace only the client, preserving history, tools and pending images.
     Client(Box<Llm>),
 }
@@ -48,6 +48,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.stop();
         self.team.close();
+        self.team.background().shutdown();
     }
 }
 
@@ -345,6 +346,10 @@ impl Session {
         }
         let mut tools = Tools::new(&env::current_dir()?)?;
         let team = crate::team::Team::new(client.clone(), tools.root.clone());
+        tools.commands = team.background().clone();
+        if let Some(directory) = directory {
+            tools.commands.attach(directory)?;
+        }
         team.configure_runtime(Arc::new(runtime), active_canonical, client.clone());
         if let Some(directory) = directory
             && let Err(e) = team.attach(directory, &mut tools)
@@ -433,6 +438,10 @@ impl Session {
                     }
                 }
                 let publish = |event| responses.send((id, event)).map_err(|_| ());
+                // A completion wakes the model through team mail, not a fabricated
+                // user message. Do not consume attachments intended for the user.
+                let wake = prompt.is_none();
+                let prompt = prompt.unwrap_or_default();
                 let pasted = prompt
                     .images
                     .iter()
@@ -452,7 +461,11 @@ impl Session {
                     }
                 };
                 let initial = images.len();
-                let mut attached = std::mem::take(&mut images);
+                let mut attached = if wake {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut images)
+                };
                 attached.extend(pasted);
                 let prompt_tokens = std::cell::Cell::new(Some(
                     crate::usage::StreamingEstimator::text(&prompt.text),
@@ -467,7 +480,11 @@ impl Session {
                 let last_output = std::cell::Cell::new(0u64);
                 let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
                 let mut result = client.turn_with_usage(
-                    std::slice::from_ref(&message),
+                    if wake {
+                        &[]
+                    } else {
+                        std::slice::from_ref(&message)
+                    },
                     &tools,
                     |delta, usage, output| {
                         if !delta.is_empty() || last_output.get() != output {
@@ -524,6 +541,7 @@ impl Session {
                     );
                 }
                 if result.is_err()
+                    && !wake
                     && !tools.cancelled()
                     && let Message::User { images: retry, .. } = message
                 {
@@ -626,6 +644,14 @@ impl Session {
     }
 
     pub fn send(&self, prompt: Prompt) -> Result<()> {
+        self.start_turn(Some(prompt))
+    }
+
+    pub fn wake_for_commands(&self) -> Result<()> {
+        self.start_turn(None)
+    }
+
+    fn start_turn(&self, prompt: Option<Prompt>) -> Result<()> {
         let mut generation = self.generation.lock().unwrap();
         *generation += 1;
         let id = *generation;
@@ -822,6 +848,10 @@ mod tests {
                         "write",
                         "edit",
                         "exec",
+                        "list_commands",
+                        "command_output",
+                        "stop_command",
+                        "wait_command",
                         "context_recall",
                         "context_record",
                         "spawn_agent",
@@ -851,6 +881,95 @@ mod tests {
             providers: BTreeMap::from([("acme".to_owned(), entry)]),
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn promotion_returns_to_model_and_completion_wakes_idle_session() {
+        use crate::{chat::Chat, team::ROOT_NAME};
+        use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let session = Session::from_parts(
+            http_config(&format!("http://{}/v1", server.server_addr())),
+            None,
+        )
+        .unwrap();
+        let mut chat = Chat::default();
+        chat.command_registry = session.team.background().clone();
+        let receive = || {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            (request, body)
+        };
+        let respond = |req: tiny_http::Request, message: Value| {
+            let reply = json!({"choices":[{"message":message}]});
+            req.respond(tiny_http::Response::from_string(reply.to_string()))
+                .unwrap();
+        };
+        let until = |check: &mut dyn FnMut() -> bool| {
+            let start = Instant::now();
+            while !check() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut finished = || match session.poll().unwrap() {
+            Some(Event::Finished(result)) => {
+                result.unwrap();
+                true
+            }
+            _ => false,
+        };
+        session
+            .send(Prompt {
+                text: "start".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        respond(
+            receive().0,
+            json!({"tool_calls":[{"id":"cmd","type":"function","function":{
+                "name":"exec","arguments":json!({"command":"sleep 60", "timeout_ms":0}).to_string()
+            }}]}),
+        );
+        until(&mut || chat.command_registry.foreground(ROOT_NAME));
+        chat.input(b"keep this draft");
+        chat.input(b"\x02");
+        let (req, body) = receive();
+        let result = body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            result.contains("user moved this command to the background"),
+            "{result}"
+        );
+        respond(req, json!({"content":"Started."}));
+        until(&mut finished);
+        let info = &chat.command_registry.list(ROOT_NAME)[0];
+        assert!(info.user_backgrounded);
+        chat.command_registry.stop(ROOT_NAME, &info.id).unwrap();
+        until(&mut || {
+            for (owner, text) in chat.command_registry.drain_completions() {
+                session.team.background_completed(&owner, text);
+            }
+            session.team.pending_background()
+        });
+        session.wake_for_commands().unwrap();
+        let (req, body) = receive();
+        let messages = body["messages"].as_array().unwrap();
+        assert!(
+            messages.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains(&info.id)
+        );
+        assert!(!session.team.pending_background());
+        assert_eq!(chat.draft, "keep this draft");
+        respond(req, json!({"content":"Stopped."}));
+        until(&mut finished);
     }
 
     #[test]

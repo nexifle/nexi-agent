@@ -266,7 +266,7 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
         (8 | 127, 2 | 4) => Some(23), // Ctrl+W
         (b'a'..=b'z' | b'A'..=b'Z', 4) => Some(key & 0x1f),
         (b'z' | b'Z' | 26, 5) => Some(25), // Ctrl+Shift+Z maps to Ctrl+Y
-        (3 | 4 | 7 | 10 | 11 | 14 | 15 | 16 | 18 | 20 | 21 | 22 | 23 | 24 | 25 | 26, 4) => {
+        (2 | 3 | 4 | 7 | 10 | 11 | 14 | 15 | 16 | 18 | 20 | 21 | 22 | 23 | 24 | 25 | 26, 4) => {
             Some(key)
         }
         _ => None,
@@ -622,6 +622,7 @@ pub struct Chat {
     pub cursor: usize,
     pub composer: Composer,
     pub commands: slash::Registry,
+    pub(crate) command_registry: crate::commands::Registry,
     menu: slash::Menu,
     /// Live configuration; replaced when the wizard saves a new one.
     pub config: Config,
@@ -1610,6 +1611,15 @@ impl Chat {
                     byte = control;
                 } else {
                     let seq = self.pending.as_slice();
+                    // Alt+B doubles as word-left when there is no command to move.
+                    if (seq == b"\x1bb" || matches!(modified_key(seq), Some((b'b' | b'B', 2))))
+                        && self.picker.is_none()
+                        && self.panel.is_none()
+                        && self.command_registry.background(crate::team::ROOT_NAME)
+                    {
+                        self.pending.clear();
+                        continue;
+                    }
                     if self.picker.is_none()
                         && self.panel.is_none()
                         && !self.workspace_focused()
@@ -1717,6 +1727,11 @@ impl Chat {
             }
             if byte == 4 || (byte == 3 && self.draft.is_empty()) {
                 return false;
+            }
+            if byte == 2 {
+                self.pending.clear();
+                self.command_registry.background(crate::team::ROOT_NAME);
+                continue;
             }
             if let Some(pane) = &mut self.workspace {
                 let (handled, agent) = pane.key(byte);
@@ -2545,6 +2560,50 @@ mod tests {
         assert_eq!(chat.cursor, 0);
         assert_eq!(chat.prompt().text, format!("keep{data}"));
         assert_eq!(chat.attachments.len(), 1);
+    }
+
+    #[test]
+    fn background_shortcuts_in_split_terminal_input() {
+        use crate::team::ROOT_NAME;
+        use std::time::{Duration, Instant};
+        for key in [
+            "\x02",
+            "\x1bb",
+            "\x1b[98;3u",
+            "\x1b[98;5u",
+            "\x1b[98:66;69:1u",
+            "\x1b[27;3;98~",
+            "\x1b[27;5;98~",
+        ] {
+            let mut chat = Chat::default();
+            chat.input(b"word left");
+            let commands = chat.command_registry.clone();
+            let worker = std::thread::spawn(move || {
+                commands.run(
+                    ROOT_NAME,
+                    "sleep 30",
+                    std::path::Path::new("."),
+                    false,
+                    Some(5000),
+                    Default::default(),
+                )
+            });
+            let start = Instant::now();
+            while !chat.command_registry.foreground(ROOT_NAME) {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            chat.input(b"\x1b[98;5:3u"); // Kitty release must not promote.
+            assert!(chat.command_registry.foreground(ROOT_NAME));
+            for byte in key.bytes() {
+                assert!(chat.input(&[byte]));
+            }
+            let info = worker.join().unwrap().unwrap();
+            chat.command_registry.shutdown();
+            assert!(info.user_backgrounded, "{key:?}");
+            assert_eq!(info.timeout_ms, Some(5000));
+            assert_eq!(chat.cursor, chat.draft.len());
+        }
     }
 
     #[test]

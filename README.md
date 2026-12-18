@@ -127,14 +127,18 @@ Nexi automatically selects context before each request. User prompts and their i
 
 ### Agent tools
 
-Run `nexi` in the project directory with a model that supports function calls. Every model session automatically offers all four [rust-agent-tool](https://crates.io/crates/rust-agent-tool) workspace tools, along with two context tools and six team tools, including after a model switch. This works with Chat Completions and Responses, including streaming. The model decides when to call a tool.
+Run `nexi` in the project directory with a model that supports function calls. Every model session automatically offers three [rust-agent-tool](https://crates.io/crates/rust-agent-tool) file tools, five command tools, two context tools and six team tools, including after a model switch. This works with Chat Completions and Responses, including streaming. The model decides when to call a tool.
 
 | Tool | Behavior |
 | --- | --- |
 | `read` | Read a file up to 32 MiB and return a revision for editable text. |
 | `write` | Create parent directories and create or replace a whole file. |
 | `edit` | Apply a batch of line operations against a revision from `read`. Read again after a conflict. |
-| `exec` | Run a command with `/bin/sh` and return captured output. |
+| `exec` | Run a command with `/bin/sh` in the foreground or background. |
+| `list_commands` | List background jobs, including finished ones, with IDs, owners and statuses. |
+| `command_output` | Read output by `command_id`. Optional `offset` and `limit` are in bytes. With `tail: true`, skip `offset` bytes from the end. |
+| `wait_command` | Wait for `command_id`. The optional `timeout_ms` limits the wait, not the underlying command. |
+| `stop_command` | Force-stop the process group for `command_id`. |
 | `context_recall` | Retrieve an original event or a page of it by reference or indexed entity. |
 | `context_record` | Record, replace or retire an agent decision or task status with explicit evidence dependencies. |
 | `spawn_agent` | Start a child subagent with a short lowercase name, a task, and optional `model` and `effort` overrides (only when explicitly instructed by the user). |
@@ -148,9 +152,21 @@ Run `nexi` in the project directory with a model that supports function calls. E
 
 **Shell commands run with your account privileges.** The initial working directory must be inside the project, but commands can access files outside it and use the network. Use an isolated environment for untrusted work.
 
-When a model returns multiple tool calls, Nexi automatically runs up to four consecutive `read` calls concurrently per agent. No configuration is required. Other calls, including `exec`, run one at a time in the requested order and separate read batches. Results stay in request order. Nexi accepts up to 32 workspace tool calls per round. Team operations are separate from this count. It continues until the model answers or an error occurs. There is no round limit, so long tasks can incur additional provider charges. Press Ctrl+D to exit.
+When a model returns multiple tool calls, Nexi automatically runs up to four consecutive `read` calls concurrently per agent. No configuration is required. Other calls run in order and separate read batches. A background `exec` returns as soon as it starts, so its process can run alongside later calls. Results stay in request order. Nexi accepts up to 32 workspace tool calls per round. Team operations are separate from this count. It continues until the model answers or an error occurs. There is no round limit, so long tasks can incur additional provider charges. Press Ctrl+D to exit.
 
 The transcript keeps the model’s progress notes and groups consecutive actions. Each row shows a command or file path, with a status for running and failed actions. The final answer has its own copy button. Raw tool output stays out of the transcript.
+
+### Background commands
+
+`exec` defaults to foreground with a 30-second timeout. The model can set `background: true` to return immediately with a command ID and no default timeout. In either mode, `timeout_ms: 0` means no deadline; a positive value sets the limit in milliseconds. For example, `{"command":"npm run dev","background":true}` starts a server without blocking the conversation.
+
+Press **Ctrl+B** while a foreground command runs in chat to move that same process to the background. In tmux the hint shows **Alt+B** because tmux normally consumes Ctrl+B. Both bindings work if the terminal forwards them. The model receives a notice that you moved the command. **Moving it does not restart the process, reset its timer or remove its timeout.** Up to 16 background commands may run per session across all agents.
+
+Open **Ctrl+X → Activity → Background Commands**. Use **↑/↓** to select a command and **Enter** to inspect its status, owner, working directory and live output. Click a command to open the same dialog. Scroll up to pause following, pan with **←/→**, use **End** to follow new output and **Esc** to go back. **X** followed by **Y** force-stops the selected process group, including children that have not detached from it. Page Up/Down still scroll the activity list outside the dialog.
+
+**Completion can start another paid model turn.** Success, failure, timeout and manual stop notify the owning agent. A busy agent receives the update at a tool or response boundary; an idle agent wakes automatically. The supervisor can manage all jobs. A subagent can manage its own and its descendants’ jobs. Its result tells its invoker which of its commands are still running. Finishing or cancelling a turn does not stop background jobs. Force-stopping an agent stops its jobs. Starting a new session, switching sessions or exiting stops all remaining jobs. Resume restores history, never processes.
+
+Nexi streams combined stdout and stderr for foreground and background commands to `<session_dir>/commands/cmd-<number>.log`, with separate `.json` metadata. Logs can contain secrets. The live preview buffer holds up to 256 KiB per running command. The model receives up to 32 KiB of output per page; truncated results include paths for `read`. `command_output` supports paging with `next_offset` relative to the retained output. Each command keeps at most ten 10 MiB segments. Rotation renames files rather than copying their contents and drops the oldest segment at the limit. The current file is `.log`, preceded by `.log.1`, `.log.2` and so on. Offsets shift when the oldest segment expires.
 
 ### Prompt caching and history
 
@@ -301,7 +317,7 @@ Paste multiple lines into the composer and press **Enter** when ready to send. N
 
 Pasting more than `paste_collapse_lines` (default 30 lines; `0` disables the line-count check) or 4,000 characters creates a single text attachment such as `[#255 lines]`. Move across it with ← or →. Delete it with **Backspace** from the right or **Delete** from the left. You can insert text and newlines on either side. Chat history shows the compact label. The model receives the full text at the label’s position.
 
-**Ctrl+←** moves to the start of a word and **Ctrl+→** to the end. Navigation crosses line breaks and treats each attachment as one word. If the terminal intercepts these keys, try **Alt+← / →** or **Alt+B / Alt+F**.
+**Ctrl+←** moves to the start of a word and **Ctrl+→** to the end. Navigation crosses line breaks and treats each attachment as one word. If the terminal intercepts these keys, try **Alt+← / →** or **Alt+B / Alt+F**. Alt+B moves a running foreground command to the background instead when one is active.
 
 **Ctrl+Backspace** or **Alt+Backspace** deletes back to the previous word boundary. Use **Ctrl+W** if Ctrl+Backspace and Backspace send the same code. **Ctrl+Delete** or **Alt+Delete** deletes through the next word. Each attachment counts as one word.
 

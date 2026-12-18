@@ -75,6 +75,8 @@ enum TargetSpec {
 fn target_spec(name: &str) -> TargetSpec {
     match name {
         "exec" => TargetSpec::Field("command"),
+        "list_commands" => TargetSpec::Literal("commands"),
+        "command_output" | "stop_command" | "wait_command" => TargetSpec::Field("command_id"),
         "context_recall" => TargetSpec::Field("ref"),
         "context_record" => TargetSpec::Field("entity"),
         "spawn_agent" => TargetSpec::Field("name"),
@@ -312,24 +314,10 @@ fn extract_partial_json_string(raw: &str, key: &str) -> Option<String> {
     }
 }
 
-// ExecOutcome exposes the model-facing text only. Remove its directory,
-// status and process reminder without stripping lines from the command body.
+// The first line is host-authored command metadata. Preserve output verbatim,
+// including empty lines, and show launch/validation errors as they are.
 fn exec_body(text: &str) -> &str {
-    let Some((body, _)) = text
-        .strip_suffix("\nNext call starts a new process.")
-        .and_then(|text| text.rsplit_once('\n'))
-    else {
-        return text;
-    };
-    let body = body
-        .strip_prefix("Working directory: ")
-        .and_then(|text| text.split_once('\n'))
-        .map_or(body, |(_, body)| body);
-    if body == "(no output)" || body.trim().is_empty() {
-        ""
-    } else {
-        body
-    }
+    text.split_once('\n').map_or(text, |(_, output)| output)
 }
 
 fn prepare_reads(
@@ -648,7 +636,7 @@ impl Calls {
             observation.images = result.images().len();
             observations.push(observation);
             let error = result.is_error().then(|| {
-                if call.name == "exec" {
+                if matches!(call.name.as_str(), "exec" | "wait_command") {
                     if let Some(code) = exit {
                         return format!("Command failed (exit code {code})");
                     }
@@ -980,6 +968,20 @@ mod tests {
             for spec in specs.as_array().unwrap() {
                 let function = spec.get("function").unwrap_or(spec);
                 assert!(function["description"].as_str().unwrap().contains(&prompt));
+                let schema = &function["parameters"];
+                match function["name"].as_str().unwrap() {
+                    "exec" => {
+                        assert_eq!(schema["required"], json!(["command"]));
+                        assert_eq!(schema["properties"]["background"]["default"], false);
+                        assert_eq!(schema["properties"]["timeout_ms"]["minimum"], 0);
+                    }
+                    "command_output" | "wait_command" | "stop_command" => {
+                        assert_eq!(schema["required"], json!(["command_id"]));
+                        assert_eq!(schema["properties"]["command_id"]["type"], "string");
+                    }
+                    "list_commands" => assert_eq!(schema["properties"], json!({})),
+                    _ => {}
+                }
             }
         }
     }
@@ -1012,7 +1014,7 @@ mod tests {
                         .unwrap()
                         .unwrap();
                     let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-                    assert_eq!(body["tools"].as_array().unwrap().len(), 6);
+                    assert_eq!(body["tools"].as_array().unwrap().len(), 10);
                     let prompt = if chat {
                         &body["messages"][1]["content"]
                     } else {

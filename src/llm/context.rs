@@ -92,10 +92,13 @@ impl Observation {
     ) -> Self {
         let command = args["command"].as_str().unwrap_or_default();
         let kind = match name {
+            // A successful launch is not evidence that a test or build passed.
+            "exec" if exit.is_none() => "exec",
             "exec" => command_kind(command),
             "context_record" => "decision",
             "read" | "write" | "edit" | "context_recall" | "spawn_agent" | "send_message"
-            | "wait_agent" | "list_agents" | "list_models" | "stop_agent" => name,
+            | "wait_agent" | "list_agents" | "list_models" | "stop_agent" | "list_commands"
+            | "command_output" | "stop_command" | "wait_command" => name,
             _ => "unknown",
         };
         let entity = match name {
@@ -103,6 +106,7 @@ impl Observation {
             "context_record" => args["entity"].as_str().unwrap_or_default(),
             _ => args["path"]
                 .as_str()
+                .or_else(|| args["command_id"].as_str())
                 .or_else(|| args["to"].as_str())
                 .or_else(|| args["name"].as_str())
                 .unwrap_or(name),
@@ -268,6 +272,8 @@ impl Index {
             "stale"
         } else if o.failed {
             "failed"
+        } else if o.kind == "exec" && o.exit.is_none() {
+            "launched"
         } else {
             "passed"
         };
@@ -3220,6 +3226,17 @@ mod tests {
         let len = tools.context.borrow().len();
         tools.context.borrow_mut().abort(len).unwrap();
         assert_eq!(frame(&client, &tools), r4);
+    }
+
+    #[test]
+    fn background_launch_is_not_a_passed_test_or_build() {
+        let (_, tools, _dir) = fixture();
+        for command in ["cargo test", "cargo build"] {
+            let obs =
+                Observation::capture(&tools, "exec", &json!({"command": command}), false, None, 0);
+            assert_eq!(obs.kind, "exec");
+            assert_eq!(Index::row(1, &obs, obs.revision)["status"], "launched");
+        }
     }
 
     #[test]

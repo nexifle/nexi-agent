@@ -1,3 +1,5 @@
+#[path = "workspace/background.rs"]
+mod background;
 use super::{RESET, pending_actions, shimmer};
 use crate::chat::workspace::{Hit, Layout, Page, Pointer, Tab, Workspace};
 use crate::chat::{Action, ActionState, Chat, clean};
@@ -428,6 +430,9 @@ impl<'a> Panel<'a> {
         pane.activity_top = pane
             .activity_top
             .min(actions.len().saturating_sub(pane.activity_page.visible));
+        if top >= bottom {
+            return;
+        }
         if actions.is_empty() {
             self.text(top, BOLD, "No activity yet");
             if top + 1 < bottom {
@@ -743,6 +748,21 @@ pub(super) fn rows(
     let layout = pane.layout;
     pane.hits.clear();
     let colors = Colors::new(style, background);
+    let mut commands = Vec::new();
+    if layout.panel && pane.tab == Tab::Activity {
+        commands = chat.command_registry.list(crate::team::ROOT_NAME);
+        commands.reverse();
+        commands.sort_by_key(|info| info.status != crate::commands::Status::Running);
+        pane.background.sync(&commands);
+        if pane.background.detail.is_some() {
+            return background::detail(
+                chat,
+                pane,
+                &commands[pane.background.selected],
+                style.level,
+            );
+        }
+    }
     let header = header(chat, pane, &colors);
     if !layout.panel {
         return vec![header];
@@ -763,7 +783,10 @@ pub(super) fn rows(
         let body = tab_row + if layout.rows >= 11 { 3 } else { 2 };
         if body < hint {
             match pane.tab {
-                Tab::Activity => panel.activity(chat, pane, body, hint),
+                Tab::Activity => {
+                    let bottom = panel.commands(pane, &commands, body, hint);
+                    panel.activity(chat, pane, body, bottom);
+                }
                 Tab::Files => panel.files(pane, body, hint),
                 Tab::Agents => {
                     let roster = roster(chat, pane);
@@ -772,12 +795,17 @@ pub(super) fn rows(
             }
         }
         let text = match (pane.focused, pane.tab) {
+            (true, Tab::Activity) if !commands.is_empty() => "↑↓ select · Enter view · X stop",
             (false, _) => "Ctrl+X focus workspace",
             (true, Tab::Files) => "Enter full diff   Esc chat",
             (true, Tab::Agents) => "Enter agents   Esc chat",
             (true, Tab::Activity) => "←→ tabs   Esc chat",
         };
-        panel.text(hint, FAINT, text);
+        if let Some(id) = &pane.background.confirming {
+            panel.text(hint, colors.warn, &format!("Force stop {id}? [y/N]"));
+        } else {
+            panel.text(hint, FAINT, text);
+        }
         pane.hits
             .push(panel.hit(hint, if pane.focused { Hit::Back } else { Hit::Toggle }));
     }

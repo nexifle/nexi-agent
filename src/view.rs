@@ -807,6 +807,13 @@ impl History {
             self.activity_epoch = self.activity_epoch.wrapping_add(1);
         }
         self.pending_activity = pending_layout;
+        if let Some(layout) = active.and_then(|id| self.activity.get_mut(&id)) {
+            let foreground = chat.command_registry.foreground(crate::team::ROOT_NAME);
+            if layout.foreground != foreground {
+                layout.foreground = foreground;
+                self.activity_epoch = self.activity_epoch.wrapping_add(1);
+            }
+        }
     }
 
     fn virtual_tail_count(&self, chat: &Chat) -> (usize, usize) {

@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 #[path = "../src/chat.rs"]
 mod chat;
+#[path = "../src/commands.rs"]
+mod commands;
 #[path = "../src/config.rs"]
 mod config;
 #[path = "../src/llm.rs"]

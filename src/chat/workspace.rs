@@ -1,5 +1,8 @@
+#[path = "workspace/background.rs"]
+mod background;
 #[path = "workspace/git.rs"]
 mod git;
+use background::Background;
 
 use super::{Command, Scroll};
 use std::ffi::OsString;
@@ -46,6 +49,7 @@ pub(crate) enum Hit {
     Toggle,
     Visibility,
     Tab(Tab),
+    Background(usize),
     File(usize),
     Diff,
     Agent(usize),
@@ -114,6 +118,7 @@ pub(crate) struct Workspace {
     pub hits: Vec<Pointer>,
     pub selected_file: usize,
     pub file_page: Page,
+    pub background: Background,
     pub activity_top: usize,
     pub activity_page: Page,
     pub selected_agent: usize,
@@ -146,6 +151,7 @@ impl Workspace {
             hits: Vec::new(),
             selected_file: 0,
             file_page: Page::default(),
+            background: Background::default(),
             activity_top: 0,
             activity_page: Page::default(),
             selected_agent: 0,
@@ -161,12 +167,13 @@ impl Workspace {
     }
 
     pub fn layout(&self, (cols, rows): (usize, usize)) -> Layout {
-        let header = usize::from(cols >= 8 && rows >= 6);
+        let modal = self.background.detail.is_some();
+        let header = usize::from(cols >= 8 && rows >= 6 || modal && cols > 0 && rows > 0);
         let panel =
             header > 0 && (self.focused || self.shown.unwrap_or(cols >= 120) && cols >= 120);
         let chat_cols = if !panel {
             cols
-        } else if self.diff_open || cols < 120 {
+        } else if modal || self.diff_open || cols < 120 {
             0
         } else {
             cols - (cols / 3).clamp(32, 54)
@@ -183,6 +190,7 @@ impl Workspace {
     pub fn reset_session(&mut self) {
         self.focused = false;
         self.diff_open = false;
+        self.background = Background::default();
         self.activity_top = 0;
         self.selected_agent = 0;
         self.started = None;
@@ -338,6 +346,9 @@ impl Workspace {
     }
 
     pub fn escape(&mut self) -> bool {
+        if self.background.confirming.take().is_some() || self.background.detail.take().is_some() {
+            return true;
+        }
         if self.diff_open {
             self.diff_open = false;
         } else if self.focused {
@@ -384,6 +395,25 @@ impl Workspace {
         if !self.focused {
             return false;
         }
+        if self.background.confirming.is_some() {
+            return true;
+        }
+        if let Some(detail) = &mut self.background.detail {
+            detail.navigate(key);
+            return true;
+        }
+        if self.tab == Tab::Activity && self.background.has_entries() {
+            let step = match *key {
+                Command::Vertical(delta) => Some(delta),
+                Command::Home => Some(-isize::MAX),
+                Command::End => Some(isize::MAX),
+                _ => None,
+            };
+            if let Some(delta) = step {
+                self.background.select(delta);
+                return true;
+            }
+        }
         match *key {
             Command::Vertical(delta) => self.move_row(delta),
             Command::Page(delta) | Command::HistoryPage(delta) => {
@@ -417,7 +447,9 @@ impl Workspace {
         if !self.focused || self.diff_open {
             return false;
         }
-        self.tab.cycle(-1);
+        if self.background.detail.is_none() && self.background.confirming.is_none() {
+            self.tab.cycle(-1);
+        }
         true
     }
 
@@ -426,6 +458,8 @@ impl Workspace {
             self.diff_open = false;
         } else if self.tab == Tab::Files && self.selected().is_some() {
             self.diff_open = true;
+        } else if self.tab == Tab::Activity {
+            self.background.open(self.background.selected);
         } else if self.tab == Tab::Agents {
             return Some(
                 self.agent_ids
@@ -438,6 +472,13 @@ impl Workspace {
     }
 
     pub fn key(&mut self, byte: u8) -> (bool, Option<usize>) {
+        if self.focused
+            && self.tab == Tab::Activity
+            && !matches!(byte, 3 | 4 | 27)
+            && self.background.key(byte)
+        {
+            return (true, None);
+        }
         if byte == 24 {
             self.toggle();
             return (true, None);
@@ -455,6 +496,15 @@ impl Workspace {
 
     pub fn pointer(&mut self, pointer: Scroll) -> Option<Scroll> {
         let layout = self.layout;
+        if self.background.confirming.is_some() {
+            return None;
+        }
+        if let Some(detail) = &mut self.background.detail {
+            if let Scroll::Wheel { delta, .. } = pointer {
+                detail.scroll(delta);
+            }
+            return None;
+        }
         match pointer {
             Scroll::Press { col, row, ctrl }
                 if row < layout.header || layout.panel && col > layout.chat_cols =>
@@ -476,6 +526,10 @@ impl Workspace {
                     Some(Hit::Tab(tab)) => {
                         self.focused = true;
                         self.tab = tab;
+                    }
+                    Some(Hit::Background(index)) => {
+                        self.focused = true;
+                        self.background.open(index);
                     }
                     Some(Hit::File(index)) => {
                         self.focused = true;
@@ -500,7 +554,12 @@ impl Workspace {
             Scroll::Wheel { col, row, delta }
                 if row < layout.header || layout.panel && col > layout.chat_cols =>
             {
-                if row >= layout.header {
+                if self.tab == Tab::Activity
+                    && self.background.has_entries()
+                    && row >= self.background.first_row
+                {
+                    self.background.select(delta);
+                } else if row >= layout.header {
                     self.move_row(delta);
                 }
                 None

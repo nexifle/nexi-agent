@@ -30,6 +30,7 @@ pub struct Mail {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum MailKind {
     Message,
+    Background,
     Result,
     Stopped,
     Failed,
@@ -267,10 +268,13 @@ fn summarize_mail(state: &State, lines: &[String], kinds: &[MailKind]) -> (Strin
             Some((raw_sender, body)) => {
                 let sender = sanitize_mail_sender(raw_sender);
                 let kind = match trusted_kinds {
-                    Some(recorded) => recorded[idx],
-                    None => classify_mail_body(state, &sender, body),
+                    Some(recorded) if recorded[idx] != MailKind::Background => recorded[idx],
+                    _ => classify_mail_body(state, &sender, body),
                 };
                 (sender, kind)
+            }
+            None if trusted_kinds.is_some_and(|ks| ks[idx] == MailKind::Background) => {
+                ("background command".to_owned(), MailKind::Background)
             }
             None => ("team".to_owned(), MailKind::Message),
         };
@@ -287,7 +291,7 @@ fn summarize_mail(state: &State, lines: &[String], kinds: &[MailKind]) -> (Strin
         .iter()
         .take(MAX_SUMMARY_SENDERS)
         .map(|(sender, kind)| match kind {
-            MailKind::Message => sender.clone(),
+            MailKind::Message | MailKind::Background => sender.clone(),
             MailKind::Result if completed => sender.clone(),
             MailKind::Result => format!("{sender} (completed)"),
             MailKind::Failed => format!("{sender} (failed)"),
@@ -415,6 +419,9 @@ struct Agent {
     inbox: Vec<String>,
     #[serde(skip)]
     inbox_kinds: Vec<MailKind>,
+    // Propagate a command-triggered turn's report up through idle invokers.
+    #[serde(skip)]
+    background_turn: bool,
     draft: String,
     #[serde(skip)]
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -436,6 +443,7 @@ impl Agent {
             log_bytes: None,
             inbox: vec![],
             inbox_kinds: vec![],
+            background_turn: false,
             draft: String::new(),
             cancel: Default::default(),
             steers: Default::default(),
@@ -592,6 +600,7 @@ impl State {
 }
 
 struct Shared {
+    background: crate::commands::Registry,
     state: Mutex<State>,
     changed: Condvar,
     revision: std::sync::atomic::AtomicU64,
@@ -610,6 +619,7 @@ pub struct Member {
 impl Team {
     pub fn new(client: Llm, root: PathBuf) -> Self {
         Self(Arc::new(Shared {
+            background: Default::default(),
             root,
             changed: Condvar::new(),
             revision: Default::default(),
@@ -798,6 +808,31 @@ impl Team {
         s.clients.clear();
         self.0.changed.notify_all();
     }
+    pub(crate) fn background(&self) -> &crate::commands::Registry {
+        &self.0.background
+    }
+
+    // Use the same mailbox transition as team messages: delivery racing with a
+    // final reply either keeps the worker running or wakes it from idle.
+    pub(crate) fn background_completed(&self, owner: &str, text: String) {
+        let mut s = self.0.state.lock().unwrap();
+        let Some(id) = s.find_by_path(owner) else {
+            return;
+        };
+        if s.closed || matches!(s.agents[id].status, Status::Stopped | Status::Failed) {
+            return;
+        }
+        s.agents[id].receive_with_kind(text, MailKind::Background);
+        s.save = true;
+        s.dirty = true;
+        self.0.changed.notify_all();
+    }
+
+    pub(crate) fn pending_background(&self) -> bool {
+        let s = self.0.state.lock().unwrap();
+        !s.closed && s.agents[0].inbox_kinds.contains(&MailKind::Background)
+    }
+
     pub fn bind_root(&self, tools: &Tools) {
         let mut state = self.0.state.lock().unwrap();
         state.agents[0].cancel = tools.cancel.clone();
@@ -1160,6 +1195,11 @@ impl Team {
         s.dirty = true;
         self.0.changed.notify_all();
 
+        drop(s);
+        for (_, path, _) in &stopped {
+            self.background().stop_owner(path);
+        }
+
         let desc_paths: Vec<&str> = desc_slice
             .iter()
             .map(|(_, path, _)| path.as_str())
@@ -1247,23 +1287,46 @@ impl Team {
             && p < s.agents.len()
         {
             let kind = match status {
+                Status::Idle | Status::Failed if s.agents[id].background_turn => {
+                    MailKind::Background
+                }
                 Status::Idle => MailKind::Result,
                 Status::Failed => MailKind::Failed,
                 Status::Stopped => MailKind::Stopped,
                 Status::Running | Status::Waiting => MailKind::Message,
             };
-            let notice = match detail_path {
+            let mut notice = match detail_path {
                 Some(path) => format!(
                     "From {child_path} · {line}\n\n{DETAIL_NOTE_PREFIX}{}",
                     path.display()
                 ),
                 None => format!("From {child_path} · {line}"),
             };
+            if matches!(status, Status::Idle | Status::Failed) {
+                let running = self
+                    .background()
+                    .list(&child_path)
+                    .into_iter()
+                    .filter(|cmd| {
+                        cmd.owner == child_path && cmd.status == crate::commands::Status::Running
+                    });
+                for cmd in running {
+                    let label: String = cmd.command.chars().take(120).collect();
+                    notice.push_str(&format!(
+                        "\nBackground command still running: {} ({label:?})",
+                        cmd.id
+                    ));
+                }
+            }
             s.agents[p].receive_with_kind(notice, kind);
         }
         s.save = true;
         s.dirty = true;
         self.0.changed.notify_all();
+        drop(s);
+        if status == Status::Stopped {
+            self.background().stop_owner(&child_path);
+        }
     }
 }
 
@@ -1279,6 +1342,10 @@ pub const INSTRUCTIONS: &str = concat!(
 );
 
 impl Member {
+    pub(crate) fn command_owner(&self) -> String {
+        self.team.0.state.lock().unwrap().path_of(self.id)
+    }
+
     pub(crate) fn revision(&self) -> &std::sync::atomic::AtomicU64 {
         &self.team.0.revision
     }
@@ -1429,6 +1496,7 @@ impl Member {
     fn run(&self, mut tools: Tools) -> Result<()> {
         let shared = &self.team.0;
 
+        tools.commands = shared.background.clone();
         tools.member = Some(self.clone());
         loop {
             let text = {
@@ -1440,6 +1508,7 @@ impl Member {
                     return Ok(());
                 }
                 let me = &mut s.agents[self.id];
+                me.background_turn = me.inbox_kinds.contains(&MailKind::Background);
                 me.inbox_kinds.clear();
                 std::mem::take(&mut me.inbox).join("\n")
             };
@@ -1506,6 +1575,7 @@ impl Member {
                 me.status = Status::Running;
                 let lines = std::mem::take(&mut me.inbox);
                 let kinds = std::mem::take(&mut me.inbox_kinds);
+                me.background_turn |= kinds.contains(&MailKind::Background);
                 s.save |= !lines.is_empty();
                 s.dirty |= changed;
                 if lines.is_empty() {
@@ -1929,7 +1999,7 @@ mod tests {
                 .unwrap()
                 .expect("provider request");
             let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-            assert_eq!(body["tools"].as_array().unwrap().len(), 12);
+            assert_eq!(body["tools"].as_array().unwrap().len(), 16);
             assert!(
                 body[if self.chat { "messages" } else { "input" }]
                     .to_string()
@@ -2092,8 +2162,7 @@ mod tests {
     fn main_and_child_page_archived_rounds_on_both_protocols() {
         for chat in [true, false] {
             for child in [true, false] {
-                // With 12 tools (including stop_agent) and updated team instructions,
-                // keep the window tight enough to archive the 35 KB read while leaving
+                // Keep the window tight enough to archive the 35 KB read while leaving
                 // room for the 900-byte context_recall page without triggering a second
                 // 75% auto-compaction.
                 let f = Fixture::configured(
@@ -2334,6 +2403,95 @@ mod tests {
                 f.answer(req, "Done");
             }
         }
+    }
+
+    #[test]
+    fn background_mail_wakes_idle_worker_and_never_revives_stopped_workers() {
+        let f = Fixture::new(true);
+        let id = f.team.spawn(0, "worker", "Start work", None, None).unwrap();
+        f.calls(
+            f.receive("Start work"),
+            &[("exec", json!({"command":"true", "background":true}))],
+        );
+        f.answer(f.receive("command_id"), "Waiting for command");
+        assert!(f.wait().contains("Waiting for command"));
+        wait_until_idle(&f.team, &[id]);
+
+        let owner = "supervisor/worker";
+        let registry = f.team.background();
+        let command = &registry.list(owner)[0];
+        registry
+            .wait(owner, &command.id, Some(3000), &Default::default())
+            .unwrap();
+        let mut completions = registry.drain_completions();
+        let (sender, message) = completions.pop().unwrap();
+        assert_eq!(sender, owner);
+        f.team.background_completed(&sender, message);
+        let req = f.receive(&format!("Background command {} completed", command.id));
+        assert!(!f.team.pending_background());
+        f.team
+            .background_completed(owner, "Command C2 completed".into());
+        f.answer(req, "Premature reply");
+        f.answer(f.receive("Command C2 completed"), "Both done");
+        wait_until_idle(&f.team, &[id]);
+        assert!(f.team.pending_background());
+        let mail = f.team.root().mail(false, false).unwrap().unwrap();
+        assert!(mail.completed && mail.text.contains("Both done"));
+        assert!(!f.team.pending_background());
+        f.team.stop(id);
+        f.team.background_completed(owner, "Late completion".into());
+        assert_eq!(f.team.snapshot(id)[id].status, Status::Stopped);
+        assert!(f.team.0.state.lock().unwrap().agents[id].inbox.is_empty());
+    }
+
+    #[test]
+    fn idle_workers_report_live_commands_and_force_stop_cancels_them() {
+        for subtree in [true, false] {
+            let f = Fixture::new(true);
+            let owner = "supervisor/worker";
+            let id = f
+                .team
+                .spawn(0, "worker", "Run command", None, None)
+                .unwrap();
+            f.calls(
+                f.receive("Run command"),
+                &[("exec", json!({"command":"sleep 10", "background":true}))],
+            );
+            f.answer(f.receive("command_id"), "Launched");
+            let notice = f.wait();
+            let registry = f.team.background();
+            let commands = registry.list(owner);
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].owner, owner);
+            assert_eq!(commands[0].status, crate::commands::Status::Running);
+            assert!(notice.contains(&commands[0].id) && notice.contains("sleep 10"));
+            assert!(!f.team.pending_background());
+            if subtree {
+                f.team.stop_subtree(0, owner).unwrap();
+            } else {
+                f.team.stop(id);
+            }
+            assert_eq!(
+                registry.list(owner)[0].status,
+                crate::commands::Status::Stopped
+            );
+            assert!(registry.drain_completions().is_empty());
+        }
+    }
+
+    #[test]
+    fn supervisor_pending_background_tracks_only_unread_completions() {
+        let f = Fixture::new(false);
+        f.team.send(None, 0, "Regular message").unwrap();
+        assert!(!f.team.pending_background());
+        f.team
+            .background_completed(ROOT_NAME, "Command C1 completed".into());
+        assert!(f.team.pending_background());
+        let mail = f.team.root().mail(false, false).unwrap().unwrap();
+        assert!(mail.text.contains("Regular message"));
+        assert!(mail.text.contains("Command C1 completed"));
+        assert!(mail.summary.contains("background command"));
+        assert!(!f.team.pending_background());
     }
 
     #[test]

@@ -1,4 +1,7 @@
 //! Local capabilities shared by one conversation.
+#[path = "shell.rs"]
+mod shell;
+
 use rust_agent_tool::*;
 use std::{
     fs::{self, File, Metadata},
@@ -92,7 +95,8 @@ pub struct Tools {
     pub(crate) member: Option<crate::team::Member>,
     tools: Vec<Box<dyn Tool>>,
     session: EditSession,
-    exec: ExecTool,
+    command_specs: [ToolSpec; 5],
+    pub(crate) commands: crate::commands::Registry,
     pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) steers: Arc<std::sync::Mutex<SteerQueue>>,
     guide: std::cell::OnceCell<String>,
@@ -110,23 +114,15 @@ impl Tools {
                 .with_session(session.clone())
                 .boxed(),
             WriteTool::new(WriteConfig::new(), host.clone()).boxed(),
-            EditTool::new(host.clone(), session.clone())?.boxed(),
+            EditTool::new(host, session.clone())?.boxed(),
         ];
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let exec = ExecToolBuilder::new(
-            ShellSpec::new("/bin/sh", ShellKind::Posix)?,
-            Arc::new(host),
-            Arc::new(StdRunner),
-        )
-        .env(Arc::new(ShellEnv))
-        .cancel_flag(cancel.clone())
-        .build()?;
         Ok(Self {
             root,
             tools,
             session,
-            exec,
-            cancel,
+            command_specs: shell::specs()?,
+            commands: Default::default(),
+            cancel: Default::default(),
             steers: Default::default(),
             guide: Default::default(),
             revision: Default::default(),
@@ -159,7 +155,12 @@ impl Tools {
             "## Workspace\n",
             "Use the launch directory in the initial context as the workspace root for read, write, edit and exec. ",
             "Relative paths resolve from this root. Read accepts any accessible regular file, including absolute paths, .. and links. ",
-            "Keep write, edit and exec cwd inside the workspace without links or parent components. Each exec starts here unless you specify cwd.",
+            "Keep write, edit and exec cwd inside the workspace without links or parent components. Each exec starts here unless you specify cwd.\n",
+            "Use exec with background=true for long-running work. A running command is not a successful result. ",
+            "If the user moves a command to the background, keep its command_id; do not restart it. ",
+            "Use list_commands to find IDs, command_output to inspect logs, wait_command to get the result, and stop_command only to end work no longer needed. ",
+            "You can manage your own commands and those of your descendants. ",
+            "Completion notifies you even when idle. Respect user stops; do not restart stopped commands without permission.",
         ));
         if self.member.is_some() {
             text.push_str("\n\n## Team\n");
@@ -218,7 +219,7 @@ impl Tools {
         self.tools
             .iter()
             .map(|tool| tool.spec())
-            .chain([self.exec.spec()])
+            .chain(&self.command_specs)
     }
 
     pub(super) fn revision(&self) -> &std::sync::atomic::AtomicU64 {
@@ -272,11 +273,9 @@ impl Tools {
         let Ok(input) = serde_json::from_str(args) else {
             return (ToolOutput::error_text("Invalid JSON arguments"), None, None);
         };
-        if name == "exec" {
-            return match futures_executor::block_on(
-                self.exec.execute(&CallContext::with_call_id(id), input),
-            ) {
-                Ok(result) => (result.to_output(), result.exit_code(), None),
+        if let Some(spec) = self.command_specs.iter().find(|spec| spec.name() == name) {
+            return match self.command_call(spec, &input) {
+                Ok((output, exit)) => (output, exit, None),
                 Err(error) => (ToolOutput::error_text(error.to_string()), None, None),
             };
         }
@@ -565,37 +564,6 @@ impl EditSink for Workspace {
         after: &str,
     ) -> Result<FileVersion, ApplyError> {
         self.commit(path, Some((expected, before)), after)
-    }
-}
-
-// Avoid passing provider credentials through the child environment by default.
-// This reduces accidental disclosure. The shell still has the user's privileges.
-struct ShellEnv;
-
-#[async_trait]
-impl ExecEnv for ShellEnv {
-    async fn prepare(&self, _: &CommandView<'_>) -> Result<Vec<(String, String)>, HostFailure> {
-        Ok(["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
-            .collect())
-    }
-}
-
-#[async_trait]
-impl ExecCwd for Workspace {
-    async fn check(&self, cwd: Option<&str>) -> Result<CwdDecision, HostFailure> {
-        if let Ok(path) = self.resolve(cwd.unwrap_or("."))
-            && path.is_dir()
-            && let Some(directory) = path.to_str()
-        {
-            return Ok(CwdDecision::Accept {
-                directory: directory.into(),
-            });
-        }
-        Ok(CwdDecision::Reject {
-            message: "Use a directory inside the workspace".into(),
-        })
     }
 }
 
