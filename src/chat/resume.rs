@@ -367,6 +367,9 @@ impl Chat {
                     group.failures = 0;
                     for action in &mut group.actions {
                         action.name = clean(&action.name).replace('\n', " ");
+                        if let Some(ops) = &mut action.edit_ops {
+                            *ops = clean(ops).replace('\n', " ");
+                        }
                         action.target = clean(&action.target).replace('\n', " ");
                         if action.state == ActionState::Running {
                             action.state = ActionState::Failed("Interrupted".into());

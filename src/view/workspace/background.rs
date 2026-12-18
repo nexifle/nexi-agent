@@ -666,6 +666,7 @@ mod tests {
             .wait(ROOT_NAME, &job.id, Some(5000), &Default::default())
             .unwrap();
         let action = || Action {
+            edit_ops: None,
             name: "exec".into(),
             target: "true".into(),
             state: ActionState::Succeeded,

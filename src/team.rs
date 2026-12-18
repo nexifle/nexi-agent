@@ -1489,7 +1489,7 @@ impl Member {
             | Progress::Completed(_)
             | Progress::Finished { error: None, .. } => return self.check(),
             Progress::Commentary(t) | Progress::Retrying(t) => t,
-            Progress::Started { name, target } => format!("Tool · {name} {target}"),
+            Progress::Started { name, target, .. } => format!("Tool · {name} {target}"),
             Progress::Finished { error: Some(e), .. } => format!("Error · {e}"),
         })
     }

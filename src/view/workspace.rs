@@ -694,6 +694,9 @@ fn action_label(action: &Action) -> String {
         name => name,
     };
     let target = &action.target;
+    if let Some(ops) = &action.edit_ops {
+        return format!("{} ({}) {}", label(name), label(ops), label(target));
+    }
     if target.is_empty() {
         label(name)
     } else {
@@ -1273,6 +1276,7 @@ mod tests {
     #[test]
     fn recent_command_labels_reuse_the_working_directory_prefix_rule() {
         let mut action = Action {
+            edit_ops: None,
             exec: None,
             at_ms: None,
             name: "exec".into(),
@@ -1295,6 +1299,7 @@ mod tests {
         .unwrap();
         let time = chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
         let recent = Action {
+            edit_ops: None,
             exec: None,
             at_ms: Some(time.timestamp_millis()),
             name: "exec".into(),

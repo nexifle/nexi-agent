@@ -523,6 +523,8 @@ pub struct ExecDetail {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_ops: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<ExecDetail>,
     /// Wall-clock time of the most recent action state change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1204,13 +1206,18 @@ impl Chat {
                     self.push_user(steer.draft, steer.attachments);
                 }
             }
-            Progress::Started { name, target } => {
+            Progress::Started {
+                name,
+                target,
+                edit_ops,
+            } => {
                 if !self.pending_calls.is_empty() {
                     self.pending_calls.remove(0);
                     self.pending_epoch = self.pending_epoch.wrapping_add(1);
                 }
                 let group = self.activity_in_progress();
                 group.actions.push(Action {
+                    edit_ops,
                     at_ms: Some(chrono::Utc::now().timestamp_millis()),
                     name: clean(&crate::team::strip_ansi(&name)).replace('\n', " "),
                     target: first_line_clean(&target),
@@ -1256,6 +1263,7 @@ impl Chat {
     fn push_activity_action(&mut self, name: &str, target: &str) {
         let group = self.activity_in_progress();
         group.actions.push(Action {
+            edit_ops: None,
             exec: None,
             at_ms: Some(chrono::Utc::now().timestamp_millis()),
             name: name.to_owned(),
@@ -2417,6 +2425,7 @@ mod tests {
             ..Default::default()
         };
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "read".into(),
             target: "file".into(),
         });
@@ -2432,6 +2441,7 @@ mod tests {
         assert_eq!(chat.activities[&0].failures, 0);
 
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "sleep 5".into(),
         });
@@ -3557,6 +3567,7 @@ models = [{ id = "m", context_window = 200000 }]
 
         // wait_agent updates in place to receive_mail on arrival without bumping failures.
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "wait_agent".into(),
             target: "team".into(),
         });
@@ -3588,6 +3599,7 @@ models = [{ id = "m", context_window = 200000 }]
 
         // Empty wait_agent updates target to "team · no updates".
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "wait_agent".into(),
             target: "team".into(),
         });
@@ -3604,6 +3616,7 @@ models = [{ id = "m", context_window = 200000 }]
 
         // Blank/control target on Finished falls back to "team".
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "wait_agent".into(),
             target: "team".into(),
         });
@@ -3665,6 +3678,7 @@ models = [{ id = "m", context_window = 200000 }]
 
         // wait_agent completion and Progress::Completed use complete_agent without failing.
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "wait_agent".into(),
             target: "team".into(),
         });
@@ -3754,6 +3768,7 @@ models = [{ id = "m", context_window = 200000 }]
         ]));
         let epoch = chat.pending_epoch;
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "echo one".into(),
         });
@@ -3773,12 +3788,14 @@ models = [{ id = "m", context_window = 200000 }]
         assert!(!chat.is_waiting_row());
 
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "echo two".into(),
         });
         assert!(chat.pending_calls.is_empty());
         assert_eq!(chat.pending_epoch, epoch + 2);
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "echo three".into(),
         });

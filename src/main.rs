@@ -978,6 +978,7 @@ mod tests {
         assert!(!should_tick_shimmer(&chat, ColorLevel::TrueColor));
 
         chat.progress(llm::Progress::Started {
+            edit_ops: None,
             name: "read".into(),
             target: "src/main.rs".into(),
         });

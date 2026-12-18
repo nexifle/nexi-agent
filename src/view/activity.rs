@@ -240,6 +240,16 @@ pub(super) fn draw(
             } else {
                 &action.target
             };
+            // Drop the optional summary before sacrificing the filename on narrow screens.
+            let detailed;
+            let label = if let Some(ops) = &action.edit_ops
+                && label.width() + ops.width() + 4 + target.width().min(16) <= width
+            {
+                detailed = format!("{label} ({ops})");
+                &detailed
+            } else {
+                label
+            };
             let arrow = arrow.filter(|_| width >= label.width() + 2);
             let remaining =
                 width.saturating_sub(label.width() + 1 + 2 * usize::from(arrow.is_some()));

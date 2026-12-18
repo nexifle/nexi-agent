@@ -819,6 +819,7 @@ mod tests {
         error: Option<&str>,
     ) {
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: name.into(),
             target: target.into(),
         });
@@ -1152,6 +1153,7 @@ mod tests {
         chat.waiting = true;
         command(&mut chat, "early successful command", "");
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "early failing command".into(),
         });
@@ -1340,6 +1342,7 @@ mod tests {
         chat.waiting = true;
         command(&mut chat, "first command", "");
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "interrupted command".into(),
         });

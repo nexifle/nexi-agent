@@ -547,6 +547,7 @@ fn pending_actions(calls: &[crate::llm::StreamingCall]) -> Vec<crate::chat::Acti
                 (false, Some(size)) => format!("{} · {size}", call.target),
             };
             crate::chat::Action {
+                edit_ops: None,
                 at_ms: None,
                 exec: None,
                 name: if call.name_ready {
@@ -3396,6 +3397,7 @@ mod tests {
         chat.status = Some("model".into());
         chat.input(b"work\r");
         chat.progress(crate::llm::Progress::Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "sleep 30".into(),
         });
@@ -4118,6 +4120,7 @@ mod tests {
         renderer.render(&mut chat, (80, 24));
         chat.progress(Commentary("Checking files".into()));
         chat.progress(Started {
+            edit_ops: None,
             name: "read".into(),
             target: "src/main.rs".into(),
         });
@@ -4132,6 +4135,7 @@ mod tests {
         });
         assert!(crate::team::strip_ansi(renderer.render(&mut chat, (80, 24))).contains("Thinking"));
         chat.progress(Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "git status\x1b[2J\nprivate".into(),
         });
@@ -4708,6 +4712,7 @@ mod tests {
         renderer.set_background([40, 44, 52]);
         for target in ["first", "second", "third"] {
             chat.progress(Started {
+                edit_ops: None,
                 name: "exec".into(),
                 target: target.into(),
             });
@@ -4756,6 +4761,7 @@ mod tests {
             chat.progress(Commentary(commentary.into()));
             renderer.render(&mut chat, (80, 24));
             chat.progress(Started {
+                edit_ops: None,
                 name: "exec".into(),
                 target: command.into(),
             });
@@ -4808,6 +4814,7 @@ mod tests {
         let mut renderer = Renderer::default();
         renderer.render(&mut chat, size);
         chat.progress(Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "first command".into(),
         });
@@ -4817,6 +4824,7 @@ mod tests {
             target: None,
         });
         chat.progress(Started {
+            edit_ops: None,
             name: "read".into(),
             target: "second file".into(),
         });
@@ -4874,6 +4882,30 @@ mod tests {
     }
 
     #[test]
+    fn edit_operations_survive_session_round_trip_and_yield_to_narrow_paths() {
+        use crate::chat::Activity;
+        let legacy = r#"{"actions":[{"name":"edit","target":"src/chat.rs","state":"Succeeded"}],"failures":0}"#;
+        let mut group: Activity = serde_json::from_str(legacy).unwrap();
+        let row = |group: &Activity, width| {
+            let mut buf = String::new();
+            draw_activity(
+                &mut buf,
+                group,
+                &[],
+                0,
+                width,
+                shimmer::ShimmerFrame::default(),
+            );
+            crate::team::strip_ansi(&buf)
+        };
+        assert!(row(&group, 80).contains("Edited src/chat.rs"));
+        group.actions[0].edit_ops = Some("compose, insert × 2".into());
+        let saved = serde_json::to_string(&group).unwrap();
+        let restored: Activity = serde_json::from_str(&saved).unwrap();
+        assert!(row(&restored, 80).contains("Edited (compose, insert × 2) src/chat.rs"));
+        assert!(row(&restored, 24).contains("Edited src/chat.rs"));
+    }
+    #[test]
     fn activity_renders_received_mail_alignment_truncation_and_round_trip() {
         use crate::{
             chat::{Action, ActionState, Activity},
@@ -4898,6 +4930,7 @@ mod tests {
         let group = Activity {
             actions: vec![
                 Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "send_message".into(),
@@ -4905,6 +4938,7 @@ mod tests {
                     state: ActionState::Succeeded,
                 },
                 Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "receive_mail".into(),
@@ -4932,6 +4966,7 @@ mod tests {
         // Single-row empty wait_agent and legacy wait_agent/team rendering.
         let empty_group = Activity {
             actions: vec![Action {
+                edit_ops: None,
                 at_ms: None,
                 exec: None,
                 name: "wait_agent".into(),
@@ -4949,6 +4984,7 @@ mod tests {
         let stop_group = Activity {
             actions: vec![
                 Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "stop_agent".into(),
@@ -4956,6 +4992,7 @@ mod tests {
                     state: ActionState::Running,
                 },
                 Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "stop_agent".into(),
@@ -4979,6 +5016,7 @@ mod tests {
         // Narrow widths preserve trailing (failed), +N, and no updates via compact().
         let failed_group = Activity {
             actions: vec![Action {
+                edit_ops: None,
                 at_ms: None,
                 exec: None,
                 name: "receive_mail".into(),
@@ -4995,6 +5033,7 @@ mod tests {
 
         let overflow_group = Activity {
             actions: vec![Action {
+                edit_ops: None,
                 at_ms: None,
                 exec: None,
                 name: "receive_mail".into(),
@@ -5021,6 +5060,7 @@ mod tests {
         chat.input(b"check\r");
         let mut renderer = Renderer::default();
         chat.progress(Started {
+            edit_ops: None,
             name: "wait_agent".into(),
             target: "team".into(),
         });
@@ -5064,6 +5104,7 @@ mod tests {
             Activity {
                 actions: vec![
                     Action {
+                        edit_ops: None,
                         at_ms: None,
                         exec: None,
                         name: "wait_agent".into(),
@@ -5071,6 +5112,7 @@ mod tests {
                         state: ActionState::Succeeded,
                     },
                     Action {
+                        edit_ops: None,
                         at_ms: None,
                         exec: None,
                         name: "receive_mail".into(),
@@ -5078,6 +5120,7 @@ mod tests {
                         state: ActionState::Succeeded,
                     },
                     Action {
+                        edit_ops: None,
                         at_ms: None,
                         exec: None,
                         name: "complete_agent".into(),
@@ -5085,6 +5128,7 @@ mod tests {
                         state: ActionState::Succeeded,
                     },
                     Action {
+                        edit_ops: None,
                         at_ms: None,
                         exec: None,
                         name: "receive_mail".into(),
@@ -5108,6 +5152,7 @@ mod tests {
         );
         let legacy_single = Activity {
             actions: vec![Action {
+                edit_ops: None,
                 at_ms: None,
                 exec: None,
                 name: restored_group.actions[0].name.clone(),
@@ -5184,6 +5229,7 @@ mod tests {
         // Single running action: only the label shifts across ticks; icon, gap, and target stay fixed.
         let single = Activity {
             actions: vec![Action {
+                edit_ops: None,
                 at_ms: None,
                 exec: None,
                 name: "exec".into(),
@@ -5215,6 +5261,7 @@ mod tests {
         // Empty target falls back to action.name in the target slot and stays unstyled.
         let fallback = Activity {
             actions: vec![Action {
+                edit_ops: None,
                 at_ms: None,
                 exec: None,
                 name: "context_recall".into(),
@@ -5233,6 +5280,7 @@ mod tests {
         let grouped = Activity {
             actions: vec![
                 Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "read".into(),
@@ -5240,6 +5288,7 @@ mod tests {
                     state: ActionState::Succeeded,
                 },
                 Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "wait_agent".into(),
@@ -5247,6 +5296,7 @@ mod tests {
                     state: ActionState::Running,
                 },
                 Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "edit".into(),
@@ -5285,6 +5335,7 @@ mod tests {
         let running_group = Activity {
             actions: vec![
                 Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "read".into(),
@@ -5292,6 +5343,7 @@ mod tests {
                     state: ActionState::Succeeded,
                 },
                 Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "exec".into(),
@@ -5299,6 +5351,7 @@ mod tests {
                     state: ActionState::Failed("Failed".into()),
                 },
                 Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "edit".into(),
@@ -5337,6 +5390,7 @@ mod tests {
         let done_group = Activity {
             actions: vec![
                 Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "read".into(),
@@ -5344,6 +5398,7 @@ mod tests {
                     state: ActionState::Succeeded,
                 },
                 Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "read".into(),
@@ -5374,6 +5429,7 @@ mod tests {
         {
             let narrow = Activity {
                 actions: vec![Action {
+                    edit_ops: None,
                     at_ms: None,
                     exec: None,
                     name: "wait_agent".into(),
@@ -5390,6 +5446,7 @@ mod tests {
         // Non-ASCII failure reason uses display width rather than byte length.
         let wide_fail = Activity {
             actions: vec![Action {
+                edit_ops: None,
                 at_ms: None,
                 exec: None,
                 name: "exec".into(),
@@ -5414,6 +5471,7 @@ mod tests {
         chat.input(b"hello world\r");
         chat.progress(Commentary("Earlier note".into()));
         chat.progress(Started {
+            edit_ops: None,
             name: "read".into(),
             target: "done.rs".into(),
         });
@@ -5423,6 +5481,7 @@ mod tests {
             target: None,
         });
         chat.progress(Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "sleep 1".into(),
         });
@@ -5526,6 +5585,7 @@ mod tests {
 
         // Same for Running -> Failed, then idle makes subsequent ticks empty.
         chat.progress(Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "false".into(),
         });
@@ -5550,6 +5610,7 @@ mod tests {
             Activity {
                 actions: vec![
                     Action {
+                        edit_ops: None,
                         at_ms: None,
                         exec: None,
                         name: "stop_agent".into(),
@@ -5557,6 +5618,7 @@ mod tests {
                         state: ActionState::Running,
                     },
                     Action {
+                        edit_ops: None,
                         at_ms: None,
                         exec: None,
                         name: "stop_agent".into(),
@@ -5612,6 +5674,7 @@ mod tests {
             chat.messages.push(('●', format!("line {i}")));
         }
         chat.progress(Started {
+            edit_ops: None,
             name: "read".into(),
             target: "tail.rs".into(),
         });
@@ -5657,6 +5720,7 @@ mod tests {
         let mut chat = Chat::default();
         chat.input(b"inspect\r");
         chat.progress(Started {
+            edit_ops: None,
             name: "read".into(),
             target: "x.rs".into(),
         });
@@ -5788,6 +5852,7 @@ mod tests {
         chat.restore_chat(dir).unwrap();
         chat.messages.push(('●', "background".into()));
         chat.progress(Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "sleep 5".into(),
         });
@@ -6072,6 +6137,7 @@ mod tests {
         assert!(comm.contains("Writing src/a.rs · 8 KB"));
         assert!(!comm.contains("Thinking…"));
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "write".into(),
             target: "src/a.rs".into(),
         });
@@ -6099,6 +6165,7 @@ mod tests {
         chat.waiting = true;
         chat.messages.push(('›', "update".into()));
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "read".into(),
             target: "a.rs".into(),
         });
@@ -6132,6 +6199,7 @@ mod tests {
 
         // Transition into 2 completed actions, then merge 2 pending calls directly into the list.
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "cargo check".into(),
         });
@@ -6201,6 +6269,7 @@ mod tests {
         // Merged 2 completed + 2 pending stays at the same total row count through Started/Finished.
         let merged_total = renderer.viewport.total;
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "write".into(),
             target: "src/x.rs".into(),
         });
@@ -6219,6 +6288,7 @@ mod tests {
         assert!(mf0.contains("Wrote") && mf0.contains("Running cargo test"));
         assert!(!mf0.contains("Thinking…"));
         chat.progress(Progress::Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "cargo test".into(),
         });
@@ -6251,6 +6321,7 @@ mod tests {
         );
 
         solo.progress(Progress::Started {
+            edit_ops: None,
             name: "write".into(),
             target: "src/x.rs".into(),
         });
@@ -6274,6 +6345,7 @@ mod tests {
         assert!(!f2.contains("Thinking…"), "{f2:?}");
 
         solo.progress(Progress::Started {
+            edit_ops: None,
             name: "exec".into(),
             target: "cargo test".into(),
         });
@@ -6326,6 +6398,7 @@ mod tests {
             commentary.messages.push(('›', "hi".into()));
             commentary.progress(Progress::Commentary(text.into()));
             commentary.progress(Progress::Started {
+                edit_ops: None,
                 name: "write".into(),
                 target: "src/a.rs".into(),
             });
@@ -6362,6 +6435,7 @@ mod tests {
         after_act.waiting = true;
         after_act.messages.push(('›', "hi".into()));
         after_act.progress(Progress::Started {
+            edit_ops: None,
             name: "read".into(),
             target: "a.rs".into(),
         });

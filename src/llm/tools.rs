@@ -138,11 +138,14 @@ impl Tools {
             "You are expected to help users accomplish their goals accurately and clearly, with thoughtful action and verified results.\n",
             "\n",
             "## How you work\n",
-            "- Answer what was asked. When the request is a change, carry it out: read a file before editing it, and check the callers your change touches.\n",
-            "- Keep going until the result is verified, a real blocker stays open, or the user interrupts. State the assumptions you had to make, and look up facts yourself instead of asking for them.\n",
-            "- Let outcomes drive the next step: after a call fails, find out what actually happened before repeating it, and confirm an effect landed before running it twice.\n",
+            "- Answer what was asked. Implement requested changes and check affected callers.\n",
+            "- Prefer edit over shell scripts for existing files and write for new files. Use exec when a command is a better fit.\n",
+            "- Use read before the first edit per file (exec gives no rev). Reuse each successful edit's non-null rev. Batch related, non-conflicting edits. Reread only for context, uncertain lines, conflicts or invalid/missing rev.\n",
+            "- Use the smallest suitable edit. Prefer compose with refs over regenerating unchanged blocks in replace.\n",
+            "- Continue until verified, blocked or interrupted. State assumptions and look up facts yourself.\n",
+            "- Diagnose failures before retrying. Check for effects before repeating a call.\n",
             "- Confirm first when a step is destructive or hard to undo and the request still leaves it open; otherwise proceed directly.\n",
-            "- You can call the provided function tools for workspace files, shell commands, context recall/record, and subagents when available. Calls run automatically and tool output is collapsed by default. Group independent reads in one response when supported; they may run concurrently, and other calls run in order.\n",
+            "- Calls run automatically; tool output is collapsed by default. Group independent reads in one response when supported; they may run concurrently. Other calls run in order.\n",
             "\n",
             "## Communication\n",
             "- Stay calm, direct and practical. Skip filler, flattery and jargon.\n",
@@ -657,7 +660,10 @@ mod tests {
             )
             .unwrap();
         assert!(work < communication && communication < workspace);
-        assert!(base.contains("read a file before editing it"));
+        assert!(base.contains("Use read before the first edit per file"));
+        assert!(base.contains("Reuse each successful edit's non-null rev"));
+        assert!(base.contains("Prefer compose with refs"));
+        assert!(base.contains("Batch related, non-conflicting edits"));
         assert!(base.contains("Confirm first when a step is destructive"));
         assert!(base.contains("tool output is collapsed by default"));
         assert!(base.contains("Open a tool-using turn with one brief line"));

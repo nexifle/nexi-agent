@@ -19,7 +19,7 @@ pub(super) fn specs() -> Result<[ToolSpec; 5], ToolError> {
     Ok([
         ToolSpec::new(
             "exec",
-            "Run one command in a fresh /bin/sh. Returns status, command_id and captured output. Use background=true to return without waiting.",
+            "Run one command in a fresh /bin/sh. Prefer edit for targeted file changes. Returns status, command_id and captured output. Use background=true to return without waiting.",
             object(
                 json!({
                     "command":{"type":"string","minLength":1},

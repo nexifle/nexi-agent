@@ -33,6 +33,7 @@ pub enum Progress {
     /// In-flight tool call preview while provider arguments are still streaming.
     Calling(Vec<StreamingCall>),
     Started {
+        edit_ops: Option<String>,
         name: String,
         target: String,
     },
@@ -70,6 +71,41 @@ const MAX_PARTIAL_TARGET_BYTES: usize = 4096;
 enum TargetSpec {
     Field(&'static str),
     Literal(&'static str),
+}
+
+// Only expose known operation names and counts, never provider-supplied text.
+fn edit_summary(name: &str, args: &Value) -> Option<String> {
+    if name != "edit" {
+        return None;
+    }
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for edit in args["edits"].as_array()? {
+        let op = edit["op"].as_str()?;
+        if !matches!(
+            op,
+            "compose" | "copy" | "wrap" | "insert" | "delete" | "replace" | "substitute"
+        ) {
+            return None;
+        }
+        if let Some((_, n)) = counts.iter_mut().find(|(key, _)| *key == op) {
+            *n += 1;
+        } else {
+            counts.push((op, 1));
+        }
+    }
+    (!counts.is_empty()).then(|| {
+        counts
+            .into_iter()
+            .map(|(op, n)| {
+                if n == 1 {
+                    op.to_owned()
+                } else {
+                    format!("{op} × {n}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
 }
 
 fn target_spec(name: &str) -> TargetSpec {
@@ -606,6 +642,7 @@ impl Calls {
                 TargetSpec::Field(field) => args[field].as_str().unwrap_or_default().to_owned(),
             };
             notify(Progress::Started {
+                edit_ops: edit_summary(&call.name, &args),
                 name: call.name.clone(),
                 target,
             })?;
@@ -708,14 +745,28 @@ impl Calls {
     }
 }
 
+const EDIT_DESCRIPTION: &str = r#"Edit an existing UTF-8 file atomically. First use the Revision from read as rev, then reuse the latest successful edit's non-null rev for this file. Use original 1-based inclusive line numbers throughout the batch.
+Choose the smallest operation:
+- substitute literal matches (exact expect count); insert new lines after N (0 at start); delete unwanted lines; copy to duplicate a block.
+- wrap to enclose a block with full opening/closing lines. Handles line breaks; indent adds spaces to nonblank lines:
+{"op":"wrap","range":[2,5],"before":"try {","after":"}","indent":2}
+- replace for entirely new content (preserves final terminator). Prefer compose over large replace to reorder blocks or mix unchanged refs with new text. Check ref bounds. Parts join exactly; refs retain line endings, text needs explicit newlines:
+{"op":"compose","range":[2,5],"parts":[{"ref":[4,5]},{"text":"run();\n"},{"ref":[2,3]}]}
+Keep targets disjoint. Each insert/copy point must be unique and outside other targets including boundaries ([2,5] excludes after 1 through 5). Merge touching insertions using wrap or compose.
+Specify newline for mixed endings when wrapping. Nonconflicting edits rebase by default. On conflict reread and revise. Omit include_diff unless needed."#;
 pub(super) fn definitions(api: Api, tools: &Tools, fallback: Option<&str>) -> Value {
     Value::Array(
         tools
             .specs()
             .map(|spec| {
+                let description = if spec.name() == "edit" {
+                    EDIT_DESCRIPTION
+                } else {
+                    spec.description()
+                };
                 json!({
                     "name":spec.name(),
-                    "description":spec.description(),
+                    "description":description,
                     "parameters":spec.input_schema()
                 })
             })
@@ -805,6 +856,7 @@ mod tests {
         assert_eq!(
             events[1],
             Progress::Started {
+                edit_ops: None,
                 name: "read".into(),
                 target: "missing".into()
             }
@@ -934,9 +986,15 @@ mod tests {
         let args = json!({"path":"file","rev":rev,"edits":[{"op":"replace","range":[1,1],"text":"edited"}]});
         let (result, _, _) = tools.execute("edit-id", "edit", &args.to_string(), 0);
         assert!(!result.is_error(), "{}", result.content());
+        let response: Value = serde_json::from_str(result.content()).unwrap();
+        let next_rev = response["rev"].as_str().unwrap();
+        assert_ne!(next_rev, rev);
+        let next = json!({"path":"file","rev":next_rev,"edits":[{"op":"replace","range":[1,1],"text":"edited again"}]});
+        let (result, _, _) = tools.execute("edit-again", "edit", &next.to_string(), 0);
+        assert!(!result.is_error(), "{}", result.content());
         assert_eq!(
             std::fs::read_to_string(dir.path().join("file")).unwrap(),
-            "edited\n"
+            "edited again\n"
         );
     }
 
@@ -959,6 +1017,20 @@ mod tests {
     }
 
     #[test]
+    fn edit_summary_counts_in_first_seen_order_without_leaking_arguments() {
+        let args = json!({"edits":[{"op":"compose","parts":[{"text":"private"}]},{"op":"insert"},{"op":"compose"}]});
+        assert_eq!(
+            edit_summary("edit", &args).as_deref(),
+            Some("compose × 2, insert")
+        );
+        assert_eq!(edit_summary("read", &args), None);
+        assert_eq!(
+            edit_summary("edit", &json!({"edits":[{"op":"private"}]})),
+            None
+        );
+    }
+
+    #[test]
     fn tool_descriptions_can_carry_the_workspace_for_both_apis() {
         let dir = tempfile::tempdir().unwrap();
         let tools = Tools::new(dir.path()).unwrap();
@@ -970,7 +1042,35 @@ mod tests {
                 assert!(function["description"].as_str().unwrap().contains(&prompt));
                 let schema = &function["parameters"];
                 match function["name"].as_str().unwrap() {
+                    "edit" => {
+                        let description = function["description"].as_str().unwrap();
+                        assert!(!description.contains("Read first."));
+                        assert!(description.contains("Prefer compose over large replace"));
+                        assert!(description.contains(r#"{"ref":[4,5]},{"text":"#));
+                        for op in [
+                            "substitute",
+                            "insert",
+                            "delete",
+                            "copy",
+                            "wrap",
+                            "replace",
+                            "compose",
+                        ] {
+                            assert!(EDIT_DESCRIPTION.contains(op));
+                        }
+                        assert!(description.contains("use the Revision from read"));
+                        assert!(
+                            description.contains("reuse the latest successful edit's non-null rev")
+                        );
+                        assert!(description.contains("1-based inclusive line numbers"));
+                    }
                     "exec" => {
+                        assert!(
+                            function["description"]
+                                .as_str()
+                                .unwrap()
+                                .contains("Prefer edit for targeted file changes")
+                        );
                         assert_eq!(schema["required"], json!(["command"]));
                         assert_eq!(schema["properties"]["background"]["default"], false);
                         assert_eq!(schema["properties"]["timeout_ms"]["minimum"], 0);
@@ -1207,7 +1307,7 @@ mod tests {
         let mut started = Vec::new();
         calls
             .run(Api::Responses, &tools, &mut body, "", false, |event| {
-                if let Progress::Started { name, target } = event {
+                if let Progress::Started { name, target, .. } = event {
                     started.push((name, target));
                 }
                 Ok(())
@@ -1261,6 +1361,7 @@ mod tests {
             events,
             vec![
                 Progress::Started {
+                    edit_ops: None,
                     name: "wait_agent".into(),
                     target: "team".into(),
                 },
@@ -1449,7 +1550,7 @@ mod tests {
         let mut started = Vec::new();
         calls
             .run(Api::Responses, &tools, &mut body, "", false, |event| {
-                if let Progress::Started { name, target } = event {
+                if let Progress::Started { name, target, .. } = event {
                     started.push((name, target));
                 }
                 Ok(())
