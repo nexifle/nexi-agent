@@ -454,6 +454,9 @@ impl Session {
                 let initial = images.len();
                 let mut attached = std::mem::take(&mut images);
                 attached.extend(pasted);
+                let prompt_tokens = std::cell::Cell::new(Some(
+                    crate::usage::StreamingEstimator::text(&prompt.text),
+                ));
                 let message = Message::User {
                     text: prompt.text,
                     images: attached,
@@ -461,25 +464,21 @@ impl Session {
                 // Measure arrival on the network thread, before UI batching.
                 let context = &tools.context;
                 let first = std::cell::Cell::new(None);
-                let bytes = std::cell::Cell::new(0u64);
+                let last_output = std::cell::Cell::new(0u64);
                 let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
                 let mut result = client.turn_with_usage(
                     std::slice::from_ref(&message),
                     &tools,
-                    |delta, usage| {
-                        if !delta.is_empty() {
+                    |delta, usage, output| {
+                        if !delta.is_empty() || last_output.get() != output {
                             let now = std::time::Instant::now();
                             let start = first.get().unwrap_or(now);
                             first.set(Some(start));
                             elapsed.set(now.duration_since(start));
-                            bytes.set(bytes.get() + delta.len() as u64);
+                            last_output.set(output);
                         }
-                        let estimate = Estimate::fallback(
-                            usage,
-                            context.borrow().estimate,
-                            bytes.get(),
-                            elapsed.get(),
-                        );
+                        let estimate =
+                            Estimate::fallback(usage, prompt_tokens.get(), output, elapsed.get());
                         publish(Event::Delta(delta.to_owned(), usage, estimate))
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
@@ -494,21 +493,22 @@ impl Session {
                                 | crate::llm::Progress::Completed(_)
                         ) {
                             first.set(None);
-                            bytes.set(0);
+                            last_output.set(0);
                             elapsed.set(std::time::Duration::ZERO);
                         }
                         publish(Event::Progress(progress))
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
-                    |usage, text_bytes| {
+                    |usage, output| {
+                        prompt_tokens.set(None);
                         let estimate = Estimate::fallback(
                             usage,
                             context.borrow().estimate,
-                            text_bytes,
+                            output,
                             elapsed.get(),
                         );
                         first.set(None);
-                        bytes.set(0);
+                        last_output.set(0);
                         elapsed.set(std::time::Duration::ZERO);
                         publish(Event::RequestUsage(usage, estimate))
                             .map_err(|_| anyhow::anyhow!("Session closed"))
@@ -519,7 +519,7 @@ impl Session {
                     reply.estimate = Estimate::fallback(
                         reply.usage,
                         context.borrow().estimate,
-                        reply.text.len() as u64,
+                        reply.estimated_output(),
                         elapsed.get(),
                     );
                 }
@@ -1338,6 +1338,9 @@ data: [DONE]
                     }
                     chat.update_usage(usage, estimate);
                     if text == "done" {
+                        assert_eq!(estimate.input, None);
+                        assert_eq!(chat.displayed_totals().input, Some(5980));
+                        assert_eq!(chat.displayed_totals().last_input, Some(5980));
                         assert_eq!(chat.displayed_totals().output, Some(21));
                         assert!(chat.displayed_totals().output_estimated);
                     }
@@ -1352,7 +1355,7 @@ data: [DONE]
         let mut frame = String::new();
         crate::view::footer(&mut frame, &chat, 160, 24);
         let plain = frame.replace("\x1b[0m", "").replace(crate::view::MUTED, "");
-        assert!(plain.contains("ctx 65%"), "{plain}");
+        assert!(plain.contains("ctx 64%"), "{plain}");
         assert!(plain.contains("↑ 12.4K  ↓ 120 · 12.5K tokens"), "{plain}");
         assert_eq!(chat.usage.total, Some(6500));
         assert_eq!(chat.usage.input, Some(6400));
@@ -1476,6 +1479,9 @@ data: [DONE]
                     output_estimated: false,
                     cached: None,
                     actual_input: Some(2200),
+                    cache_requests: 2,
+                    cache_hits: 0,
+                    last_input: Some(1200),
                 },
                 "{api:?}"
             );
@@ -1549,7 +1555,7 @@ data: [DONE]
         let mut frame = String::new();
         crate::view::footer(&mut frame, &chat, 180, 24);
         let plain = frame.replace("\x1b[0m", "").replace(crate::view::MUTED, "");
-        assert!(plain.contains("ctx 10%"), "{plain}");
+        assert!(plain.contains("ctx 9.8%"), "{plain}");
         assert!(plain.contains("↑ 199.5K  ↓ 1.5K · 201K tokens"), "{plain}");
     }
 

@@ -42,7 +42,7 @@ pub(super) fn summarize(
             &mut body,
             mode,
             &mut calls,
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
             |_| Ok(()),
             &tools.cancel,
         ) {

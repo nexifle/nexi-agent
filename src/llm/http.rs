@@ -107,7 +107,7 @@ mod tests {
                     &mut json!({"stream": true}),
                     Tristate::Auto,
                     &mut Calls::default(),
-                    |_, _| Ok(()),
+                    |_, _, _| Ok(()),
                     |_| Ok(()),
                     &flag,
                 );

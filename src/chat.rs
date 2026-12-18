@@ -874,6 +874,8 @@ impl Chat {
         };
         let changed = self.cache_target.as_ref().is_some_and(|old| *old != next);
         if changed {
+            self.totals.last_input = None;
+            self.in_flight.last_input = None;
             self.reset_cache();
         }
         self.cache_target = Some(next);

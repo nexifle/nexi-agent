@@ -523,17 +523,24 @@ impl Llm {
         emit: impl FnMut(&str, Usage) -> Result<()>,
         progress: impl FnMut(Progress) -> Result<()>,
     ) -> Result<Reply> {
-        self.turn_with_usage(incoming, tools, emit, progress, |_, _| Ok(()))
+        let mut emit = emit;
+        self.turn_with_usage(
+            incoming,
+            tools,
+            |text, usage, _| emit(text, usage),
+            progress,
+            |_, _| Ok(()),
+        )
     }
 
     /// Like [`Self::turn`], also reporting each completed intermediate request's
-    /// `(usage, reply_text_bytes)` before tool execution, mail supersession, or
+    /// `(usage, estimated_output_tokens)` before tool execution, mail supersession, or
     /// mid-turn steering. The final request is returned via `Ok(Reply)`.
     pub(crate) fn turn_with_usage(
         &self,
         incoming: &[Message],
         tools: &Tools,
-        mut emit: impl FnMut(&str, Usage) -> Result<()>,
+        mut emit: impl FnMut(&str, Usage, u64) -> Result<()>,
         mut progress: impl FnMut(Progress) -> Result<()>,
         mut on_intermediate: impl FnMut(Usage, u64) -> Result<()>,
     ) -> Result<Reply> {
@@ -560,7 +567,7 @@ impl Llm {
         &self,
         incoming: &[Message],
         tools: &Tools,
-        mut emit: impl FnMut(&str, Usage) -> Result<()>,
+        mut emit: impl FnMut(&str, Usage, u64) -> Result<()>,
         mut progress: impl FnMut(Progress) -> Result<()>,
         mut on_intermediate: impl FnMut(Usage, u64) -> Result<()>,
     ) -> Result<Reply> {
@@ -765,7 +772,7 @@ impl Llm {
             tools.context.borrow_mut().window.observe(&reply, estimate);
             let pending = calls.pending();
             if pending {
-                on_intermediate(reply.usage, reply.text.len() as u64)?;
+                on_intermediate(reply.usage, reply.estimated_output())?;
                 let mut round = json!({key: []});
                 let (observations, mut steered) = calls.run(
                     self.api,
@@ -815,7 +822,7 @@ impl Llm {
                 }
             }
             if let Some(mail) = mail {
-                on_intermediate(reply.usage, reply.text.len() as u64)?;
+                on_intermediate(reply.usage, reply.estimated_output())?;
                 progress(Progress::Superseded)?;
                 mail_event(mail, &mut progress)?;
                 steered.extend(tools.take_steers());
@@ -830,7 +837,7 @@ impl Llm {
                 }
                 if !steered.is_empty() {
                     ensure!(!tools.cancelled(), "Stopped by user");
-                    on_intermediate(reply.usage, reply.text.len() as u64)?;
+                    on_intermediate(reply.usage, reply.estimated_output())?;
                     deliver_steers(steered, Some(&reply), false, &mut progress)?;
                 } else {
                     ensure!(!tools.cancelled(), "Stopped by user");
@@ -855,7 +862,7 @@ impl Llm {
         body: &mut Value,
         mode: Tristate,
         calls: &mut Calls,
-        emit: impl FnMut(&str, Usage) -> Result<()>,
+        emit: impl FnMut(&str, Usage, u64) -> Result<()>,
         progress: impl FnMut(Progress) -> Result<()>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Reply> {
@@ -872,7 +879,7 @@ impl Llm {
         body: &mut Value,
         mode: Tristate,
         calls: &mut Calls,
-        emit: impl FnMut(&str, Usage) -> Result<()>,
+        emit: impl FnMut(&str, Usage, u64) -> Result<()>,
         progress: impl FnMut(Progress) -> Result<()>,
         session: &http::Session<'_>,
     ) -> Result<Reply> {

@@ -1,5 +1,6 @@
 //! Read server-sent events independently of HTTP chunk and UTF-8 boundaries.
 use super::{Api, Calls, Progress, Reply, StreamingCall, Usage};
+use crate::usage::StreamingEstimator;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::io::BufRead;
@@ -57,14 +58,21 @@ fn read(
     api: Api,
     emit: impl FnMut(&str, Usage) -> Result<()>,
 ) -> Result<Reply> {
-    read_with_calls(reader, api, &mut Calls::default(), emit, |_| Ok(()))
+    let mut emit = emit;
+    read_with_calls(
+        reader,
+        api,
+        &mut Calls::default(),
+        |text, usage, _| emit(text, usage),
+        |_| Ok(()),
+    )
 }
 
 pub(super) fn read_with_calls(
     reader: impl BufRead,
     api: Api,
     calls: &mut Calls,
-    mut emit: impl FnMut(&str, Usage) -> Result<()>,
+    mut emit: impl FnMut(&str, Usage, u64) -> Result<()>,
     mut progress: impl FnMut(Progress) -> Result<()>,
 ) -> Result<Reply> {
     let mut reply = Reply {
@@ -76,6 +84,9 @@ pub(super) fn read_with_calls(
     let mut data = String::new();
     let mut event = String::new();
     let mut finished = false;
+    let mut content = StreamingEstimator::default();
+    let mut reasoning = StreamingEstimator::default();
+    let mut arguments = StreamingEstimator::default();
     let mut throttle = CallThrottle::default();
     for line in reader.lines().chain(std::iter::once(Ok(String::new()))) {
         let line = line.context("Failed to read response stream")?;
@@ -133,6 +144,7 @@ pub(super) fn read_with_calls(
                 .unwrap_or(&chunk["usage"]),
         );
         let mut call_updated = false;
+        let before = reasoning.tokens() + arguments.tokens();
         let delta = match api {
             Api::ChatCompletions => {
                 let choice = &chunk["choices"][0];
@@ -144,6 +156,19 @@ pub(super) fn read_with_calls(
                     finished = true;
                 }
                 let part = &choice["delta"];
+                if let Some(text) = part["reasoning_content"]
+                    .as_str()
+                    .or_else(|| part["reasoning"].as_str())
+                {
+                    reasoning.consume(text);
+                }
+                if let Some(items) = part["tool_calls"].as_array() {
+                    for item in items {
+                        if let Some(fragment) = item["function"]["arguments"].as_str() {
+                            arguments.consume(fragment);
+                        }
+                    }
+                }
                 call_updated = calls.chat_delta(part);
                 part["content"]
                     .as_str()
@@ -151,11 +176,16 @@ pub(super) fn read_with_calls(
             }
             Api::Responses => match kind {
                 "response.output_text.delta" | "response.refusal.delta" => chunk["delta"].as_str(),
+                "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
+                    reasoning.consume(chunk["delta"].as_str().unwrap_or_default());
+                    None
+                }
                 "response.output_item.added" => {
                     call_updated = calls.response_item_added(&chunk);
                     None
                 }
                 "response.function_call_arguments.delta" => {
+                    arguments.consume(chunk["delta"].as_str().unwrap_or_default());
                     call_updated = calls.response_arguments_delta(&chunk);
                     None
                 }
@@ -183,15 +213,18 @@ pub(super) fn read_with_calls(
             },
         };
         let text = delta.unwrap_or_default();
-        if !text.is_empty() || usage != Usage::default() {
+        content.consume(text);
+        let hidden = reasoning.tokens() + arguments.tokens();
+        let grew = !text.is_empty() || hidden != before;
+        if grew || usage != Usage::default() {
             // A previous output snapshot no longer covers newly arrived text.
-            if !text.is_empty() {
+            if grew {
                 reply.usage.output = None;
                 reply.usage.total = None;
             }
             reply.usage.merge(usage);
             reply.text.push_str(text);
-            emit(text, reply.usage)?;
+            emit(text, reply.usage, content.tokens() + hidden)?;
         }
         if call_updated {
             throttle.emit(calls.streaming_calls(), Instant::now(), &mut progress)?;
@@ -208,6 +241,10 @@ pub(super) fn read_with_calls(
         calls.pending() || !reply.text.trim().is_empty(),
         "The provider returned no text"
     );
+    if reply.usage.output.is_none() {
+        reply.estimate.output =
+            Some(StreamingEstimator::text(&reply.text) + reasoning.tokens() + arguments.tokens());
+    }
     Ok(reply)
 }
 
@@ -215,6 +252,45 @@ pub(super) fn read_with_calls(
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn streaming_counts_reasoning_and_arguments_without_showing_them() {
+        let sse = r#"data: {"choices":[{"delta":{"reasoning_content":"a b"}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"test","arguments":"{}"}}]}}]}
+
+data: {"choices":[{"delta":{"content":"hello"}}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":8}}
+
+data: [DONE]
+
+"#;
+        let mut events = Vec::new();
+        let reply = read_with_calls(
+            sse.as_bytes(),
+            Api::ChatCompletions,
+            &mut Calls::default(),
+            |text, usage, tokens| {
+                events.push((text.to_owned(), usage.output, tokens));
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            events,
+            [
+                ("".into(), None, 2),
+                ("".into(), None, 3),
+                ("hello".into(), None, 5),
+                ("".into(), Some(8), 5)
+            ]
+        );
+        assert_eq!(reply.text, "hello");
+        assert_eq!(reply.usage.output, Some(8));
+        assert_eq!(reply.estimate.output, None);
+    }
 
     #[test]
     fn chat_handles_fragmented_utf8_crlf_comments_and_usage_after_finish() {
@@ -440,7 +516,7 @@ data: {"type":"response.completed","response":{"usage":{"output_tokens":2}}}
             responses_sse.as_bytes(),
             Api::Responses,
             &mut calls,
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
             |event| {
                 seen.push(event);
                 Ok(())
@@ -473,7 +549,7 @@ data: {"type":"response.completed","response":{"usage":{"output_tokens":2}}}
             chat_sse.as_bytes(),
             Api::ChatCompletions,
             &mut Calls::default(),
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
             |_| {
                 events += 1;
                 anyhow::bail!("cancelled")

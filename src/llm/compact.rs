@@ -126,7 +126,7 @@ impl Llm {
                 return Err(error.context("Automatic context compaction failed"));
             }
         };
-        usage(reply.usage, reply.text.len() as u64)?;
+        usage(reply.usage, reply.estimated_output())?;
         ensure!(!tools.cancelled(), "Stopped by user");
         tools.context.borrow_mut().ingest(
             &Message::Checkpoint {

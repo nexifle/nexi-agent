@@ -239,6 +239,11 @@ impl Chat {
             self.usage = usage;
             self.estimate = estimate;
             self.totals = totals;
+            // Older sessions only stored the latest request. After a target
+            // switch that snapshot can still belong to the previous model.
+            if cache_target.is_none() || totals.actual_input.is_some() {
+                self.totals.last_input = totals.last_input.or(usage.input);
+            }
             self.in_flight = SessionUsage::default();
             self.cache_target = cache_target;
             self.scroll = vec![Scroll::Bottom];
@@ -444,6 +449,9 @@ mod tests {
                 output_estimated: false,
                 cached: None,
                 actual_input: Some(100),
+                cache_requests: 1,
+                cache_hits: 0,
+                last_input: Some(100),
             }
         );
         assert_eq!(chat.displayed_totals(), chat.totals);
@@ -520,6 +528,40 @@ mod tests {
     }
 
     #[test]
+    fn resume_does_not_restore_context_from_the_previous_model() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        let target = |model| {
+            CacheTarget::new(
+                "test",
+                model,
+                crate::llm::Api::Responses,
+                "https://example.com/v1",
+            )
+        };
+        chat.sync_cache_target(Some(target("first")));
+        chat.input(b"hello\r");
+        chat.commit_usage(
+            Usage {
+                input: Some(550),
+                ..Default::default()
+            },
+            Estimate::default(),
+        );
+        assert!(chat.sync_cache_target(Some(target("second"))));
+        chat.save_chat().unwrap();
+        let path = chat.directory.as_ref().unwrap().path().to_owned();
+        drop(chat);
+        let mut loaded = Chat::default();
+        loaded
+            .restore_chat(SessionDir::resume(path).unwrap())
+            .unwrap();
+        assert_eq!(loaded.totals.input, Some(550));
+        assert_eq!(loaded.totals.last_input, None);
+        assert_eq!(loaded.totals.hit_rate(), None);
+    }
+
+    #[test]
     fn resume_handles_current_and_legacy_usage_records() {
         let root = tempfile::tempdir().unwrap();
 
@@ -587,6 +629,9 @@ mod tests {
                 output_estimated: true,
                 cached: Some(50),
                 actual_input: Some(1_200),
+                cache_requests: 2,
+                cache_hits: 1,
+                last_input: Some(700),
             }
         );
         assert_eq!(loaded.cache_target(), Some(&expected_target));
@@ -638,6 +683,8 @@ mod tests {
                 output_estimated: false,
                 cached: None,
                 actual_input: None,
+                last_input: Some(700),
+                ..Default::default()
             }
         );
         assert_eq!(v2.cache_target(), None);
@@ -696,6 +743,9 @@ mod tests {
                 output_estimated: false,
                 cached: Some(3_828),
                 actual_input: Some(180_992),
+                cache_requests: 1,
+                cache_hits: 1,
+                last_input: Some(180_992),
             }
         );
         assert_eq!(legacy.cache_target(), None);

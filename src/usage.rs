@@ -21,7 +21,8 @@ impl Usage {
             .or_else(|| input?.checked_add(output?));
         let cached = usage["input_tokens_details"]["cached_tokens"]
             .as_u64()
-            .or_else(|| usage["prompt_tokens_details"]["cached_tokens"].as_u64());
+            .or_else(|| usage["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| usage["prompt_cache_hit_tokens"].as_u64());
         let mut counts = Self {
             input,
             output,
@@ -61,6 +62,37 @@ impl Usage {
     }
 }
 
+/// Round each whitespace-delimited span up to four-byte units. Keep the
+/// partial unit across SSE events so transport fragmentation has no effect.
+#[derive(Default)]
+pub struct StreamingEstimator {
+    tokens: u64,
+    offset: u8,
+}
+
+impl StreamingEstimator {
+    pub fn consume(&mut self, text: &str) {
+        for byte in text.bytes() {
+            if byte.is_ascii_whitespace() || byte == 0x0b {
+                self.offset = 0;
+            } else {
+                self.tokens += u64::from(self.offset == 0);
+                self.offset = (self.offset + 1) % 4;
+            }
+        }
+    }
+
+    pub fn tokens(&self) -> u64 {
+        self.tokens
+    }
+
+    pub fn text(text: &str) -> u64 {
+        let mut estimator = Self::default();
+        estimator.consume(text);
+        estimator.tokens()
+    }
+}
+
 /// Local fallback for providers without live token counts. Keep estimates
 /// separate so they never enter cache accounting or override reported usage.
 #[derive(Default, Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -74,25 +106,13 @@ impl Estimate {
     pub fn fallback(
         actual: Usage,
         input: Option<u64>,
-        bytes: u64,
+        output: u64,
         elapsed: std::time::Duration,
     ) -> Self {
         Self {
             input: input.filter(|_| actual.input.is_none()),
-            output: (actual.output.is_none() && bytes > 0).then(|| bytes.div_ceil(4)),
+            output: (actual.output.is_none() && output > 0).then_some(output),
             elapsed,
-        }
-    }
-
-    pub fn counts(self, actual: Usage) -> Usage {
-        let input = actual.input.or(self.input);
-        let output = actual.output.or(self.output);
-        let total = actual.total.or_else(|| input?.checked_add(output?));
-        Usage {
-            input,
-            output,
-            total,
-            cached: actual.cached,
         }
     }
 
@@ -114,6 +134,12 @@ pub struct SessionUsage {
     pub cached: Option<u64>,
     #[serde(default)]
     pub actual_input: Option<u64>,
+    #[serde(default)]
+    pub cache_requests: u64,
+    #[serde(default)]
+    pub cache_hits: u64,
+    #[serde(default)]
+    pub last_input: Option<u64>,
 }
 
 impl SessionUsage {
@@ -140,6 +166,9 @@ impl SessionUsage {
             output_estimated,
             cached,
             actual_input,
+            cache_requests: u64::from(actual_input.is_some_and(|n| n > 0)),
+            cache_hits: u64::from(cached.is_some_and(|n| n > 0)),
+            last_input: actual.input,
         }
     }
 
@@ -161,6 +190,9 @@ impl SessionUsage {
             output_estimated: self.output_estimated || next.output_estimated,
             cached: sum(self.cached, next.cached),
             actual_input: sum(self.actual_input, next.actual_input),
+            cache_requests: self.cache_requests.saturating_add(next.cache_requests),
+            cache_hits: self.cache_hits.saturating_add(next.cache_hits),
+            last_input: next.last_input.or(self.last_input),
         }
     }
 
@@ -173,7 +205,14 @@ impl SessionUsage {
         .cache_rate()
     }
 
+    pub fn hit_rate(self) -> Option<f64> {
+        (self.cache_requests > 0 && self.cache_hits <= self.cache_requests)
+            .then(|| 100.0 * self.cache_hits as f64 / self.cache_requests as f64)
+    }
+
     pub fn reset_cache(&mut self) {
+        self.cache_requests = 0;
+        self.cache_hits = 0;
         self.cached = None;
         self.actual_input = None;
     }
@@ -188,6 +227,17 @@ impl SessionUsage {
     }
 }
 
+impl Reply {
+    pub fn estimated_output(&self) -> u64 {
+        if self.usage.output.is_some() {
+            return 0;
+        }
+        self.estimate
+            .output
+            .unwrap_or_else(|| StreamingEstimator::text(&self.text))
+    }
+}
+
 pub struct Reply {
     pub estimate: Estimate,
     pub text: String,
@@ -199,6 +249,37 @@ pub struct Reply {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn estimates_spans_independently_of_stream_boundaries() {
+        let text = "a b   abcde\n🌍";
+        for (split, _) in text.char_indices() {
+            let mut estimator = StreamingEstimator::default();
+            estimator.consume(&text[..split]);
+            estimator.consume(&text[split..]);
+            assert_eq!(estimator.tokens(), 5);
+        }
+    }
+
+    #[test]
+    fn cache_hits_count_requests_once_and_exclude_unreported_input() {
+        let mut totals = SessionUsage::default();
+        for value in [
+            json!({"prompt_tokens":100,"prompt_cache_hit_tokens":20}),
+            json!({"input_tokens":900,"input_tokens_details":{"cached_tokens":0}}),
+            json!({"prompt_tokens":10,"prompt_cache_hit_tokens":11}),
+            json!({"prompt_cache_hit_tokens":2}),
+        ] {
+            totals.add(SessionUsage::from_request(
+                Usage::parse(&value),
+                Estimate::default(),
+            ));
+        }
+        assert_eq!(totals.hit_rate(), Some(50.0));
+        assert_eq!(totals.cache_rate(), Some(2.0));
+        totals.reset_cache();
+        assert_eq!(totals.hit_rate(), None);
+    }
 
     #[test]
     fn reported_totals_and_partial_counts_take_priority_over_estimates() {
@@ -304,6 +385,7 @@ mod tests {
             output_estimated: false,
             cached: Some(u64::MAX),
             actual_input: Some(u64::MAX),
+            ..Default::default()
         };
         assert_eq!(max.total(), Some(u64::MAX));
         assert_eq!(max.plus(max).input, Some(u64::MAX));
@@ -451,6 +533,7 @@ mod tests {
                 output_estimated: true,
                 cached: None,
                 actual_input: None,
+                ..Default::default()
             }
         );
     }

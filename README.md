@@ -327,21 +327,26 @@ Hold Shift to select text with the mouse if your terminal supports it.
 
 ## Session status
 
-The footer shows `(Provider) Model`, thinking effort, and session and request statistics on the left. Per-request statistics (`ctx`, `tok/s`) remain on the latest *delivered* request snapshot until the next request provides new data; if a stream retries or fails mid-stream after emitting a delta, those fields show that delivered snapshot while in-flight counts are discarded from cumulative `↑`, `↓`, `tokens`, and `cache`. Nexi uses configured display names when available. Otherwise it shows the provider key and the final segment of the model ID. The working directory stays on the right, with `~` for the home directory. `local` means there is no LLM connection. `default` means the provider controls the effort and has not reported its value.
+The footer shows `(Provider) Model`, thinking effort, and session and request statistics on the left. When a request fails or retries, the footer drops its in-flight counts and restores the previous context reading. Nexi uses configured display names when available. Otherwise it shows the provider key and the final segment of the model ID. The working directory stays on the right, with `~` for the home directory. `local` means there is no LLM connection. `default` means the provider controls the effort and has not reported its value.
 
 | Indicator | Meaning |
 | --- | --- |
-| `ctx` | Latest request’s total tokens as a percentage of configured model capacity, capped at 100% |
+| `ctx` | Most recent provider-reported input divided by configured model capacity, capped at 100%. Hidden until both values are available. |
 | `↑` / `↓` | Cumulative input and output tokens across all `supervisor` requests in the session (including resubmitted history and the active in-flight request) |
 | `tokens` | Cumulative `↑ + ↓` tokens for the session |
-| `tok/s` | Latest request’s average output tokens per second from the first to the latest text chunk. Hidden for streams shorter than 50 ms. |
-| `cache` | Cumulative token-weighted percentage of provider-reported input tokens served from the provider cache across `supervisor` requests (hidden when zero; estimated-only inputs excluded) |
+| `tok/s` | Latest request’s average output tokens per second from the first to the latest output update. Hidden for streams shorter than 50 ms. |
+| `cache` | Share of input tokens served from the provider cache across completed requests |
+| `hit` | Share of completed requests with at least one cached input token |
 
-Each tool follow-up, steer, or mail-superseded round starts a new request. `ctx` and `tok/s` reflect only the latest request so repeated history is not double-counted against the context window. `↑`, `↓`, and `tokens` accumulate across turns and compactions, persist across `/resume`, and reset on `/new` or `/clear`. `cache` is likewise cumulative across turns and compactions and survives `/resume` (when the target matches) and `/effort` changes, resetting on provider, endpoint, protocol, or model changes or on `/new` or `/clear` (leaving `↑`, `↓`, and `tokens` intact on target switches).
+While streaming, `ctx` stays at the last reported input count until the provider supplies a new one. Output and local estimates never increase this percentage. Automatic compaction uses its own budget, which includes output and tool results.
 
-A `~` marks estimates based on roughly four UTF-8 bytes per token. Input estimates use the projected request including protocol overhead and reserve 1,024 tokens per image. Provider counts replace estimates as they arrive and are the only inputs counted in `cache`; if any committed request omits usage for a field, that field’s cumulative total stays marked with `~` for the rest of the session.
+Each tool follow-up, steer, or mail-superseded round starts a new request. `↑`, `↓`, and `tokens` accumulate across turns and compactions, persist across `/resume`, and reset on `/new` or `/clear`. Switching provider, endpoint, protocol, or model resets the context and cache readings while preserving session token totals.
 
-Nexi abbreviates large counts (for example, `125.4K` for 125,400 tokens) and hides the cache rate when it is zero. Statistics appear next to the model and thinking effort and wrap when space runs out. The footer hides below 28 columns or 8 rows.
+A `~` marks estimates. While waiting for usage, Nexi counts the submitted prompt once and estimates streamed text, reasoning, and tool arguments separately. Each whitespace-delimited span uses one token per four UTF-8 bytes, rounded up across chunk boundaries. Provider counts replace estimates as they arrive. If a completed request omits input usage, Nexi estimates that request from its projected body, including protocol overhead and 1,024 tokens per image. A cumulative total stays marked with `~` if any contributing request used an estimate.
+
+Both cache percentages use completed requests with positive reported input. Missing cache reads count as zero. Invalid counts above the input size are excluded. For example, if one of two equal-sized requests reads half its input from cache and the other reads none, the footer shows `cache 25% · hit 50%`. Sessions saved before request counts were tracked start collecting `hit` on their next request.
+
+Nexi abbreviates large counts (for example, `125.4K` for 125,400 tokens) and hides zero cache percentages. Statistics appear next to the model and thinking effort and wrap when space runs out. The footer hides below 28 columns or 8 rows.
 
 Replace `MODEL-ID` with your model ID and adjust the capacity to match your endpoint. Set `reasoning_effort` only for models that support it. Nexi sends the value to the API.
 
