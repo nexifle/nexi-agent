@@ -142,7 +142,7 @@ impl Api {
                     json!({"type":"image_url","image_url":{"url":url}})
                 }
                 Self::Responses => {
-                    json!({"type":"input_image","image_url":url,"detail":"auto"})
+                    json!({"type":"input_image","image_url":url})
                 }
             });
         }
@@ -1162,8 +1162,8 @@ mod tests {
             body["input"][3]["content"],
             json!([
                 {"type":"input_text","text":"look"},
-                {"type":"input_image","image_url":"data:image/gif;base64,R0lGODlh","detail":"auto"},
-                {"type":"input_image","image_url":"data:image/jpeg;base64,/9j/","detail":"auto"}
+                {"type":"input_image","image_url":"data:image/gif;base64,R0lGODlh"},
+                {"type":"input_image","image_url":"data:image/jpeg;base64,/9j/"}
             ])
         );
     }
