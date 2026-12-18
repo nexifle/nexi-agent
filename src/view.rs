@@ -255,84 +255,94 @@ fn write_gutter(frame: &mut String, color: &str, icon: &str) {
     write!(frame, " {color}{icon}{BASE} ").unwrap();
 }
 
-fn activity_row_is_animated(group: &crate::chat::Activity, row: usize) -> bool {
+fn merged_pending_id(chat: &Chat) -> Option<usize> {
+    (!chat.pending_calls.is_empty())
+        .then(|| chat.last_activity().map(|(id, _)| id))
+        .flatten()
+}
+
+fn merges_pending_into_last_activity(chat: &Chat) -> bool {
+    merged_pending_id(chat).is_some()
+}
+
+fn activity_row_is_animated(group: &crate::chat::Activity, pending_len: usize, row: usize) -> bool {
     if row == usize::MAX {
         return false;
     }
-    let tree = group.actions.len() > 1;
+    let tree = group.actions.len() + pending_len > 1;
     if tree && row == 0 {
-        return group.running();
+        return group.running() || pending_len > 0;
     }
-    group
-        .actions
-        .get(row - usize::from(tree))
-        .is_some_and(|action| action.state == crate::chat::ActionState::Running)
+    let index = row - usize::from(tree);
+    if index >= group.actions.len() {
+        return index < group.actions.len() + pending_len;
+    }
+    group.actions[index].state == crate::chat::ActionState::Running
+}
+
+fn activity_row_is_pending(group_len: usize, pending_len: usize, row: usize) -> bool {
+    if pending_len == 0 || row == usize::MAX {
+        return false;
+    }
+    let tree = group_len + pending_len > 1;
+    if tree && row == 0 {
+        return false;
+    }
+    let index = row - usize::from(tree);
+    index >= group_len && index < group_len + pending_len
 }
 
 fn activity_row_count(count: usize) -> usize {
     count + usize::from(count > 1)
 }
 
-fn pending_activity(calls: &[crate::llm::StreamingCall]) -> crate::chat::Activity {
-    let actions = calls
+fn pending_actions(calls: &[crate::llm::StreamingCall]) -> Vec<crate::chat::Action> {
+    calls
         .iter()
         .map(|call| {
             let show_size = call.bytes >= 256
                 && ((call.name_ready && matches!(call.name.as_str(), "write" | "edit"))
                     || call.target.is_empty());
             let size = show_size.then(|| format_bytes(call.bytes));
-            let mut parts: Vec<&str> = Vec::new();
-            if call.name_ready && !call.name.is_empty() {
-                parts.push(&call.name);
-            }
-            if !call.target.is_empty() {
-                parts.push(&call.target);
-            }
-            if let Some(size) = &size {
-                parts.push(size);
-            }
+            let target = match (call.target.is_empty(), size) {
+                (true, None) => String::new(),
+                (true, Some(size)) => size,
+                (false, None) => call.target.clone(),
+                (false, Some(size)) => format!("{} · {size}", call.target),
+            };
             crate::chat::Action {
                 name: if call.name_ready {
                     call.name.clone()
                 } else {
                     String::new()
                 },
-                target: parts.join(" · "),
+                target,
                 state: crate::chat::ActionState::Running,
             }
         })
-        .collect();
-    crate::chat::Activity {
-        actions,
-        failures: 0,
-    }
+        .collect()
 }
 
 fn draw_activity(
     frame: &mut String,
     group: &crate::chat::Activity,
+    pending: &[crate::chat::Action],
     row: usize,
     width: usize,
     shimmer: shimmer::ShimmerFrame,
-    preparing: bool,
 ) {
     // The sentinel offset marks the blank padding rows around the block.
     if row == usize::MAX {
         return;
     }
     use crate::chat::ActionState::*;
-    let count = group.actions.len();
+    let count = group.actions.len() + pending.len();
     let tree = count > 1;
+    let is_running = group.running() || !pending.is_empty();
     let failed = "\x1b[31m";
     let success = "\x1b[32m";
     if tree && row == 0 {
-        if preparing {
-            let title = format!("{count} actions · preparing");
-            write_gutter(frame, ACCENT, spinner_glyph(shimmer));
-            write!(frame, "{MUTED}{}{RESET}", prefix(&title, width)).unwrap();
-            return;
-        }
-        let (icon, color) = if group.running() {
+        let (icon, color) = if is_running {
             (spinner_glyph(shimmer), ACCENT)
         } else if group.failures > 0 {
             ("!", failed)
@@ -345,7 +355,7 @@ fn draw_activity(
         } else {
             String::new()
         };
-        if !group.running() {
+        if !is_running {
             let mut counts = [0usize; 4];
             for action in &group.actions {
                 match action.name.as_str() {
@@ -373,7 +383,11 @@ fn draw_activity(
         return;
     }
     let index = row - usize::from(tree);
-    let action = &group.actions[index];
+    let (action, is_pending) = if let Some(action) = group.actions.get(index) {
+        (action, false)
+    } else {
+        (&pending[index - group.actions.len()], true)
+    };
     let (icon, color) = match &action.state {
         Running => (spinner_glyph(shimmer), ACCENT),
         Failed(_) => ("×", failed),
@@ -399,16 +413,12 @@ fn draw_activity(
         "complete_agent" => ("Completing", "Completed"),
         _ => ("Calling", "Called"),
     };
-    let label = if preparing {
-        "Preparing"
-    } else {
-        match &action.state {
-            Running => active,
-            Failed(reason) => reason.as_str(),
-            Succeeded => done,
-        }
+    let label = match &action.state {
+        Running => active,
+        Failed(reason) => reason.as_str(),
+        Succeeded => done,
     };
-    let target = if action.target.is_empty() && !preparing {
+    let target = if action.target.is_empty() && !is_pending {
         &action.name
     } else {
         &action.target
@@ -448,7 +458,7 @@ struct History {
     // Largest unwrapped paragraph. Wider terminals can reuse the same offsets.
     max_width: usize,
     indexed: usize,
-    stream: Option<(usize, usize)>,
+    stream: Option<(usize, usize, usize)>,
     parsed: usize,
     documents: BTreeMap<usize, Document>,
     // Each message already implies one line. Only continuations need offsets.
@@ -501,22 +511,30 @@ impl History {
         // Only the current text or activity block changes in place.
         let stream = chat
             .streaming
-            .map(|id| (id, chat.messages[id].1.len()))
+            .map(|id| (id, chat.messages[id].1.len(), 0))
             .or_else(|| {
-                chat.last_activity()
-                    .map(|(id, group)| (id, group.actions.len() * 2 + usize::from(group.running())))
+                chat.last_activity().map(|(id, group)| {
+                    (
+                        id,
+                        group.actions.len() * 2 + usize::from(group.running()),
+                        chat.pending_calls.len(),
+                    )
+                })
             });
         if self.stream != stream {
-            if let Some((id, _)) = self.stream {
+            for &(id, _, _) in self.stream.iter().chain(stream.iter()) {
                 self.indexed = self.indexed.min(id);
                 self.parsed = self.parsed.min(id);
-                self.extra
-                    .truncate(self.extra.partition_point(|&(msg, _)| msg < id));
             }
+            let cut = self.parsed;
+            self.extra
+                .truncate(self.extra.partition_point(|&(msg, _)| msg < cut));
+            let _ = self.documents.split_off(&cut);
             self.stream = stream;
         }
         self.width = width;
         self.padded = padded;
+        let merged_id = merged_pending_id(chat);
         for (id, (mark, text)) in chat.messages.iter().enumerate().skip(self.parsed) {
             let pad = padded && has_padding(*mark);
             // Share padding only on the same background. A user bubble's
@@ -540,8 +558,13 @@ impl History {
                 }
             }
             if let Some(group) = chat.activities.get(&id) {
+                let pending = if merged_id == Some(id) {
+                    chat.pending_calls.len()
+                } else {
+                    0
+                };
                 // The implicit row is either the first activity row or top padding.
-                let rows = activity_row_count(group.actions.len());
+                let rows = activity_row_count(group.actions.len() + pending);
                 self.extra
                     .extend((1..rows + usize::from(pad)).map(|row| (id, row)));
                 if pad {
@@ -588,6 +611,9 @@ impl History {
         }
     }
     fn virtual_tail_count(&self, chat: &Chat) -> (usize, usize) {
+        if merges_pending_into_last_activity(chat) {
+            return (0, 0);
+        }
         let rows = if !chat.pending_calls.is_empty() {
             activity_row_count(chat.pending_calls.len())
         } else if chat.is_waiting_row() {
@@ -927,7 +953,7 @@ struct Viewport {
     height: usize,
     waiting: bool,
     retry_epoch: usize,
-    stream: Option<(usize, usize)>,
+    stream: Option<(usize, usize, usize)>,
     feedback: Option<(usize, bool)>,
     shimmer_tick: u64,
     pending_epoch: u64,
@@ -965,7 +991,9 @@ impl Viewport {
         }
         let blank = self.height.saturating_sub(self.total);
         let bar = thumb(self.top, self.total, self.height);
-        let mut pending_group = None;
+        let merged_id = merged_pending_id(chat);
+        let empty = crate::chat::Activity::default();
+        let mut pending_buf = None;
         let mut painted = false;
         for row in blank..self.height {
             let index = self.top + row - blank;
@@ -977,17 +1005,20 @@ impl Viewport {
                         draw_waiting_row(frame, None, history.width, shimmer);
                     }
                     VirtualRow::Pending(pending_row) => {
+                        if !animate
+                            && !activity_row_is_pending(0, chat.pending_calls.len(), pending_row)
+                        {
+                            continue;
+                        }
                         write!(frame, "\x1b[{};1H{BASE}", row + 1).unwrap();
-                        let group = pending_group
-                            .get_or_insert_with(|| pending_activity(&chat.pending_calls));
-                        draw_activity(frame, group, pending_row, history.width, shimmer, true);
+                        let pending = pending_buf
+                            .get_or_insert_with(|| pending_actions(&chat.pending_calls))
+                            .as_slice();
+                        draw_activity(frame, &empty, pending, pending_row, history.width, shimmer);
                     }
                     VirtualRow::Waiting => continue,
                 }
             } else {
-                if !animate {
-                    continue;
-                }
                 let (id, start) = history.start(index);
                 let Some(group) = chat.activities.get(&id) else {
                     continue;
@@ -996,11 +1027,27 @@ impl Viewport {
                     continue;
                 }
                 let offset = start - usize::from(history.padded);
-                if !activity_row_is_animated(group, offset) {
+                let row_pending_len = if merged_id == Some(id) {
+                    chat.pending_calls.len()
+                } else {
+                    0
+                };
+                let should_paint = (animate
+                    && activity_row_is_animated(group, row_pending_len, offset))
+                    || (pending_changed
+                        && activity_row_is_pending(group.actions.len(), row_pending_len, offset));
+                if !should_paint {
                     continue;
                 }
+                let pending = if row_pending_len > 0 {
+                    pending_buf
+                        .get_or_insert_with(|| pending_actions(&chat.pending_calls))
+                        .as_slice()
+                } else {
+                    &[]
+                };
                 write!(frame, "\x1b[{};1H{BASE}", row + 1).unwrap();
-                draw_activity(frame, group, offset, history.width, shimmer, false);
+                draw_activity(frame, group, pending, offset, history.width, shimmer);
             }
             frame.push_str("\x1b[K");
             if !bar.is_empty() {
@@ -1063,7 +1110,9 @@ impl Viewport {
         } else {
             links.clear();
         }
-        let mut pending_group = None;
+        let merged_id = merged_pending_id(chat);
+        let empty = crate::chat::Activity::default();
+        let mut pending_buf = None;
         for row in 0..height {
             let old = row.wrapping_add_signed(delta);
             if shift && old < height && old != 0 && row != 0 {
@@ -1084,9 +1133,17 @@ impl Viewport {
                             draw_waiting_row(frame, chat.retry.as_deref(), history.width, shimmer);
                         }
                         VirtualRow::Pending(pending_row) => {
-                            let group = pending_group
-                                .get_or_insert_with(|| pending_activity(&chat.pending_calls));
-                            draw_activity(frame, group, pending_row, history.width, shimmer, true);
+                            let pending = pending_buf
+                                .get_or_insert_with(|| pending_actions(&chat.pending_calls))
+                                .as_slice();
+                            draw_activity(
+                                frame,
+                                &empty,
+                                pending,
+                                pending_row,
+                                history.width,
+                                shimmer,
+                            );
                         }
                     }
                     if !bar.is_empty() {
@@ -1106,7 +1163,14 @@ impl Viewport {
                 let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
                 if let Some(group) = chat.activities.get(&id) {
                     if mark == '◆' {
-                        draw_activity(frame, group, offset, history.width, shimmer, false);
+                        let pending = if merged_id == Some(id) {
+                            pending_buf
+                                .get_or_insert_with(|| pending_actions(&chat.pending_calls))
+                                .as_slice()
+                        } else {
+                            &[]
+                        };
+                        draw_activity(frame, group, pending, offset, history.width, shimmer);
                     }
                 } else if user {
                     write!(frame, "{surface}\x1b[K").unwrap();
@@ -3718,10 +3782,10 @@ mod tests {
             draw_activity(
                 &mut buf,
                 group,
+                &[],
                 row,
                 width,
                 shimmer::ShimmerFrame::default(),
-                false,
             );
             crate::team::strip_ansi(&buf)
         };
@@ -3974,6 +4038,7 @@ mod tests {
             draw_activity(
                 &mut out,
                 group,
+                &[],
                 row,
                 width,
                 ShimmerFrame {
@@ -3984,7 +4049,6 @@ mod tests {
                         accent: Some([240, 198, 116]),
                     },
                 },
-                false,
             );
             out
         };
@@ -4076,7 +4140,7 @@ mod tests {
             render_row(&grouped, 3, 50, 0, ColorLevel::TrueColor),
             render_row(&grouped, 3, 50, 4, ColorLevel::TrueColor)
         );
-        assert!(!activity_row_is_animated(&grouped, 0));
+        assert!(!activity_row_is_animated(&grouped, 0, 0));
 
         // Grouped running activity: header spinner rotates in ACCENT while title stays static MUTED;
         // branch chars and completed/failed siblings stay untouched.
@@ -4100,10 +4164,10 @@ mod tests {
             ],
             failures: 1,
         };
-        assert!(activity_row_is_animated(&running_group, 0));
-        assert!(!activity_row_is_animated(&running_group, 1));
-        assert!(!activity_row_is_animated(&running_group, 2));
-        assert!(activity_row_is_animated(&running_group, 3));
+        assert!(activity_row_is_animated(&running_group, 0, 0));
+        assert!(!activity_row_is_animated(&running_group, 0, 1));
+        assert!(!activity_row_is_animated(&running_group, 0, 2));
+        assert!(activity_row_is_animated(&running_group, 0, 3));
         assert_eq!(
             render_row(&running_group, 0, 50, 0, ColorLevel::TrueColor),
             format!(" {ACCENT}⠋{BASE} {MUTED}3 actions · 1 failed{RESET}")
@@ -4137,7 +4201,7 @@ mod tests {
             ],
             failures: 0,
         };
-        assert!(!activity_row_is_animated(&done_group, 0));
+        assert!(!activity_row_is_animated(&done_group, 0, 0));
         assert_eq!(
             render_row(&done_group, 0, 50, 0, ColorLevel::TrueColor),
             format!(" \x1b[32m✓{BASE} {MUTED}2 reads{RESET}")
@@ -4227,6 +4291,7 @@ mod tests {
                         && (!renderer.history.padded || start > 0)
                         && activity_row_is_animated(
                             group,
+                            0,
                             start - usize::from(renderer.history.padded),
                         )
                 })
@@ -4577,15 +4642,16 @@ mod tests {
             accent: Some([240, 198, 116]),
         };
         let render_pending = |calls: &[StreamingCall], row: usize, width: usize, tick: u64| {
-            let group = pending_activity(calls);
+            let empty = crate::chat::Activity::default();
+            let pending = pending_actions(calls);
             let mut out = String::new();
             draw_activity(
                 &mut out,
-                &group,
+                &empty,
+                &pending,
                 row,
                 width,
                 ShimmerFrame { tick, style },
-                true,
             );
             out
         };
@@ -4597,26 +4663,28 @@ mod tests {
             bytes,
         };
 
-        // Split/unready name is suppressed; size shown only once >= 256 B.
+        // Split/unready name renders as Calling without leaking "wr"; size shown once >= 256 B.
         assert_eq!(
             crate::team::strip_ansi(&render_pending(&[call(0, "wr", false, "", 12)], 0, 60, 0)),
-            " ⠋ Preparing"
+            " ⠋ Calling"
         );
         assert_eq!(
             crate::team::strip_ansi(&render_pending(&[call(0, "wr", false, "", 512)], 0, 60, 0)),
-            " ⠋ Preparing 512 B"
+            " ⠋ Calling 512 B"
         );
 
-        // write/edit show size >= 256 B; empty-target tools show size >= 256 B; non-empty exec omits it.
+        // Normal active labels without Preparing or "{name} · " prefix; write/edit and
+        // empty-target tools show size >= 256 B while non-empty exec/read omit it.
         let write0 = render_pending(&[call(0, "write", true, "src/app.rs", 2458)], 0, 60, 0);
         let write1 = render_pending(&[call(0, "write", true, "src/app.rs", 2458)], 0, 60, 1);
         assert_ne!(write0, write1);
         assert_eq!(
             crate::team::strip_ansi(&write0),
-            " ⠋ Preparing write · src/app.rs · 2.4 KB"
+            " ⠋ Writing src/app.rs · 2.4 KB"
         );
+        assert!(!write0.contains("Preparing"));
         assert!(
-            write0.ends_with(&format!("\x1b[22;39m write · src/app.rs · 2.4 KB{RESET}")),
+            write0.ends_with(&format!("\x1b[22;39m src/app.rs · 2.4 KB{RESET}")),
             "{write0:?}"
         );
         assert_eq!(
@@ -4626,15 +4694,16 @@ mod tests {
                 60,
                 0
             )),
-            " ⠋ Preparing write · 2 KB"
+            " ⠋ Writing 2 KB"
         );
+        // Empty pending target suppresses the &action.name fallback (no "Writing write").
         assert_eq!(
             crate::team::strip_ansi(&render_pending(&[call(0, "write", true, "", 12)], 0, 60, 0)),
-            " ⠋ Preparing write"
+            " ⠋ Writing"
         );
         assert_eq!(
             crate::team::strip_ansi(&render_pending(&[call(0, "exec", true, "", 512)], 0, 60, 0)),
-            " ⠋ Preparing exec · 512 B"
+            " ⠋ Running 512 B"
         );
         assert_eq!(
             crate::team::strip_ansi(&render_pending(
@@ -4643,7 +4712,7 @@ mod tests {
                 60,
                 0
             )),
-            " ⠋ Preparing exec · cargo test"
+            " ⠋ Running cargo test"
         );
         assert_eq!(
             crate::team::strip_ansi(&render_pending(
@@ -4652,7 +4721,7 @@ mod tests {
                 60,
                 0
             )),
-            " ⠋ Preparing read · src/main.rs"
+            " ⠋ Reading src/main.rs"
         );
 
         // exec tail-truncates while write head-truncates preserving the trailing size suffix.
@@ -4683,22 +4752,22 @@ mod tests {
         ));
         assert!(narrow_write.ends_with("2.4 KB"), "{narrow_write:?}");
 
-        // Grouped pending batch shows "{count} actions · preparing" in static MUTED + spinner.
+        // Grouped pending batch uses standard "{count} actions" header with spinner + normal labels.
         let batch = [
             call(0, "write", true, "a.rs", 1024),
             call(1, "wait_agent", true, "team", 2),
         ];
         assert_eq!(
             render_pending(&batch, 0, 60, 2),
-            format!(" {ACCENT}⠹{BASE} {MUTED}2 actions · preparing{RESET}")
+            format!(" {ACCENT}⠹{BASE} {MUTED}2 actions{RESET}")
         );
         assert_eq!(
             crate::team::strip_ansi(&render_pending(&batch, 1, 60, 2)),
-            " ├ Preparing write · a.rs · 1 KB"
+            " ├ Writing a.rs · 1 KB"
         );
         assert_eq!(
             crate::team::strip_ansi(&render_pending(&batch, 2, 60, 2)),
-            " └ Preparing wait_agent · team"
+            " └ Waiting for team"
         );
     }
 
@@ -4720,7 +4789,7 @@ mod tests {
         let size = (60, 12);
         let _ = renderer.render(&mut chat, size);
 
-        // First pending call appears beneath streaming ● (not muted ◦).
+        // First pending call appears beneath streaming ● (not muted ◦) with its normal label.
         chat.progress(Progress::Calling(vec![StreamingCall {
             index: 0,
             name: "write".into(),
@@ -4732,10 +4801,8 @@ mod tests {
         let plain = crate::team::strip_ansi(&frame);
         assert!(plain.contains("● Applying layout update…"), "{plain:?}");
         assert!(!plain.contains("◦ Applying layout update…"), "{plain:?}");
-        assert!(
-            plain.contains("⠋ Preparing write · src/a.rs · 1 KB"),
-            "{plain:?}"
-        );
+        assert!(plain.contains("⠋ Writing src/a.rs · 1 KB"), "{plain:?}");
+        assert!(!plain.contains("Preparing"), "{plain:?}");
         assert!(!plain.contains("Thinking…"), "{plain:?}");
 
         // Virtual pending rows are ignored by copy_row and copy_target.
@@ -4759,7 +4826,7 @@ mod tests {
         let epoch_tick = renderer.render(&mut chat, size).to_owned();
         let epoch_plain = crate::team::strip_ansi(&epoch_tick);
         assert!(
-            epoch_plain.contains("Preparing write · src/a.rs · 2.4 KB"),
+            epoch_plain.contains("Writing src/a.rs · 2.4 KB"),
             "{epoch_plain:?}"
         );
         assert!(!epoch_tick.contains("Applying layout update…"));
@@ -4771,7 +4838,7 @@ mod tests {
         // shimmer_tick-only update rotates spinner and skips other rows.
         renderer.set_shimmer_tick(1);
         let shimmer_tick = renderer.render(&mut chat, size).to_owned();
-        assert!(crate::team::strip_ansi(&shimmer_tick).contains("⠙ Preparing"));
+        assert!(crate::team::strip_ansi(&shimmer_tick).contains("⠙ Writing"));
         assert!(!shimmer_tick.contains("Applying layout update…"));
 
         // Under NoColor, pending_epoch updates still repaint the new text, while tick-only is empty.
@@ -4787,7 +4854,7 @@ mod tests {
             bytes: 4096,
         }]));
         let nc_update = renderer.render(&mut chat, size).to_owned();
-        assert!(nc_update.contains("Preparing write · src/a.rs · 4 KB"));
+        assert!(nc_update.contains("Writing src/a.rs · 4 KB"));
         assert!(!nc_update.contains("Applying layout update…"));
         renderer.set_color_level(ColorLevel::TrueColor);
         let _ = renderer.render(&mut chat, size);
@@ -4810,7 +4877,7 @@ mod tests {
         chat.scroll.push(Scroll::Bottom);
         chat.progress(Progress::Commentary("Applying layout update…".into()));
         let comm = crate::team::strip_ansi(renderer.render(&mut chat, size));
-        assert!(comm.contains("Preparing write · src/a.rs · 8 KB"));
+        assert!(comm.contains("Writing src/a.rs · 8 KB"));
         assert!(!comm.contains("Thinking…"));
         chat.progress(Progress::Started {
             name: "write".into(),
@@ -4819,6 +4886,306 @@ mod tests {
         let started = crate::team::strip_ansi(renderer.render(&mut chat, size));
         assert!(started.contains("◦ Applying layout update…"), "{started:?}");
         assert!(started.contains("Writing src/a.rs"), "{started:?}");
+        assert!(!started.contains("8 KB"), "{started:?}");
         assert!(!started.contains("Preparing"));
+    }
+
+    #[test]
+    fn pending_calls_merge_into_last_activity_and_transition_seamlessly() {
+        use crate::llm::{Progress, StreamingCall};
+        use shimmer::ColorLevel;
+
+        let call = |index, name: &str, target: &str, bytes| StreamingCall {
+            index,
+            name: name.into(),
+            name_ready: true,
+            target: target.into(),
+            bytes,
+        };
+        let mut chat = Chat::default();
+        chat.status = Some("model-x".into());
+        chat.waiting = true;
+        chat.messages.push(('›', "update".into()));
+        chat.progress(Progress::Started {
+            name: "read".into(),
+            target: "a.rs".into(),
+        });
+        chat.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+
+        let mut renderer = Renderer::default();
+        renderer.set_color_level(ColorLevel::TrueColor);
+        let size = (80, 24);
+        let _ = renderer.render(&mut chat, size);
+        let single_marks = |r: &Renderer, c: &Chat| -> String {
+            (0..r.viewport.total)
+                .map(|row| r.history.line(c, row).0)
+                .collect()
+        };
+        assert_eq!(single_marks(&renderer, &chat), " ›  ◆ …");
+
+        // Single completed action + 1 pending expands cleanly from 1 row to 3 (header + 2 rows).
+        chat.progress(Progress::Calling(vec![call(0, "exec", "cargo check", 32)]));
+        assert!(merges_pending_into_last_activity(&chat));
+        assert_eq!(renderer.history.virtual_tail_count(&chat), (0, 0));
+        let grown = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert_eq!(single_marks(&renderer, &chat), " ›  ◆◆◆ ");
+        assert!(grown.contains("⠋ 2 actions"), "{grown:?}");
+        assert!(grown.contains("├ Read"), "{grown:?}");
+        assert!(grown.contains("└ Running"), "{grown:?}");
+        assert!(!grown.contains("Preparing"), "{grown:?}");
+
+        // Transition into 2 completed actions, then merge 2 pending calls directly into the list.
+        chat.progress(Progress::Started {
+            name: "exec".into(),
+            target: "cargo check".into(),
+        });
+        chat.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+        let _ = renderer.render(&mut chat, size);
+        let msg_count = chat.messages.len();
+        let saved_actions = chat.activities[&1].actions.len();
+
+        chat.progress(Progress::Calling(vec![
+            call(0, "write", "src/x.rs", 2048),
+            call(1, "exec", "cargo test", 64),
+        ]));
+        let merged = renderer.render(&mut chat, size).to_owned();
+        let merged_plain = crate::team::strip_ansi(&merged);
+        assert_eq!(chat.messages.len(), msg_count);
+        assert_eq!(chat.activities[&1].actions.len(), saved_actions);
+        assert_eq!(single_marks(&renderer, &chat), " ›  ◆◆◆◆◆ ");
+        assert!(merged_plain.contains("⠋ 4 actions"), "{merged_plain:?}");
+        assert!(merged_plain.contains("├ Read"), "{merged_plain:?}");
+        assert!(merged_plain.contains("├ Ran"), "{merged_plain:?}");
+        assert!(
+            merged_plain.contains("├ Writing src/x.rs · 2 KB"),
+            "{merged_plain:?}"
+        );
+        assert!(
+            merged_plain.contains("└ Running cargo test"),
+            "{merged_plain:?}"
+        );
+        assert!(!merged_plain.contains("Preparing"), "{merged_plain:?}");
+
+        // Merged pending rows are never copy targets.
+        let last_merged = renderer.viewport.total - 2;
+        let (mid, mstart) = renderer.history.start(last_merged);
+        assert!(!renderer.history.copy_row(&chat, mid, mstart, 0));
+
+        // shimmer_tick-only fast path repaints only header + pending rows, skipping completed ones.
+        renderer.set_shimmer_tick(1);
+        let tick = renderer.render(&mut chat, size).to_owned();
+        let tick_plain = crate::team::strip_ansi(&tick);
+        assert!(tick_plain.contains("⠙ 4 actions"), "{tick_plain:?}");
+        assert!(tick_plain.contains("src/x.rs · 2 KB"), "{tick_plain:?}");
+        assert!(tick_plain.contains("cargo test"), "{tick_plain:?}");
+        assert!(!tick_plain.contains("a.rs"), "{tick_plain:?}");
+        assert!(!tick_plain.contains("cargo check"), "{tick_plain:?}");
+        assert!(!tick.contains("model-x"), "{tick:?}");
+
+        // Under NoColor, pending_epoch update repaints merged pending rows while tick-only is empty.
+        renderer.set_color_level(ColorLevel::NoColor);
+        let _ = renderer.render(&mut chat, size);
+        renderer.set_shimmer_tick(2);
+        assert_eq!(renderer.render(&mut chat, size), "");
+        chat.progress(Progress::Calling(vec![
+            call(0, "write", "src/x.rs", 4096),
+            call(1, "exec", "cargo test", 64),
+        ]));
+        let nc = renderer.render(&mut chat, size).to_owned();
+        assert!(nc.contains("Writing src/x.rs · 4 KB"), "{nc:?}");
+        assert!(!nc.contains("4 actions"), "{nc:?}");
+        assert!(!nc.contains("a.rs"), "{nc:?}");
+        renderer.set_color_level(ColorLevel::TrueColor);
+        let _ = renderer.render(&mut chat, size);
+
+        // Merged 2 completed + 2 pending stays at the same total row count through Started/Finished.
+        let merged_total = renderer.viewport.total;
+        chat.progress(Progress::Started {
+            name: "write".into(),
+            target: "src/x.rs".into(),
+        });
+        let ms0 = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert_eq!(renderer.viewport.total, merged_total);
+        assert_eq!(single_marks(&renderer, &chat), " ›  ◆◆◆◆◆ ");
+        assert!(ms0.contains("Writing src/x.rs") && !ms0.contains("4 KB"));
+        assert!(ms0.contains("Running cargo test"));
+        chat.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+        let mf0 = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert_eq!(renderer.viewport.total, merged_total);
+        assert!(mf0.contains("Wrote") && mf0.contains("Running cargo test"));
+        assert!(!mf0.contains("Thinking…"));
+        chat.progress(Progress::Started {
+            name: "exec".into(),
+            target: "cargo test".into(),
+        });
+        let ms1 = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert_eq!(renderer.viewport.total, merged_total);
+        assert!(ms1.contains("Wrote") && ms1.contains("Running cargo test"));
+
+        // Seamless standalone 2 pending -> Started(0) -> Finished(0) -> Started(1) keeps
+        // 3 rendered activity rows (header + 2 rows) throughout with no Thinking… flash.
+        let mut solo = Chat::default();
+        solo.status = Some("model-x".into());
+        solo.waiting = true;
+        solo.messages.push(('›', "run".into()));
+        let mut solo_r = Renderer::default();
+        solo_r.set_color_level(ColorLevel::TrueColor);
+        solo.progress(Progress::Calling(vec![
+            call(0, "write", "src/x.rs", 2048),
+            call(1, "exec", "cargo test", 64),
+        ]));
+        let f0 = crate::team::strip_ansi(solo_r.render(&mut solo, size));
+        assert_eq!(
+            single_marks(&solo_r, &solo)
+                .chars()
+                .filter(|&c| c == '◆')
+                .count(),
+            3
+        );
+        assert!(
+            f0.contains("2 actions") && f0.contains("src/x.rs · 2 KB") && f0.contains("cargo test")
+        );
+
+        solo.progress(Progress::Started {
+            name: "write".into(),
+            target: "src/x.rs".into(),
+        });
+        let f1 = crate::team::strip_ansi(solo_r.render(&mut solo, size));
+        let total_started = solo_r.viewport.total;
+        assert_eq!(single_marks(&solo_r, &solo), " ›  ◆◆◆ ");
+        assert!(f1.contains("2 actions") && f1.contains("Writing src/x.rs"));
+        assert!(!f1.contains("2 KB"), "{f1:?}");
+        assert!(f1.contains("cargo test"), "{f1:?}");
+
+        solo.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+        let f2 = crate::team::strip_ansi(solo_r.render(&mut solo, size));
+        assert_eq!(solo_r.viewport.total, total_started);
+        assert_eq!(single_marks(&solo_r, &solo), " ›  ◆◆◆ ");
+        assert!(f2.contains("Wrote"), "{f2:?}");
+        assert!(f2.contains("cargo test"), "{f2:?}");
+        assert!(!f2.contains("Thinking…"), "{f2:?}");
+
+        solo.progress(Progress::Started {
+            name: "exec".into(),
+            target: "cargo test".into(),
+        });
+        let f3 = crate::team::strip_ansi(solo_r.render(&mut solo, size));
+        assert_eq!(solo_r.viewport.total, total_started);
+        assert_eq!(single_marks(&solo_r, &solo), " ›  ◆◆◆ ");
+        assert!(f3.contains("Wrote") && f3.contains("Running cargo test"));
+    }
+
+    #[test]
+    fn streaming_trailing_newlines_keep_single_blank_row_above_pending_calls() {
+        use crate::llm::{Progress, StreamingCall};
+
+        let sample_call = || StreamingCall {
+            index: 0,
+            name: "write".into(),
+            name_ready: true,
+            target: "src/a.rs".into(),
+            bytes: 512,
+        };
+        let marks = |r: &Renderer, c: &Chat| -> String {
+            (0..r.viewport.total)
+                .map(|row| r.history.line(c, row).0)
+                .collect()
+        };
+        let gap_between = |r: &Renderer, c: &Chat, a: char, b: char| -> usize {
+            let seq: Vec<char> = (0..r.viewport.total)
+                .map(|row| r.history.line(c, row).0)
+                .collect();
+            let start = seq.iter().position(|&ch| ch == a).expect("first mark");
+            let end = seq.iter().position(|&ch| ch == b).expect("second mark");
+            assert!(seq[start + 1..end].iter().all(|&ch| ch == ' '), "{seq:?}");
+            end - start - 1
+        };
+        let size = (80, 24);
+
+        // Both plain text and markdown ending in "\n\n" match Commentary + Started (1 blank row).
+        for text in ["I'll inspect...\n\n", "**I'll inspect...**\n\n"] {
+            let mut streaming = Chat::default();
+            streaming.waiting = true;
+            streaming.messages.push(('›', "hi".into()));
+            streaming.append_delta(text);
+            let mut sr = Renderer::default();
+            let _ = sr.render(&mut streaming, size);
+            streaming.progress(Progress::Calling(vec![sample_call()]));
+            let _ = sr.render(&mut streaming, size);
+
+            let mut commentary = Chat::default();
+            commentary.waiting = true;
+            commentary.messages.push(('›', "hi".into()));
+            commentary.progress(Progress::Commentary(text.into()));
+            commentary.progress(Progress::Started {
+                name: "write".into(),
+                target: "src/a.rs".into(),
+            });
+            let mut cr = Renderer::default();
+            let _ = cr.render(&mut commentary, size);
+
+            assert_eq!(gap_between(&sr, &streaming, '●', '◆'), 1, "{text:?}");
+            assert_eq!(gap_between(&cr, &commentary, '●', '◆'), 1, "{text:?}");
+
+            // Superseded after Calling drops the trimmed tail cleanly with no panic or stray rows.
+            streaming.progress(Progress::Superseded);
+            let _ = sr.render(&mut streaming, size);
+            assert_eq!(marks(&sr, &streaming), " ›  …");
+        }
+
+        // Whitespace-only streaming "\n\n" after a user bubble leaves no stray ● or double gap.
+        let mut after_user = Chat::default();
+        after_user.waiting = true;
+        after_user.messages.push(('›', "hi".into()));
+        after_user.append_delta("\n\n");
+        let mut ur = Renderer::default();
+        let _ = ur.render(&mut after_user, size);
+        after_user.progress(Progress::Calling(vec![sample_call()]));
+        let _ = ur.render(&mut after_user, size);
+        assert_eq!(marks(&ur, &after_user), " ›  ◆");
+        assert_eq!(after_user.messages.len(), 1);
+        after_user.progress(Progress::Retrying("retry".into()));
+        let _ = ur.render(&mut after_user, size);
+        assert_eq!(marks(&ur, &after_user), " ›  …");
+
+        // Whitespace-only streaming "\n\n" after a prior activity rewinds to restore its
+        // trailing sentinel and merges pending calls directly into it.
+        let mut after_act = Chat::default();
+        after_act.waiting = true;
+        after_act.messages.push(('›', "hi".into()));
+        after_act.progress(Progress::Started {
+            name: "read".into(),
+            target: "a.rs".into(),
+        });
+        after_act.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+        after_act.append_delta("\n\n");
+        let mut ar = Renderer::default();
+        let _ = ar.render(&mut after_act, size);
+        after_act.progress(Progress::Calling(vec![sample_call()]));
+        let _ = ar.render(&mut after_act, size);
+        assert_eq!(marks(&ar, &after_act), " ›  ◆◆◆ ");
+        let mut fresh = Renderer::default();
+        let _ = fresh.render(&mut after_act, size);
+        assert_eq!(ar.history.extra, fresh.history.extra);
     }
 }

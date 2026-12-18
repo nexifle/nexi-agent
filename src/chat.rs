@@ -891,6 +891,20 @@ impl Chat {
         match event {
             Progress::Compaction(message) => self.retry = Some(message.to_owned()),
             Progress::Calling(calls) => {
+                // Trim trailing blank lines emitted before tool_calls (e.g.
+                // "I'll inspect...\n\n") so the streaming text keeps the same
+                // single-row gap as Commentary, and drop a whitespace-only tail.
+                if let Some(id) = self.streaming
+                    && !calls.is_empty()
+                {
+                    let trimmed = self.messages[id].1.trim_end().len();
+                    if trimmed == 0 && id + 1 == self.messages.len() {
+                        self.messages.pop();
+                        self.streaming = None;
+                    } else {
+                        self.messages[id].1.truncate(trimmed);
+                    }
+                }
                 let sanitized: Vec<_> = calls
                     .into_iter()
                     .map(|mut call| {
@@ -954,7 +968,10 @@ impl Chat {
                 }
             }
             Progress::Started { name, target } => {
-                self.clear_pending_calls();
+                if !self.pending_calls.is_empty() {
+                    self.pending_calls.remove(0);
+                    self.pending_epoch = self.pending_epoch.wrapping_add(1);
+                }
                 self.streaming = None;
                 if self.last_activity().is_none() {
                     self.messages.push(('◆', String::new()));
@@ -971,7 +988,6 @@ impl Chat {
                 name,
                 target,
             } => {
-                self.clear_pending_calls();
                 self.finish_action(error.as_deref(), name, target.as_deref());
             }
             Progress::Received(summary) => {
@@ -3137,17 +3153,54 @@ models = [{ id = "m", context_window = 200000 }]
         assert_eq!(chat.pending_calls.len(), 1);
         assert!(!chat.is_waiting_row());
 
-        // Every clearing transition wipes pending_calls and bumps pending_epoch once.
+        let exec_call = |index, target: &str| StreamingCall {
+            index,
+            name: "exec".into(),
+            name_ready: true,
+            target: target.into(),
+            bytes: 16,
+        };
+
+        // Started pops pending_calls one by one while Finished retains queued calls
+        // so later entries stay visible in place without flashing Thinking….
+        chat.progress(Progress::Calling(vec![
+            exec_call(0, "echo one"),
+            exec_call(1, "echo two"),
+        ]));
+        let epoch = chat.pending_epoch;
+        chat.progress(Progress::Started {
+            name: "exec".into(),
+            target: "echo one".into(),
+        });
+        assert_eq!(chat.pending_calls.len(), 1);
+        assert_eq!(chat.pending_calls[0].target, "echo two");
+        assert_eq!(chat.pending_epoch, epoch + 1);
+        assert!(!chat.is_waiting_row());
+
+        chat.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+        assert_eq!(chat.pending_calls.len(), 1);
+        assert_eq!(chat.pending_calls[0].target, "echo two");
+        assert_eq!(chat.pending_epoch, epoch + 1);
+        assert!(!chat.is_waiting_row());
+
+        chat.progress(Progress::Started {
+            name: "exec".into(),
+            target: "echo two".into(),
+        });
+        assert!(chat.pending_calls.is_empty());
+        assert_eq!(chat.pending_epoch, epoch + 2);
+        chat.progress(Progress::Started {
+            name: "exec".into(),
+            target: "echo three".into(),
+        });
+        assert_eq!(chat.pending_epoch, epoch + 2);
+
+        // Every clearing transition wipes all remaining pending_calls and bumps epoch once.
         for event in [
-            Progress::Started {
-                name: "write".into(),
-                target: "src/app.rs".into(),
-            },
-            Progress::Finished {
-                error: None,
-                name: None,
-                target: None,
-            },
             Progress::Retrying("retry".into()),
             Progress::Superseded,
             Progress::Steered {
@@ -3157,13 +3210,10 @@ models = [{ id = "m", context_window = 200000 }]
             Progress::Received("worker".into()),
             Progress::Completed("worker".into()),
         ] {
-            chat.progress(Progress::Calling(vec![StreamingCall {
-                index: 0,
-                name: "exec".into(),
-                name_ready: true,
-                target: "ls".into(),
-                bytes: 16,
-            }]));
+            chat.progress(Progress::Calling(vec![
+                exec_call(0, "ls"),
+                exec_call(1, "pwd"),
+            ]));
             let epoch = chat.pending_epoch;
             chat.progress(event);
             assert!(chat.pending_calls.is_empty());
@@ -3176,16 +3226,35 @@ models = [{ id = "m", context_window = 200000 }]
         assert_eq!(chat.pending_epoch, epoch);
 
         // detach_turn (via finish) also clears pending_calls.
-        chat.progress(Progress::Calling(vec![StreamingCall {
-            index: 0,
-            name: "exec".into(),
-            name_ready: true,
-            target: "ls".into(),
-            bytes: 16,
-        }]));
+        chat.progress(Progress::Calling(vec![exec_call(0, "ls")]));
         let epoch = chat.pending_epoch;
         chat.finish(Err(anyhow::anyhow!("Stopped")));
         assert!(chat.pending_calls.is_empty());
         assert_eq!(chat.pending_epoch, epoch + 1);
+
+        // Calling trims trailing whitespace on streaming text and drops whitespace-only tails.
+        let mut trimmed = Chat {
+            waiting: true,
+            ..Default::default()
+        };
+        trimmed.messages.push(('›', "hi".into()));
+        trimmed.append_delta("I'll inspect...\n\n");
+        trimmed.progress(Progress::Calling(vec![exec_call(0, "ls")]));
+        assert_eq!(trimmed.streaming, Some(1));
+        assert_eq!(trimmed.messages[1], ('●', "I'll inspect...".into()));
+        trimmed.progress(Progress::Superseded);
+        assert_eq!(trimmed.messages.len(), 1);
+        assert!(trimmed.streaming.is_none());
+        assert!(trimmed.pending_calls.is_empty());
+
+        trimmed.append_delta("  \n\n");
+        trimmed.progress(Progress::Calling(vec![exec_call(0, "ls")]));
+        assert_eq!(trimmed.messages.len(), 1);
+        assert_eq!(trimmed.messages[0], ('›', "hi".into()));
+        assert!(trimmed.streaming.is_none());
+        assert_eq!(trimmed.pending_calls.len(), 1);
+        trimmed.progress(Progress::Retrying("retry".into()));
+        assert_eq!(trimmed.messages.len(), 1);
+        assert!(trimmed.pending_calls.is_empty());
     }
 }
