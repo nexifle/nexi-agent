@@ -5,6 +5,7 @@ use crate::chat::workspace::{Hit, Layout, Page, Pointer, Tab, Workspace};
 use crate::chat::{Action, ActionState, Chat, clean};
 use crate::team::{Status, tree_order};
 use crate::wizard::fit;
+pub(super) use background::has_margins;
 use std::fmt::Write;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -744,6 +745,7 @@ pub(super) fn rows(
     pane: &mut Workspace,
     style: shimmer::ShimmerStyle,
     background: Option<[u8; 3]>,
+    backdrop: &[String],
 ) -> Vec<String> {
     let layout = pane.layout;
     pane.hits.clear();
@@ -760,6 +762,7 @@ pub(super) fn rows(
                 pane,
                 &commands[pane.background.selected],
                 style.level,
+                backdrop,
             );
         }
     }
@@ -819,10 +822,30 @@ pub(super) struct Frame {
     pub layout: Layout,
     pub background: Option<[u8; 3]>,
     previous: Vec<String>,
+    pub backdrop: Vec<String>,
     cursor: Option<(usize, usize)>,
 }
 
 impl Frame {
+    pub fn capture(&mut self, layout: Layout, inner: &str, rows: Vec<String>) {
+        let mut snapshot = Self {
+            layout,
+            backdrop: vec![String::new(); layout.rows],
+            ..Default::default()
+        };
+        snapshot.write_chat(inner, &mut vec![false; layout.rows]);
+        for (row, (line, panel)) in snapshot.backdrop.iter_mut().zip(rows).enumerate() {
+            if row > 0 {
+                line.extend(std::iter::repeat_n(
+                    ' ',
+                    layout.chat_cols.saturating_sub(line.width()),
+                ));
+            }
+            line.push_str(&crate::team::strip_ansi(&panel));
+        }
+        self.backdrop = snapshot.backdrop;
+    }
+
     pub fn draw(&mut self, inner: &str, rows: Vec<String>, reset: bool, focused: bool) {
         let layout = self.layout;
         self.frame.clear();
@@ -863,11 +886,18 @@ impl Frame {
         if cursor_visible {
             inner = inner.strip_suffix("\x1b[?25h").unwrap();
         }
-        let mut row = 0;
-        let mut col = 1;
+        let mut row: usize = 0;
+        let mut col: usize = 1;
         while let Some((text, escape)) = inner.split_once('\x1b') {
             self.frame.push_str(text);
             if layout.panel && !text.is_empty() {
+                if let Some(line) = self.backdrop.get_mut(row.wrapping_sub(1)) {
+                    line.extend(std::iter::repeat_n(
+                        ' ',
+                        col.saturating_sub(1 + line.width()),
+                    ));
+                    line.push_str(text);
+                }
                 col += text.width();
             }
             if let Some(osc) = escape.strip_prefix(']')
@@ -1273,7 +1303,13 @@ mod tests {
                 renderer.render(&mut chat, size);
             }
             let mut pane = chat.workspace.take().unwrap();
-            let lines = rows(&chat, &mut pane, shimmer::ShimmerStyle::default(), None);
+            let lines = rows(
+                &chat,
+                &mut pane,
+                shimmer::ShimmerStyle::default(),
+                None,
+                &[],
+            );
             let plain = |index: usize| crate::team::strip_ansi(&lines[index]);
             assert!(plain(0).contains("Workspace"));
             assert!(plain(1).trim_matches(['│', ' ']).is_empty());

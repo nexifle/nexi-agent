@@ -65,9 +65,10 @@ impl Panel<'_> {
     }
 }
 
-// Paint the entire screen in one pass. Neither the chat nor its cursor can bleed
-// through the margins. Color transitions restore the intended background before
-// padding each span, including the cells immediately outside the right border.
+pub(in crate::view) fn has_margins(screen: Layout) -> bool {
+    screen.cols >= 76 && screen.rows >= 18
+}
+
 struct Dialog {
     screen: Layout,
     left: usize,
@@ -76,23 +77,21 @@ struct Dialog {
     height: usize,
     backdrop: &'static str,
     surface: &'static str,
-    border: &'static str,
+    outline: bool,
 }
 
 impl Dialog {
     fn new(screen: Layout, level: shimmer::ColorLevel) -> Self {
         use shimmer::ColorLevel::*;
-        let (backdrop, surface, border) = match level {
+        let (backdrop, surface) = match level {
             TrueColor => (
-                "\x1b[0;48;2;5;5;7m",
-                "\x1b[0;37;48;2;23;25;30m",
-                "\x1b[38;2;105;160;184m",
+                "\x1b[0;38;2;85;90;101;48;2;10;11;14m",
+                "\x1b[0;38;2;220;223;230;48;2;28;31;38m",
             ),
-            Ansi256 => ("\x1b[0;48;5;16m", "\x1b[0;37;48;5;234m", "\x1b[38;5;110m"),
-            Ansi16 => ("\x1b[0;40m", "\x1b[0;37;40m", "\x1b[36m"),
-            NoColor => (RESET, RESET, ""),
+            Ansi256 => ("\x1b[0;38;5;240;48;5;232m", "\x1b[0;38;5;253;48;5;235m"),
+            Ansi16 | NoColor => ("\x1b[0;2m", RESET),
         };
-        let (left, top) = if screen.cols >= 76 && screen.rows >= 18 {
+        let (left, top) = if has_margins(screen) {
             (screen.cols / 14, screen.rows / 10)
         } else {
             (0, 0)
@@ -105,37 +104,68 @@ impl Dialog {
             height: screen.rows - 2 * top,
             backdrop,
             surface,
-            border,
+            outline: matches!(level, Ansi16 | NoColor),
         }
     }
 
-    fn row(&self, row: usize, text: &str, bold: bool) -> String {
+    // Clip rather than ellipsize the dimmed workspace. A wide glyph crossing
+    // the edge is replaced with padding, never half-painted under the panel.
+    fn margin(&self, line: &mut Line<'_>, base: &str, end: usize) {
+        let start = line.used;
+        let mut col = 0;
+        for cluster in base.graphemes(true) {
+            let next = col + cluster.width();
+            if next > end {
+                break;
+            }
+            if col >= start && next > col {
+                line.at(col);
+                line.text.push_str(cluster);
+                line.used = next;
+            }
+            col = next;
+        }
+        line.at(end);
+    }
+
+    fn row(&self, row: usize, text: &str, bold: bool, base: &str) -> String {
         let mut line = Line::new(self.backdrop, self.screen.cols);
         if !(self.top..self.top + self.height).contains(&row) {
+            self.margin(&mut line, base, self.screen.cols);
             return line.finish();
         }
-        line.at(self.left);
+        self.margin(&mut line, base, self.left);
         line.surface = self.surface;
         line.text.push_str(self.surface);
+        // Box drawing strokes sit halfway through a cell. Never paint a
+        // contrasting fill on those cells: use either a fill or an outline.
         if row == self.top || row + 1 == self.top + self.height {
-            let (left, right) = if row == self.top {
-                ('╭', '╮')
-            } else {
-                ('╰', '╯')
-            };
-            line.put(
-                self.border,
-                &format!("{left}{}{right}", "─".repeat(self.width - 2)),
-                self.width,
-            );
+            if self.outline {
+                let (left, right) = if row == self.top {
+                    ('╭', '╮')
+                } else {
+                    ('╰', '╯')
+                };
+                line.put(
+                    "",
+                    &format!("{left}{}{right}", "─".repeat(self.width - 2)),
+                    self.width,
+                );
+            }
         } else {
-            line.put(self.border, "│", 1);
+            if self.outline {
+                line.put("", "│", 1);
+            }
             line.at(self.left + 2);
             line.put(if bold { "\x1b[1m" } else { "" }, text, self.width - 4);
-            line.at(self.left + self.width - 1);
-            line.put(self.border, "│", 1);
+            if self.outline {
+                line.at(self.left + self.width - 1);
+                line.put("", "│", 1);
+            }
         }
+        line.at(self.left + self.width);
         line.text.push_str(self.backdrop);
+        self.margin(&mut line, base, self.screen.cols);
         line.finish()
     }
 }
@@ -145,6 +175,7 @@ pub(super) fn detail(
     pane: &mut Workspace,
     info: &Info,
     level: shimmer::ColorLevel,
+    backdrop: &[String],
 ) -> Vec<String> {
     let dialog = Dialog::new(pane.layout, level);
     let detail = pane.background.detail.as_mut().unwrap();
@@ -228,8 +259,9 @@ pub(super) fn detail(
     let body = start + header.len();
     (0..pane.layout.rows)
         .map(|row| {
+            let base = backdrop.get(row).map_or("", String::as_str);
             if row == body + visible {
-                return dialog.row(row, &footer, true);
+                return dialog.row(row, &footer, true, base);
             }
             if (start..body).contains(&row) {
                 // Pan clipped metadata along with the log. Short fields and the
@@ -238,15 +270,15 @@ pub(super) fn detail(
                 let offset = detail
                     .left
                     .min(text.width().saturating_sub(dialog.width - 4));
-                return dialog.row(row, skip_cells(text, offset), row == start);
+                return dialog.row(row, skip_cells(text, offset), row == start, base);
             }
             if (body..body + visible).contains(&row)
                 && let Some(text) = output.get(row - body)
             {
                 let text = safe(text);
-                return dialog.row(row, skip_cells(&text, detail.left), false);
+                return dialog.row(row, skip_cells(&text, detail.left), false, base);
             }
-            dialog.row(row, "", false)
+            dialog.row(row, "", false, base)
         })
         .collect()
 }
@@ -276,7 +308,7 @@ mod tests {
                     "界e\u{301}🦀".repeat(60)
                 ));
                 for row in 0..rows {
-                    let rendered = dialog.row(row, &text, true);
+                    let rendered = dialog.row(row, &text, true, &"a".repeat(cols));
                     let plain = strip_ansi(&rendered);
                     assert_eq!(plain.width(), cols, "{plain:?}");
                     assert!(!rendered.contains("\x1b[2J"));
@@ -286,8 +318,18 @@ mod tests {
                         assert!(rendered.ends_with(&format!(
                             "{}{}{RESET}",
                             dialog.backdrop,
-                            " ".repeat(dialog.left)
+                            "a".repeat(dialog.left)
                         )));
+                        if !dialog.outline {
+                            assert!(!plain.contains(['│', '╭', '╰']));
+                            assert!(rendered.starts_with(&format!(
+                                "{}{}{}",
+                                dialog.backdrop,
+                                "a".repeat(dialog.left),
+                                dialog.surface
+                            )));
+                            continue;
+                        }
                         let (left, right) = if row == dialog.top {
                             ('╭', '╮')
                         } else if row == dialog.top + dialog.height - 1 {
@@ -298,11 +340,35 @@ mod tests {
                         assert_eq!(plain.split_once(left).unwrap().0.width(), dialog.left);
                         assert_eq!(plain.rsplit_once(right).unwrap().1.width(), dialog.left);
                     } else {
-                        assert!(plain.trim().is_empty());
+                        assert_eq!(plain, "a".repeat(cols));
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn backdrop_clips_wide_glyphs_at_both_panel_edges() {
+        let dialog = Dialog::new(
+            Layout {
+                cols: 140,
+                rows: 30,
+                ..Default::default()
+            },
+            shimmer::ColorLevel::TrueColor,
+        );
+        let base = format!("{}界{}界{}", "a".repeat(9), "b".repeat(118), "c".repeat(9));
+        let row = dialog.row(dialog.top, "", false, &base);
+        assert_eq!(
+            row,
+            format!(
+                "{}aaaaaaaaa {}{}{} ccccccccc{RESET}",
+                dialog.backdrop,
+                dialog.surface,
+                " ".repeat(120),
+                dialog.backdrop
+            )
+        );
     }
 
     fn setup() -> (Chat, Renderer) {
@@ -334,6 +400,8 @@ mod tests {
         chat.input(b"\x18\x1b[13u");
         let frame = renderer.render(&mut chat, (122, 24));
         for text in [
+            "Workspace",
+            "NEXI",
             "row-70",
             "Following",
             "PID:",

@@ -1892,6 +1892,42 @@ impl Renderer {
         if layout.header == 0 {
             return self.render_chat(chat, size);
         }
+        if changed
+            || chat
+                .workspace
+                .as_ref()
+                .is_none_or(|pane| pane.background.detail.is_none())
+        {
+            self.workspace.backdrop.clear();
+        }
+        if let Some(pane) = chat.workspace.as_mut()
+            && pane.background.detail.is_some()
+            && self.workspace.backdrop.is_empty()
+            && workspace::has_margins(layout)
+        {
+            // Freeze the workspace once per dialog size, not on each log update.
+            let detail = pane.background.detail.take();
+            let base = pane.layout(size);
+            pane.layout = base;
+            self.size = (0, 0);
+            if base.chat_cols > 0 {
+                self.render_chat(chat, base.chat_size());
+            } else {
+                self.frame.clear();
+            }
+            let mut pane = chat.workspace.take().unwrap();
+            let rows = workspace::rows(
+                chat,
+                &mut pane,
+                self.shimmer_style,
+                self.workspace.background,
+                &[],
+            );
+            self.workspace.capture(base, &self.frame, rows);
+            pane.layout = layout;
+            pane.background.detail = detail;
+            chat.workspace = Some(pane);
+        }
         if layout.chat_cols > 0 {
             self.render_chat(chat, layout.chat_size());
         } else {
@@ -1904,6 +1940,7 @@ impl Renderer {
             &mut pane,
             self.shimmer_style,
             self.workspace.background,
+            &self.workspace.backdrop,
         );
         self.workspace
             .draw(&self.frame, rows, changed, pane.focused);
