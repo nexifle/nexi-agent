@@ -93,8 +93,10 @@ pub fn wrap_words(text: &str, width: usize, mut start: impl FnMut(usize)) {
 
 pub fn draft_rows(text: &str, width: usize, rows: &mut Vec<usize>) {
     rows.clear();
-    wrap(text, width, |i| rows.push(i));
-    if text[*rows.last().unwrap()..].width() == width {
+    wrap_words(text, width, |i| rows.push(i));
+    // A full row may also own the space separating it from the next word.
+    // Reserve a fresh row for the cursor in either case.
+    if text[*rows.last().unwrap()..].width() >= width {
         rows.push(text.len());
     }
 }
@@ -1797,6 +1799,33 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn draft_wrap_preserves_words_and_explicit_newlines() {
+        let mut rows = Vec::new();
+        for (text, width, expected) in [
+            ("run timeout now", 9, vec![0, 4, 12]),
+            ("run timeout now", 11, vec![0, 12]),
+            ("run timeout ", 11, vec![0, 12]),
+            ("run timeout", 11, vec![0, 11]),
+            ("run\n\n  next\n", 8, vec![0, 4, 5, 12]),
+            ("界界 abcdef", 5, vec![0, 7, 12]),
+        ] {
+            draft_rows(text, width, &mut rows);
+            assert_eq!(rows, expected, "{text:?} at width {width}");
+        }
+    }
+
+    #[test]
+    fn vertical_navigation_follows_wrapped_words() {
+        let mut chat = Chat::default();
+        chat.composer.width = 9;
+        chat.input(b"run timeout now\x1b[A");
+        assert_eq!(&chat.draft[..chat.cursor], "run tim");
+        chat.input(b"\x1b[B");
+        assert_eq!(chat.cursor, chat.draft.len());
+        assert_eq!(chat.draft, "run timeout now");
+    }
+
     #[test]
     fn steering_keeps_stream_and_running_tools_until_delivery() {
         use crate::llm::Progress;
