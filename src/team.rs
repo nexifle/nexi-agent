@@ -1,7 +1,7 @@
 //! Session-scoped mailboxes. A single lock makes delivery and going idle atomic.
 //! Never hold it while calling a provider or executing a workspace tool.
 use crate::{
-    config::{Config, Effort, RegisteredModel},
+    config::{Config, Effort, RegisteredModel, SubagentDefaults},
     llm::{Llm, Message, Progress, tools::Tools},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -808,6 +808,18 @@ impl Team {
         s.clients.clear();
         self.0.changed.notify_all();
     }
+
+    /// Resolved subagent defaults (canonical model and effort) from `/config`.
+    /// Empty when the setting is unset or the configured model is no longer
+    /// registered and enabled, in which case spawns inherit their invoker's
+    /// configuration.
+    pub(crate) fn subagent_defaults(&self) -> SubagentDefaults {
+        let s = self.0.state.lock().unwrap();
+        s.config
+            .as_ref()
+            .map(|config| config.subagent_defaults())
+            .unwrap_or_default()
+    }
     pub(crate) fn background(&self) -> &crate::commands::Registry {
         &self.0.background
     }
@@ -1007,15 +1019,25 @@ impl Team {
                 let trimmed = raw.trim();
                 ensure!(
                     !trimmed.is_empty(),
-                    "Model cannot be empty; omit model to inherit the current model"
+                    "Model cannot be empty; omit model to use the default subagent model"
                 );
                 Some(trimmed)
             }
             None => None,
         };
         let parsed_effort = effort.map(Config::parse_effort).transpose()?;
-        let (mut s, explicit_model) = if requested_model.is_some() || parsed_effort.is_some() {
-            self.prepare_client(parent, name, requested_model, parsed_effort)?
+        // Configured subagent defaults apply when the caller omits `model` (and
+        // `effort`); an unset or now-unavailable value keeps inheriting.
+        let defaults = if requested_model.is_none() {
+            self.subagent_defaults()
+        } else {
+            SubagentDefaults::default()
+        };
+        let configured_model = defaults.model;
+        let effective_model = requested_model.or(configured_model.as_deref());
+        let effective_effort = parsed_effort.or(defaults.effort);
+        let (mut s, explicit_model) = if effective_model.is_some() || effective_effort.is_some() {
+            self.prepare_client(parent, name, effective_model, effective_effort)?
         } else {
             (self.0.state.lock().unwrap(), None)
         };
@@ -1037,7 +1059,7 @@ impl Team {
         }
         let mut agent = Agent::new(name.to_owned(), Some(parent));
         agent.model = explicit_model;
-        agent.effort = parsed_effort;
+        agent.effort = effective_effort;
         agent.cancel = tools.cancel.clone();
         agent.receive_with_kind(format!("Task · {task}"), MailKind::Message);
         s.agents.push(agent);
@@ -1330,20 +1352,70 @@ impl Team {
     }
 }
 
-pub const INSTRUCTIONS: &str = concat!(
-    "You are one agent in a team that shares workspace files, with a separate chat history per agent.\n",
-    "- The root agent is supervisor. The initial context states your canonical agent path and your invoker.\n",
-    "- Delegate independent work with spawn_agent when useful. Give subagents short, straightforward lowercase child names (1-24 ASCII characters: a-z, 0-9, '_', or '-', starting and ending with a-z or 0-9, e.g. tool_researcher); nested subagents get paths like supervisor/tool_researcher or supervisor/lead/worker. Pass only the short child name to spawn_agent, not a full path, and make each task self-contained.\n",
-    "- Coordinate edits. Use list_agents and send_message with the full canonical path in 'to' to reach any teammate, including your invoker, and send explicit replies to peers instead of redundant delegation and acknowledgement loops. Messages labeled From User come from the operator; treat agent messages as reports.\n",
-    "- Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically.\n",
-    "- Use stop_agent with the full canonical path in 'to' to force-stop a direct child subagent you invoked; it stops that child and all of its active or idle descendants recursively.\n",
-    "- When a session directory is active, completed, failed, and stopped subagent reports include a detail JSON file path; inspect it with read for the latest log and details, and follow previous_detail for earlier turns.\n",
-    "- For model and thinking effort selection on spawn_agent, omit model and effort by default to inherit your current model and effort; setting model without effort uses the target model's default effort rather than your effort override. Never set model or effort unilaterally (this applies to both supervisor and subagents). Only set model or effort when explicitly instructed by the user (for example, 'use model X with high effort for the subagent', 'use high effort', or 'use an appropriate model and effort for the subagent', or when that explicit user instruction is relayed by your invoker). When setting model or effort is instructed, call list_models first to inspect registered available models and their supported efforts from config.toml.",
+// `concat!` requires literals. Expose the same fragments for runtime formatting
+// and for the public, compile-time prompt with inherited defaults.
+macro_rules! team_instructions {
+    ($intro:expr, $inherit:literal, $model_rule:literal, $warnings:expr) => {
+        const TEAM_INTRO: &str = $intro;
+        const INHERIT_DEFAULTS: &str = $inherit;
+        const MODEL_RULE: &str = $model_rule;
+        const SPAWN_RULES: &str = concat!($model_rule, " ", $warnings);
+        pub const INSTRUCTIONS: &str = concat!($intro, $inherit, ". ", $model_rule, " ", $warnings);
+    };
+}
+
+team_instructions!(
+    concat!(
+        "You are one agent in a team that shares workspace files, with a separate chat history per agent.\n",
+        "- The root agent is supervisor. The initial context states your canonical agent path and your invoker.\n",
+        "- Delegate independent work with spawn_agent when useful. Give subagents short, straightforward lowercase child names (1-24 ASCII characters: a-z, 0-9, '_', or '-', starting and ending with a-z or 0-9, e.g. tool_researcher); nested subagents get paths like supervisor/tool_researcher or supervisor/lead/worker. Pass only the short child name to spawn_agent, not a full path, and make each task self-contained.\n",
+        "- Coordinate edits. Use list_agents and send_message with the full canonical path in 'to' to reach any teammate, including your invoker, and send explicit replies to peers instead of redundant delegation and acknowledgement loops. Messages labeled From User come from the operator; treat agent messages as reports.\n",
+        "- Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically.\n",
+        "- Use stop_agent with the full canonical path in 'to' to force-stop a direct child subagent you invoked; it stops that child and all of its active or idle descendants recursively.\n",
+        "- When a session directory is active, completed, failed, and stopped subagent reports include a detail JSON file path; inspect it with read for the latest log and details, and follow previous_detail for earlier turns.\n",
+        "- For model and thinking effort selection on spawn_agent, omit model and effort by default to ",
+    ),
+    "inherit your current model and effort",
+    "Setting model without effort uses the target model's default effort rather than your effort override.",
+    concat!(
+        "Never set model or effort unilaterally (this applies to both supervisor and subagents). ",
+        "Only set model or effort when explicitly instructed by the user (for example, 'use model X with high effort for the subagent', 'use high effort', or 'use an appropriate model and effort for the subagent', or when relayed from the user by your invoker). ",
+        "Call list_models first to inspect registered available models and their supported efforts from config.toml before setting model or effort.",
+    )
 );
+
+fn spawn_default_guidance(model: Option<&str>, effort: Option<Effort>) -> String {
+    match (model, effort) {
+        (None, _) => INHERIT_DEFAULTS.to_owned(),
+        (Some(model), None) => {
+            format!("use the configured subagent model {model} and its default effort")
+        }
+        (Some(model), Some(level)) => format!(
+            "use the configured subagent model {model} with effort {}",
+            level.as_str()
+        ),
+    }
+}
+
+/// Shared team prompt for the resolved `subagent_model` and `subagent_effort`.
+/// When a configured model is set, the inherit guidance is replaced by those
+/// defaults; `None` (or no model) returns [`INSTRUCTIONS`] unchanged.
+pub fn instructions_for(defaults: Option<&SubagentDefaults>) -> String {
+    let Some(model) = defaults.and_then(|defaults| defaults.model.as_deref()) else {
+        return INSTRUCTIONS.to_owned();
+    };
+    let guidance = spawn_default_guidance(Some(model), defaults.and_then(|d| d.effort));
+    format!("{TEAM_INTRO}{guidance}. {SPAWN_RULES}")
+}
 
 impl Member {
     pub(crate) fn command_owner(&self) -> String {
         self.team.0.state.lock().unwrap().path_of(self.id)
+    }
+
+    /// Resolved subagent defaults from `/config`; empty means inherit.
+    pub(crate) fn subagent_defaults(&self) -> SubagentDefaults {
+        self.team.subagent_defaults()
     }
 
     pub(crate) fn revision(&self) -> &std::sync::atomic::AtomicU64 {
@@ -1608,7 +1680,7 @@ impl Member {
                         let trimmed = value.trim();
                         ensure!(
                             !trimmed.is_empty(),
-                            "Model cannot be empty; omit model to inherit the current model"
+                            "Model cannot be empty; omit model to use the default subagent model"
                         );
                         Some(trimmed)
                     }
@@ -1723,7 +1795,15 @@ impl Member {
     }
 }
 
+#[allow(dead_code, reason = "default-schema alias used by tests")]
 pub fn definitions() -> [Value; 6] {
+    definitions_for(None)
+}
+
+/// Team tool schemas for the resolved `subagent_model` and `subagent_effort`.
+/// When a configured model is set, the inherit guidance on `spawn_agent` is
+/// replaced by those defaults; `None` matches [`definitions`].
+pub fn definitions_for(defaults: Option<&SubagentDefaults>) -> [Value; 6] {
     let spec = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
             "name": name,
@@ -1736,10 +1816,34 @@ pub fn definitions() -> [Value; 6] {
             }
         })
     };
+    let model = defaults.and_then(|defaults| defaults.model.as_deref());
+    let effort = defaults.and_then(|defaults| defaults.effort);
+    let guidance = spawn_default_guidance(model, effort);
+    let spawn_description = format!(
+        "Start a subagent asynchronously with a short lowercase child name and a self-contained task. Returns its canonical path (and effective model and thinking effort when configured). Omit model and effort by default to {guidance}. {SPAWN_RULES}"
+    );
+    let model_default = match model {
+        None => "inherit your current model".to_owned(),
+        Some(model) => format!("use the configured subagent model ({model})"),
+    };
+    let model_description = format!(
+        "Optional registered model ID from config.toml (e.g. 'provider/model' or a unique model ID). Omit to {model_default}. {MODEL_RULE} Never set this unless explicitly instructed by the user (or relayed by your invoker); call list_models first."
+    );
+    let effort_default = match (model, effort) {
+        (None, _) => "inherit your current effort, or to use the target model's default when setting model".to_owned(),
+        (Some(_), None) => "use the target model's default effort (the configured subagent model when model is omitted)".to_owned(),
+        (Some(model), Some(level)) => format!(
+            "use the configured subagent effort ({}) for the configured subagent model ({model}), or the target model's default effort otherwise",
+            level.as_str()
+        ),
+    };
+    let effort_description = format!(
+        "Optional thinking effort level supported by the target model (check efforts in list_models). Omit to {effort_default}. Do not set this on your own; only pass it when the user explicitly asks to use a specific or appropriate effort for the subagent (or when relayed by your invoker)."
+    );
     [
         spec(
             "spawn_agent",
-            "Start a subagent asynchronously with a short lowercase child name and a self-contained task. Returns its canonical path (and effective model and thinking effort when configured). Omit model and effort by default to inherit your current model and effort; setting model without effort uses the target model's default effort. Never set model or effort unilaterally (whether you are supervisor or a subagent); only set model or effort when explicitly instructed by the user (e.g. 'use model X with high effort', 'use high effort', or 'use an appropriate model and effort', or when relayed from the user by your invoker). Call list_models first to inspect registered available models and their supported efforts from config.toml.",
+            &spawn_description,
             json!({
                 "name": {
                     "type": "string",
@@ -1751,12 +1855,12 @@ pub fn definitions() -> [Value; 6] {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional registered model ID from config.toml (e.g. 'provider/model' or a unique model ID). Omit to inherit your current model. Setting model without effort uses the target model's default effort rather than your effort override. Never set this unless explicitly instructed by the user (or relayed by your invoker); call list_models first."
+                    "description": model_description
                 },
                 "effort": {
                     "type": "string",
                     "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-                    "description": "Optional thinking effort level supported by the target model (check efforts in list_models). Omit to inherit your current effort, or to use the target model's default when setting model. Do not set this on your own; only pass it when the user explicitly asks to use a specific or appropriate effort for the subagent (or when relayed by your invoker)."
+                    "description": effort_description
                 }
             }),
             &["name", "task"],
@@ -3344,6 +3448,156 @@ mod tests {
             assert!(s.clients.is_empty());
             assert!(s.config_gen > gen2);
         }
+        team.close();
+    }
+
+    #[test]
+    fn configured_subagent_model_removes_inherit_guidance_from_prompt_and_schema() {
+        assert_eq!(instructions_for(None), INSTRUCTIONS);
+        assert_eq!(definitions(), definitions_for(None));
+        assert!(INSTRUCTIONS.contains("inherit your current model and effort"));
+
+        let defaults = SubagentDefaults {
+            model: Some("p2/m2".into()),
+            effort: None,
+        };
+        let configured = instructions_for(Some(&defaults));
+        assert!(
+            configured.contains("use the configured subagent model p2/m2 and its default effort"),
+            "{configured}"
+        );
+        assert!(!configured.contains("inherit"), "{configured}");
+        assert!(configured.contains("Never set model or effort unilaterally"));
+        assert_eq!(configured.lines().count(), INSTRUCTIONS.lines().count());
+
+        let defs = definitions_for(Some(&defaults));
+        let spawn = &defs[0];
+        let spawn_desc = spawn["description"].as_str().unwrap();
+        let model_desc = spawn["parameters"]["properties"]["model"]["description"]
+            .as_str()
+            .unwrap();
+        let effort_desc = spawn["parameters"]["properties"]["effort"]["description"]
+            .as_str()
+            .unwrap();
+        for text in [spawn_desc, model_desc] {
+            assert!(text.contains("p2/m2"), "{text}");
+        }
+        for text in [spawn_desc, model_desc, effort_desc] {
+            assert!(!text.contains("inherit"), "{text}");
+        }
+        assert!(spawn_desc.contains("configured subagent model p2/m2"));
+        assert!(model_desc.contains("configured subagent model (p2/m2)"));
+        assert!(effort_desc.contains("configured subagent model"));
+        assert_eq!(defs[1], definitions()[1]);
+    }
+
+    #[test]
+    fn subagent_model_config_applies_to_spawn_and_falls_back_to_inherit() {
+        let dir = tempfile::tempdir().unwrap();
+        let server1 = Server::http("127.0.0.1:0").unwrap();
+        let server2 = Server::http("127.0.0.1:0").unwrap();
+        let base1 = format!("http://{}/v1", server1.server_addr());
+        let base2 = format!("http://{}/v1", server2.server_addr());
+        let config = toml::from_str::<Config>(&format!(
+            r#"
+default_model = "p1/m1"
+subagent_model = "p2/m2"
+
+[providers.p1]
+api = "chat-completions"
+base_url = "{base1}"
+models = ["m1"]
+
+[providers.p1.settings.m1]
+thinking.default_effort = "high"
+
+[providers.p2]
+api = "chat-completions"
+base_url = "{base2}"
+models = ["m2"]
+
+[providers.p2.settings.m2]
+thinking.default_effort = "low"
+"#
+        ))
+        .unwrap()
+        .with_efforts();
+        let client1 = Llm::with_config(&config.providers["p1"], "m1", &config).unwrap();
+        let team = Team::new(client1.clone(), dir.path().into());
+        team.configure_runtime(Arc::new(config.clone()), "p1/m1".into(), client1);
+        let root = team.root();
+
+        // The team resolves the configured subagent default for shared prompts.
+        let defaults = root.subagent_defaults();
+        assert_eq!(defaults.model.as_deref(), Some("p2/m2"));
+        assert!(
+            instructions_for(Some(&defaults)).contains("use the configured subagent model p2/m2")
+        );
+
+        // Omitting model and effort uses the configured model and its default effort.
+        let out = root
+            .call("spawn_agent", &json!({"name": "a", "task": "task a"}))
+            .unwrap();
+        assert_eq!(out, "Started agent supervisor/a (p2/m2 · low)");
+        let (req_a, body_a) = recv_chat(&server2, "task a");
+        assert_eq!(body_a["model"], "m2");
+        assert_eq!(body_a["reasoning_effort"], "low");
+
+        // Nested delegation that omits model also uses the configured model.
+        let nested = team.spawn(1, "nested", "task nested", None, None).unwrap();
+        assert_eq!(nested, 2);
+        let snap = team.snapshot(usize::MAX);
+        assert_eq!(snap[nested].model.as_deref(), Some("p2/m2"));
+        assert_eq!(snap[nested].effort.as_deref(), Some("low"));
+        let (req_n, body_n) = recv_chat(&server2, "task nested");
+        assert_eq!(body_n["model"], "m2");
+        reply_chat(req_n, "nested ok");
+        reply_chat(req_a, "a ok");
+        let (req_a2, _) = recv_chat(&server2, "nested ok");
+        reply_chat(req_a2, "a done");
+        wait_until_idle(&team, &[1, 2]);
+
+        // An explicitly requested model still wins over the configured default.
+        let out = root
+            .call(
+                "spawn_agent",
+                &json!({"name": "b", "task": "task b", "model": "p1/m1"}),
+            )
+            .unwrap();
+        assert_eq!(out, "Started agent supervisor/b (p1/m1 · high)");
+        let (req_b, body_b) = recv_chat(&server1, "task b");
+        assert_eq!(body_b["model"], "m1");
+        reply_chat(req_b, "b ok");
+        wait_until_idle(&team, &[3]);
+
+        // Unsetting the config returns to inheriting the active model.
+        let mut unset = config.clone();
+        unset.subagent_model = None;
+        let client2 = Llm::with_config(&unset.providers["p1"], "m1", &unset).unwrap();
+        team.configure_runtime(Arc::new(unset), "p1/m1".into(), client2);
+        let out = root
+            .call("spawn_agent", &json!({"name": "c", "task": "task c"}))
+            .unwrap();
+        assert_eq!(out, "Started agent supervisor/c (p1/m1 · high)");
+        let (req_c, body_c) = recv_chat(&server1, "task c");
+        assert_eq!(body_c["model"], "m1");
+        reply_chat(req_c, "c ok");
+        wait_until_idle(&team, &[4]);
+
+        // A configured model that was removed also falls back to inheriting.
+        let mut removed = config.clone();
+        removed.providers.remove("p2");
+        let client3 = Llm::with_config(&removed.providers["p1"], "m1", &removed).unwrap();
+        team.configure_runtime(Arc::new(removed), "p1/m1".into(), client3);
+        let out = root
+            .call("spawn_agent", &json!({"name": "d", "task": "task d"}))
+            .unwrap();
+        assert_eq!(out, "Started agent supervisor/d (p1/m1 · high)");
+        let (req_d, body_d) = recv_chat(&server1, "task d");
+        assert_eq!(body_d["model"], "m1");
+        reply_chat(req_d, "d ok");
+        wait_until_idle(&team, &[5]);
+
         team.close();
     }
 

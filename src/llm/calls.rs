@@ -771,7 +771,10 @@ pub(super) fn definitions(api: Api, tools: &Tools, fallback: Option<&str>) -> Va
                 })
             })
             .chain(context::definitions())
-            .chain(tools.member.iter().flat_map(|_| crate::team::definitions()))
+            .chain(tools.member.iter().flat_map(|member| {
+                let defaults = member.subagent_defaults();
+                crate::team::definitions_for(Some(&defaults))
+            }))
             .map(|mut function| {
                 if let Some(prompt) = fallback {
                     function["description"] = json!(format!(

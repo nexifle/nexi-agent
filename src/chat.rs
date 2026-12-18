@@ -687,6 +687,8 @@ pub struct Chat {
     pub config_path: PathBuf,
     /// Active section (such as `/provider` or `/config`) while it owns the composer block.
     pub composer_panel: Option<ComposerPanel>,
+    /// Panel parked while its `/models`-style selector owns the screen.
+    parked_panel: Option<ComposerPanel>,
     /// Draft line that opened a draft-restoring panel, restored when it closes.
     pub stash: Option<String>,
     pub backspace_is_bs: bool,
@@ -1637,6 +1639,11 @@ impl Chat {
     pub fn picker_escape_pending(&self) -> bool {
         self.picker.is_some() && matches!(self.pending.as_slice(), [27] | [27, 27])
     }
+    /// Closes the picker, returning to the `/config` panel that opened it.
+    pub fn close_picker(&mut self) {
+        self.picker = None;
+        self.restore_parked_panel();
+    }
 
     /// Whether a buffered standalone `ESC` is waiting on a short timeout in a
     /// picker or composer-swapping panel.
@@ -1651,6 +1658,7 @@ impl Chat {
 
     fn escape(&mut self) -> bool {
         if self.picker.take().is_some() {
+            self.restore_parked_panel();
             return true;
         }
         if self.panel.is_some() {
@@ -1692,37 +1700,53 @@ impl Chat {
     }
 
     // Reads can split both UTF-8 characters and terminal escape sequences.
-    pub fn input(&mut self, bytes: &[u8]) -> bool {
-        if let Some(mut panel) = self.composer_panel.take() {
-            panel.set_backspace_is_bs(self.backspace_is_bs);
-            match panel.input_deferred(bytes) {
-                PanelOutcome::Open => {
-                    if panel.drains_immediately()
-                        && let Some(save) = panel.take_saved()
-                    {
-                        self.apply_panel_save(save);
-                        panel.set_context(
-                            self.config.setting_context(self.model_override.as_deref()),
-                        );
+    pub fn input(&mut self, mut bytes: &[u8]) -> bool {
+        // A single read can cross both sides of a `/config` picker handoff.
+        while let Some((&byte, rest)) = bytes.split_first() {
+            if let Some(mut panel) = self.composer_panel.take() {
+                panel.set_backspace_is_bs(self.backspace_is_bs);
+                let (outcome, consumed) = panel.input_bytes(bytes);
+                match outcome {
+                    PanelOutcome::Open => {
+                        if panel.drains_immediately()
+                            && let Some(save) = panel.take_saved()
+                        {
+                            self.apply_panel_save(save);
+                            panel.set_context(
+                                self.config.setting_context(self.model_override.as_deref()),
+                            );
+                        }
+                        if let Some(id) = panel.take_pick_request() {
+                            // Hand the screen to the same selector `/models` uses.
+                            self.parked_panel = Some(panel);
+                            self.open_setting(id);
+                            bytes = &bytes[consumed..];
+                            continue;
+                        }
+                        self.composer_panel = Some(panel);
+                        return true;
                     }
-                    self.composer_panel = Some(panel);
-                    return true;
-                }
-                PanelOutcome::Close => {
-                    // `Save provider` closes the wizard while it writes the
-                    // config, so drain the saved config inside
-                    // `close_composer_panel`: `tick` runs before the read and
-                    // would never see it.
-                    self.close_composer_panel(panel);
-                    return true;
-                }
-                PanelOutcome::Exit => {
-                    self.close_composer_panel(panel);
-                    return false;
+                    PanelOutcome::Close => {
+                        // `Save provider` closes the wizard while it writes the
+                        // config, so drain the saved config inside
+                        // `close_composer_panel`: `tick` runs before the read and
+                        // would never see it.
+                        self.close_composer_panel(panel);
+                        return true;
+                    }
+                    PanelOutcome::Exit => {
+                        self.close_composer_panel(panel);
+                        return false;
+                    }
                 }
             }
-        }
-        for mut byte in bytes.iter().copied() {
+            // A slash after a standalone Esc belongs to the restored panel
+            // (or starts a command if this was a standalone picker).
+            if self.paste.is_none() && self.picker_escape_pending() && byte == b'/' {
+                self.expire_escape();
+                continue;
+            }
+            bytes = rest;
             if let Some(data) = &mut self.paste {
                 data.push(byte);
                 if data.ends_with(PASTE_END) {
@@ -1732,11 +1756,7 @@ impl Chat {
                 }
                 continue;
             }
-            // A slash following a picker dismissal starts the next command,
-            // even if both keys arrive before the standalone Esc timeout.
-            if self.picker_escape_pending() && byte == b'/' {
-                self.expire_escape();
-            }
+            let mut byte = byte;
             // Keep terminal replies out of the draft, even across reads. A control
             // key interrupts an incomplete reply and is handled normally below.
             if self.pending == [27] && byte == b']' {
@@ -1791,6 +1811,12 @@ impl Chat {
                     if self.pending == b"\x1b\x1b[<" {
                         self.pending.remove(0);
                         self.escape();
+                        if let Some(panel) = &mut self.composer_panel {
+                            // The panel needs the mouse prefix as well as the remaining bytes.
+                            panel.input_bytes(&self.pending);
+                            self.pending.clear();
+                            continue;
+                        }
                     }
                     let seq = self.pending.as_slice();
                     // Alt+B doubles as word-left when there is no command to move.

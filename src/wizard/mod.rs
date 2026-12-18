@@ -188,6 +188,10 @@ pub struct Wizard {
     /// Retained state of the model detail pages.
     model: ModelFlow,
     config: Config,
+    /// Configuration this wizard started from, i.e. what the file held before the
+    /// edits made here. Saves diff against it so concurrent changes to other
+    /// settings keep their saved value.
+    baseline: Config,
     path: PathBuf,
     saved: Option<Config>,
     status: Option<String>,
@@ -222,6 +226,7 @@ impl Wizard {
             add: ProviderFlow::new(),
             manage: ManageFlow::default(),
             model: ModelFlow::default(),
+            baseline: config.clone(),
             config,
             path,
             saved: None,
@@ -518,6 +523,9 @@ impl Wizard {
         // nothing, so only re-publish when it actually differs.
         let changed = self.saved() != Some(&config);
         self.config = config.clone();
+        // The saved configuration is now both the editor's state and the file
+        // content, so the next save diffs against it.
+        self.baseline = config.clone();
         if changed {
             self.saved = Some(config);
         }
@@ -801,16 +809,17 @@ impl ComposerPanel {
         }
     }
 
-    pub(crate) fn input_deferred(&mut self, bytes: &[u8]) -> PanelOutcome {
+    pub(crate) fn input_bytes(&mut self, bytes: &[u8]) -> (PanelOutcome, usize) {
         match self {
             Self::Provider(wizard) => {
-                if wizard.input_deferred(bytes) {
+                let outcome = if wizard.input_deferred(bytes) {
                     PanelOutcome::Open
                 } else {
                     PanelOutcome::Close
-                }
+                };
+                (outcome, bytes.len())
             }
-            Self::Config(panel) => panel.input_deferred(bytes),
+            Self::Config(panel) => panel.input_bytes(bytes),
         }
     }
 
@@ -847,6 +856,21 @@ impl ComposerPanel {
         match self {
             Self::Provider(wizard) => wizard.busy(),
             Self::Config(_) => false,
+        }
+    }
+
+    /// Setting that asked for the shared model or effort selector.
+    pub(crate) fn take_pick_request(&mut self) -> Option<crate::config::SettingId> {
+        match self {
+            Self::Provider(_) => None,
+            Self::Config(panel) => panel.take_pick_request(),
+        }
+    }
+
+    /// Applies a row picked in the shared selector to this panel.
+    pub(crate) fn apply_pick(&mut self, patch: crate::config::SettingPatch) {
+        if let Self::Config(panel) = self {
+            panel.apply_pick(patch);
         }
     }
 

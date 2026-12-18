@@ -165,9 +165,10 @@ impl Tools {
             "You can manage your own commands and those of your descendants. ",
             "Completion notifies you even when idle. Respect user stops; do not restart stopped commands without permission.",
         ));
-        if self.member.is_some() {
+        if let Some(member) = &self.member {
             text.push_str("\n\n## Team\n");
-            text.push_str(crate::team::INSTRUCTIONS);
+            let defaults = member.subagent_defaults();
+            text.push_str(&crate::team::instructions_for(Some(&defaults)));
         }
         text
     }
@@ -689,6 +690,26 @@ mod tests {
             format!("{base}\n\n## Team\n{}", crate::team::INSTRUCTIONS)
         );
         assert!(!with_team.contains("Nexi was launched"));
+
+        // A configured subagent default replaces the inherit guidance.
+        let config: crate::config::Config = toml::from_str(
+            r#"
+subagent_model = "p/m"
+[providers.p]
+api = "responses"
+base_url = "http://127.0.0.1:1/v1"
+models = ["m"]
+"#,
+        )
+        .unwrap();
+        let client2 = crate::llm::Llm::with_config(&config.providers["p"], "m", &config).unwrap();
+        team.configure_runtime(std::sync::Arc::new(config), "p/m".into(), client2);
+        let configured = tools.instructions();
+        assert!(
+            configured.contains("use the configured subagent model p/m"),
+            "{configured}"
+        );
+        assert!(!configured.contains("inherit your current model and effort"));
         team.close();
     }
 

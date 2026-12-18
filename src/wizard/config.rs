@@ -17,7 +17,8 @@ use super::{
 };
 use crate::chat::clean;
 use crate::config::{
-    Config, EnumOption, SETTINGS, SettingContext, SettingKind, SettingPatch, SettingSection,
+    Config, EnumOption, SETTINGS, SettingContext, SettingId, SettingKind, SettingPatch,
+    SettingSection, SettingSpec,
 };
 use crate::view::{ACCENT, MUTED};
 use std::fmt;
@@ -162,6 +163,8 @@ pub struct ConfigPanel {
     context: SettingContext,
     selected: usize,
     mode: Mode,
+    /// `Model`/`Effort` row waiting for the shared chat selector to return.
+    pick_request: Option<SettingId>,
     search: TextInput,
     edit: TextInput,
     status: Option<Status>,
@@ -192,6 +195,7 @@ impl ConfigPanel {
             context,
             selected: 0,
             mode: Mode::Browse,
+            pick_request: None,
             search: TextInput::new(),
             edit: TextInput::new(),
             status: None,
@@ -266,9 +270,21 @@ impl ConfigPanel {
         self.saved.take()
     }
 
+    #[cfg(test)]
     pub(crate) fn input_deferred(&mut self, bytes: &[u8]) -> PanelOutcome {
-        let keys = self.parser.push(bytes);
-        self.handle_keys(&keys)
+        self.input_bytes(bytes).0
+    }
+
+    /// Stop at a selector request so the next byte goes to the picker.
+    pub(crate) fn input_bytes(&mut self, bytes: &[u8]) -> (PanelOutcome, usize) {
+        for (i, byte) in bytes.iter().enumerate() {
+            let keys = self.parser.push(std::slice::from_ref(byte));
+            let outcome = self.handle_keys(&keys);
+            if outcome != PanelOutcome::Open || self.pick_request.is_some() {
+                return (outcome, i + 1);
+            }
+        }
+        (PanelOutcome::Open, bytes.len())
     }
 
     pub(crate) fn expire_escape(&mut self) -> (PanelOutcome, bool) {
@@ -433,12 +449,14 @@ impl ConfigPanel {
                 if let Some(index) = self.active_selection(&matches) {
                     self.selected = index;
                     let spec = &SETTINGS[index];
-                    if let Some(patch) = spec.id.cycle_value(&self.config) {
-                        self.save_patch(patch);
-                    } else {
-                        self.edit.set(self.config.format_setting_input(spec.id));
-                        self.mode = Mode::Edit;
-                        self.status = None;
+                    match spec.kind {
+                        SettingKind::Enum(_) => {
+                            if let Some(patch) = spec.id.cycle_value(&self.config) {
+                                self.save_patch(patch);
+                            }
+                        }
+                        SettingKind::Model | SettingKind::Effort => self.request_pick(index),
+                        _ => self.open_editor(index),
                     }
                 }
             }
@@ -528,7 +546,7 @@ impl ConfigPanel {
                 let spec = &SETTINGS[self.selected];
                 match spec.id.parse_input(self.edit.value()) {
                     Ok(patch) => {
-                        if self.config.setting_matches(patch) {
+                        if self.config.setting_matches(&patch) {
                             self.mode = Mode::Browse;
                             self.edit.clear();
                             self.status = None;
@@ -579,6 +597,10 @@ impl ConfigPanel {
             }
             if *index == self.selected && self.mode != Mode::Edit {
                 let spec = &SETTINGS[*index];
+                if matches!(spec.kind, SettingKind::Model | SettingKind::Effort) {
+                    self.request_pick(*index);
+                    return;
+                }
                 if let Some(patch) = spec.id.step_value(&self.config, 1) {
                     self.save_patch(patch);
                     return;
@@ -589,10 +611,42 @@ impl ConfigPanel {
         }
     }
 
+    /// Asks the chat host for the shared `/models`-style selector of a
+    /// `Model`/`Effort` row. The panel parks itself until the selector returns.
+    fn request_pick(&mut self, index: usize) {
+        let id = SETTINGS[index].id;
+        if !matches!(id, SettingId::SubagentModel | SettingId::SubagentEffort) {
+            return;
+        }
+        self.pick_request = Some(id);
+        self.status = None;
+    }
+
+    /// Setting waiting for a selector result, taken by the chat host.
+    pub(crate) fn take_pick_request(&mut self) -> Option<SettingId> {
+        self.pick_request.take()
+    }
+
+    /// Applies the row picked in the shared selector.
+    pub(crate) fn apply_pick(&mut self, patch: SettingPatch) {
+        if self.config.setting_matches(&patch) {
+            self.status = None;
+            return;
+        }
+        self.save_patch(patch);
+    }
+
+    fn open_editor(&mut self, index: usize) {
+        let spec = &SETTINGS[index];
+        self.edit.set(self.config.format_setting_input(spec.id));
+        self.mode = Mode::Edit;
+        self.status = None;
+    }
+
     fn save_patch(&mut self, patch: SettingPatch) -> bool {
+        let affects_client = patch.affects_client();
         match Config::save_setting(&self.path, patch) {
             Ok(updated) => {
-                let affects_client = patch.affects_client();
                 self.config = updated.clone();
                 let prev_affects = self.saved.as_ref().is_some_and(|s| s.affects_client);
                 self.saved = Some(PanelSave {
@@ -749,10 +803,10 @@ impl ConfigPanel {
             push(render_status(status, indent, width), None);
         }
         if chrome.hints {
-            let is_enum = active
+            let control = active
                 .and_then(|index| SETTINGS.get(index))
-                .is_some_and(|spec| matches!(spec.kind, SettingKind::Enum(_)));
-            let hints = select_hints(self.mode, filtered, is_enum, inner);
+                .map_or(Control::Text, setting_control);
+            let hints = select_hints(self.mode, filtered, control, inner);
             push(muted(&format!("{indent}{hints}"), width), None);
         }
 
@@ -1368,8 +1422,27 @@ fn render_status(status: &Status, indent: &str, width: usize) -> String {
     }
 }
 
-fn select_hints(mode: Mode, filtered: bool, is_enum: bool, width: usize) -> &'static str {
-    let options: &[&str] = match (mode, filtered, is_enum) {
+/// How a setting row responds to browse-mode keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Control {
+    /// Enter opens the inline editor; arrows do nothing.
+    Text,
+    /// Arrow keys, Space, and Enter switch between fixed options.
+    Switch,
+    /// Arrow keys and Space cycle values; Enter opens the shared chat picker.
+    Pick,
+}
+
+fn setting_control(spec: &SettingSpec) -> Control {
+    match spec.kind {
+        SettingKind::Enum(_) => Control::Switch,
+        SettingKind::Model | SettingKind::Effort => Control::Pick,
+        _ => Control::Text,
+    }
+}
+
+fn select_hints(mode: Mode, filtered: bool, control: Control, width: usize) -> &'static str {
+    let options: &[&str] = match (mode, filtered, control) {
         (Mode::Edit, _, _) => &[
             "Enter save   Empty resets   Esc cancel",
             "Enter save  Empty resets  Esc cancel",
@@ -1384,28 +1457,42 @@ fn select_hints(mode: Mode, filtered: bool, is_enum: bool, width: usize) -> &'st
             "Enter  Esc",
             "Esc",
         ],
-        (Mode::Browse, true, true) => &[
+        (Mode::Browse, true, Control::Switch) => &[
             "Type to filter   ↑↓   ←→/Space switch   Esc clear",
             "Type to filter  ←→/Space  Esc clear",
             "↑↓  ←→/Space  Esc clear",
             "←→  Esc",
             "Esc",
         ],
-        (Mode::Browse, true, false) => &[
+        (Mode::Browse, true, Control::Pick) => &[
+            "Type to filter   ↑↓   Enter select   ←→ cycle   Esc clear",
+            "Type to filter  Enter select  ←→  Esc clear",
+            "↑↓  Enter select  ←→  Esc",
+            "Enter Esc",
+            "Esc",
+        ],
+        (Mode::Browse, true, Control::Text) => &[
             "Type to filter   ↑↓ move   Enter edit   Esc clear",
             "Type to filter  Enter edit  Esc clear",
             "↑↓  Enter edit  Esc clear",
             "Enter Esc",
             "Esc",
         ],
-        (Mode::Browse, false, true) => &[
+        (Mode::Browse, false, Control::Switch) => &[
             "Type to search   ↑↓   ←→/Space switch   Esc close",
             "Type to search  ←→/Space  Esc close",
             "↑↓  ←→/Space  Esc",
             "←→  Esc",
             "Esc",
         ],
-        (Mode::Browse, false, false) => &[
+        (Mode::Browse, false, Control::Pick) => &[
+            "Type to search   ↑↓ move   Enter select   ←→ cycle   Esc close",
+            "Type to search  Enter select  ←→  Esc close",
+            "↑↓  Enter select  ←→  Esc",
+            "Enter Esc",
+            "Esc",
+        ],
+        (Mode::Browse, false, Control::Text) => &[
             "Type to search   ↑↓ move   Enter edit   Esc close",
             "Type to search  Enter edit  Esc close",
             "↑↓  Enter edit  Esc",
@@ -1478,7 +1565,7 @@ fn tail_fit(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AutoCompactScope, SettingId};
+    use crate::config::{AutoCompactScope, Effort, Provider, SettingId, SettingPatch};
     use std::num::NonZeroU64;
 
     fn strip_sgr(text: &str) -> String {
@@ -1530,8 +1617,8 @@ mod tests {
         let plain = strip_sgr(&raw);
 
         assert!(plain.contains("Config"));
-        assert!(plain.contains("1/7"));
-        for section in ["Compaction", "Interface", "Requests"] {
+        assert!(plain.contains("1/9"));
+        for section in ["Compaction", "Interface", "Requests", "Subagents"] {
             assert!(plain.contains(section), "missing section {section}");
         }
         for spec in SETTINGS {
@@ -1600,7 +1687,7 @@ mod tests {
     }
 
     #[test]
-    fn all_seven_settings_edit_toggle_reset_and_persist_cleanly() {
+    fn all_nine_settings_edit_toggle_reset_and_persist_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let (mut panel, path) = panel_in(&dir);
         assert!(!path.exists(), "starts without config.toml (local mode)");
@@ -1735,6 +1822,28 @@ mod tests {
         assert!(!strip_sgr(&retry_row).contains("0 (off)"));
         panel.input_deferred(b"\r\x03\r");
         assert_eq!(panel.take_saved().unwrap().config.max_retries, 3);
+
+        // 7: Subagent model -> Enter hands the row to the shared `/models`
+        // selector; applying the inherit row keeps the default and saves nothing.
+        panel.input_deferred(b"\x1b[B\r");
+        assert_eq!(
+            panel.take_pick_request(),
+            Some(SettingId::SubagentModel),
+            "Enter requests the shared model selector"
+        );
+        assert!(
+            panel.take_pick_request().is_none(),
+            "the request is taken once"
+        );
+        panel.apply_pick(SettingPatch::SubagentModel(None));
+        assert!(panel.take_saved().is_none());
+
+        // 8: Subagent effort -> same selector request; the model default keeps
+        // the default and saves nothing.
+        panel.input_deferred(b"\x1b[B\r");
+        assert_eq!(panel.take_pick_request(), Some(SettingId::SubagentEffort));
+        panel.apply_pick(SettingPatch::SubagentEffort(None));
+        assert!(panel.take_saved().is_none());
 
         // Navigating clears the status message.
         panel.input_deferred(b"\x1b[A");
@@ -1989,7 +2098,7 @@ mod tests {
         panel.set_rows(24);
         panel.set_max_height(14);
         let standard = joined_plain(&panel, 76);
-        assert!(standard.contains("1/7"));
+        assert!(standard.contains("1/9"));
         assert!(standard.contains("───"), "80x24 shows hairline divider");
         assert!(standard.contains("● Full request  ○ After initial input"));
         assert!(!standard.contains("  default"));
@@ -2094,6 +2203,7 @@ mod tests {
             model_auto_compact_token_limit: NonZeroU64::new(204_800),
             model_auto_compact_token_limit_scope: AutoCompactScope::BodyAfterPrefix,
             model_post_turn_compact_threshold_percent: 80,
+            subagent_model: Some("openai/gpt-4.1-mini".into()),
             ..Config::default()
         };
         for spec in SETTINGS {
@@ -2149,14 +2259,101 @@ mod tests {
         check("search_placeholder", &format!("/ █ {SEARCH_PLACEHOLDER}"));
         for mode in [Mode::Browse, Mode::Search, Mode::Edit] {
             for filtered in [false, true] {
-                for is_enum in [false, true] {
+                for control in [Control::Text, Control::Switch, Control::Pick] {
                     check(
-                        &format!("hints({mode:?},{filtered},{is_enum})"),
-                        select_hints(mode, filtered, is_enum, usize::MAX),
+                        &format!("hints({mode:?},{filtered},{control:?})"),
+                        select_hints(mode, filtered, control, usize::MAX),
                     );
                 }
             }
         }
+    }
+    #[test]
+    fn subagent_rows_cycle_and_request_the_shared_selector() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.providers.insert(
+            "p".into(),
+            Provider {
+                name: None,
+                api: crate::llm::Api::ChatCompletions,
+                base_url: "https://example.com/v1".into(),
+                api_key: None,
+                api_key_env: None,
+                models: vec!["a".into(), "b".into()],
+                headers: Default::default(),
+                settings: Default::default(),
+            },
+        );
+        let path = dir.path().join("config.toml");
+        // Persist the provider first so granular `/config` saves reload it.
+        config.save(&path).unwrap();
+        let mut panel = ConfigPanel::new(config, path.clone(), SettingContext::default());
+        panel.set_rows(24);
+        panel.set_max_height(14);
+        panel.selected = SETTINGS
+            .iter()
+            .position(|spec| spec.id == SettingId::SubagentModel)
+            .unwrap();
+
+        // Enter asks the host for the shared `/models` selector instead of
+        // typing a model ID or drawing a second selector inside the panel.
+        panel.input_deferred(b"\r");
+        assert_eq!(panel.take_pick_request(), Some(SettingId::SubagentModel));
+        panel.apply_pick(SettingPatch::SubagentModel(Some("p/a".into())));
+        let save = panel.take_saved().unwrap();
+        assert!(save.affects_client);
+        assert_eq!(save.config.subagent_model.as_deref(), Some("p/a"));
+
+        // Right/Space cycle to the next enabled model; Left steps back.
+        panel.input_deferred(b"\x1b[C");
+        assert_eq!(
+            panel.take_saved().unwrap().config.subagent_model.as_deref(),
+            Some("p/b")
+        );
+        panel.input_deferred(b"\x1b[D");
+        assert_eq!(
+            panel.take_saved().unwrap().config.subagent_model.as_deref(),
+            Some("p/a")
+        );
+        panel.input_deferred(b" ");
+        assert_eq!(
+            panel.take_saved().unwrap().config.subagent_model.as_deref(),
+            Some("p/b")
+        );
+        let plain = joined_plain(&panel, 76);
+        assert!(plain.contains("Subagent model"), "{plain}");
+        assert!(plain.contains("p/b"), "{plain}");
+
+        // Re-applying the stored value is a no-op that saves nothing.
+        panel.apply_pick(SettingPatch::SubagentModel(Some("p/b".into())));
+        assert!(panel.take_saved().is_none());
+
+        // Applying the inherit row removes the key again.
+        panel.apply_pick(SettingPatch::SubagentModel(None));
+        assert!(panel.take_saved().unwrap().config.subagent_model.is_none());
+        assert_eq!(Config::load(&path).unwrap().unwrap().subagent_model, None);
+        assert!(joined_plain(&panel, 76).contains("Inherit current model"));
+    }
+
+    #[test]
+    fn effort_row_requests_the_selector_only_through_the_shared_picker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut panel, path) = panel_in(&dir);
+        panel.selected = SETTINGS
+            .iter()
+            .position(|spec| spec.id == SettingId::SubagentEffort)
+            .unwrap();
+        panel.input_deferred(b"\r");
+        assert_eq!(panel.take_pick_request(), Some(SettingId::SubagentEffort));
+        panel.apply_pick(SettingPatch::SubagentEffort(Some(Effort::High)));
+        let save = panel.take_saved().unwrap();
+        assert!(save.affects_client);
+        assert_eq!(save.config.subagent_effort, Some(Effort::High));
+        assert_eq!(
+            Config::load(&path).unwrap().unwrap().subagent_effort,
+            Some(Effort::High)
+        );
     }
 
     #[test]
@@ -2251,7 +2448,7 @@ mod tests {
         // indent (2) + marker (2) + widest label (27) + COMPACT_COLUMN_GAP (2) = 33.
         assert_eq!(c0, 33);
 
-        // At 1/7 on 50x16, `Interface` would be the lone trailing body row and
+        // At 1/8 on 50x16, `Interface` would be the lone trailing body row and
         // is suppressed with a blank line instead of dangling without items.
         assert!(
             !plain_lines.iter().any(|line| line.trim() == "Interface"),
@@ -2286,7 +2483,7 @@ mod tests {
             sb,
             PanelScrollbar {
                 top: 0,
-                total: 10,
+                total: 13,
                 start_row: 1,
                 visible: 9,
             }
@@ -2298,7 +2495,7 @@ mod tests {
             sb_search,
             PanelScrollbar {
                 top: 0,
-                total: 10,
+                total: 13,
                 start_row: 2,
                 visible: 8,
             }
@@ -2502,13 +2699,13 @@ mod tests {
         assert_eq!(panel.filtered_indices(), vec![0, 1, 2]);
 
         let plain = joined_plain(&panel, 76);
-        assert!(plain.contains("2/3 of 7"), "{plain}");
+        assert!(plain.contains("2/3 of 9"), "{plain}");
         assert!(plain.contains("Compaction"));
         assert!(!plain.contains("Interface"));
         assert!(!plain.contains("Requests"));
-        // Narrow header drops ` of 7`.
+        // Narrow header drops ` of 8`.
         assert!(joined_plain(&panel, 28).contains("2/3"));
-        assert!(!joined_plain(&panel, 28).contains("of 7"));
+        assert!(!joined_plain(&panel, 28).contains("of 9"));
 
         // Up/Down/Wheel navigate live while staying in Search.
         panel.input_deferred(b"\x1b[B");
@@ -2601,7 +2798,7 @@ mod tests {
         let raw_lines = panel.lines(76);
         let raw = raw_lines.join("\n");
         let plain = strip_sgr(&raw);
-        assert!(plain.contains("0/7"), "{plain}");
+        assert!(plain.contains("0/9"), "{plain}");
         assert!(plain.contains("No settings match \"nomatch\""), "{plain}");
         assert!(plain.contains(EMPTY_SEARCH_DETAIL), "{plain}");
         for spec in SETTINGS {

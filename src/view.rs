@@ -4606,15 +4606,15 @@ mod tests {
                 .contains("› Auto-compact scope")
         );
 
-        // Narrow stacked 32x12: verify clicking row 0's value line from row 1 moves back to 1/7.
+        // Narrow stacked 32x12: verify clicking row 0's value line from row 1 moves back to 1/9.
         chat.status = Some("m".into());
         chat.workdir.clear();
         let _ = r.render(&mut chat, (32, 16));
-        assert!(r.render(&mut chat, (32, 16)).contains("2/7"));
+        assert!(r.render(&mut chat, (32, 16)).contains("2/9"));
         let narrow_div = chat.composer.area.start;
         // Header (+1), "Compaction" (+2), row 0 label (+3), row 0 value (+4).
         chat.input(format!("\x1b[<0;4;{}M", narrow_div + 4).as_bytes());
-        assert!(r.render(&mut chat, (32, 16)).contains("1/7"));
+        assert!(r.render(&mut chat, (32, 16)).contains("1/9"));
     }
 
     #[test]

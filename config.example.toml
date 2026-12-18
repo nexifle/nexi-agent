@@ -23,6 +23,14 @@ default_model = "openai/gpt-4.1-mini"
 # Retry attempts for transient failures (0 disables retries; default 3).
 # max_retries = 3
 
+# Subagent default model (global only). Used by spawn_agent when the caller
+# omits model; an unset, removed or disabled model inherits the invoker's model,
+# and the ID must not contain whitespace or control characters.
+# subagent_model = "openai/gpt-4.1-mini"
+# Subagent default thinking effort (global only). Used with subagent_model;
+# an unset, ignored or unsupported level uses the model's default effort.
+# subagent_effort = "high"
+
 # Optional flat presets shared across providers (no preset chaining, no `effort`).
 # Keys must be lowercase slugs matching [a-z0-9-]+ without leading or trailing dashes.
 # Presets fitting within 120 chars stay inline; longer ones expand to [presets.<name>].

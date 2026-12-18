@@ -23,7 +23,7 @@ fn hints(width: usize) -> &'static str {
 pub(super) fn draw(frame: &mut String, p: &mut Picker, cols: usize, rows: usize) -> usize {
     let available = rows.saturating_sub(3 + 2 * usize::from(rows >= 12));
     let count = p.matches.len();
-    let effort = p.inline_command() == Some("/effort");
+    let wide_value = p.wide_value();
     let limit = available.min((rows / 2).clamp(5, 12));
     let detail = limit >= 6 && count != 0;
     let height = limit.min(count.max(1) + 3 + usize::from(detail));
@@ -59,13 +59,9 @@ pub(super) fn draw(frame: &mut String, p: &mut Picker, cols: usize, rows: usize)
     if header {
         let counter = format!(" {}/{}", (p.selected + 1).min(count), count);
         let label = if width >= 32 {
-            if effort {
-                " Thinking effort "
-            } else {
-                " Select model "
-            }
+            p.heading(true)
         } else if width >= 8 + counter.len() {
-            if effort { " Effort " } else { " Models " }
+            p.heading(false)
         } else {
             ""
         };
@@ -88,7 +84,7 @@ pub(super) fn draw(frame: &mut String, p: &mut Picker, cols: usize, rows: usize)
         let arrow = if selected { "›" } else { " " };
         let mark = if choice.active { "✓" } else { " " };
         let room = width.saturating_sub(4).min(64);
-        let value = if effort && room >= 12 {
+        let value = if wide_value && room >= 12 {
             fit(&choice.value, room - 8)
         } else if room >= 16 {
             fit(&choice.value, room / 3)

@@ -186,6 +186,9 @@ fn apply_selection(
             chat.model_override = Some(id);
             None
         }
+        // `/config` selector results never reach this point: the picker applies
+        // them to the parked panel inside `Chat`.
+        Selection::Setting(_) => return Ok(()),
         Selection::Effort(level) => {
             let active = session.as_ref().context("Select a model first")?;
             let id = chat.active_model_id().context("Select a model first")?;
@@ -491,7 +494,7 @@ fn main() -> anyhow::Result<()> {
                 match apply_selection(&mut chat, &mut session, selection) {
                     Ok(()) => {
                         sync_session_state(&mut chat, session.as_ref())?;
-                        chat.picker = None;
+                        chat.close_picker();
                     }
                     Err(error) => {
                         if let Some(picker) = &mut chat.picker {
@@ -551,7 +554,7 @@ fn main() -> anyhow::Result<()> {
                     Ok(())
                 };
                 match switch() {
-                    Ok(()) => chat.picker = None,
+                    Ok(()) => chat.close_picker(),
                     Err(e) => {
                         if let Some(p) = &mut chat.picker {
                             p.error = e.to_string();

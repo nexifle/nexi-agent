@@ -2928,7 +2928,9 @@ impl Wizard {
             return false;
         }
         next.normalize();
-        match next.save(&self.path) {
+        // Diff against what this wizard loaded, so a setting another session
+        // changed in the meantime keeps its saved value.
+        match next.save_edits(&self.path, &self.baseline) {
             Ok(()) => {
                 self.set_status((!message.is_empty()).then(|| message.to_owned()));
                 self.apply_saved(next);
@@ -9498,5 +9500,59 @@ mod tests {
                 .effort_overrides
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn saving_the_wizard_keeps_concurrent_changes_to_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let base: Config = toml::from_str(
+            r#"
+scroll_lines = 5
+max_retries = 2
+[providers.acme]
+api = "responses"
+base_url = "https://api.example.com/v1"
+models = ["m1"]
+"#,
+        )
+        .unwrap();
+        base.save(&path).unwrap();
+        let mut wizard = Wizard::new(base.clone(), path.clone());
+
+        // Another session changes a global setting while this wizard is open.
+        let mut other = Config::load(&path).unwrap().unwrap();
+        other.max_retries = 7;
+        other.save(&path).unwrap();
+
+        // The wizard edits its own provider and saves.
+        let mut next = wizard.config.clone();
+        next.providers
+            .get_mut("acme")
+            .unwrap()
+            .models
+            .push("m2".into());
+        assert!(wizard.commit_config(next, "Saved"));
+
+        let disk = Config::load(&path).unwrap().unwrap();
+        assert_eq!(disk.providers["acme"].models, ["m1", "m2"]);
+        assert_eq!(disk.max_retries, 7, "the concurrent edit must survive");
+        assert_eq!(disk.scroll_lines, 5);
+
+        // A second save from the same wizard keeps diffing against the saved state.
+        let mut other = Config::load(&path).unwrap().unwrap();
+        other.scroll_lines = 9;
+        other.save(&path).unwrap();
+        let mut next = wizard.config.clone();
+        next.providers
+            .get_mut("acme")
+            .unwrap()
+            .models
+            .push("m3".into());
+        assert!(wizard.commit_config(next, "Saved"));
+        let disk = Config::load(&path).unwrap().unwrap();
+        assert_eq!(disk.providers["acme"].models, ["m1", "m2", "m3"]);
+        assert_eq!(disk.scroll_lines, 9, "later concurrent edits survive too");
+        assert_eq!(disk.max_retries, 7);
     }
 }

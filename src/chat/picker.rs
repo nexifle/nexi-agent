@@ -2,13 +2,15 @@
 use super::*;
 #[cfg(test)]
 use crate::config::Tristate;
-use crate::config::{Effort, available_efforts, supports_effort};
+use crate::config::{Effort, SettingId, SettingPatch, supports_effort};
 use crate::storage::Summary;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Selection {
     Model(String),
     Effort(Option<Effort>),
+    /// Patch for a `/config` `Model`/`Effort` row, applied to the parked panel.
+    Setting(SettingPatch),
 }
 
 pub struct Choice {
@@ -23,6 +25,11 @@ enum Source {
     Sessions(Vec<Summary>),
     Models(Vec<Choice>),
     Efforts(Vec<Choice>),
+    /// Rows of one `/config` setting, opened from the panel.
+    Setting {
+        id: SettingId,
+        choices: Vec<Choice>,
+    },
 }
 
 pub struct Picker {
@@ -40,7 +47,34 @@ impl Picker {
             Source::Sessions(_) => None,
             Source::Models(_) => Some("/models"),
             Source::Efforts(_) => Some("/effort"),
+            Source::Setting { .. } => Some("/config"),
         }
+    }
+
+    /// Rows whose value column holds a payload rather than a provider label.
+    pub fn wide_value(&self) -> bool {
+        matches!(
+            &self.source,
+            Source::Efforts(_)
+                | Source::Setting {
+                    id: SettingId::SubagentEffort,
+                    ..
+                }
+        )
+    }
+    /// Header of the inline picker panel, in long and short form.
+    pub fn heading(&self, wide: bool) -> &'static str {
+        let (long, short) = match &self.source {
+            Source::Models(_) => (" Select model ", " Models "),
+            Source::Efforts(_) => (" Thinking effort ", " Effort "),
+            Source::Setting { id, .. } => match id {
+                SettingId::SubagentModel => (" Subagent model ", " Model "),
+                SettingId::SubagentEffort => (" Subagent effort ", " Effort "),
+                _ => (" Config ", " Config "),
+            },
+            Source::Sessions(_) => ("", ""),
+        };
+        if wide { long } else { short }
     }
 
     pub fn empty_message(&self) -> &'static str {
@@ -48,6 +82,7 @@ impl Picker {
             Source::Models(items) if items.is_empty() => "Use /provider to enable models",
             Source::Efforts(items) if items.is_empty() => "Use /models to select a model",
             Source::Efforts(_) => "No matching efforts",
+            Source::Setting { .. } => "No matching options",
             _ => "No matching models",
         }
     }
@@ -55,6 +90,7 @@ impl Picker {
     pub fn choice(&self, index: usize) -> Option<&Choice> {
         match &self.source {
             Source::Models(items) | Source::Efforts(items) => items.get(*self.matches.get(index)?),
+            Source::Setting { choices, .. } => choices.get(*self.matches.get(index)?),
             Source::Sessions(_) => None,
         }
     }
@@ -68,6 +104,17 @@ impl Picker {
 
     fn filter(&mut self) {
         let q = self.query.to_lowercase();
+        let matches = |items: &[Choice]| -> Vec<usize> {
+            items
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    let fields = format!("{} {} {}", m.value, m.name, m.detail).to_lowercase();
+                    q.split_whitespace().all(|word| fields.contains(word))
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
         self.matches = match &self.source {
             Source::Sessions(entries) => entries
                 .iter()
@@ -82,20 +129,8 @@ impl Picker {
                 })
                 .map(|(i, _)| i)
                 .collect(),
-            Source::Models(items) | Source::Efforts(items) => items
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| {
-                    let fields = match m.selection {
-                        Selection::Model(_) => {
-                            format!("{} {} {}", m.value, m.name, m.detail).to_lowercase()
-                        }
-                        Selection::Effort(_) => m.name.to_lowercase(),
-                    };
-                    q.split_whitespace().all(|word| fields.contains(word))
-                })
-                .map(|(i, _)| i)
-                .collect(),
+            Source::Models(items) | Source::Efforts(items) => matches(items),
+            Source::Setting { choices, .. } => matches(choices),
         };
         self.selected = 0;
         self.error.clear();
@@ -168,30 +203,24 @@ impl Chat {
         let active = self
             .model_override
             .as_deref()
-            .unwrap_or(&self.config.default_model);
-        let mut models = Vec::new();
-        for (key, provider) in &self.config.providers {
-            for model in &provider.models {
-                let settings = self.config.effective_model_settings(key, model);
-                if settings.as_ref().is_some_and(|s| s.enabled == Some(false)) {
-                    continue;
+            .unwrap_or(&self.config.default_model)
+            .to_owned();
+        let models = self
+            .config
+            .model_choices()
+            .into_iter()
+            .map(|choice| {
+                let bare = choice.id.split_once('/').map_or("", |(_, model)| model);
+                let current = active == choice.id || (!active.contains('/') && active == bare);
+                Choice {
+                    active: current,
+                    selection: Selection::Model(choice.id),
+                    name: choice.name,
+                    value: choice.provider,
+                    detail: choice.detail,
                 }
-                let id = format!("{key}/{model}");
-                let name = settings
-                    .as_ref()
-                    .and_then(|s| s.display_name.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(model);
-                models.push(Choice {
-                    active: active == id || (!active.contains('/') && active == model),
-                    detail: format!("ID  {id}"),
-                    selection: Selection::Model(id),
-                    name: clean(name).replace('\n', " "),
-                    value: clean(provider.display(key)).replace('\n', " "),
-                });
-            }
-        }
+            })
+            .collect();
         self.open_picker(Source::Models(models));
     }
 
@@ -224,44 +253,19 @@ impl Chat {
             self.open_picker(Source::Efforts(Vec::new()));
             return;
         };
-        let (key, model) = id.split_once('/').unwrap();
-        let (provider, _) = self.config.select(Some(&id)).unwrap();
-        let mut settings = self
-            .config
-            .effective_model_settings(key, model)
-            .unwrap_or_default();
         let active = self.active_effort_override();
-        let api = settings.api.unwrap_or(provider.api);
-        let mut items = Vec::new();
-        for level in
-            std::iter::once(None).chain(available_efforts(Some(&settings)).into_iter().map(Some))
-        {
-            if let Some(level) = level {
-                settings.thinking.get_or_insert_default().default_effort = Some(level);
-            }
-            // Preview the same typed JSON the active API will send, including
-            // fixed budgets, omitted fields and custom paths.
-            let mut payload = serde_json::json!({});
-            api.thinking(&mut payload, &settings);
-            let mut field = Vec::new();
-            let mut value = &payload;
-            while let Some((key, child)) = value.as_object().and_then(|o| o.iter().next()) {
-                field.push(key.as_str());
-                value = child;
-            }
-            let (value, detail) = if field.is_empty() {
-                ("Omit".into(), "No thinking parameter".into())
-            } else {
-                (value.to_string(), format!("{} = {value}", field.join(".")))
-            };
-            items.push(Choice {
-                selection: Selection::Effort(level),
-                name: level.map_or("Default", Effort::label).into(),
-                value,
-                detail,
-                active: level == active,
-            });
-        }
+        let items = self
+            .config
+            .effort_options(&id)
+            .into_iter()
+            .map(|option| Choice {
+                selection: Selection::Effort(option.level),
+                name: option.label(),
+                value: option.value,
+                detail: option.detail,
+                active: option.level == active,
+            })
+            .collect::<Vec<_>>();
         self.open_picker(Source::Efforts(items));
         if let Some(p) = &mut self.picker
             && matches!(&p.source, Source::Efforts(items) if items.len() == 1)
@@ -270,7 +274,47 @@ impl Chat {
         }
     }
 
+    /// Opens the shared selector for a `/config` `Model`/`Effort` row. The
+    /// panel parks itself first, so the screen is exactly the `/models` picker.
+    pub(super) fn open_setting(&mut self, id: SettingId) {
+        let choices = self
+            .config
+            .setting_choices(id)
+            .into_iter()
+            .map(|row| Choice {
+                selection: Selection::Setting(row.patch),
+                name: row.label,
+                value: row.value,
+                detail: row.detail,
+                active: row.active,
+            })
+            .collect();
+        self.open_picker(Source::Setting { id, choices });
+    }
+
+    /// Applies a selector result to the parked `/config` panel and returns to it.
+    fn apply_setting_pick(&mut self, patch: SettingPatch) {
+        self.picker = None;
+        let Some(mut panel) = self.parked_panel.take() else {
+            return;
+        };
+        panel.apply_pick(patch);
+        if let Some(save) = panel.take_saved() {
+            self.apply_panel_save(save);
+        }
+        panel.set_context(self.config.setting_context(self.model_override.as_deref()));
+        self.composer_panel = Some(panel);
+    }
+
+    /// Returns to the parked `/config` panel when the selector closes unpicked.
+    pub(super) fn restore_parked_panel(&mut self) {
+        if let Some(panel) = self.parked_panel.take() {
+            self.composer_panel = Some(panel);
+        }
+    }
+
     pub(super) fn picker_key(&mut self, key: u8) -> bool {
+        let mut picked = None;
         let p = self.picker.as_mut().unwrap();
         match key {
             4 => return false,
@@ -290,7 +334,7 @@ impl Chat {
             }
             13 => {
                 if let Some(choice) = p.choice(p.selected) {
-                    self.selection = Some(choice.selection.clone());
+                    picked = Some(choice.selection.clone());
                 } else if let Some(session) = p.entry(p.selected) {
                     self.session_action = Some(SessionAction::Resume(session.path.clone()));
                 }
@@ -305,6 +349,11 @@ impl Chat {
                 self.pending.clear();
             }
             _ => {}
+        }
+        match picked {
+            Some(Selection::Setting(patch)) => self.apply_setting_pick(patch),
+            Some(selection) => self.selection = Some(selection),
+            None => {}
         }
         true
     }
@@ -337,6 +386,69 @@ mod tests {
             status: Some("(Cloud) one".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn config_picker_hands_input_back_across_batched_and_split_reads() {
+        for chunk_size in [usize::MAX, 1] {
+            for (close, expected) in [
+                (b"one\r".as_slice(), Some("alpha/one")),
+                (b"\x1b[27u", None),
+                (b"\x1b[27;1;27~", None),
+                (b"\x1b", None),
+                (b"\x1b\x1b[<65;10;15M", None),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut chat = chat();
+                chat.config_path = dir.path().join("config.toml");
+                assert!(chat.input(b"/config subagent model\r"));
+                for chunk in b"\r\x1b[C".chunks(chunk_size) {
+                    assert!(chat.input(chunk));
+                }
+                assert!(chat.picker.is_some() && chat.parked_panel.is_some());
+                assert_eq!(chat.config.subagent_model, None);
+
+                // Search the restored panel, replacing its original filter.
+                let input = [close, b"/\x03rto\r"].concat();
+                for chunk in input.chunks(chunk_size) {
+                    assert!(chat.input(chunk));
+                }
+                assert_eq!(chat.config.subagent_model.as_deref(), expected);
+                assert!(chat.picker.is_none() && chat.draft.is_empty());
+                assert!(chat.pending.is_empty());
+                let panel = chat.composer_panel.as_ref().unwrap();
+                let text = panel.lines(100).join("\n");
+                assert!(
+                    text.contains("/ rto") && text.contains("Request timeout"),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn effort_pickers_search_the_same_payload_fields() {
+        let mut chat = chat();
+        chat.config.subagent_model = Some("alpha/one".into());
+        chat.config.model_settings_mut("alpha", "one").thinking = Some(
+            toml::from_str(
+                r#"
+                format = "custom:vendor.compute"
+                efforts = ["low", "high"]
+                [mapping]
+                low = 1024
+                high = 8192
+            "#,
+            )
+            .unwrap(),
+        );
+        chat.open_effort();
+        chat.input(b"VENDOR 8192");
+        let count = chat.picker.as_ref().unwrap().matches.len();
+        assert!(count > 0);
+        chat.open_setting(SettingId::SubagentEffort);
+        chat.input(b"VENDOR 8192");
+        assert_eq!(chat.picker.as_ref().unwrap().matches.len(), count);
     }
 
     #[test]
@@ -467,6 +579,137 @@ mod tests {
         assert_eq!(
             chat.selection,
             Some(Selection::Model("beta/lab/two".into()))
+        );
+    }
+
+    #[test]
+    fn config_selector_is_the_models_picker_and_applies_its_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config: Config = toml::from_str(
+            r#"
+[providers.alpha]
+name = "Cloud"
+api = "chat-completions"
+base_url = "https://example.com/v1"
+models = ["one", "two", "hidden"]
+[providers.alpha.settings.two]
+display_name = "Fast 界"
+[providers.alpha.settings.hidden]
+enabled = false
+[providers.beta]
+api = "responses"
+base_url = "https://example.org/v1"
+models = ["lab/three"]
+"#,
+        )
+        .unwrap();
+        config.save(&path).unwrap();
+        let mut chat = Chat {
+            config,
+            config_path: path.clone(),
+            ..Default::default()
+        };
+
+        // `/models` rows are the reference the `/config` selector must reuse.
+        chat.input(b"/models\r");
+        let picker = chat.picker.as_ref().unwrap();
+        let models_rows: Vec<(String, String, String)> = (0..picker.matches.len())
+            .map(|index| {
+                let choice = picker.choice(index).unwrap();
+                (
+                    choice.name.clone(),
+                    choice.value.clone(),
+                    choice.detail.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(models_rows.len(), 3);
+        chat.picker = None;
+
+        // Enter on the Subagent model row parks the panel and hands the row to
+        // that same picker: same rows, header, search field and hints.
+        chat.input(b"/config\r");
+        assert!(chat.composer_panel.is_some());
+        chat.input(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r");
+        assert!(
+            chat.composer_panel.is_none(),
+            "the panel parks while picking"
+        );
+        let picker = chat.picker.as_ref().unwrap();
+        assert_eq!(picker.inline_command(), Some("/config"));
+        assert_eq!(picker.heading(true), " Subagent model ");
+        let rows: Vec<(String, String, String)> = (0..picker.matches.len())
+            .skip(1)
+            .map(|index| {
+                let choice = picker.choice(index).unwrap();
+                (
+                    choice.name.clone(),
+                    choice.value.clone(),
+                    choice.detail.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, models_rows, "only the Inherit row is config-only");
+        let mut renderer = Renderer::default();
+        let frame = renderer.render(&mut chat, (70, 20));
+        assert!(frame.contains("Subagent model") && frame.contains("1/4"));
+        assert!(frame.contains("Inherit current model"));
+        assert!(
+            !frame.contains("Compaction") && !frame.contains("Config ›"),
+            "the panel is not drawn behind the selector: {frame}"
+        );
+
+        // Typing filters like `/models` does; Enter applies the picked patch,
+        // restores the panel and publishes the config change.
+        chat.input("fast".as_bytes());
+        assert_eq!(chat.picker.as_ref().unwrap().matches.len(), 1);
+        chat.input(b"\r");
+        assert!(chat.picker.is_none());
+        assert!(chat.composer_panel.is_some(), "the panel comes back");
+        let frame = renderer.render(&mut chat, (70, 20));
+        assert!(
+            frame.contains("Subagent model") && !frame.contains("Inherit current model"),
+            "the panel returns with the saved value: {frame}"
+        );
+        assert_eq!(chat.config.subagent_model.as_deref(), Some("alpha/two"));
+        assert_eq!(
+            chat.take_config_change().unwrap().subagent_model.as_deref(),
+            Some("alpha/two")
+        );
+        assert_eq!(
+            Config::load(&path)
+                .unwrap()
+                .unwrap()
+                .subagent_model
+                .as_deref(),
+            Some("alpha/two")
+        );
+
+        // The effort selector lists the rows `/effort` shows for that model.
+        chat.input(b"\x1b[B\r");
+        let picker = chat.picker.as_ref().unwrap();
+        assert_eq!(picker.heading(true), " Subagent effort ");
+        let rows: Vec<(String, String)> = (0..picker.matches.len())
+            .map(|index| {
+                let choice = picker.choice(index).unwrap();
+                (choice.name.clone(), choice.detail.clone())
+            })
+            .collect();
+        assert_eq!(rows[0].0, "Default");
+        assert!(rows.iter().any(|(name, _)| name == "High"), "{rows:?}");
+
+        // Esc cancels the selector and returns to the panel without saving.
+        chat.input(b"\x1b");
+        assert!(chat.expire_escape());
+        assert!(chat.picker.is_none());
+        assert!(chat.composer_panel.is_some());
+        assert!(
+            Config::load(&path)
+                .unwrap()
+                .unwrap()
+                .subagent_effort
+                .is_none()
         );
     }
 

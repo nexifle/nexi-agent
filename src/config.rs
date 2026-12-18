@@ -1,3 +1,4 @@
+use crate::chat::clean;
 use crate::llm::Api;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -42,6 +43,7 @@ pub enum SettingSection {
     Compaction,
     Interface,
     Requests,
+    Subagents,
 }
 
 impl SettingSection {
@@ -50,6 +52,7 @@ impl SettingSection {
             Self::Compaction => "Compaction",
             Self::Interface => "Interface",
             Self::Requests => "Requests",
+            Self::Subagents => "Subagents",
         }
     }
 }
@@ -71,6 +74,8 @@ pub enum SettingId {
     PasteCollapseLines,
     RequestTimeoutSecs,
     MaxRetries,
+    SubagentModel,
+    SubagentEffort,
 }
 
 /// Active model metadata used to compute live `/config` values and previews.
@@ -146,6 +151,10 @@ pub enum SettingKind {
         unit: Option<IntegerUnit>,
         zero_label: Option<&'static str>,
     },
+    /// Registered model ID picked from the enabled models; `None` inherits.
+    Model,
+    /// Thinking effort picked from the target model's supported levels.
+    Effort,
 }
 
 /// Declarative single-source-of-truth metadata for a global setting.
@@ -314,6 +323,32 @@ pub const SETTINGS: &[SettingSpec] = &[
         },
         effect: SettingEffect::NextTurn,
     },
+    SettingSpec {
+        id: SettingId::SubagentModel,
+        key: "subagent_model",
+        section: SettingSection::Subagents,
+        label: "Subagent model",
+        description: "Model new subagents use when spawn_agent omits model.",
+        keywords: &["spawn", "delegate", "inherit", "team", "agent", "default"],
+        placeholder: "Press Enter to choose a model",
+        input_hint: "Press Enter to open the model selector.",
+        default_display: "Inherit current model",
+        kind: SettingKind::Model,
+        effect: SettingEffect::NextTurn,
+    },
+    SettingSpec {
+        id: SettingId::SubagentEffort,
+        key: "subagent_effort",
+        section: SettingSection::Subagents,
+        label: "Subagent effort",
+        description: "Thinking effort new subagents use with the configured model.",
+        keywords: &["thinking", "reasoning", "spawn", "delegate", "default"],
+        placeholder: "Press Enter to choose an effort",
+        input_hint: "Press Enter to open the effort selector.",
+        default_display: "Model default",
+        kind: SettingKind::Effort,
+        effect: SettingEffect::NextTurn,
+    },
 ];
 
 impl SettingSpec {
@@ -347,7 +382,7 @@ impl SettingSpec {
 }
 
 /// Typed single-setting update persisted by [`Config::save_setting`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SettingPatch {
     AutoCompactTokenLimit(Option<NonZeroU64>),
     AutoCompactScope(AutoCompactScope),
@@ -356,21 +391,19 @@ pub enum SettingPatch {
     PasteCollapseLines(u32),
     RequestTimeoutSecs(u64),
     MaxRetries(u32),
+    SubagentModel(Option<String>),
+    SubagentEffort(Option<Effort>),
 }
 
 impl SettingId {
-    /// Returns the declarative specification for this setting.
-    pub const fn spec(self) -> &'static SettingSpec {
-        let index = match self {
-            Self::AutoCompactTokenLimit => 0,
-            Self::AutoCompactScope => 1,
-            Self::PostTurnCompactThresholdPercent => 2,
-            Self::ScrollLines => 3,
-            Self::PasteCollapseLines => 4,
-            Self::RequestTimeoutSecs => 5,
-            Self::MaxRetries => 6,
-        };
-        &SETTINGS[index]
+    /// Returns the declarative specification for this setting. The lookup walks
+    /// [`SETTINGS`], so reordering the list can never pair a setting with the
+    /// wrong key or kind.
+    pub fn spec(self) -> &'static SettingSpec {
+        SETTINGS
+            .iter()
+            .find(|spec| spec.id == self)
+            .expect("every SettingId is declared in SETTINGS")
     }
 
     fn default_patch(self) -> SettingPatch {
@@ -388,6 +421,8 @@ impl SettingId {
                 SettingPatch::RequestTimeoutSecs(DEFAULT_REQUEST_TIMEOUT_SECS)
             }
             Self::MaxRetries => SettingPatch::MaxRetries(DEFAULT_MAX_RETRIES),
+            Self::SubagentModel => SettingPatch::SubagentModel(None),
+            Self::SubagentEffort => SettingPatch::SubagentEffort(None),
         }
     }
 
@@ -406,7 +441,9 @@ impl SettingId {
             | Self::ScrollLines
             | Self::PasteCollapseLines
             | Self::RequestTimeoutSecs
-            | Self::MaxRetries => Err(enum_options_error(spec)),
+            | Self::MaxRetries
+            | Self::SubagentModel
+            | Self::SubagentEffort => Err(enum_options_error(spec)),
         }
     }
 
@@ -432,7 +469,9 @@ impl SettingId {
                     | Self::ScrollLines
                     | Self::PasteCollapseLines
                     | Self::RequestTimeoutSecs
-                    | Self::MaxRetries => {
+                    | Self::MaxRetries
+                    | Self::SubagentModel
+                    | Self::SubagentEffort => {
                         unreachable!("non-token-count setting matched SettingKind::TokenCount")
                     }
                 }
@@ -465,7 +504,9 @@ impl SettingId {
                     | Self::ScrollLines
                     | Self::PasteCollapseLines
                     | Self::RequestTimeoutSecs
-                    | Self::MaxRetries => {
+                    | Self::MaxRetries
+                    | Self::SubagentModel
+                    | Self::SubagentEffort => {
                         unreachable!("non-percent setting matched SettingKind::Percent")
                     }
                 }
@@ -499,10 +540,17 @@ impl SettingId {
                     )),
                     Self::AutoCompactTokenLimit
                     | Self::AutoCompactScope
-                    | Self::PostTurnCompactThresholdPercent => {
+                    | Self::PostTurnCompactThresholdPercent
+                    | Self::SubagentModel
+                    | Self::SubagentEffort => {
                         unreachable!("non-integer setting matched SettingKind::Integer")
                     }
                 }
+            }
+            // Model and effort rows are picked from the shared selector; they
+            // have no typed input.
+            SettingKind::Model | SettingKind::Effort => {
+                Err(format!("Press Enter to choose {}", spec.label))
             }
         }
     }
@@ -512,24 +560,40 @@ impl SettingId {
         self.step_value(config, 1)
     }
 
-    /// Moves an enum setting forward or backward by `delta` options, wrapping around.
+    /// Moves a selectable setting forward or backward by `delta` options, wrapping around.
     pub fn step_value(self, config: &Config, delta: isize) -> Option<SettingPatch> {
-        let SettingKind::Enum(options) = self.spec().kind else {
-            return None;
+        let (options, index) = match self.spec().kind {
+            SettingKind::Enum(values) => {
+                let options = values
+                    .iter()
+                    .filter_map(|option| self.parse_enum_value(option.value).ok())
+                    .collect::<Vec<_>>();
+                let index = options
+                    .iter()
+                    .position(|patch| config.setting_matches(patch))
+                    .unwrap_or(0);
+                (options, index)
+            }
+            // Selector rows already mark the effective value, including when the
+            // stored one is unset, stale, or unsupported.
+            SettingKind::Model | SettingKind::Effort => {
+                let rows = config.setting_choices(self);
+                let index = rows.iter().position(|row| row.active).unwrap_or(0);
+                (rows.into_iter().map(|row| row.patch).collect(), index)
+            }
+            _ => return None,
         };
-        if options.is_empty() {
+        let len = isize::try_from(options.len()).ok()?;
+        if len == 0 {
             return None;
         }
-        let current = config.enum_value_str(self)?;
-        let len = isize::try_from(options.len()).ok()?;
-        let next = options
-            .iter()
-            .position(|option| option.value == current)
-            .map_or(0, |index| {
-                let offset = isize::try_from(index).unwrap_or(0).saturating_add(delta);
-                offset.rem_euclid(len) as usize
-            });
-        self.parse_enum_value(options[next].value).ok()
+        let next = isize::try_from(index)
+            .unwrap_or(0)
+            .saturating_add(delta)
+            .rem_euclid(len) as usize;
+        let patch = options.get(next)?.clone();
+        // Stepping onto the value already stored is not a change.
+        (!config.setting_matches(&patch)).then_some(patch)
     }
 }
 
@@ -544,6 +608,8 @@ impl SettingPatch {
             Self::PasteCollapseLines(_) => SettingId::PasteCollapseLines,
             Self::RequestTimeoutSecs(_) => SettingId::RequestTimeoutSecs,
             Self::MaxRetries(_) => SettingId::MaxRetries,
+            Self::SubagentModel(_) => SettingId::SubagentModel,
+            Self::SubagentEffort(_) => SettingId::SubagentEffort,
         }
     }
 
@@ -558,16 +624,30 @@ impl SettingPatch {
 
     fn validate(&self) -> Result<()> {
         let spec = self.id().spec();
-        match *self {
+        match self {
             Self::AutoCompactTokenLimit(Some(limit)) => validate_setting_value(spec, limit.get()),
             Self::AutoCompactTokenLimit(None) | Self::AutoCompactScope(_) => Ok(()),
             Self::PostTurnCompactThresholdPercent(percent) => {
-                validate_setting_value(spec, u64::from(percent))
+                validate_setting_value(spec, u64::from(*percent))
             }
-            Self::ScrollLines(lines) => validate_setting_value(spec, u64::from(lines)),
-            Self::PasteCollapseLines(lines) => validate_setting_value(spec, u64::from(lines)),
-            Self::RequestTimeoutSecs(secs) => validate_setting_value(spec, secs),
-            Self::MaxRetries(retries) => validate_setting_value(spec, u64::from(retries)),
+            Self::ScrollLines(lines) => validate_setting_value(spec, u64::from(*lines)),
+            Self::PasteCollapseLines(lines) => validate_setting_value(spec, u64::from(*lines)),
+            Self::RequestTimeoutSecs(secs) => validate_setting_value(spec, *secs),
+            Self::MaxRetries(retries) => validate_setting_value(spec, u64::from(*retries)),
+            Self::SubagentModel(None) => Ok(()),
+            Self::SubagentModel(Some(model)) => {
+                ensure!(!model.trim().is_empty(), "subagent_model must not be empty");
+                ensure!(
+                    !model.chars().any(char::is_whitespace),
+                    "subagent_model must not contain whitespace"
+                );
+                ensure!(
+                    !model.chars().any(char::is_control),
+                    "subagent_model must not contain control characters"
+                );
+                Ok(())
+            }
+            Self::SubagentEffort(_) => Ok(()),
         }
     }
 
@@ -578,15 +658,19 @@ impl SettingPatch {
             doc.remove(key);
             return Ok(());
         }
-        let value = match *self {
+        let value = match self {
             Self::AutoCompactTokenLimit(Some(limit)) => u64_to_i64(limit.get())?.into(),
             Self::AutoCompactTokenLimit(None) => unreachable!("default handled above"),
             Self::AutoCompactScope(scope) => toml_edit::Value::from(scope.as_str()),
-            Self::PostTurnCompactThresholdPercent(percent) => i64::from(percent).into(),
-            Self::ScrollLines(lines) => i64::from(lines).into(),
-            Self::PasteCollapseLines(lines) => i64::from(lines).into(),
-            Self::RequestTimeoutSecs(secs) => u64_to_i64(secs)?.into(),
-            Self::MaxRetries(retries) => i64::from(retries).into(),
+            Self::PostTurnCompactThresholdPercent(percent) => i64::from(*percent).into(),
+            Self::ScrollLines(lines) => i64::from(*lines).into(),
+            Self::PasteCollapseLines(lines) => i64::from(*lines).into(),
+            Self::RequestTimeoutSecs(secs) => u64_to_i64(*secs)?.into(),
+            Self::MaxRetries(retries) => i64::from(*retries).into(),
+            Self::SubagentModel(Some(model)) => toml_edit::Value::from(model.as_str()),
+            Self::SubagentModel(None) => unreachable!("default handled above"),
+            Self::SubagentEffort(Some(level)) => toml_edit::Value::from(level.as_str()),
+            Self::SubagentEffort(None) => unreachable!("default handled above"),
         };
         set_value_preserving_decor(&mut doc[key], value);
         Ok(())
@@ -842,7 +926,7 @@ fn validate_setting_value(spec: &SettingSpec, value: u64) -> Result<()> {
             ensure!(value <= 100, "{} must be between 0 and 100", spec.key);
             Ok(())
         }
-        SettingKind::Enum(_) => Ok(()),
+        SettingKind::Enum(_) | SettingKind::Model | SettingKind::Effort => Ok(()),
     }
 }
 
@@ -887,6 +971,10 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 pub struct Config {
     #[serde(default)]
     pub default_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_effort: Option<Effort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_auto_compact_token_limit: Option<NonZeroU64>,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -935,6 +1023,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             default_model: String::new(),
+            subagent_model: None,
+            subagent_effort: None,
             model_auto_compact_token_limit: None,
             model_auto_compact_token_limit_scope: AutoCompactScope::default(),
             model_post_turn_compact_threshold_percent: 0,
@@ -955,6 +1045,8 @@ impl Default for Config {
 impl PartialEq for Config {
     fn eq(&self, other: &Self) -> bool {
         self.default_model == other.default_model
+            && self.subagent_model == other.subagent_model
+            && self.subagent_effort == other.subagent_effort
             && self.model_auto_compact_token_limit == other.model_auto_compact_token_limit
             && self.model_auto_compact_token_limit_scope
                 == other.model_auto_compact_token_limit_scope
@@ -987,6 +1079,61 @@ pub fn available_efforts(settings: Option<&ModelSettings>) -> Vec<Effort> {
         .into_iter()
         .filter(|&level| supports_effort(settings, level))
         .collect()
+}
+
+/// Resolved subagent defaults from `/config`: a canonical model plus the
+/// effort configured for it. Unavailable models or unsupported efforts fall
+/// back to inheriting.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SubagentDefaults {
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+}
+
+/// One selectable row of an effort selector: the model default (`None`) or a
+/// supported level, with the payload detail the target model would send.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EffortOption {
+    pub level: Option<Effort>,
+    pub value: String,
+    pub detail: String,
+}
+
+impl EffortOption {
+    /// Row label shared by the `/effort` picker and the `/config` selector.
+    pub(crate) fn label(&self) -> String {
+        self.level.map_or("Default", Effort::label).to_owned()
+    }
+}
+
+/// One selectable model row shared by the `/models` picker and the `/config`
+/// subagent model selector, so both surfaces list the same models in the same
+/// order with the same labels and details.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ModelChoice {
+    /// Canonical `provider/model` identifier stored in config or used as an override.
+    pub id: String,
+    /// Display name, falling back to the bare model identifier.
+    pub name: String,
+    /// Provider display name rendered in the muted value column.
+    pub provider: String,
+    /// Detail line: `ID  provider/model`.
+    pub detail: String,
+}
+
+/// One selectable row of a `Model`/`Effort` setting selector, shared by the
+/// `/models` and `/effort` pickers and the `/config` panel so every surface
+/// renders the same rows for the same config.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SettingChoice {
+    pub label: String,
+    /// Muted value column (provider name or thinking payload).
+    pub value: String,
+    /// Detail line for the highlighted row.
+    pub detail: String,
+    /// Marks the row matching the effective value.
+    pub active: bool,
+    pub patch: SettingPatch,
 }
 
 impl Config {
@@ -1050,6 +1197,8 @@ impl Config {
                 SettingPatch::RequestTimeoutSecs(self.request_timeout_secs)
             }
             SettingId::MaxRetries => SettingPatch::MaxRetries(self.max_retries),
+            SettingId::SubagentModel => SettingPatch::SubagentModel(self.subagent_model.clone()),
+            SettingId::SubagentEffort => SettingPatch::SubagentEffort(self.subagent_effort),
         }
     }
 
@@ -1091,7 +1240,9 @@ impl Config {
             | SettingId::ScrollLines
             | SettingId::PasteCollapseLines
             | SettingId::RequestTimeoutSecs
-            | SettingId::MaxRetries => None,
+            | SettingId::MaxRetries
+            | SettingId::SubagentModel
+            | SettingId::SubagentEffort => None,
         }
     }
 
@@ -1152,6 +1303,10 @@ impl Config {
             (SettingPatch::MaxRetries(retries), _) => {
                 format_integer_setting(id, u64::from(retries))
             }
+            (SettingPatch::SubagentModel(None), _) => spec.default_display.to_owned(),
+            (SettingPatch::SubagentModel(Some(model)), _) => clean(&model).replace('\n', " "),
+            (SettingPatch::SubagentEffort(None), _) => spec.default_display.to_owned(),
+            (SettingPatch::SubagentEffort(Some(level)), _) => level.label().to_owned(),
             _ => unreachable!("setting value matches its SettingKind"),
         }
     }
@@ -1206,6 +1361,28 @@ impl Config {
             | SettingPatch::RequestTimeoutSecs(_)
             | SettingPatch::MaxRetries(_) => {
                 format!("Default: {} · {effect}", spec.default_display)
+            }
+            SettingPatch::SubagentModel(None) => {
+                format!("Default: {} · {effect}", spec.default_display)
+            }
+            SettingPatch::SubagentModel(Some(model)) => {
+                if self.resolve_model(&model).is_ok() {
+                    format!("Applies to new subagents · {effect}")
+                } else {
+                    format!("Unavailable; subagents inherit · {effect}")
+                }
+            }
+            SettingPatch::SubagentEffort(None) => {
+                format!("Default: {} · {effect}", spec.default_display)
+            }
+            SettingPatch::SubagentEffort(Some(_)) => {
+                if self.subagent_default_model().is_none() {
+                    format!("Ignored while subagents inherit · {effect}")
+                } else if self.subagent_default_effort().is_some() {
+                    format!("Configured effort for new subagents · {effect}")
+                } else {
+                    format!("Unsupported; falls back to model default · {effect}")
+                }
             }
         }
     }
@@ -1309,6 +1486,8 @@ impl Config {
                 text: format!("→ {}", format_integer_setting(id, u64::from(retries))),
                 clamped: false,
             },
+            // Only typed kinds reach here; selector rows are never previewed.
+            SettingPatch::SubagentModel(_) | SettingPatch::SubagentEffort(_) => return None,
         };
         Some(preview)
     }
@@ -1328,12 +1507,14 @@ impl Config {
             SettingPatch::PasteCollapseLines(lines) => lines.to_string(),
             SettingPatch::RequestTimeoutSecs(secs) => secs.to_string(),
             SettingPatch::MaxRetries(retries) => retries.to_string(),
+            // Selector rows have no inline editor.
+            SettingPatch::SubagentModel(_) | SettingPatch::SubagentEffort(_) => String::new(),
         }
     }
 
     /// Returns `true` when `id` currently equals `patch`.
-    pub fn setting_matches(&self, patch: SettingPatch) -> bool {
-        self.setting_value(patch.id()) == patch
+    pub fn setting_matches(&self, patch: &SettingPatch) -> bool {
+        self.setting_value(patch.id()) == *patch
     }
 
     /// Returns `true` when `id` currently equals its built-in default value.
@@ -2156,6 +2337,17 @@ fn trimmed_non_empty(value: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Introspection reason used when a provider's API key environment variable is
+/// missing or blank. Providers without one are always available.
+fn provider_unavailable_reason(provider: &Provider) -> Option<String> {
+    provider.api_key_env.as_deref().and_then(|env| {
+        std::env::var(env)
+            .ok()
+            .is_none_or(|value| value.trim().is_empty())
+            .then(|| format!("Environment variable {env} is not set"))
+    })
+}
+
 /// Deterministic provider identifier derived from a display name: lowercased,
 /// every run of characters outside `[a-z0-9]` folded into a single `-`, leading
 /// and trailing `-` trimmed. Non-ASCII characters are treated as separators; a
@@ -2229,6 +2421,10 @@ impl Config {
                 ensure!(
                     !model.chars().any(char::is_whitespace),
                     "provider '{key}' model id '{model}' must not contain whitespace"
+                );
+                ensure!(
+                    !model.chars().any(char::is_control),
+                    "provider '{key}' model id '{model}' must not contain control characters"
                 );
                 ensure!(
                     ids.insert(model.as_str()),
@@ -2418,7 +2614,26 @@ impl Config {
     /// pruned; `save` preserves `self` faithfully (except dropping orphan
     /// `effort_overrides` entries for unregistered models, which have no model
     /// entry to attach to).
+    ///
+    /// Settings count as changed when they differ from the file on disk. Editors
+    /// that hold a snapshot should prefer [`Config::save_edits`].
+    #[allow(
+        dead_code,
+        reason = "complete-config writer used by tests; editors diff with save_edits"
+    )]
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_with_base(path, None)
+    }
+
+    /// Saves only the settings that differ from `baseline`: the configuration the
+    /// editor started from. Settings another session changed in the meantime keep
+    /// their saved value, while this editor's own edits are applied on top of the
+    /// current file, so comments and formatting elsewhere survive.
+    pub fn save_edits(&self, path: &Path, baseline: &Self) -> Result<()> {
+        self.save_with_base(path, Some(baseline))
+    }
+
+    fn save_with_base(&self, path: &Path, baseline: Option<&Self>) -> Result<()> {
         let parent = non_empty_parent(path);
         fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
         let resolved = if path.exists() {
@@ -2432,15 +2647,38 @@ impl Config {
         directory
             .lock()
             .with_context(|| lock_dir.display().to_string())?;
-        let doc = if let Ok(existing) = fs::read_to_string(target)
-            && let (Ok(mut doc), Ok(old)) = (
-                existing.parse::<toml_edit::DocumentMut>(),
-                toml::from_str::<Config>(&existing),
-            ) {
-            self.patch_document(&mut doc, &old)?;
-            doc
-        } else {
-            self.to_document()?
+        // An existing file must stay intact when it cannot be read or parsed:
+        // rebuilding it from this snapshot would drop comments and unrelated edits.
+        let doc = match fs::read_to_string(target) {
+            Ok(existing) => {
+                let mut doc = existing
+                    .parse::<toml_edit::DocumentMut>()
+                    .with_context(|| {
+                        format!(
+                            "{} is not valid TOML; the file was left unchanged",
+                            target.display()
+                        )
+                    })?;
+                let old: Config = toml::from_str(&existing).with_context(|| {
+                    format!(
+                        "{} is not a valid configuration; the file was left unchanged",
+                        target.display()
+                    )
+                })?;
+                // Without a baseline the file itself is the reference, so every
+                // difference between `self` and disk is written.
+                self.patch_document(&mut doc, baseline.unwrap_or(&old))?;
+                doc
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.to_document()?,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "could not read {}; the file was left unchanged",
+                        target.display()
+                    )
+                });
+            }
         };
         Self::save_text(target, &doc.to_string())
     }
@@ -2611,24 +2849,11 @@ impl Config {
     /// Returns sanitized metadata for all enabled registered models, ordered
     /// alphabetically by provider key and by insertion order within each provider.
     pub(crate) fn registered_models(&self) -> Vec<RegisteredModel> {
-        let mut models = Vec::new();
-        for (key, provider) in &self.providers {
-            let unavailable_reason = provider.api_key_env.as_deref().and_then(|env| {
-                std::env::var(env)
-                    .ok()
-                    .is_none_or(|value| value.trim().is_empty())
-                    .then(|| format!("Environment variable {env} is not set"))
-            });
-            let available = unavailable_reason.is_none();
-            let provider_name = provider.display(key).to_string();
-            for model_id in &provider.models {
-                let effective = self
-                    .effective_model_settings(key, model_id)
-                    .unwrap_or_default();
-                if effective.enabled == Some(false) {
-                    continue;
-                }
+        self.enabled_models()
+            .map(|(key, provider, model_id, effective)| {
                 let id = format!("{key}/{model_id}");
+                let unavailable_reason = provider_unavailable_reason(provider);
+                let available = unavailable_reason.is_none();
                 let settings_ref = Some(&effective);
                 let api = effective.api.unwrap_or(provider.api).as_str().to_owned();
                 let thinking_cfg = effective.thinking.as_ref();
@@ -2682,11 +2907,11 @@ impl Config {
                             .map(|modality| modality_str(modality).to_owned())
                             .collect()
                     });
-                models.push(RegisteredModel {
+                RegisteredModel {
                     id,
-                    provider: key.clone(),
-                    provider_name: provider_name.clone(),
-                    model: model_id.clone(),
+                    provider: key.to_owned(),
+                    provider_name: provider.display(key).to_owned(),
+                    model: model_id.to_owned(),
                     display_name: trimmed_non_empty(
                         settings_ref.and_then(|s| s.display_name.as_deref()),
                     ),
@@ -2695,7 +2920,7 @@ impl Config {
                     ),
                     api,
                     available,
-                    unavailable_reason: unavailable_reason.clone(),
+                    unavailable_reason,
                     context_window: settings_ref
                         .and_then(|s| s.context_window)
                         .map(NonZeroU64::get),
@@ -2712,10 +2937,29 @@ impl Config {
                     efforts,
                     tool_calling,
                     pricing,
-                });
-            }
-        }
-        models
+                }
+            })
+            .collect()
+    }
+
+    /// Enabled models in configuration order with their effective settings: the
+    /// single source for picker rows ([`Config::model_choices`]) and for the
+    /// full metadata of [`Config::registered_models`].
+    fn enabled_models(&self) -> impl Iterator<Item = (&str, &Provider, &str, ModelSettings)> + '_ {
+        let config = self;
+        self.providers.iter().flat_map(move |(key, provider)| {
+            provider.models.iter().filter_map(move |model| {
+                let effective = config
+                    .effective_model_settings(key, model)
+                    .unwrap_or_default();
+                (effective.enabled != Some(false)).then_some((
+                    key.as_str(),
+                    provider,
+                    model.as_str(),
+                    effective,
+                ))
+            })
+        })
     }
 
     /// Resolves a requested canonical (`provider/model`) or unique bare model ID
@@ -2777,6 +3021,180 @@ impl Config {
         )
     }
 
+    /// Canonical model new subagents use when `spawn_agent` omits `model`.
+    /// Returns `None` when unset or when the configured model is no longer
+    /// registered and enabled, so spawning falls back to inheriting.
+    pub(crate) fn subagent_default_model(&self) -> Option<String> {
+        let configured = self.subagent_model.as_deref()?;
+        self.resolve_model(configured)
+            .ok()
+            .map(|resolved| resolved.canonical)
+    }
+
+    /// Effort configured for new subagents using [`Config::subagent_default_model`].
+    /// Returns `None` when unset, when no subagent model applies, or when the
+    /// configured level is unsupported by that model (spawns then use its default).
+    pub(crate) fn subagent_default_effort(&self) -> Option<Effort> {
+        let level = self.subagent_effort?;
+        let model = self.subagent_default_model()?;
+        let (provider, model_id) = model.split_once('/')?;
+        supports_effort(
+            self.effective_model_settings(provider, model_id).as_ref(),
+            level,
+        )
+        .then_some(level)
+    }
+
+    /// Resolved subagent defaults applied at spawn time and reflected in the
+    /// team prompt and `spawn_agent` schema.
+    pub(crate) fn subagent_defaults(&self) -> SubagentDefaults {
+        let Some(model) = self.subagent_default_model() else {
+            return SubagentDefaults::default();
+        };
+        SubagentDefaults {
+            model: Some(model),
+            effort: self.subagent_default_effort(),
+        }
+    }
+
+    /// Selector rows for a `Model`/`Effort` setting: the reset row first
+    /// (`Inherit current model`, or the model default), then every enabled model
+    /// or supported effort level of the target model. The `/models` and
+    /// `/effort` pickers and the `/config` panel all render these rows, and
+    /// [`SettingId::step_value`] cycles the same order.
+    pub(crate) fn setting_choices(&self, id: SettingId) -> Vec<SettingChoice> {
+        match id {
+            SettingId::SubagentModel => {
+                let active = self.subagent_default_model();
+                std::iter::once(SettingChoice {
+                    label: "Inherit current model".to_owned(),
+                    value: String::new(),
+                    detail: "New subagents inherit your current model and effort.".to_owned(),
+                    active: active.is_none(),
+                    patch: SettingPatch::SubagentModel(None),
+                })
+                .chain(self.model_choices().into_iter().map(|choice| {
+                    let current = active.as_deref() == Some(choice.id.as_str());
+                    SettingChoice {
+                        patch: SettingPatch::SubagentModel(Some(choice.id)),
+                        label: choice.name,
+                        value: choice.provider,
+                        detail: choice.detail,
+                        active: current,
+                    }
+                }))
+                .collect()
+            }
+            SettingId::SubagentEffort => {
+                let Some(model) = self.subagent_default_model() else {
+                    return vec![SettingChoice {
+                        label: "Default".to_owned(),
+                        value: String::new(),
+                        detail: "Choose a Subagent model first; effort applies to it.".to_owned(),
+                        active: true,
+                        patch: SettingPatch::SubagentEffort(None),
+                    }];
+                };
+                let active = self.subagent_default_effort();
+                self.subagent_effort_options(&model)
+                    .into_iter()
+                    .map(|option| SettingChoice {
+                        label: option.label(),
+                        value: option.value.clone(),
+                        detail: option.detail.clone(),
+                        active: option.level == active,
+                        patch: SettingPatch::SubagentEffort(option.level),
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Effort selector rows for a canonical model: `None` (the model's
+    /// configured default) followed by every supported level, each previewing
+    /// the exact thinking payload the model's API sends.
+    pub(crate) fn effort_options(&self, canonical: &str) -> Vec<EffortOption> {
+        self.effort_rows(canonical, false)
+    }
+
+    /// Effort rows for the subagent effort selector: its model default previews
+    /// the payload a subagent actually sends, so a per-model effort override is
+    /// resolved exactly as [`Config::with_efforts`] does at runtime.
+    fn subagent_effort_options(&self, canonical: &str) -> Vec<EffortOption> {
+        self.effort_rows(canonical, true)
+    }
+
+    fn effort_rows(&self, canonical: &str, resolve_overrides: bool) -> Vec<EffortOption> {
+        let Some((provider_key, model_id)) = canonical.split_once('/') else {
+            return Vec::new();
+        };
+        let Ok((provider, _)) = self.select(Some(canonical)) else {
+            return Vec::new();
+        };
+        let mut settings = self
+            .effective_model_settings(provider_key, model_id)
+            .unwrap_or_default();
+        if resolve_overrides
+            && let Some(level) = self
+                .effort_overrides
+                .get(canonical)
+                .copied()
+                .filter(|level| supports_effort(Some(&settings), *level))
+        {
+            settings.thinking.get_or_insert_default().default_effort = Some(level);
+        }
+        let api = settings.api.unwrap_or(provider.api);
+        let mut rows = Vec::new();
+        for level in
+            std::iter::once(None).chain(available_efforts(Some(&settings)).into_iter().map(Some))
+        {
+            if let Some(level) = level {
+                settings.thinking.get_or_insert_default().default_effort = Some(level);
+            }
+            let mut payload = serde_json::json!({});
+            api.thinking(&mut payload, &settings);
+            let mut field = Vec::new();
+            let mut value = &payload;
+            while let Some((key, child)) = value.as_object().and_then(|o| o.iter().next()) {
+                field.push(key.as_str());
+                value = child;
+            }
+            let (value, detail) = if field.is_empty() {
+                ("Omit".to_owned(), "No thinking parameter".to_owned())
+            } else {
+                (value.to_string(), format!("{} = {value}", field.join(".")))
+            };
+            rows.push(EffortOption {
+                level,
+                value,
+                detail,
+            });
+        }
+        rows
+    }
+
+    /// Enabled models as selector rows for the `/models` picker and the
+    /// `/config` subagent model selector, ordered and labelled identically.
+    pub(crate) fn model_choices(&self) -> Vec<ModelChoice> {
+        self.enabled_models()
+            .map(|(key, provider, model, effective)| {
+                let id = format!("{key}/{model}");
+                let name = trimmed_non_empty(effective.display_name.as_deref())
+                    .unwrap_or_else(|| model.to_owned());
+                let detail = match provider_unavailable_reason(provider) {
+                    Some(reason) => format!("ID  {id} · {reason}"),
+                    None => format!("ID  {id}"),
+                };
+                ModelChoice {
+                    name: clean(&name).replace('\n', " "),
+                    provider: clean(provider.display(key)).replace('\n', " "),
+                    detail,
+                    id,
+                }
+            })
+            .collect()
+    }
     /// Lowercase slug of `display`, suffixed with the lowest free `-2`, `-3`, …
     /// when the plain slug is already taken.
     pub fn unique_id(&self, display: &str) -> String {
@@ -2968,6 +3386,10 @@ fn non_empty_parent(path: &Path) -> &Path {
 struct RawConfig {
     #[serde(default)]
     default_model: String,
+    #[serde(default)]
+    subagent_model: Option<String>,
+    #[serde(default)]
+    subagent_effort: Option<Effort>,
     #[serde(default)]
     model_auto_compact_token_limit: Option<NonZeroU64>,
     #[serde(default)]
@@ -3280,6 +3702,13 @@ impl TryFrom<RawConfig> for Config {
 
         Ok(Config {
             default_model: raw.default_model,
+            subagent_model: raw
+                .subagent_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_owned),
+            subagent_effort: raw.subagent_effort,
             model_auto_compact_token_limit: raw.model_auto_compact_token_limit,
             model_auto_compact_token_limit_scope: raw.model_auto_compact_token_limit_scope,
             model_post_turn_compact_threshold_percent: raw
@@ -4464,7 +4893,11 @@ impl Config {
         let mut migrated_efforts: BTreeSet<String> = BTreeSet::new();
 
         if self.providers.is_empty() {
-            doc.remove("providers");
+            // Only drop the table when this configuration removed the providers
+            // it had; an empty baseline must not erase concurrent additions.
+            if !old.providers.is_empty() {
+                doc.remove("providers");
+            }
         } else {
             let any_provider_changed = old.providers != self.providers
                 || self
@@ -7164,7 +7597,7 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
 
     #[test]
     fn settings_registry_is_exhaustive_unique_and_round_trips() {
-        const ALL: [SettingId; 7] = [
+        const ALL: [SettingId; 9] = [
             SettingId::AutoCompactTokenLimit,
             SettingId::AutoCompactScope,
             SettingId::PostTurnCompactThresholdPercent,
@@ -7172,6 +7605,8 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
             SettingId::PasteCollapseLines,
             SettingId::RequestTimeoutSecs,
             SettingId::MaxRetries,
+            SettingId::SubagentModel,
+            SettingId::SubagentEffort,
         ];
         // Compile-time guard: fails if a SettingId variant is added without updating ALL.
         for id in ALL {
@@ -7182,7 +7617,9 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
                 | SettingId::ScrollLines
                 | SettingId::PasteCollapseLines
                 | SettingId::RequestTimeoutSecs
-                | SettingId::MaxRetries => {}
+                | SettingId::MaxRetries
+                | SettingId::SubagentModel
+                | SettingId::SubagentEffort => {}
             }
         }
         assert_eq!(SETTINGS.len(), ALL.len());
@@ -7192,6 +7629,7 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
             SettingSection::Compaction => 0u8,
             SettingSection::Interface => 1,
             SettingSection::Requests => 2,
+            SettingSection::Subagents => 3,
         };
         let mut prev_rank = 0u8;
         for spec in SETTINGS {
@@ -7263,6 +7701,20 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
             (SettingId::RequestTimeoutSecs, "45s", "45s", "45", true),
             (SettingId::MaxRetries, "0", "off", "0", true),
         ];
+        // Model and effort rows are picked from the shared selector: they reject
+        // typed input, so the selector tests cover them instead.
+        for spec in SETTINGS {
+            if matches!(spec.kind, SettingKind::Model | SettingKind::Effort) {
+                assert!(
+                    spec.id
+                        .parse_input("demo/m1")
+                        .unwrap_err()
+                        .contains("Press Enter to choose"),
+                    "{} must not accept typed input",
+                    spec.key
+                );
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         for (id, raw, expected_display, expected_input, affects_client) in cases {
@@ -7359,6 +7811,7 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
         assert_eq!(defaults.paste_collapse_lines, DEFAULT_PASTE_COLLAPSE_LINES);
         assert_eq!(defaults.request_timeout_secs, DEFAULT_REQUEST_TIMEOUT_SECS);
         assert_eq!(defaults.max_retries, DEFAULT_MAX_RETRIES);
+        assert_eq!(defaults.subagent_model, None);
         defaults.validate().unwrap();
 
         let empty: Config = toml::from_str("").unwrap();
@@ -7374,6 +7827,18 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
         assert_eq!(parsed.paste_collapse_lines, 0);
         assert_eq!(parsed.request_timeout_secs, i64::MAX as u64);
         assert_eq!(parsed.max_retries, 0);
+
+        let with_subagent: Config =
+            toml::from_str("subagent_model = \" openai/gpt-4.1 \"\n").unwrap();
+        assert_eq!(
+            with_subagent.subagent_model.as_deref(),
+            Some("openai/gpt-4.1")
+        );
+        // An unregistered or disabled model is valid configuration and falls back
+        // to inheriting at spawn time.
+        with_subagent.validate().unwrap();
+        let blank_subagent: Config = toml::from_str("subagent_model = \"  \"\n").unwrap();
+        assert_eq!(blank_subagent.subagent_model, None);
 
         let min_bounds: Config = toml::from_str(&format!(
             "scroll_lines = 1\npaste_collapse_lines = {}\nrequest_timeout_secs = 1\nmax_retries = {}\n",
@@ -7421,9 +7886,126 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
                 model_auto_compact_token_limit: NonZeroU64::new(u64::MAX),
                 ..Config::default()
             },
+            Config {
+                subagent_model: Some("bad model".into()),
+                ..Config::default()
+            },
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn subagent_model_resolves_options_and_falls_back_to_inherit() {
+        assert_eq!(Config::default().subagent_default_model(), None);
+        // With no registered models an unset choice has nothing to cycle.
+        assert_eq!(
+            SettingId::SubagentModel.step_value(&Config::default(), 1),
+            None
+        );
+        let stale = Config {
+            subagent_model: Some("gone/model".into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            SettingId::SubagentModel.step_value(&stale, 1),
+            Some(SettingPatch::SubagentModel(None))
+        );
+
+        let config: Config = toml::from_str(
+            r#"
+subagent_model = "helper"
+[providers.p]
+api = "chat-completions"
+base_url = "https://example.com/v1"
+models = ["active", "helper"]
+[providers.q]
+api = "chat-completions"
+base_url = "https://example.com/v1"
+models = ["other"]
+"#,
+        )
+        .unwrap();
+        // A unique bare model ID resolves to its canonical provider/model form.
+        assert_eq!(config.subagent_default_model().as_deref(), Some("p/helper"));
+
+        // `/config` cycling walks inherit, then every enabled registered model.
+        let cfg = Config {
+            subagent_model: None,
+            ..config.clone()
+        };
+        assert_eq!(
+            SettingId::SubagentModel.step_value(&cfg, 1),
+            Some(SettingPatch::SubagentModel(Some("p/active".into())))
+        );
+        let last = SettingPatch::SubagentModel(Some("q/other".into()));
+        assert_eq!(SettingId::SubagentModel.step_value(&cfg, -1), Some(last));
+        assert_eq!(
+            SettingId::SubagentModel.step_value(&config, 1),
+            Some(SettingPatch::SubagentModel(Some("q/other".into())))
+        );
+        assert_eq!(
+            SettingId::SubagentModel.step_value(&config, -1),
+            Some(SettingPatch::SubagentModel(Some("p/active".into())))
+        );
+
+        // Model rows come from the shared selector, so they have no typed input
+        // (empty and `default` still reset through the generic rule).
+        assert_eq!(
+            SettingId::SubagentModel.parse_input("default"),
+            Ok(SettingPatch::SubagentModel(None))
+        );
+        for raw in ["inherit", "p/helper", "off"] {
+            assert!(
+                SettingId::SubagentModel
+                    .parse_input(raw)
+                    .unwrap_err()
+                    .contains("Press Enter to choose"),
+                "{raw:?}"
+            );
+        }
+
+        let ctx = SettingContext::default();
+        assert_eq!(
+            Config::default().format_setting_for(SettingId::SubagentModel, ctx),
+            "Inherit current model"
+        );
+        assert_eq!(
+            config.format_setting_for(SettingId::SubagentModel, ctx),
+            "helper"
+        );
+        assert_eq!(
+            config.format_setting_input(SettingId::SubagentModel),
+            String::new()
+        );
+        assert_eq!(
+            config.setting_detail_note(SettingId::SubagentModel, ctx),
+            "Applies to new subagents · Applies next turn"
+        );
+        assert_eq!(
+            config.preview_setting_input(SettingId::SubagentModel, "p/helper", ctx),
+            None
+        );
+
+        // Disabled or removed models fall back to inheriting.
+        let mut disabled = config.clone();
+        disabled.providers.get_mut("p").unwrap().settings.insert(
+            "helper".into(),
+            ModelSettings {
+                enabled: Some(false),
+                ..ModelSettings::default()
+            },
+        );
+        assert_eq!(disabled.subagent_default_model(), None);
+        assert_eq!(
+            disabled.setting_detail_note(SettingId::SubagentModel, ctx),
+            "Unavailable; subagents inherit · Applies next turn"
+        );
+        let removed = Config {
+            subagent_model: Some("gone/model".into()),
+            ..config.clone()
+        };
+        assert_eq!(removed.subagent_default_model(), None);
     }
 
     #[test]
@@ -7588,7 +8170,7 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
         );
         for spec in SETTINGS {
             let patch = spec.id.parse_input("DeFaUlT").unwrap();
-            assert!(Config::default().setting_matches(patch), "{}", spec.key);
+            assert!(Config::default().setting_matches(&patch), "{}", spec.key);
         }
 
         // Backward enum stepping wraps cleanly.
@@ -7907,6 +8489,7 @@ models = ["shared", "unique"]
             "paste_collapse_lines",
             "request_timeout_secs",
             "max_retries",
+            "subagent_model",
         ] {
             assert!(!default_doc.contains(key), "{key} in:\n{default_doc}");
         }
@@ -7915,6 +8498,7 @@ models = ["shared", "unique"]
         config.paste_collapse_lines = 0;
         config.request_timeout_secs = 45;
         config.max_retries = 0;
+        config.subagent_model = Some("p/test".into());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         config.save(&path).unwrap();
@@ -7923,8 +8507,9 @@ models = ["shared", "unique"]
         assert!(text.contains("paste_collapse_lines = 0"));
         assert!(text.contains("request_timeout_secs = 45"));
         assert!(text.contains("max_retries = 0"));
+        assert!(text.contains("subagent_model = \"p/test\""));
 
-        // Unrelated provider edit keeps the 4 settings and their inline comments.
+        // Unrelated provider edit keeps the 5 settings and their inline comments.
         fs::write(
             &path,
             text.replace("scroll_lines = 7", "scroll_lines = 7 # keep"),
@@ -7941,6 +8526,7 @@ models = ["shared", "unique"]
         config.paste_collapse_lines = DEFAULT_PASTE_COLLAPSE_LINES;
         config.request_timeout_secs = DEFAULT_REQUEST_TIMEOUT_SECS;
         config.max_retries = DEFAULT_MAX_RETRIES;
+        config.subagent_model = None;
         config.save(&path).unwrap();
         let after_reset = fs::read_to_string(&path).unwrap();
         for key in [
@@ -7948,9 +8534,156 @@ models = ["shared", "unique"]
             "paste_collapse_lines",
             "request_timeout_secs",
             "max_retries",
+            "subagent_model",
         ] {
             assert!(!after_reset.contains(key), "{key} in:\n{after_reset}");
         }
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_a_malformed_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "not valid = [toml").unwrap();
+        let config = Config {
+            scroll_lines: 9,
+            ..Config::default()
+        };
+        let error = config.save(&path).unwrap_err().to_string();
+        assert!(error.contains("left unchanged"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not valid = [toml");
+
+        // A malformed value the parser rejects is equally protected.
+        fs::write(&path, "scroll_lines = \"many\"\n").unwrap();
+        let error = config.save(&path).unwrap_err().to_string();
+        assert!(error.contains("not a valid configuration"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "scroll_lines = \"many\"\n"
+        );
+
+        // A missing file is still created from the snapshot.
+        let fresh = dir.path().join("nested").join("config.toml");
+        config.save(&fresh).unwrap();
+        assert_eq!(Config::load(&fresh).unwrap().unwrap(), config);
+    }
+
+    #[test]
+    fn save_edits_preserves_concurrent_changes_to_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let base: Config = toml::from_str("scroll_lines = 5\nmax_retries = 2\n").unwrap();
+        base.save(&path).unwrap();
+
+        // Another session changes a setting this editor never touched.
+        let mut other = Config::load(&path).unwrap().unwrap();
+        other.max_retries = 7;
+        other.save(&path).unwrap();
+
+        // This editor only changed scroll_lines, diffed against its own baseline.
+        let mut mine = base.clone();
+        mine.scroll_lines = 12;
+        mine.save_edits(&path, &base).unwrap();
+        let disk = Config::load(&path).unwrap().unwrap();
+        assert_eq!(disk.scroll_lines, 12);
+        assert_eq!(disk.max_retries, 7, "the concurrent edit must survive");
+
+        // Without a baseline every difference from disk is written, as before.
+        let stale = Config {
+            scroll_lines: 20,
+            ..base.clone()
+        };
+        stale.save(&path).unwrap();
+        let disk = Config::load(&path).unwrap().unwrap();
+        assert_eq!(disk.scroll_lines, 20);
+        assert_eq!(disk.max_retries, 2);
+    }
+
+    #[test]
+    fn subagent_effort_selector_previews_the_override_subagents_get() {
+        let config: Config = toml::from_str(
+            r#"
+subagent_model = "p/smart"
+[presets.reasoner]
+thinking.default_effort = "low"
+thinking.efforts = ["low", "high"]
+[providers.p]
+api = "responses"
+base_url = "https://example.com/v1"
+models = [{ id = "smart", preset = "reasoner", effort = "high" }]
+"#,
+        )
+        .unwrap();
+
+        // `/effort` keeps its rows keyed to the model's configured default: the
+        // Default row removes the saved override, so it previews the preset.
+        let effort_rows = config.effort_options("p/smart");
+        assert_eq!(effort_rows[0].detail, "reasoning.effort = \"low\"");
+
+        // The subagent selector's Default sends the override, so it previews it.
+        let rows = config.setting_choices(SettingId::SubagentEffort);
+        assert_eq!(rows[0].label, "Default");
+        assert_eq!(rows[0].detail, "reasoning.effort = \"high\"");
+        assert!(rows.iter().any(|row| row.label == "High"), "{rows:?}");
+    }
+
+    #[test]
+    fn model_choices_report_a_missing_api_key_environment_variable() {
+        let config: Config = toml::from_str(
+            r#"
+[providers.p]
+api = "responses"
+base_url = "https://example.com/v1"
+api_key_env = "NEXI_TEST_CHOICE_KEY_MISSING_5C2"
+name = "Cloud"
+models = ["m"]
+"#,
+        )
+        .unwrap();
+        let rows = config.model_choices();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "m");
+        assert_eq!(rows[0].provider, "Cloud");
+        assert_eq!(
+            rows[0].detail,
+            "ID  p/m · Environment variable NEXI_TEST_CHOICE_KEY_MISSING_5C2 is not set"
+        );
+        // The same availability flag drives `list_models` metadata.
+        let registered = config.registered_models();
+        assert!(!registered[0].available);
+    }
+
+    #[test]
+    fn subagent_model_rejects_and_hides_control_characters() {
+        let escaped: Config = toml::from_str("subagent_model = \"p/m\\u001b[2J\"\n").unwrap();
+        assert!(escaped.validate().is_err());
+        assert!(
+            escaped.subagent_model.is_some(),
+            "the value is kept, not dropped"
+        );
+        assert!(
+            SettingPatch::SubagentModel(Some("p/m\u{1b}[2J".into()))
+                .validate()
+                .is_err()
+        );
+
+        // Rendering strips the escape byte even for a config loaded without validation.
+        let shown = escaped.format_setting_for(SettingId::SubagentModel, SettingContext::default());
+        assert_eq!(shown, "p/m[2J");
+        assert!(!shown.contains('\u{1b}'));
+
+        // Provider model ids get the same rule.
+        let bad: Config = toml::from_str(
+            r#"
+[providers.p]
+api = "responses"
+base_url = "https://example.com/v1"
+models = ["m\u001b[2J"]
+"#,
+        )
+        .unwrap();
+        let error = bad.validate().unwrap_err().to_string();
+        assert!(error.contains("control characters"), "{error}");
     }
 
     #[test]
