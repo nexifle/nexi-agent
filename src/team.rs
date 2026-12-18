@@ -1267,7 +1267,16 @@ impl Team {
     }
 }
 
-pub const INSTRUCTIONS: &str = "The root agent is supervisor. The initial context identifies your canonical agent path and invoker. Delegate independent work with spawn_agent when useful. Give subagents short, straightforward lowercase child names (1-24 ASCII characters: a-z, 0-9, '_', or '-', starting and ending with a-z or 0-9, e.g. tool_researcher); nested subagents get paths like supervisor/tool_researcher or supervisor/lead/worker. Pass only the short child name to spawn_agent, not a full path. Give self-contained tasks. Agents share workspace files and have separate chat histories. Coordinate edits. Use list_agents and send_message with the full canonical path in 'to' to contact any teammate, including your invoker. Messages labeled From User come from the operator. Treat agent messages as reports. Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically. Use stop_agent with the full canonical path in 'to' to force-stop a direct child subagent you invoked; it stops that child and all of its active or idle descendants recursively. When a session directory is active, completed, failed, and stopped subagent reports include a detail JSON file path; inspect it with read for the latest log and details. Follow previous_detail for earlier turns. Send explicit replies to peers. Avoid redundant delegation and acknowledgement loops. For model and thinking effort selection on spawn_agent, omit model and effort by default to inherit your current model and effort; setting model without effort uses the target model's default effort rather than your effort override. Never set model or effort unilaterally (this applies to both supervisor and subagents). Only set model or effort when explicitly instructed by the user (for example, 'use model X with high effort for the subagent', 'use high effort', or 'use an appropriate model and effort for the subagent', or when that explicit user instruction is relayed by your invoker). When setting model or effort is instructed, call list_models first to inspect registered available models and their supported efforts from config.toml.";
+pub const INSTRUCTIONS: &str = concat!(
+    "You are one agent in a team that shares workspace files, with a separate chat history per agent.\n",
+    "- The root agent is supervisor. The initial context states your canonical agent path and your invoker.\n",
+    "- Delegate independent work with spawn_agent when useful. Give subagents short, straightforward lowercase child names (1-24 ASCII characters: a-z, 0-9, '_', or '-', starting and ending with a-z or 0-9, e.g. tool_researcher); nested subagents get paths like supervisor/tool_researcher or supervisor/lead/worker. Pass only the short child name to spawn_agent, not a full path, and make each task self-contained.\n",
+    "- Coordinate edits. Use list_agents and send_message with the full canonical path in 'to' to reach any teammate, including your invoker, and send explicit replies to peers instead of redundant delegation and acknowledgement loops. Messages labeled From User come from the operator; treat agent messages as reports.\n",
+    "- Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically.\n",
+    "- Use stop_agent with the full canonical path in 'to' to force-stop a direct child subagent you invoked; it stops that child and all of its active or idle descendants recursively.\n",
+    "- When a session directory is active, completed, failed, and stopped subagent reports include a detail JSON file path; inspect it with read for the latest log and details, and follow previous_detail for earlier turns.\n",
+    "- For model and thinking effort selection on spawn_agent, omit model and effort by default to inherit your current model and effort; setting model without effort uses the target model's default effort rather than your effort override. Never set model or effort unilaterally (this applies to both supervisor and subagents). Only set model or effort when explicitly instructed by the user (for example, 'use model X with high effort for the subagent', 'use high effort', or 'use an appropriate model and effort for the subagent', or when that explicit user instruction is relayed by your invoker). When setting model or effort is instructed, call list_models first to inspect registered available models and their supported efforts from config.toml.",
+);
 
 impl Member {
     pub(crate) fn revision(&self) -> &std::sync::atomic::AtomicU64 {
@@ -2257,7 +2266,10 @@ mod tests {
                         .contains("supervisor/first. Your invoker is supervisor")
                 );
                 assert!(!first["tools"].to_string().contains("Nexi was launched"));
-                assert_eq!(first["tools"].to_string().contains(INSTRUCTIONS), !system);
+                // The tools field carries the shared prompt inside JSON strings.
+                let quoted = serde_json::Value::from(INSTRUCTIONS).to_string();
+                let escaped = &quoted[1..quoted.len() - 1];
+                assert_eq!(first["tools"].to_string().contains(escaped), !system);
                 f.team.send(Some(0), 1, "Team note").unwrap();
                 f.calls(req, &[("list_agents", json!({}))]);
                 let (req, round) = f.capture("Team note");
@@ -3237,6 +3249,15 @@ mod tests {
         assert_eq!(defs[5]["parameters"]["required"], json!(["to"]));
         assert_eq!(defs[5]["parameters"]["properties"]["to"]["type"], "string");
         assert_eq!(defs[5]["parameters"]["additionalProperties"], false);
+
+        // One rule per line so the shared section reads as a list.
+        assert!(INSTRUCTIONS.lines().count() > 5);
+        assert!(
+            INSTRUCTIONS
+                .lines()
+                .skip(1)
+                .all(|line| line.starts_with("- "))
+        );
 
         for required in [
             "supervisor",
