@@ -115,13 +115,13 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
     frame.push_str("\x1b[0m\x1b[H\x1b[2J");
     let p = chat.picker.as_mut().unwrap();
     let width = cols - 2;
+    const SELECTED: &str = "\x1b[1;7m";
     let mut put = |row: usize, style: &str, text: &str| {
-        write!(
-            frame,
-            "\x1b[{row};2H{style}{}{RESET}",
-            fit(&clean(text).replace('\n', " "), width)
-        )
-        .unwrap();
+        let mut line = fit(&clean(text).replace('\n', " "), width);
+        if style == SELECTED {
+            line.push_str(&" ".repeat(width.saturating_sub(line.width())));
+        }
+        write!(frame, "\x1b[{row};2H{style}{line}{RESET}").unwrap();
     };
     let count = p.matches.len();
     put(
@@ -140,12 +140,16 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
         put(3, MUTED, &"─".repeat(width));
     }
     let stride = if rows >= 10 { 2 } else { 1 };
-    let title_width = width - 2;
+    let is_current = |s: &Summary| chat.directory.as_ref().is_some_and(|d| d.path() == s.path);
+    let badge = |s: &Summary| match (is_current(s), width) {
+        (false, _) => "",
+        (true, 24..) => "[Active] ",
+        (true, _) => "✓ ",
+    };
     // Expand the selection without leaving fewer than two items on a page.
     let mut breaks = Vec::new();
-    if let Some(s) = p.entry(p.selected)
-        && s.title.width() > title_width
-    {
+    if let Some(s) = p.entry(p.selected) {
+        let title_width = width - 2 - badge(s).width();
         let max_extra = (rows - 4 - divider).saturating_sub(2 * stride).min(2);
         wrap_words(&s.title, title_width, |pos| {
             if pos > 0 && breaks.len() < max_extra {
@@ -164,25 +168,23 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
     for i in start..(start + p.page).min(count) {
         let s = p.entry(i).unwrap();
         let selected = i == p.selected;
-        let style = if selected { "\x1b[1;7m" } else { BASE };
-        let mut arrow = if selected { "›" } else { " " };
+        let style = if selected { SELECTED } else { BASE };
+        let arrow = if selected { "› " } else { "  " };
+        let mark = badge(s);
         let mut from = 0;
-        if selected {
-            for &end in &breaks {
-                put(
-                    row,
-                    style,
-                    &format!("{arrow} {}", s.title[from..end].trim()),
-                );
-                row += 1;
-                from = end;
-                arrow = " ";
+        let lines = if selected { breaks.as_slice() } else { &[] };
+        for end in lines.iter().copied().chain([s.title.len()]) {
+            let text = s.title[from..end].trim();
+            if from == 0 {
+                put(row, style, &format!("{arrow}{mark}{text}"));
+            } else {
+                put(row, style, &format!("  {text}"));
             }
+            row += 1;
+            from = end;
         }
-        put(row, style, &format!("{arrow} {}", s.title[from..].trim()));
-        row += 1;
         if stride == 2 {
-            let info = metadata(s, title_width, today);
+            let info = metadata(s, width - 2, today);
             if selected {
                 show_model = s.model.as_ref().is_some_and(|model| !info.ends_with(model));
             }
@@ -202,20 +204,18 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
     if !p.error.is_empty() {
         put(rows - 1, "\x1b[31m", &p.error);
     } else if let Some(s) = p.entry(p.selected) {
-        let current = chat.directory.as_ref().is_some_and(|d| d.path() == s.path);
-        let label = if current && width >= 18 {
-            "Current · "
-        } else if current {
-            "* "
-        } else if width >= 11 {
-            "ID "
-        } else {
-            ""
-        };
-        let id = if label.width() + s.id().len() <= width {
+        let current = is_current(s);
+        let id = if s.id().len() + 3 <= width {
             s.id()
         } else {
             &s.id()[..8]
+        };
+        let label = match (current, width - id.len()) {
+            (true, 10..) => "Current · ",
+            (true, _) => "* ",
+            (false, 11..) => "Selected · ",
+            (false, 3..) => "ID ",
+            (false, _) => "",
         };
         let mut detail = format!("{label}{id}");
         if let Some(model) = &s.model

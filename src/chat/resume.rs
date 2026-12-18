@@ -458,6 +458,42 @@ mod tests {
     }
 
     #[test]
+    fn resume_marks_the_active_session_independently_of_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"Alpha project\r");
+        chat.save_chat().unwrap();
+        let mut other = new_chat(root.path());
+        other.input(b"Beta project\r");
+        other.save_chat().unwrap();
+
+        let mut renderer = Renderer::default();
+        chat.input(b"/resume\r");
+        let first = chat.picker.as_ref().unwrap().entry(0).unwrap();
+        if first.title != "Alpha project" {
+            chat.input(b"\x1b[B");
+        }
+        let frame = renderer.render(&mut chat, (60, 14));
+        assert!(frame.contains("› [Active] Alpha project"));
+        assert!(frame.contains("Current · "));
+        chat.input(if chat.picker.as_ref().unwrap().selected == 0 {
+            b"\x1b[B"
+        } else {
+            b"\x1b[A"
+        });
+        let frame = renderer.render(&mut chat, (60, 14));
+        assert!(frame.contains("  [Active] Alpha project"));
+        assert_eq!(frame.matches("[Active]").count(), 1);
+        assert!(frame.contains("› Beta project"));
+        assert!(frame.contains("Selected · "));
+        let frame = renderer.render(&mut chat, (22, 8));
+        assert!(frame.contains("  ✓ Alpha project") && frame.contains("› Beta project"));
+        chat.input(b"Beta");
+        let frame = renderer.render(&mut chat, (60, 14));
+        assert!(frame.contains("› Beta project") && !frame.contains("[Active]"));
+    }
+
+    #[test]
     fn narrow_picker_keeps_selection_search_and_shortcuts_visible() {
         let root = tempfile::tempdir().unwrap();
         let mut chat = new_chat(root.path());
@@ -467,9 +503,9 @@ mod tests {
         chat.input(b"/resume\r");
         let frame = renderer.render(&mut chat, (20, 14));
         assert!(
-            frame.contains("› fix login forms")
-                && frame.contains("on mobile")
-                && frame.contains("devices")
+            frame.contains("› ✓ fix login")
+                && frame.contains("forms on")
+                && frame.contains("mobile devices")
         );
         assert!(frame.contains("1 msg") && frame.contains("Current · "));
         assert!(frame.contains("↑↓  Enter  Esc"));
@@ -480,7 +516,11 @@ mod tests {
             assert!(frame.contains("界▏") && frame.contains("Esc"));
         }
         chat.input(b"\x03");
-        assert!(renderer.render(&mut chat, (16, 6)).contains("› fix login"));
+        assert!(
+            renderer
+                .render(&mut chat, (16, 6))
+                .contains("› ✓ fix login")
+        );
         assert!(
             renderer
                 .render(&mut chat, (90, 20))
