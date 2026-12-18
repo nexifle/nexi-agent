@@ -139,6 +139,8 @@ pub struct Summary {
     pub updated: i64,
     pub title: String,
     #[serde(default)]
+    pub manual_title: bool,
+    #[serde(default)]
     pub opening: String,
     pub messages: usize,
     pub agents: usize,

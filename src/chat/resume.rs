@@ -70,6 +70,9 @@ fn topic(text: &str) -> Option<String> {
 
 impl Chat {
     fn session_title(&self, opening: &str) -> String {
+        if let Some(title) = &self.manual_title {
+            return title.clone();
+        }
         let mut fallback = opening;
         for (id, (mark, text)) in self.messages.iter().enumerate() {
             if *mark != '›' {
@@ -112,6 +115,7 @@ impl Chat {
             cwd: std::env::current_dir()?,
             updated: chrono::Local::now().timestamp_millis(),
             title: self.session_title(&opening),
+            manual_title: self.manual_title.is_some(),
             opening,
             messages: self.messages.len(),
             agents: self.team.as_ref().map_or(0, |t| t.count()),
@@ -233,6 +237,7 @@ impl Chat {
                 messages.push((mark, text));
             }
             ensure!(messages.len() == summary.messages, "Incomplete session");
+            self.manual_title = summary.manual_title.then_some(summary.title);
             self.messages = messages;
             self.activities = activities;
             self.message_attachments = attachments;
@@ -321,6 +326,41 @@ mod tests {
         assert_eq!(chat.session_title("[#image 1]"), "Image discussion");
         chat.input(b"Please explain this layout\r");
         assert_eq!(chat.session_title("[#image 1]"), "explain this layout");
+    }
+
+    #[test]
+    fn manual_name_survives_resume_and_stays_with_its_session() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"/name First draft\r");
+        chat.save_chat().unwrap();
+        assert!(!chat.directory.as_ref().unwrap().path().exists());
+        chat.input(b"Investigate payment retries\r");
+        chat.save_chat().unwrap();
+        let dir = chat.directory.as_ref().unwrap();
+        assert_eq!(dir.list().unwrap()[0].title, "First draft");
+        let path = dir.path().to_owned();
+
+        chat.input("/name  Rencana 界  \r".as_bytes());
+        chat.save_chat().unwrap();
+        drop(chat);
+        let mut chat = new_chat(root.path());
+        chat.switch_chat(SessionDir::resume(path).unwrap()).unwrap();
+        chat.input(b"Another prompt\r");
+        chat.save_chat().unwrap();
+        for query in ["Rencana", "payment"] {
+            chat.input(format!("/resume {query}\r").as_bytes());
+            let selected = chat.picker.as_ref().unwrap().entry(0).unwrap();
+            assert_eq!(selected.title, "Rencana 界");
+            chat.input(b"\x1b[27u");
+        }
+        chat.switch_chat(SessionDir::pending(
+            root.path(),
+            chrono::Local::now().date_naive(),
+        ))
+        .unwrap();
+        chat.input(b"Review accounting\r");
+        assert_eq!(chat.session_title(""), "Review accounting");
     }
 
     #[test]

@@ -19,6 +19,7 @@ impl Default for Registry {
             Chat::open_effort,
         );
         commands.register("/models", "Choose and remember a model", Chat::open_models);
+        commands.register("/name", "Set the current session name", Chat::name_session);
         commands.register("/new", "Start a new session", Chat::new_session);
         commands.register(
             "/clear",
@@ -99,6 +100,31 @@ pub(super) struct Menu {
 }
 
 impl Chat {
+    fn name_session(&mut self) {
+        let title = self
+            .draft
+            .trim_start()
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, name)| name)
+            .trim();
+        let message = if title.is_empty() {
+            ('!', "Usage: /name <session name>".into())
+        } else if !self.attachments.is_empty() || title.contains('\n') {
+            (
+                '!',
+                "Use a single line of text for the session name.".into(),
+            )
+        } else {
+            self.manual_title = Some(title.to_owned());
+            ('·', format!("Session named {title}"))
+        };
+        self.messages.push(message);
+        self.scroll.push(super::Scroll::Bottom);
+        self.draft.clear();
+        self.cursor = 0;
+        self.attachments.clear();
+    }
+
     fn new_session(&mut self) {
         self.draft.clear();
         self.cursor = 0;
@@ -212,6 +238,23 @@ mod tests {
     }
 
     #[test]
+    fn name_is_local_and_blank_input_preserves_the_title() {
+        for enter in ["\r", "\x1b[13u", "\x1b[27;1;13~"] {
+            let mut chat = Chat::default();
+            chat.input(b"/na\t");
+            assert_eq!(chat.draft, "/name");
+            chat.input(format!(" Release notes{enter}").as_bytes());
+            assert!(chat.draft.is_empty() && chat.submission.is_none());
+            assert_eq!(chat.manual_title.as_deref(), Some("Release notes"));
+            chat.input(b"/name   \r");
+            assert!(chat.messages.last().unwrap().1.contains("Usage: /name"));
+            chat.input(b"/name first\nsecond\r");
+            assert_eq!(chat.manual_title.as_deref(), Some("Release notes"));
+            assert!(chat.submission.is_none());
+        }
+    }
+
+    #[test]
     fn compact_is_local_and_only_runs_between_turns() {
         for enter in ["\r", "\x1b[13u", "\x1b[27;1;13~"] {
             let mut chat = Chat {
@@ -249,6 +292,7 @@ mod tests {
                 "/effort",
                 "/exit",
                 "/models",
+                "/name",
                 "/new",
                 "/plan",
                 "/provider",

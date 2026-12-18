@@ -549,6 +549,7 @@ pub struct Chat {
     pub streaming: Option<usize>,
     pub submission: Option<Prompt>,
     pub directory: Option<SessionDir>,
+    manual_title: Option<String>,
     pub draft: String,
     pub cursor: usize,
     pub composer: Composer,

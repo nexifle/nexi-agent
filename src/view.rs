@@ -2020,7 +2020,7 @@ mod tests {
         assert!(frame.contains(&format!("Tab{MUTED} complete")));
         assert!(frame.contains("↑↓"));
         assert!(frame.contains(&format!("\x1b[{height};4H{BASE}")));
-        assert!(frame.contains(&format!("\x1b[1m1/10{RESET}")));
+        assert!(frame.contains(&format!("\x1b[1m1/11{RESET}")));
         assert!(!frame.contains(&format!("\x1b[1m1/1{RESET}")));
         assert!(!frame.contains(COMMAND));
         chat.input(b"\x1b[A");

@@ -74,6 +74,8 @@ Run `nexi --resume` or `nexi resume` to continue the most recently updated conve
 
 In chat, type `/resume` to see sessions from this directory, newest first. Nexi automatically names each session from the first meaningful user request, skipping greetings and attachment labels when possible. It generates the name locally without another model request. Type to filter by session name, opening prompt, model label or ID. You can also start with `/resume query`. Navigate with ↑/↓, Page Up/Down, Home/End or the mouse wheel. Press Enter to continue or Esc to go back. The picker shows the last update time, message and subagent counts, model and session ID.
 
+Use `/name Release planning` to set a custom name for the current session. You can rename it again at any time between turns. The name persists across restarts, and `/resume` still searches the opening prompt. If you name an empty session, Nexi saves the name with your first message.
+
 Nexi uses the current model configuration, including any `--model` override. It restores completed model turns and keeps local-only messages in the transcript. Open `/agents` to review subagent logs and send follow-ups. Interrupted workers wait for a new message. Resuming never reruns a tool automatically.
 
 The session directory contains `chat.jsonl` for the transcript and attachments, `workspace-guide.json` for the initial project instructions, `agents.json` for team logs and mailboxes, `context-<id>.jsonl` for each agent's model history, and `agents/<name>-<uuid>.json` for subagent detail snapshots. These private files are unencrypted and may contain sensitive prompts, images, provider responses and tool output. To delete a conversation, close it and remove its UUID directory.
