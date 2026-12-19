@@ -143,6 +143,25 @@ impl Chat {
             team: self.team.clone(),
         });
     }
+
+    /// Open the agents panel with `id` selected. `id` 0 keeps the default
+    /// selection, matching what Enter on the supervisor row does.
+    pub(super) fn open_agents_at(&mut self, id: usize) {
+        self.open_agents();
+        if id > 0
+            && let Some(panel) = &mut self.panel
+        {
+            panel.selected = id;
+        }
+    }
+
+    /// Agent that the last sidebar click asked to open, if any.
+    pub(super) fn sidebar_agent_click(&mut self) -> Option<usize> {
+        self.workspace
+            .as_mut()
+            .and_then(|pane| pane.take_open_agent())
+    }
+
     pub(super) fn panel_escape(&mut self) {
         let Some(p) = &mut self.panel else { return };
         if p.mode != Mode::Browse {

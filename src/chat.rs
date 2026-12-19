@@ -2015,6 +2015,9 @@ impl Chat {
                                 Some(action) => self.scroll.push(action),
                                 None => {}
                             }
+                            if let Some(id) = self.sidebar_agent_click() {
+                                self.open_agents_at(id);
+                            }
                         }
                         _ if self.pending.len() < 32 && (0x20..=0x3f).contains(&byte) => continue,
                         _ => {}
@@ -2046,12 +2049,7 @@ impl Chat {
             if let Some(pane) = &mut self.workspace {
                 let (handled, agent) = pane.key(byte);
                 if let Some(id) = agent {
-                    self.open_agents();
-                    if id > 0
-                        && let Some(panel) = &mut self.panel
-                    {
-                        panel.selected = id;
-                    }
+                    self.open_agents_at(id);
                 }
                 if handled {
                     self.pending.clear();

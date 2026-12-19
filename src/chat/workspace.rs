@@ -130,6 +130,7 @@ pub(crate) struct Workspace {
     pub diff_page: Page,
     started: Option<Instant>,
     pub elapsed: u64,
+    open_agent: Option<usize>,
 }
 
 impl Workspace {
@@ -163,7 +164,13 @@ impl Workspace {
             diff_page: Page::default(),
             started: None,
             elapsed: 0,
+            open_agent: None,
         }
+    }
+
+    /// Agent that the last sidebar click asked to open, if any.
+    pub fn take_open_agent(&mut self) -> Option<usize> {
+        self.open_agent.take()
     }
 
     pub fn layout(&self, (cols, rows): (usize, usize)) -> Layout {
@@ -618,6 +625,9 @@ impl Workspace {
                     Some(Hit::Agent(index)) => {
                         self.focused = true;
                         self.selected_agent = index;
+                        // A click opens the agent right away; arrow keys and
+                        // wheel steps only move the selection.
+                        self.open_agent = self.agent_ids.get(index).copied();
                     }
                     Some(Hit::Diff) => {
                         self.focused = true;
@@ -634,10 +644,17 @@ impl Workspace {
             Scroll::Wheel { col, row, delta }
                 if row < layout.header || layout.panel && col > layout.chat_cols =>
             {
+                // One notch moves a sidebar list by one row; `scroll_lines`
+                // only applies to the chat transcript.
                 if matches!(self.hit(col, row), Some(Hit::Background(_))) {
-                    self.background.scroll(row, delta);
+                    self.background.scroll(row, delta.signum());
                 } else if row >= layout.header {
-                    self.move_row(delta);
+                    let step = if self.diff_open {
+                        delta
+                    } else {
+                        delta.signum()
+                    };
+                    self.move_row(step);
                 }
                 None
             }

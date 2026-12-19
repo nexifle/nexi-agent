@@ -3,10 +3,13 @@ mod background;
 use super::{RESET, pending_actions, shimmer};
 use crate::chat::workspace::{Hit, Layout, Page, Pointer, Tab, Workspace};
 use crate::chat::{Action, ActionState, Chat, clean};
-use crate::team::{Status, tree_order};
+use crate::team::{AgentView, Status, tree_order};
 use crate::wizard::fit;
 pub(super) use background::has_margins;
-use std::fmt::Write;
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -17,6 +20,9 @@ const SELECTED: &str = "\x1b[7m";
 const SIDEBAR_ICON: &str = "[|]";
 const BRAND: &str = " NEXI ";
 const BRAND_INSET: usize = 2;
+/// Deepest tree level the sidebar guide renders before it falls back to the
+/// innermost columns, keeping agent names readable in a narrow panel.
+const MAX_TREE_DEPTH: usize = 8;
 
 struct Colors {
     surface: String,
@@ -548,16 +554,10 @@ impl<'a> Panel<'a> {
         }
     }
 
-    fn agents(
-        &mut self,
-        pane: &mut Workspace,
-        roster: &[(usize, String, Status)],
-        top: usize,
-        bottom: usize,
-    ) {
+    fn agents(&mut self, pane: &mut Workspace, roster: &[RosterEntry], top: usize, bottom: usize) {
         let active = roster
             .iter()
-            .filter(|(_, _, status)| matches!(status, Status::Running | Status::Waiting))
+            .filter(|entry| matches!(entry.status, Status::Running | Status::Waiting))
             .count();
         self.text(
             top,
@@ -571,8 +571,8 @@ impl<'a> Panel<'a> {
         let first = pane
             .selected_agent
             .saturating_sub(visible.saturating_sub(1));
-        for (index, (_, name, status)) in roster.iter().enumerate().skip(first).take(visible) {
-            let (state, color) = match status {
+        for (index, entry) in roster.iter().enumerate().skip(first).take(visible) {
+            let (state, color) = match entry.status {
                 Status::Running => ("Running", self.colors.warn),
                 Status::Waiting => ("Waiting", self.colors.warn),
                 Status::Idle => ("Idle", FAINT),
@@ -580,14 +580,22 @@ impl<'a> Panel<'a> {
                 Status::Stopped => ("Stopped", FAINT),
             };
             let mut line = self.line();
-            let space = self.width.saturating_sub(line.used + state.width() + 3);
+            let glyph = entry.glyph.width();
+            let space = self
+                .width
+                .saturating_sub(line.used + glyph + state.width() + 3);
+            if glyph > 0 {
+                // Tree guides stay dim and unhighlighted so the selection only
+                // covers the agent name.
+                line.put(FAINT, &entry.glyph, glyph);
+            }
             line.put(
                 if index == pane.selected_agent {
                     SELECTED
                 } else {
                     NORMAL
                 },
-                name,
+                &entry.name,
                 space,
             );
             line.right(color, state, 2);
@@ -715,32 +723,106 @@ fn skip_cells(text: &str, cells: usize) -> &str {
     ""
 }
 
-fn roster(chat: &Chat, pane: &mut Workspace) -> Vec<(usize, String, Status)> {
+/// One agent row of the sidebar roster: the tree guide drawn before `name`
+/// keeps branches connected and never joins the selection highlight.
+struct RosterEntry {
+    id: usize,
+    glyph: String,
+    name: String,
+    status: Status,
+}
+
+fn roster(chat: &Chat, pane: &mut Workspace) -> Vec<RosterEntry> {
     let Some(team) = &chat.team else {
         pane.agent_ids.clear();
         return Vec::new();
     };
     let agents = team.snapshot(usize::MAX);
-    let mut roster: Vec<(usize, String, Status)> = Vec::new();
+    let mut roster: Vec<RosterEntry> = Vec::new();
     if let Some(root) = agents.first() {
         let state = if chat.waiting {
             root.status
         } else {
             Status::Idle
         };
-        roster.push((0, label(&root.name), state));
+        roster.push(RosterEntry {
+            id: 0,
+            glyph: String::new(),
+            name: label(&root.name),
+            status: state,
+        });
     }
-    for (id, depth) in tree_order(&agents) {
-        let name = format!("{}└ {}", "  ".repeat(depth.min(8)), label(&agents[id].name));
-        roster.push((id, name, agents[id].status));
+    let order = tree_order(&agents);
+    for ((id, _), glyph) in order.iter().zip(tree_glyphs(&agents, &order)) {
+        roster.push(RosterEntry {
+            id: *id,
+            glyph,
+            name: label(&agents[*id].name),
+            status: agents[*id].status,
+        });
     }
     let selected = pane.agent_ids.get(pane.selected_agent);
     pane.selected_agent = roster
         .iter()
-        .position(|(id, _, _)| Some(id) == selected)
+        .position(|entry| Some(&entry.id) == selected)
         .unwrap_or(0);
-    pane.agent_ids = roster.iter().map(|(id, _, _)| *id).collect();
+    pane.agent_ids = roster.iter().map(|entry| entry.id).collect();
     roster
+}
+
+/// Tree guides for `order`, one per entry, in DFS preorder.
+///
+/// Ancestors that still have a sibling below keep a vertical guide and every
+/// node uses `├` until its parent runs out of children, so stacked rows join
+/// into one continuous branch instead of separate `└` corners.
+fn tree_glyphs(agents: &[AgentView], order: &[(usize, usize)]) -> Vec<String> {
+    // `continues[i]` is true when the node at `order[i]` has a later sibling.
+    let mut continues = vec![false; order.len()];
+    let mut seen: HashSet<usize> = HashSet::new();
+    for (index, &(id, _)) in order.iter().enumerate().rev() {
+        // Rootless rows have no parent to continue under, so each one closes
+        // its own branch.
+        if let Some(parent) = agents.get(id).and_then(|agent| agent.parent)
+            && !seen.insert(parent)
+        {
+            continues[index] = true;
+        }
+    }
+    let positions: HashMap<usize, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(index, &(id, _))| (id, index))
+        .collect();
+    order
+        .iter()
+        .enumerate()
+        .map(|(index, &(id, depth))| {
+            // Deeper trees keep the innermost levels so the name stays readable.
+            let depth = depth.min(MAX_TREE_DEPTH);
+            let mut chain = Vec::new();
+            let mut parent = agents.get(id).and_then(|agent| agent.parent);
+            while let Some(current) = parent {
+                // Stop at the root, at malformed links and at cycles.
+                if current == 0
+                    || current >= agents.len()
+                    || current == id
+                    || chain.contains(&current)
+                {
+                    break;
+                }
+                chain.push(current);
+                parent = agents[current].parent;
+            }
+            chain.reverse();
+            let mut glyph = "  ".repeat(depth.saturating_sub(chain.len()));
+            for ancestor in chain.iter().skip(chain.len().saturating_sub(depth)) {
+                let open = positions.get(ancestor).is_some_and(|&at| continues[at]);
+                glyph.push_str(if open { "│ " } else { "  " });
+            }
+            glyph.push_str(if continues[index] { "├ " } else { "└ " });
+            glyph
+        })
+        .collect()
 }
 
 pub(super) fn rows(
@@ -804,7 +886,7 @@ pub(super) fn rows(
             (true, Tab::Activity) if !commands.is_empty() => "↑↓ select · Enter view · X stop",
             (false, _) => "Ctrl+X focus workspace",
             (true, Tab::Files) => "Enter full diff   Esc chat",
-            (true, Tab::Agents) => "Enter agents   Esc chat",
+            (true, Tab::Agents) => "↑↓ select · Enter/click open",
             (true, Tab::Activity) => "←→ tabs   Esc chat",
         };
         if let Some(id) = &pane.background.confirming {
@@ -1494,5 +1576,232 @@ mod tests {
                 "tinted={tinted}: expected hardware scroll when sidebar is hidden"
             );
         }
+    }
+
+    fn agent_view(name: &str, parent: Option<usize>) -> AgentView {
+        AgentView {
+            name: name.into(),
+            path: name.into(),
+            parent,
+            status: Status::Idle,
+            model: None,
+            effort: None,
+            log: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sidebar_tree_guides_join_branches_into_one_connected_column() {
+        let agents = vec![
+            agent_view("supervisor", None),
+            agent_view("lead", Some(0)),
+            agent_view("qa", Some(0)),
+            agent_view("reader", Some(1)),
+            agent_view("writer", Some(1)),
+            agent_view("checker", Some(2)),
+        ];
+        let order = tree_order(&agents);
+        let glyphs = tree_glyphs(&agents, &order);
+        let rows: Vec<String> = order
+            .iter()
+            .zip(&glyphs)
+            .map(|((id, _), glyph)| format!("{glyph}{}", agents[*id].name))
+            .collect();
+        assert_eq!(
+            rows,
+            ["├ lead", "│ ├ reader", "│ └ writer", "└ qa", "  └ checker"]
+        );
+        // Every row of a branch keeps the same width so names stay aligned.
+        for glyph in &glyphs {
+            assert_eq!(glyph.width() % 2, 0, "{glyph:?}");
+        }
+    }
+
+    #[test]
+    fn sidebar_tree_guides_stay_connected_for_a_wide_sibling_run() {
+        let mut agents = vec![agent_view("supervisor", None)];
+        for name in ["read_limits", "image_rules", "result_spill"] {
+            agents.push(agent_view(name, Some(0)));
+        }
+        let glyphs = tree_glyphs(&agents, &tree_order(&agents));
+        assert_eq!(glyphs, ["├ ", "├ ", "└ "]);
+    }
+
+    #[test]
+    fn sidebar_tree_guides_handle_rootless_and_cyclic_parents() {
+        let agents = vec![
+            agent_view("supervisor", None),
+            agent_view("orphan", None),
+            agent_view("loop_a", Some(3)),
+            agent_view("loop_b", Some(2)),
+            agent_view("out_of_range", Some(99)),
+        ];
+        let order = tree_order(&agents);
+        let glyphs = tree_glyphs(&agents, &order);
+        assert_eq!(glyphs.len(), order.len());
+        for glyph in &glyphs {
+            assert!(glyph.ends_with("└ ") || glyph.ends_with("├ "), "{glyph:?}");
+        }
+    }
+
+    #[test]
+    fn selected_agent_row_highlights_only_the_name_and_not_the_tree_guide() {
+        let colors = Colors::new(shimmer::ShimmerStyle::default(), None);
+        let mut pane = Workspace::new(PathBuf::from("nexi-agent"));
+        pane.layout = pane.layout((120, 18));
+        pane.tab = Tab::Agents;
+        pane.selected_agent = 1;
+        let roster = vec![
+            RosterEntry {
+                id: 0,
+                glyph: String::new(),
+                name: "supervisor".into(),
+                status: Status::Idle,
+            },
+            RosterEntry {
+                id: 1,
+                glyph: "└ ".into(),
+                name: "result_spill".into(),
+                status: Status::Idle,
+            },
+        ];
+        let mut panel = Panel::new(pane.layout, &colors);
+        panel.agents(&mut pane, &roster, 4, 16);
+        let row = panel.lines[6].as_deref().unwrap();
+        assert!(
+            row.contains(&format!("{FAINT}└ {}", colors.surface)),
+            "{row:?}"
+        );
+        assert!(row.contains(&format!("{SELECTED}result_spill")), "{row:?}");
+        assert!(
+            !row.contains(&format!("{SELECTED}└")),
+            "tree guide joined the selection highlight: {row:?}"
+        );
+        let plain = crate::team::strip_ansi(row);
+        assert!(plain.contains("└ result_spill"), "{plain:?}");
+    }
+
+    fn sidebar_team(dir: &std::path::Path) -> crate::team::Team {
+        use crate::{
+            config::Provider,
+            llm::{Llm, tools::Tools},
+            storage::SessionDir,
+        };
+        use serde_json::json;
+
+        let session = SessionDir::pending(dir, chrono::Local::now().date_naive());
+        std::fs::write(
+            session.writable_path().unwrap().join("agents.json"),
+            json!([
+                {"name": "supervisor", "parent": null, "status": "Idle", "log": [], "inbox": [], "draft": ""},
+                {"name": "lead", "parent": 0, "status": "Idle", "log": [], "inbox": [], "draft": ""},
+                {"name": "qa", "parent": 0, "status": "Idle", "log": [], "inbox": [], "draft": ""}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api": "responses",
+            "base_url": "http://127.0.0.1:1/v1",
+            "models": ["test"]
+        }))
+        .unwrap();
+        let team = crate::team::Team::new(Llm::new(&provider, "test").unwrap(), dir.into());
+        team.attach(&session, &mut Tools::new(dir).unwrap())
+            .unwrap();
+        team
+    }
+
+    #[test]
+    fn sidebar_agent_click_opens_the_panel_while_the_wheel_only_selects() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut chat = Chat::default();
+        chat.team = Some(sidebar_team(temp.path()));
+        let mut pane = Workspace::new(temp.path().to_owned());
+        pane.tab = Tab::Agents;
+        pane.focused = true;
+        chat.workspace = Some(pane);
+        let mut renderer = Renderer::default();
+        renderer.render(&mut chat, (120, 24));
+
+        let (col, qa_row) = {
+            let hit = chat
+                .workspace
+                .as_ref()
+                .unwrap()
+                .hits
+                .iter()
+                .find(|hit| hit.hit == Hit::Agent(2))
+                .unwrap();
+            (hit.span.start, hit.row + 1)
+        };
+
+        // One wheel notch moves exactly one row and never opens the panel.
+        for (button, expected) in [(65, 1), (65, 2), (64, 1)] {
+            chat.input(format!("\x1b[<{button};{col};{qa_row}M").as_bytes());
+            assert!(chat.panel.is_none(), "wheel opened the agent panel");
+            assert_eq!(chat.workspace.as_ref().unwrap().selected_agent, expected);
+        }
+        assert!(chat.workspace_focused());
+
+        // A click opens that agent immediately.
+        chat.input(format!("\x1b[<0;{col};{qa_row}M").as_bytes());
+        let panel = chat.panel.as_ref().unwrap();
+        assert_eq!(panel.selected, 2);
+    }
+
+    fn dirty_files(names: &[&str]) -> Vec<crate::chat::workspace::ChangedFile> {
+        names
+            .iter()
+            .map(|name| crate::chat::workspace::ChangedFile {
+                path: (*name).into(),
+                state: 'M',
+                untracked: false,
+                stats: Default::default(),
+                untracked_stamp: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn files_tab_wheel_moves_one_row_per_notch() {
+        use crate::chat::workspace::Snapshot;
+
+        let mut chat = Chat::default();
+        let mut pane = Workspace::new(PathBuf::from("/work/nexi"));
+        pane.snapshot = Some(Snapshot {
+            project: "nexi".into(),
+            branch: Some("main".into()),
+            root: Some(PathBuf::from("/work/nexi")),
+            files: dirty_files(&["a.rs", "b.rs", "c.rs", "d.rs"]),
+            file_count: None,
+            files_loaded: true,
+            error: false,
+        });
+        pane.tab = Tab::Files;
+        pane.focused = true;
+        chat.workspace = Some(pane);
+        let mut renderer = Renderer::default();
+        renderer.render(&mut chat, (120, 24));
+        let (col, row) = {
+            let hit = chat
+                .workspace
+                .as_ref()
+                .unwrap()
+                .hits
+                .iter()
+                .find(|hit| hit.hit == Hit::File(1))
+                .unwrap();
+            (hit.span.start, hit.row + 1)
+        };
+        // The chat wheel step stays at `scroll_lines`, so a sidebar notch that
+        // reused it would jump three files at a time.
+        assert_eq!(chat.config.scroll_lines, 3);
+        for (button, expected) in [(65, 1), (65, 2), (65, 3), (64, 2)] {
+            chat.input(format!("\x1b[<{button};{col};{row}M").as_bytes());
+            let pane = chat.workspace.as_ref().unwrap();
+            assert_eq!(pane.selected_file, expected);
+        }
+        assert!(chat.scroll.is_empty(), "sidebar wheel leaked to the chat");
     }
 }
