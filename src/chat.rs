@@ -1797,6 +1797,8 @@ impl Chat {
 
     // Reads can split both UTF-8 characters and terminal escape sequences.
     pub fn input(&mut self, mut bytes: &[u8]) -> bool {
+        // Direction of the wheel run already applied from this read, if any.
+        let mut wheel: Option<isize> = None;
         // A single read can cross both sides of a `/config` picker handoff.
         while let Some((&byte, rest)) = bytes.split_first() {
             if let Some(mut panel) = self.composer_panel.take() {
@@ -1980,6 +1982,21 @@ impl Chat {
                                 continue;
                             };
                             let event = mouse.action(isize::from(self.config.scroll_lines.max(1)));
+                            // Ghostty and other emulators report one physical notch as
+                            // several wheel events in the same read. Only the first one
+                            // of a same-direction run counts, so a notch moves a list by
+                            // one row instead of jumping the whole run.
+                            match event {
+                                Some(Scroll::Wheel { delta, .. }) => {
+                                    let direction = delta.signum();
+                                    if wheel == Some(direction) {
+                                        self.pending.clear();
+                                        continue;
+                                    }
+                                    wheel = Some(direction);
+                                }
+                                _ => wheel = None,
+                            }
                             if let Some(p) = &mut self.picker {
                                 if let Some(Scroll::Wheel { delta, .. }) = event {
                                     p.navigate(Command::Vertical(delta));

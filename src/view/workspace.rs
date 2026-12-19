@@ -1744,10 +1744,60 @@ mod tests {
         }
         assert!(chat.workspace_focused());
 
-        // A click opens that agent immediately.
+        // Press only highlights the row and keeps the panel closed.
         chat.input(format!("\x1b[<0;{col};{qa_row}M").as_bytes());
+        assert!(chat.panel.is_none(), "press opened the panel");
+        assert_eq!(chat.workspace.as_ref().unwrap().selected_agent, 2);
+        let frame = renderer.render(&mut chat, (120, 24));
+        assert!(
+            frame.contains(&format!("{SELECTED}qa")),
+            "pressed row is not highlighted: {frame:?}"
+        );
+
+        // Releasing over the same row opens that agent.
+        chat.input(format!("\x1b[<0;{col};{qa_row}m").as_bytes());
         let panel = chat.panel.as_ref().unwrap();
         assert_eq!(panel.selected, 2);
+    }
+
+    #[test]
+    fn releasing_an_agent_press_elsewhere_never_opens_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut chat = Chat::default();
+        chat.team = Some(sidebar_team(temp.path()));
+        let mut pane = Workspace::new(temp.path().to_owned());
+        pane.tab = Tab::Agents;
+        pane.focused = true;
+        chat.workspace = Some(pane);
+        let mut renderer = Renderer::default();
+        renderer.render(&mut chat, (120, 24));
+        let hit_at = |chat: &Chat, index: usize| {
+            let hit = chat
+                .workspace
+                .as_ref()
+                .unwrap()
+                .hits
+                .iter()
+                .find(|hit| hit.hit == Hit::Agent(index))
+                .unwrap();
+            (hit.span.start, hit.row + 1)
+        };
+        let (col, qa_row) = hit_at(&chat, 2);
+        let (_, lead_row) = hit_at(&chat, 1);
+
+        // Dragging off the pressed row cancels the click.
+        chat.input(format!("\x1b[<0;{col};{qa_row}M").as_bytes());
+        chat.input(format!("\x1b[<0;{col};{lead_row}m").as_bytes());
+        assert!(chat.panel.is_none(), "release on another row opened it");
+
+        // A release with no press in flight does nothing either.
+        chat.input(format!("\x1b[<0;{col};{qa_row}m").as_bytes());
+        assert!(chat.panel.is_none(), "release without press opened it");
+
+        // A full press and release on the row still opens it afterwards.
+        chat.input(format!("\x1b[<0;{col};{qa_row}M").as_bytes());
+        chat.input(format!("\x1b[<0;{col};{qa_row}m").as_bytes());
+        assert_eq!(chat.panel.as_ref().unwrap().selected, 2);
     }
 
     fn dirty_files(names: &[&str]) -> Vec<crate::chat::workspace::ChangedFile> {
@@ -1803,5 +1853,70 @@ mod tests {
             assert_eq!(pane.selected_file, expected);
         }
         assert!(chat.scroll.is_empty(), "sidebar wheel leaked to the chat");
+    }
+
+    #[test]
+    fn repeated_wheel_events_in_one_read_move_a_single_row() {
+        use crate::chat::workspace::Snapshot;
+
+        let mut chat = Chat::default();
+        let mut pane = Workspace::new(PathBuf::from("/work/nexi"));
+        pane.snapshot = Some(Snapshot {
+            project: "nexi".into(),
+            branch: Some("main".into()),
+            root: Some(PathBuf::from("/work/nexi")),
+            files: dirty_files(&["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"]),
+            file_count: None,
+            files_loaded: true,
+            error: false,
+        });
+        pane.tab = Tab::Files;
+        pane.focused = true;
+        chat.workspace = Some(pane);
+        let mut renderer = Renderer::default();
+        renderer.render(&mut chat, (120, 24));
+        let (col, row) = {
+            let hit = chat
+                .workspace
+                .as_ref()
+                .unwrap()
+                .hits
+                .iter()
+                .find(|hit| hit.hit == Hit::File(1))
+                .unwrap();
+            (hit.span.start, hit.row + 1)
+        };
+        let selected = |chat: &Chat| chat.workspace.as_ref().unwrap().selected_file;
+
+        // Ghostty reports one physical notch as three wheel events in a single
+        // read; the run counts once so the list does not jump.
+        for (button, expected) in [(65, 1), (65, 2), (64, 1)] {
+            let burst = format!("\x1b[<{button};{col};{row}M").repeat(3);
+            chat.input(burst.as_bytes());
+            assert_eq!(selected(&chat), expected);
+        }
+
+        // Separate reads are separate notches and each moves one row.
+        for expected in [2, 3, 4] {
+            chat.input(format!("\x1b[<65;{col};{row}M").as_bytes());
+            assert_eq!(selected(&chat), expected);
+        }
+    }
+
+    #[test]
+    fn wheel_burst_over_the_chat_scrolls_one_step() {
+        let (mut chat, mut renderer) = setup();
+        renderer.render(&mut chat, (120, 24));
+        let burst = "\x1b[<65;10;5M".repeat(3);
+        chat.input(burst.as_bytes());
+        assert_eq!(chat.scroll.len(), 1, "{:?}", chat.scroll);
+        assert!(
+            matches!(
+                chat.scroll.last(),
+                Some(crate::chat::Scroll::Wheel { delta: 3, .. })
+            ),
+            "{:?}",
+            chat.scroll
+        );
     }
 }

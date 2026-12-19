@@ -131,6 +131,7 @@ pub(crate) struct Workspace {
     started: Option<Instant>,
     pub elapsed: u64,
     open_agent: Option<usize>,
+    pressed_agent: Option<usize>,
 }
 
 impl Workspace {
@@ -165,6 +166,7 @@ impl Workspace {
             started: None,
             elapsed: 0,
             open_agent: None,
+            pressed_agent: None,
         }
     }
 
@@ -200,6 +202,8 @@ impl Workspace {
         self.background = Background::default();
         self.activity_top = 0;
         self.selected_agent = 0;
+        self.open_agent = None;
+        self.pressed_agent = None;
         self.started = None;
         self.elapsed = 0;
     }
@@ -550,6 +554,22 @@ impl Workspace {
             return None;
         }
         let pointer = event?;
+        if let Some(id) = self.pressed_agent {
+            match pointer {
+                Scroll::Release => {
+                    self.pressed_agent = None;
+                    if mouse.button == 0
+                        && let Some(Hit::Agent(index)) = self.hit(mouse.col, mouse.row)
+                        && self.agent_ids.get(index).copied() == Some(id)
+                    {
+                        self.open_agent = Some(id);
+                    }
+                    return None;
+                }
+                Scroll::Drag(_) => return None,
+                _ => self.pressed_agent = None,
+            }
+        }
         if let Some(index) = self.background.pressed {
             match pointer {
                 Scroll::Release => {
@@ -625,9 +645,9 @@ impl Workspace {
                     Some(Hit::Agent(index)) => {
                         self.focused = true;
                         self.selected_agent = index;
-                        // A click opens the agent right away; arrow keys and
-                        // wheel steps only move the selection.
-                        self.open_agent = self.agent_ids.get(index).copied();
+                        // Press highlights the row; the release opens the agent.
+                        // Arrow keys and wheel steps only move the selection.
+                        self.pressed_agent = self.agent_ids.get(index).copied();
                     }
                     Some(Hit::Diff) => {
                         self.focused = true;
