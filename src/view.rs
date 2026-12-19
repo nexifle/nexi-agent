@@ -1300,7 +1300,7 @@ impl Viewport {
     fn draw(
         self,
         previous: Self,
-        cols: usize,
+        (cols, allow_scroll): (usize, bool),
         history: &History,
         chat: &Chat,
         (frame, links): (&mut String, &mut Vec<ImageLink>),
@@ -1330,9 +1330,13 @@ impl Viewport {
         let blank = height.saturating_sub(total);
         let bar = thumb(top, total, height);
         let old_bar = thumb(previous.top, previous.total, previous.height);
+        // Terminal scroll regions span the full width, displacing an open
+        // workspace sidebar beside the chat. Shift with scroll margins only
+        // when the chat owns the full terminal width.
         // Repaint the old and new top rows so a clipped message keeps one copy icon.
         let delta = top as isize - previous.top as isize;
-        let shift = self.same_content(previous)
+        let shift = allow_scroll
+            && self.same_content(previous)
             && previous.shimmer_tick == self.shimmer_tick
             && previous.pending_epoch == self.pending_epoch
             && delta != 0
@@ -2259,7 +2263,7 @@ impl Renderer {
             };
             viewport.draw(
                 previous,
-                cols,
+                (cols, !self.workspace.layout.panel),
                 &self.history,
                 chat,
                 (frame, &mut self.links),

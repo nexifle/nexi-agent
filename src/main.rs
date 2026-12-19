@@ -60,6 +60,23 @@ impl Drop for Terminal {
     }
 }
 
+// DEC mode 2026 synchronized output lets supporting terminals present each
+// frame atomically without tearing; terminals without it silently ignore it.
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+
+fn write_frame(out: &mut impl Write, packet: &mut Vec<u8>, frame: &str) -> io::Result<()> {
+    if frame.is_empty() {
+        return Ok(());
+    }
+    packet.clear();
+    packet.reserve(SYNC_BEGIN.len() + frame.len() + SYNC_END.len());
+    packet.extend_from_slice(SYNC_BEGIN);
+    packet.extend_from_slice(frame.as_bytes());
+    packet.extend_from_slice(SYNC_END);
+    out.write_all(packet)
+}
+
 fn plain_text(bytes: &[u8]) -> bool {
     bytes
         .iter()
@@ -335,6 +352,7 @@ fn main() -> anyhow::Result<()> {
     let mut motion = false;
     let mut command_revision = 0;
     let mut buffer = [0u8; 4096];
+    let mut frame_packet = Vec::new();
     loop {
         if let Some(pane) = &mut chat.workspace
             && pane.tick(std::time::Instant::now(), chat.waiting)
@@ -505,9 +523,10 @@ fn main() -> anyhow::Result<()> {
                 .workspace
                 .as_ref()
                 .is_some_and(chat::workspace::Workspace::tracks_motion);
+            let mut out = stdout().lock();
             if track != motion {
                 // Any-event tracking supersedes button tracking in xterm and tmux.
-                stdout().write_all(if track {
+                out.write_all(if track {
                     b"\x1b[?1003h"
                 } else {
                     b"\x1b[?1003l\x1b[?1002h"
@@ -515,8 +534,8 @@ fn main() -> anyhow::Result<()> {
             }
             if track != motion || !frame.is_empty() {
                 motion = track;
-                stdout().write_all(frame.as_bytes())?;
-                stdout().flush()?;
+                write_frame(&mut out, &mut frame_packet, frame)?;
+                out.flush()?;
             }
             previous_size = Some(dimensions);
         }
@@ -1098,5 +1117,16 @@ mod tests {
         chat.input(b"/agents\r");
         assert!(chat.panel.is_some());
         assert!(!should_tick_shimmer(&chat, ColorLevel::TrueColor));
+    }
+
+    #[test]
+    fn write_frame_brackets_non_empty_frames_in_synchronized_output() {
+        let mut out = Vec::new();
+        let mut packet = Vec::new();
+        write_frame(&mut out, &mut packet, "").unwrap();
+        assert!(out.is_empty());
+
+        write_frame(&mut out, &mut packet, "\x1b[?25lhello\x1b[?25h").unwrap();
+        assert_eq!(out, b"\x1b[?2026h\x1b[?25lhello\x1b[?25h\x1b[?2026l");
     }
 }

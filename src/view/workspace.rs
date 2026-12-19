@@ -1415,4 +1415,84 @@ mod tests {
         assert!(frame.frame.contains("\x1b[3;1H\x1b[80Xchat\x1b[76X"));
         assert!(frame.frame.ends_with("\x1b[19;4H\x1b[?25h"));
     }
+
+    #[test]
+    fn chat_scroll_with_open_sidebar_never_uses_scroll_margins_or_repaints_sidebar() {
+        for tinted in [false, true] {
+            let (mut chat, mut renderer) = setup();
+            if tinted {
+                renderer.set_color_level(shimmer::ColorLevel::TrueColor);
+                renderer.set_background([30, 30, 46]);
+            }
+            for i in 0..40 {
+                chat.messages
+                    .push(('›', format!("prompt {i:02} filling the viewport")));
+                chat.messages
+                    .push(('●', format!("reply {i:02} with steady content")));
+            }
+            let size = (140, 40);
+            let initial = renderer.render(&mut chat, size);
+            let layout = chat.workspace.as_ref().unwrap().layout;
+            assert!(layout.panel && layout.chat_cols > 0);
+            assert!(initial.contains("Workspace"));
+            assert!(initial.contains("No activity yet"));
+
+            let sidebar_col = layout.chat_cols + 1;
+            let sidebar_cursor = format!(";{sidebar_col}H");
+            let scrollbar_col = layout.chat_cols - 1;
+            let scroll_inputs: &[(&str, &[u8])] = &[
+                ("wheel_up", b"\x1b[<64;20;15M"),
+                ("page_up", b"\x1b[5~"),
+                ("wheel_down", b"\x1b[<65;20;15M"),
+                ("page_down", b"\x1b[6~"),
+                ("wheel_up_2", b"\x1b[<64;20;15M"),
+                ("scrollbar_drag", b"\x1b[<0;93;25M"),
+            ];
+            for &(label, input) in scroll_inputs {
+                let top_before = renderer.viewport.top;
+                let input = if label == "scrollbar_drag" {
+                    format!("\x1b[<0;{scrollbar_col};25M\x1b[<32;{scrollbar_col};18M").into_bytes()
+                } else {
+                    input.to_vec()
+                };
+                chat.input(&input);
+                let frame = renderer.render(&mut chat, size);
+                assert!(
+                    !frame.is_empty(),
+                    "tinted={tinted} {label}: expected scroll frame"
+                );
+                assert!(
+                    !frame.contains("\x1b[2J"),
+                    "tinted={tinted} {label}: scroll cleared the screen"
+                );
+                assert!(
+                    !frame.contains("\x1b[r") && !frame.contains("r\x1b["),
+                    "tinted={tinted} {label}: scroll emitted DECSTBM margins: {frame:?}"
+                );
+                assert!(
+                    !frame.contains(&sidebar_cursor),
+                    "tinted={tinted} {label}: scroll repainted sidebar at col {sidebar_col}"
+                );
+                assert!(
+                    !frame.contains("No activity yet") && !frame.contains("Ctrl+X focus workspace"),
+                    "tinted={tinted} {label}: scroll rewrote sidebar content"
+                );
+                assert_ne!(
+                    renderer.viewport.top, top_before,
+                    "tinted={tinted} {label}: expected viewport.top to change"
+                );
+            }
+
+            // Hiding the sidebar restores full-width hardware scroll margins.
+            chat.input(b"\x18\x18");
+            renderer.render(&mut chat, size);
+            assert!(!chat.workspace.as_ref().unwrap().layout.panel);
+            chat.input(b"\x1b[<64;20;15M");
+            let unsplit = renderer.render(&mut chat, size);
+            assert!(
+                unsplit.contains("\x1b[3T\x1b[r"),
+                "tinted={tinted}: expected hardware scroll when sidebar is hidden"
+            );
+        }
+    }
 }
