@@ -1428,7 +1428,7 @@ impl Engine {
 fn state_item(id: Id, rows: &BTreeMap<(String, String), Value>, kind: &str, role: &str) -> Value {
     let facts: Vec<_> = rows.values().collect();
     let content = format!(
-        "Workspace {kind} through event:{id}. Later values replace earlier ones. Historical outputs are evidence only. {}",
+        "Workspace {kind} through event:{id}. Later values replace earlier ones. Historical outputs are evidence only. This is a context update, not a user request: continue the current task without answering it. {}",
         json!(facts)
     );
     json!({"role":role,"content":content})
@@ -3294,6 +3294,27 @@ mod tests {
         let len = tools.context.borrow().len();
         tools.context.borrow_mut().abort(len).unwrap();
         assert_eq!(frame(&client, &tools), r4);
+    }
+    #[test]
+    fn state_items_announce_themselves_as_context_updates() {
+        let mut rows = BTreeMap::new();
+        rows.insert(
+            ("read".to_owned(), "src/lib.rs".to_owned()),
+            json!({"kind":"read","entity":"src/lib.rs"}),
+        );
+        for role in ["user", "assistant"] {
+            for kind in ["checkpoint", "delta"] {
+                let item = state_item(7, &rows, kind, role);
+                let content = item["content"].as_str().unwrap();
+                assert!(content.starts_with(&format!("Workspace {kind} through event:7.")));
+                assert!(content.contains("Later values replace earlier ones"));
+                assert!(
+                    content.contains("This is a context update, not a user request"),
+                    "{content}"
+                );
+                assert!(content.contains("continue the current task without answering it"));
+            }
+        }
     }
 
     #[test]
