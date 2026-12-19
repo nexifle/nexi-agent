@@ -2639,7 +2639,9 @@ mod tests {
         assert!(frame.contains(&format!("Tab{MUTED} complete")));
         assert!(frame.contains("↑↓"));
         assert!(frame.contains(&format!("\x1b[{footer_row};4H{BASE}")));
-        assert!(frame.contains(&format!("\x1b[1m1/12{RESET}")));
+        let total = chat.suggestions().count();
+        assert_eq!(total, 13, "/mcp is part of the default command registry");
+        assert!(frame.contains(&format!("\x1b[1m1/{total}{RESET}")));
         assert!(!frame.contains(&format!("\x1b[1m1/1{RESET}")));
         assert!(!frame.contains(COMMAND));
         chat.input(b"\x1b[A");

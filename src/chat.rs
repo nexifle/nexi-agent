@@ -2,6 +2,8 @@
 pub mod agents;
 #[path = "chat/history.rs"]
 pub mod history;
+#[path = "chat/mcp.rs"]
+pub mod mcp;
 #[path = "chat/picker.rs"]
 pub mod picker;
 #[path = "chat/resume.rs"]
@@ -685,6 +687,14 @@ pub struct Chat {
     saved_config: Option<Config>,
     /// Where `config` is loaded from and saved to.
     pub config_path: PathBuf,
+    /// MCP backend installed by the host. `None` in unit tests and when the
+    /// runtime has no manager; the wizard then reports that management is
+    /// unavailable instead of faking one.
+    pub mcp: Option<mcp::McpHandle>,
+    /// Last observed backend revision, for redraw detection.
+    mcp_revision: u64,
+    /// Committed MCP management change `main` must apply to the runtime.
+    mcp_change: Option<mcp::McpChange>,
     /// Active section (such as `/provider` or `/config`) while it owns the composer block.
     pub composer_panel: Option<ComposerPanel>,
     /// Panel parked while its `/models`-style selector owns the screen.
@@ -1520,8 +1530,13 @@ impl Chat {
                     .suggestions()
                     .nth(self.selected_suggestion())
                     .map_or(self.draft.trim(), |(name, _)| name);
+                // `/mcp` and its deep links stay available while a turn
+                // runs; everything else about the draft is validated locally
+                // by the command, so it never becomes a steer.
+                let mcp = command == "/mcp" || self.slash_token() == Some("/mcp");
                 if !matches!(command, "/agents" | "/config" | "/exit" | "/new" | "/clear")
                     && self.slash_token() != Some("/config")
+                    && !mcp
                 {
                     return;
                 }
@@ -1589,7 +1604,13 @@ impl Chat {
         if let Some(save) = panel.take_saved() {
             self.apply_panel_save(save);
         }
-        if panel.restores_draft() {
+        if panel.take_mcp_change() {
+            self.mcp_change = Some(mcp::McpChange::Reload);
+        }
+        if panel.preserves_draft() {
+            // An approval view interrupts without touching the draft or
+            // attachments the user was composing.
+        } else if panel.restores_draft() {
             self.draft = self.stash.take().unwrap_or_default();
             self.cursor = self.draft.len();
         } else {
@@ -1602,17 +1623,98 @@ impl Chat {
         self.composer.manual = false;
     }
 
-    /// Poll the active composer panel. Returns `true` when the frame must be redrawn.
+    /// Poll the active composer panel, the MCP management panel and the
+    /// approval queue. Returns `true` when the frame must be redrawn.
     pub fn tick(&mut self) -> bool {
-        let Some(panel) = &mut self.composer_panel else {
-            return false;
-        };
-        let mut redraw = panel.poll();
-        if let Some(save) = panel.take_saved() {
+        let mut redraw = false;
+        let mut save = None;
+        let mut change = false;
+        let mut close = false;
+        if let Some(panel) = &mut self.composer_panel {
+            redraw |= panel.poll();
+            save = panel.take_saved();
+            change = panel.take_mcp_change();
+            redraw |= panel.refresh_approval();
+            close = panel.approval_gone();
+        }
+        if let Some(save) = save {
             self.apply_panel_save(save);
             redraw = true;
         }
+        if change {
+            self.mcp_change = Some(mcp::McpChange::Reload);
+            redraw = true;
+        }
+        if close && let Some(panel) = self.composer_panel.take() {
+            // Denied by timeout/revocation, or already decided elsewhere:
+            // drop the stale view and never decide a second time.
+            self.close_composer_panel(panel);
+            redraw = true;
+        }
+        if let Some(backend) = self.mcp.clone() {
+            let revision = backend.revision();
+            if revision != self.mcp_revision {
+                self.mcp_revision = revision;
+                redraw = true;
+            }
+            let showing_approval = self
+                .composer_panel
+                .as_ref()
+                .and_then(ComposerPanel::approval_id)
+                .is_some();
+            if !showing_approval
+                && self.approval_available()
+                && let Some(view) = backend.approval()
+            {
+                let mut panel = ComposerPanel::approval(crate::wizard::ApprovalPanel::new(
+                    backend.clone(),
+                    view,
+                ));
+                panel.set_backspace_is_bs(self.backspace_is_bs);
+                self.composer_panel = Some(panel);
+                redraw = true;
+            }
+        }
         redraw
+    }
+
+    /// Whether an approval view may take the composer block now. It never
+    /// steals focus from another panel, the picker or the workspace.
+    fn approval_available(&self) -> bool {
+        self.composer_panel.is_none()
+            && self.picker.is_none()
+            && self.panel.is_none()
+            && !self.workspace_focused()
+    }
+
+    /// Install the MCP backend this chat drives. `main` calls this once per
+    /// chat lifetime and again when a replacement session gets a fresh one.
+    pub fn attach_mcp(&mut self, handle: crate::mcp::manager::Handle) {
+        self.attach_mcp_backend(std::sync::Arc::new(mcp::Backend::new(handle)));
+    }
+
+    /// Install an already-built UI backend (tests and custom hosts).
+    pub fn attach_mcp_backend(&mut self, backend: mcp::McpHandle) {
+        self.mcp = Some(backend);
+        self.mcp_revision = 0;
+    }
+
+    /// Take the committed MCP management change exactly once. Separate from
+    /// [`Chat::take_config_change`]: provider configuration is never touched.
+    pub fn take_mcp_change(&mut self) -> Option<mcp::McpChange> {
+        self.mcp_change.take()
+    }
+
+    /// Whether MCP background work or a pending approval needs the host loop
+    /// to keep polling instead of blocking on stdin.
+    pub fn mcp_busy(&self) -> bool {
+        self.composer_panel
+            .as_ref()
+            .is_some_and(ComposerPanel::busy)
+            || self
+                .mcp
+                .as_ref()
+                .is_some_and(|backend| backend.busy() || backend.approval().is_some())
     }
 
     /// Take the configuration the panel saved when it affects the LLM client,
@@ -1706,6 +1808,9 @@ impl Chat {
             if let Some(mut panel) = self.composer_panel.take() {
                 panel.set_backspace_is_bs(self.backspace_is_bs);
                 let (outcome, consumed) = panel.input_bytes(bytes);
+                if panel.take_mcp_change() {
+                    self.mcp_change = Some(mcp::McpChange::Reload);
+                }
                 match outcome {
                     PanelOutcome::Open => {
                         if panel.drains_immediately()

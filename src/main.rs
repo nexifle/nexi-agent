@@ -9,6 +9,7 @@ mod commands;
 mod config;
 mod llm;
 mod markdown;
+mod mcp;
 mod session;
 mod storage;
 mod team;
@@ -222,7 +223,72 @@ fn should_tick_shimmer(chat: &Chat, color_level: view::shimmer::ColorLevel) -> b
         && !view::has_fullscreen_overlay(chat)
 }
 
+/// Local-mode MCP manager. Shut down on drop, including error exits, so no
+/// owner thread or child process outlives the chat.
+struct LocalMcp(Option<mcp::manager::Handle>);
+
+impl LocalMcp {
+    fn handle(&self) -> Option<mcp::manager::Handle> {
+        self.0.clone()
+    }
+
+    fn install(&mut self, handle: mcp::manager::Handle) {
+        if let Some(previous) = self.0.replace(handle) {
+            previous.shutdown();
+        }
+    }
+
+    fn clear(&mut self) {
+        if let Some(previous) = self.0.take() {
+            previous.shutdown();
+        }
+    }
+}
+
+impl Drop for LocalMcp {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Attach a fresh MCP manager to the chat: the live session's handle when
+/// there is one, otherwise a new local-mode handle so `/mcp` management works
+/// before any provider is configured. A superseded local manager is shut
+/// down; trust never carries across sessions or a New/Resume switch.
+fn attach_fresh_mcp(chat: &mut Chat, session: Option<&session::Session>, local: &mut LocalMcp) {
+    let handle = match session.and_then(session::Session::mcp) {
+        Some(handle) => {
+            local.clear();
+            handle
+        }
+        None => {
+            let handle = mcp::manager::start();
+            local.install(handle.clone());
+            handle
+        }
+    };
+    chat.attach_mcp(handle);
+}
+
+fn current_mcp(
+    session: Option<&session::Session>,
+    local: &LocalMcp,
+) -> Option<mcp::manager::Handle> {
+    session
+        .and_then(session::Session::mcp)
+        .or_else(|| local.handle())
+}
+
 fn main() -> anyhow::Result<()> {
+    // `nexi mcp ...` is a plain CLI: dispatch before the session directory,
+    // argument parsing and raw terminal, so pipes and missing configs work.
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if raw_args
+        .first()
+        .is_some_and(|arg| arg == std::ffi::OsStr::new("mcp"))
+    {
+        std::process::exit(mcp::cli::run(&raw_args[1..]));
+    }
     let mut directory = storage::SessionDir::open()?;
     let start = session::Session::load(&mut directory)?;
     let mut session = start.session;
@@ -255,6 +321,8 @@ fn main() -> anyhow::Result<()> {
         chat.config = config;
     }
     sync_session_state(&mut chat, session.as_ref())?;
+    let mut local_mcp = LocalMcp(None);
+    attach_fresh_mcp(&mut chat, session.as_ref(), &mut local_mcp);
     let mut renderer = view::Renderer::default();
     renderer.set_color_level(color_level);
     let mut shimmer_clock = view::shimmer::ShimmerClock::default();
@@ -274,6 +342,13 @@ fn main() -> anyhow::Result<()> {
         // Async wizard work (model fetch, connection test, a save) must
         // repaint without waiting for the next keystroke.
         if chat.tick() {
+            previous_size = None;
+        }
+        // `/mcp` saves and reloads reconcile the store without granting trust.
+        if chat.take_mcp_change().is_some() {
+            if let Some(handle) = current_mcp(session.as_ref(), &local_mcp) {
+                handle.reconcile();
+            }
             previous_size = None;
         }
         // A wizard save applies to the running session without a restart: the
@@ -306,6 +381,7 @@ fn main() -> anyhow::Result<()> {
                                 if let Some(started) = start.session {
                                     sync_session_state(&mut chat, Some(&started))?;
                                     session = Some(started);
+                                    attach_fresh_mcp(&mut chat, session.as_ref(), &mut local_mcp);
                                 }
                             }
                             Err(error) => {
@@ -323,6 +399,7 @@ fn main() -> anyhow::Result<()> {
         if session.is_some() && chat.model_override.is_none() && chat.config.select(None).is_err() {
             session = None;
             sync_session_state(&mut chat, None)?;
+            attach_fresh_mcp(&mut chat, None, &mut local_mcp);
             previous_size = None;
         }
         let revision = chat.command_registry.revision();
@@ -445,6 +522,7 @@ fn main() -> anyhow::Result<()> {
             || chat.waiting
             || chat.escape_pending()
             || chat.composer_panel_busy()
+            || chat.mcp_busy()
             || animate_shimmer
         {
             wait_input(&stdin(), &mut buffer[..])?.unwrap_or_default()
@@ -491,9 +569,13 @@ fn main() -> anyhow::Result<()> {
                 ));
             }
             if let Some(selection) = chat.selection.take() {
+                let had_session = session.is_some();
                 match apply_selection(&mut chat, &mut session, selection) {
                     Ok(()) => {
                         sync_session_state(&mut chat, session.as_ref())?;
+                        if !had_session && session.is_some() {
+                            attach_fresh_mcp(&mut chat, session.as_ref(), &mut local_mcp);
+                        }
                         chat.close_picker();
                     }
                     Err(error) => {
@@ -505,6 +587,7 @@ fn main() -> anyhow::Result<()> {
             }
             if let Some(action) = chat.session_action.take() {
                 let new_session = matches!(action, SessionAction::New);
+                let mut replaced = false;
                 let switch = || -> anyhow::Result<()> {
                     let path = match action {
                         SessionAction::Compact => {
@@ -547,6 +630,7 @@ fn main() -> anyhow::Result<()> {
                     )?;
                     chat.switch_chat(dir)?;
                     session = next.session;
+                    replaced = true;
                     sync_session_state(&mut chat, session.as_ref())?;
                     renderer.reset_session(new_session);
                     shimmer_clock.reset();
@@ -566,6 +650,9 @@ fn main() -> anyhow::Result<()> {
                             chat.scroll.push(chat::Scroll::Bottom);
                         }
                     }
+                }
+                if replaced {
+                    attach_fresh_mcp(&mut chat, session.as_ref(), &mut local_mcp);
                 }
             }
             if let Some(bg) = chat.background.take() {

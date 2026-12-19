@@ -10,6 +10,8 @@ mod config;
 mod llm;
 #[path = "../src/markdown.rs"]
 mod markdown;
+#[path = "../src/mcp/mod.rs"]
+mod mcp;
 #[path = "../src/session.rs"]
 mod session;
 #[path = "../src/storage.rs"]

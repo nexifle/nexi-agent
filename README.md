@@ -127,7 +127,7 @@ Nexi automatically selects context before each request. User prompts and their i
 
 ### Agent tools
 
-Run `nexi` in the project directory with a model that supports function calls. Every model session automatically offers three [rust-agent-tool](https://crates.io/crates/rust-agent-tool) file tools, five command tools, two context tools and six team tools, including after a model switch. This works with Chat Completions and Responses, including streaming. The model decides when to call a tool.
+Run `nexi` in the project directory with a model that supports function calls. Every model session automatically offers three [rust-agent-tool](https://crates.io/crates/rust-agent-tool) file tools, five command tools, two context tools and six team tools, including after a model switch. This works with Chat Completions and Responses, including streaming. The model decides when to call a tool. Trusted MCP servers add their own tools to the same list ([MCP tool servers](#mcp-tool-servers)); the counts above describe the built-in tools only.
 
 | Tool | Behavior |
 | --- | --- |
@@ -148,11 +148,11 @@ Run `nexi` in the project directory with a model that supports function calls. E
 | `list_models` | List enabled models registered in `config.toml` with metadata, supported `efforts`, availability, and which model (and `current_effort`, when set) is current for the caller. |
 | `stop_agent` | Force-stop a direct child subagent by its canonical path (`to`) and recursively stop all of its non-terminal descendants. |
 
-**Calls run automatically and results go to the provider.** Use trusted projects and providers. Nexi sends the absolute launch directory in the initial context of each conversation. Relative paths start in this directory. `read` can access any regular file readable by the current user, including files outside the workspace, through absolute paths, `..`, symlinks and hard links. This includes sensitive files such as credentials. Only editable workspace files receive an edit revision. `write`, `edit` and `exec` working directories remain restricted to the workspace. Writes and edits reject symlinks, parent components and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
+**Built-in tool calls run automatically and results go to the provider.** MCP tool calls wait for a one-time approval first (see [MCP tool servers](#mcp-tool-servers)). Use trusted projects and providers. Nexi sends the absolute launch directory in the initial context of each conversation. Relative paths start in this directory. `read` can access any regular file readable by the current user, including files outside the workspace, through absolute paths, `..`, symlinks and hard links. This includes sensitive files such as credentials. Only editable workspace files receive an edit revision. `write`, `edit` and `exec` working directories remain restricted to the workspace. Writes and edits reject symlinks, parent components and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
 
 **Shell commands run with your account privileges.** The initial working directory must be inside the project, but commands can access files outside it and use the network. Use an isolated environment for untrusted work.
 
-When a model returns multiple tool calls, Nexi automatically runs up to four consecutive `read` calls concurrently per agent. No configuration is required. Other calls run in order and separate read batches. A background `exec` returns as soon as it starts, so its process can run alongside later calls. Results stay in request order. Nexi accepts up to 32 workspace tool calls per round. Team operations are separate from this count. It continues until the model answers or an error occurs. There is no round limit, so long tasks can incur additional provider charges. Press Ctrl+D to exit.
+When a model returns multiple tool calls, Nexi automatically runs up to four consecutive `read` calls concurrently per agent. No configuration is required. Other calls run in order and separate read batches; MCP calls run in order too and count toward the per-round limit. A background `exec` returns as soon as it starts, so its process can run alongside later calls. Results stay in request order. Nexi accepts up to 32 workspace tool calls per round. Team operations are separate from this count. It continues until the model answers or an error occurs. There is no round limit, so long tasks can incur additional provider charges. Press Ctrl+D to exit.
 
 The transcript keeps the model’s progress notes and groups consecutive actions. Each row shows a command or file path, with a status for running and failed actions. The final answer has its own copy button. Raw tool output stays out of the transcript.
 
@@ -201,7 +201,7 @@ For example, the model can call `context_recall` with `{"ref":"event:42"}` or `{
 
 A `context_record` call such as `{"entity":"locking","value":"Use atomic replacement","dependencies":["event:42"]}` keeps linked evidence available. Reuse the key to replace the note or send `resolved: true` to retire it. Agent notes have no authority over user instructions. Nexi does not infer arbitrary semantic dependencies from prose.
 
-By default, Nexi relies on provider-managed caching. Set `capabilities.prompt_caching = "enabled"` to send the shared routing hint `prompt_cache_key = "nexi-v1"`. If the endpoint rejects this generated key with HTTP 400 or 422 and identifies the parameter, Nexi retries without it. The `auto` and `disabled` settings omit the generated hint. Providers can still cache automatically. Use `advanced.extra_params` to supply a custom key or provider-supported retention setting. Nexi preserves explicit parameters.
+By default, Nexi relies on provider-managed caching. Set `capabilities.prompt_caching = "enabled"` to send the shared routing hint `prompt_cache_key = "nexi-v1"`. When a turn advertises MCP tool descriptors, the generated hint is that session's MCP routing identity (`nexi-v1-mcp-<16 hex digits>`) instead, because the tool prefix differs from sessions without MCP tools. If the endpoint rejects this generated key with HTTP 400 or 422 and identifies the parameter, Nexi retries without it. The `auto` and `disabled` settings omit the generated hint. Providers can still cache automatically. Use `advanced.extra_params` to supply a custom key or provider-supported retention setting. Nexi preserves explicit parameters.
 
 ### Working with subagents
 
@@ -233,6 +233,113 @@ Chat Completions and Responses both support server-sent events. Nexi updates a s
 The chat shows the retry count and reason. Each retry replaces the interrupted draft and resends only the current model request, including any completed tool results. The provider may charge for additional requests. If retries run out, Nexi displays the last error and keeps any text from the final attempt. It excludes the failed turn from subsequent requests.
 
 Set `streaming` in the model’s `capabilities` table. The default `auto` requests streaming and falls back to a regular request if the provider explicitly rejects the streaming parameter. Use `enabled` to request streaming without that fallback or `disabled` to request a single response. Nexi also accepts providers that return a complete JSON reply to a streaming request.
+
+## MCP tool servers
+
+Nexi can offer tools from Model Context Protocol (MCP) servers to `supervisor`. Nothing happens until a server is configured and you trust it in the current session: listing, saving, resuming and reloading start no process and open no connection. Only `supervisor` can call MCP tools. Subagents, restored agents and standalone completions never receive them.
+
+Servers live in `$XDG_CONFIG_HOME/nexi-agent/mcp.toml`, or `~/.config/nexi-agent/mcp.toml` when the variable is unset or relative. Nexi reads no project file, session override or working-directory fallback, and a missing file means no servers. [mcp.example.toml](mcp.example.toml) lists every field. A non-empty file requires `version = 1`, allows at most 32 entries and 1 MiB, and rejects unknown fields, invalid names, malformed URLs and fields of the other transport with a safe field location. An unreadable or invalid file revokes every server while Nexi stays usable.
+
+Nexi writes entries with mode `0600` inside a `0700` directory, refuses symlinks, non-regular files and targets writable by group or others, keeps comments and order of untouched keys, and serializes cooperating writers through the sibling lock file `mcp.toml.lock`. Editors that ignore the lock can still race the final rename. Sessions store no MCP secrets, handles or grants, and `mcp.toml` never holds a token or other credential: inline credential fields are rejected.
+
+| Field | Meaning |
+| --- | --- |
+| `transport` | `"stdio"` or `"http"`. The fields of the matching transport are required; the other transport's fields are rejected. |
+| `command`, `args`, `env` | stdio only. `command` is an absolute path or a bare name resolved in `/usr/local/bin`, `/usr/bin` and `/bin`, never through your `PATH`. `args` is literal argv. `env` maps a child variable name to the parent variable name that holds its value, or to `"@stored"` to keep the value in the OS credential store and set it with `nexi mcp login` or `/mcp login`. `PATH`, `LD_*` and `DYLD_*` cannot be bound. |
+| `url`, `auth` | http only. `https://` anywhere, or `http://` on explicit numeric loopback; no userinfo, query, fragment or backslash. `auth = { kind = "none" }` by default, `{ kind = "bearer_env", source = "DOCS_TOKEN" }`, `{ kind = "stored" }` for a saved bearer token, or `{ kind = "oauth" }` with an optional `client_id` for browser sign-in. Tokens and other inline credentials are rejected, and plain `http://` loopback accepts `none` only. |
+| `enabled` | Default `true`. Disabled entries are never contacted or tested. |
+| `protocol` | `"auto"` (default) probes `2026-07-28` first and may fall back to one `2025-11-25` handshake. `"2026-07-28"` and `"2025-11-25"` pin a revision. |
+| `startup_timeout_ms`, `call_timeout_ms` | 100 to 300000 ms. Defaults: 15000 for startup, 60000 for calls. |
+| `allow_tools` | Exact original tool names. Omitted admits every eligible tool; `[]` admits none. |
+
+### MCP servers from the shell
+
+```sh
+nexi mcp add docs --url https://docs.example.org/mcp --bearer-env DOCS_TOKEN
+nexi mcp add api --url https://api.example.org/mcp --oauth
+nexi mcp add vaulted --url https://vaulted.example.org/mcp --stored
+nexi mcp add local --env APP_KEY=@stored -- /opt/bin/docs-mcp --read-only
+nexi mcp login vaulted
+nexi mcp login local --token-stdin < ./app-key.txt
+nexi mcp list
+nexi mcp show vaulted
+nexi mcp auth docs --none
+nexi mcp test api
+nexi mcp logout vaulted
+nexi mcp disable local
+nexi mcp enable local
+nexi mcp remove docs
+```
+
+`nexi mcp` runs before any session, provider setup or `config.toml` is loaded, needs no API key and works in pipes. Arguments are read as raw OS strings and never shell-split or expanded, so everything after `--` reaches the server verbatim, including empty strings and option-like tokens. Exit status is `0` on success, `2` for a usage error and `1` for any other failure. Messages go to standard error prefixed with `nexi mcp:` and never echo invalid UTF-8 or terminal escape sequences. `nexi mcp --help` prints the usage text.
+
+| Verb | Behavior |
+| --- | --- |
+| `list` | One line per server with name, transport, enabled state, auth kind and health. Never starts a server. |
+| `show NAME` | Transport, state, auth reference, endpoint or environment bindings, protocol, timeouts, tool filter and health. Never prints argv or environment values. |
+| `add NAME ...` | Adds one entry and never overwrites an existing name. Exactly one transport: `-- PROGRAM [ARG...]` with repeatable `--env CHILD=SOURCE` (or `CHILD=@stored`), or `--url URL` with optional `--bearer-env SOURCE`, `--stored` or `--oauth [--client-id ID]`. `--disabled` adds the entry disabled. |
+| `auth NAME (--bearer-env SOURCE \| --stored \| --oauth [--client-id ID] \| --none)` | Sets HTTP authentication. Changing the kind or client id deletes credentials saved for the previous setting; re-applying the same value keeps them. Stdio bindings are edited in `/mcp` or in the file. |
+| `login NAME [--token-stdin] [--child CHILD]` | Stores a saved credential: an HTTP token without echo on a terminal or as one line from standard input with `--token-stdin`, an OAuth browser sign-in, or one stdio `@stored` child value. No verb ever takes a secret in argv. |
+| `logout NAME` | Removes saved credentials for that entry; the entry stays configured. Repeating it is a successful no-op. |
+| `enable NAME`, `disable NAME` | Repeating either is a successful no-op. |
+| `remove NAME` | Removes that entry and its saved credentials. Cleanup runs first: if it fails, the command exits 1 and leaves the entry unchanged so it can be retried. |
+| `test NAME` | The only verb that contacts a server. Prints the sanitized destination first, runs discovery only (never a tool call), reports the discovered tool count and grants no trust. Tools the probe excluded are listed with their reason on standard error, up to eight lines. Requires an enabled entry with resolvable credentials; a missing sign-in blocks it with a safe reason. |
+
+### Sign-in and saved credentials
+
+Three mechanisms can supply a credential, and none of them writes a secret into `mcp.toml`, a session snapshot, the journal or the transcript:
+
+| Kind | Applies to | Where the value comes from |
+| --- | --- | --- |
+| `bearer_env` | HTTP | The parent process environment variable named by `source`. Change it outside Nexi and restart when needed; `nexi mcp login` refuses this kind. |
+| `stored` | HTTP, or `"@stored"` in a stdio `env` map | The OS credential store, filled by `nexi mcp login NAME` or `/mcp login NAME`. |
+| `oauth` | HTTP | Tokens from a browser sign-in ([OAuth profile](docs/mcp/OAUTH.md)), kept in the OS credential store. |
+
+- **OS credential store.** On Linux Nexi runs `secret-tool` from libsecret-tools, found only in `/usr/bin`, `/usr/local/bin` or `/bin`, and stores each item in the default Secret Service collection under service `nexi-agent`. Install libsecret-tools and keep an unlocked Secret Service provider such as gnome-keyring or KWallet in your session; on macOS the login keychain is used. When the store or its bus is unavailable, sign-in, sign-out and every stored credential fail closed with a message such as `OS credential store is unavailable: …`. There is no plaintext credential file and no fallback to an unrelated environment variable. Nexi serializes credential updates with private lock files under `~/.nexi-agent/credential-locks` (directory `0700`, files `0600`).
+- **Saved HTTP token.** `nexi mcp login NAME` prompts `Token for 'NAME': ` on the terminal without echo; `/mcp login NAME` opens a masked field that shows only bullets. `nexi mcp login NAME --token-stdin` reads exactly one line from standard input for automation and never treats a pipe as a prompt; without a terminal and without `--token-stdin` it refuses with `interactive login needs a terminal; use --token-stdin for automation`. A token must be 1 to 8192 printable ASCII characters without spaces, and errors never echo it. Success prints `signed in to NAME`.
+- **Saved stdio value.** A login for a stdio entry with one `@stored` binding stores that child variable; with several, `--child CHILD` (or the child picker in the panel) selects one. The stored value is bound to the exact server name, child variable, command, arguments and full environment map, so editing any of them invalidates it and requires a new login. Success prints `stored credential for CHILD on NAME`. The value is resolved only at spawn and joins the redaction set for that server.
+- **OAuth.** `nexi mcp auth NAME --oauth [--client-id ID]` configures browser sign-in as a native public client: PKCE S256, a loopback `http://127.0.0.1:<port>/callback` redirect, metadata discovery, and dynamic client registration when no `client_id` is set. `nexi mcp login NAME` prints the resource, issuer, scopes and authorization URL to standard error before it tries to open your browser, so the URL can always be opened by hand; Ctrl+C cancels with `sign-in was cancelled`. The sign-in window is 5 minutes. Access tokens refresh automatically, rotated refresh tokens are written back, and `403` is reported as insufficient permission without widening scope. Details are in [docs/mcp/OAUTH.md](docs/mcp/OAUTH.md).
+- **Sign-out.** `nexi mcp logout NAME`, or `/mcp logout NAME` with confirmation, removes the saved credentials for that entry without removing the entry. HTTP prints `signed out of NAME`; for OAuth it prints `revoked at the authorization server` or `logged out locally; this authorization server has no revocation endpoint`, and a failed remote revocation reports `signed out locally; token revocation failed` with exit 1. Stdio prints `removed N stored credentials for NAME`.
+- **State in `list` and `show`.** Stored and OAuth entries report `signed in`, `not signed in`, `expired` or `credential store unavailable`. Stdio entries with `@stored` bindings report `missing credential`, `invalid credential` or `credential store unavailable`, and `configured, not connected` when every stored value is present. `nexi mcp list` never starts a server; sign-in state comes from the credential store only.
+- **Removal and auth changes.** `nexi mcp remove NAME` and a change of auth kind or client id delete the credentials saved for that entry, so re-adding the same server needs a new sign-in. Editing `mcp.toml` by hand can leave a credential record behind: restore the entry and run `logout` to clear it. Standard Secret Service tools such as `secret-tool` also see items with service `nexi-agent`.
+- **Credentials are not permission.** Signing in or out changes the credential state of an entry, not its trust. An already connected entry reports `credentials changed; connect again` and must be trusted again with **Connect**.
+
+### Servers in chat (`/mcp`)
+
+`/mcp` or `/mcp list` opens a server panel in place of the composer while chat history stays visible. `/mcp add [NAME]`, `/mcp edit NAME`, `/mcp auth NAME`, `/mcp login NAME`, `/mcp logout NAME`, `/mcp enable NAME`, `/mcp disable NAME`, `/mcp remove NAME`, `/mcp test NAME` and `/mcp reload` open the matching form, confirmation or reload. Only server names are accepted as operands; extra words, multiline commands and attachments are rejected locally without clearing your draft, and management input is never sent as a prompt or a steer. The panel also opens while a reply is streaming.
+
+Rows show the transport, one state and, after a test, the probe result; states are `disabled`, `untrusted`, `missing VAR`, `discovering…`, `ready · N tools` and `failed · reason`. Entries that use saved credentials also show their sign-in state (`signed in`, `not signed in` or `signed-in token expired`), and the actions header names the auth reference. The list ends with **Reload configuration** and **Add server**. Select a server to open its actions: **Connect** (trust and discover tools), **Test configuration**, **Edit**, **Edit authentication** for HTTP entries, **Sign in** or **Sign in again** (with the method: saved token, OAuth in the browser, or stored secrets for a child variable), **Sign out** once credentials are saved, **Enable** or **Disable**, **Remove** and **Back**.
+
+- Add and Edit walk through Name, Transport, Program, Arguments and Environment (or URL and Authentication), then Options, where Enabled toggles and Protocol, Startup timeout, Call timeout and Tool filter have their own pages, and finally Review. Each page validates the fields it owns and the whole entry is validated again on save. Changing transport asks before clearing fields that belong to the other transport. Authentication offers **No authentication**, **Bearer token from environment**, **Saved token (OS keyring)** and **OAuth (browser)** with an optional **OAuth client ID** page, and Environment accepts `CHILD=@stored`. Review lists `CHILD ← stored credential` and names the next step, such as `Next: save, then run /mcp login NAME or choose Sign in.`
+- Remove, Disable and Sign out ask for confirmation naming the server and default to Cancel; Sign out asks `Sign out of "NAME"? Saved credentials for this server will be removed.` Saving over a file that changed on disk keeps the draft and reports the conflict instead of overwriting it.
+- **Enter** advances or confirms, **Esc** goes back or closes the panel from the server list, **Ctrl+C** clears the focused field or closes the panel when it is empty, **Ctrl+D** exits Nexi, and arrow keys, **Home**/**End**, **Page Up**/**Page Down** and clicks navigate.
+- **Sign in** asks for a saved token or stored child value in a masked field that renders only bullets; pasted text stays literal and newlines are dropped. **Enter** submits, **Esc** cancels, and a stored HTTP token reports `Signed in to NAME` and a stored stdio value reports `Saved credential for CHILD on NAME`. OAuth asks `Sign in to "NAME" through the browser?`, then shows `Waiting for browser sign-in…` with `Open this URL in your browser:`, the URL, and the resource, issuer and scopes; **Esc** or **Ctrl+C** cancels the background attempt. Status lines report `Signed in to NAME` or `Sign-in cancelled for NAME`, and a reload or configuration change during sign-in cancels it. Secrets never appear in the draft summary, history or logs.
+
+### Trust and approvals
+
+Configuration is not permission. A saved entry stays `untrusted` until you choose **Connect** for the exact reviewed transport settings: command, arguments, environment bindings, endpoint and auth reference, plus the timeouts and tool filter. Trust belongs to that session only, is never inherited by a later session, and is dropped when the entry changes in `mcp.toml`, is disabled, loses a credential or is removed. Signing in or out in any process changes the credential state, so an already connected entry reports `credentials changed; connect again` and must be trusted again with **Connect**. Nexi re-reads the file before each provider request and at each admission, so an external edit takes effect when observed. `nexi mcp test` probes without granting trust, and `/mcp reload` re-reads the file without granting trust.
+
+Each MCP tool call then needs its own approval. Nexi validates the arguments locally, shows the server, tool, exact destination and reviewable arguments in place of the composer, and sends `tools/call` only after you approve that one request. The approval is single-use and bound to the session, request and call. An undecided request is denied when the approval window ends after about a minute, and also when the entry is revoked, untrusted, disabled or the session ends. At most one approval is pending at a time; another MCP call arriving meanwhile is denied. An outcome that is unknown after sending, such as a timeout or a lost connection, is reported as such and is never retried automatically. A server that fails this way, or that answers with an authentication error, must be trusted again with **Connect**.
+
+### MCP tool behavior and limits
+
+Trusted tools are advertised on the next provider turn under the reserved prefix `mcp__`: the provider sees `mcp__<server>__<24 lowercase hex digits of SHA-256(original tool name)>` with a sanitized description naming the server and tool. Aliases stay frozen for the turn, including retries; a newly trusted or revoked tool takes effect on the next turn, and an old alias is never redirected to a replacement server or tool. Unknown, guessed or malformed aliases are denied. A tool whose descriptor changed since discovery is rejected, and a server's `tools/list_changed` notification refreshes its catalog for the next turn. A tool whose name, schema or headers fall outside the supported subset is excluded with a reason instead of being advertised; `nexi mcp test` prints those reasons.
+
+Calls count toward the 32-call per-round limit and run in order rather than in a parallel read batch. Each accepted call ID gets exactly one result in request order, including skipped, denied, stale and failed calls.
+
+| Limit | Value |
+| --- | --- |
+| Servers per file | 32 |
+| Tools discovered per server | 256 |
+| `tools/list` pages followed | 16 |
+| Tools advertised across all servers | 64 descriptors / 256 KiB |
+| Tool arguments | 64 KiB, validated against a JSON Schema subset |
+| Returned text per call | 64 KiB, then `[truncated]` |
+| Frame / operation size | 1 MiB / 4 MiB |
+
+Results, descriptions and error text from a server are untrusted. Nexi strips terminal escape sequences and control characters, collapses text to one line where it is displayed, replaces known literal secret values with `[redacted]` and truncates at the limits above. Scrubbing matches literal known values only, so it cannot catch a secret the server derives, encodes or returns in another form. An MCP result is never treated as a trusted file revision, but any attempt that may have reached the server advances the workspace revision. The context journal keeps the call ID and `server/tool` provenance under kind `mcp` without storing arguments.
+
+**MCP servers run with your account privileges and your network.** A stdio server is a child process started in your home directory with only `PATH=/usr/local/bin:/usr/bin:/bin` plus the environment bindings you reviewed, including any value you stored for an `@stored` child, and it keeps running until the session ends or the entry is revoked. An HTTP server receives a bearer token from the referenced environment variable, the saved token, or an OAuth access token, and only at the configured endpoint; Nexi never follows redirects or server-provided links, requires HTTPS except on numeric loopback, and refuses hosts that resolve to non-public addresses unless the endpoint itself is loopback. A saved or OAuth token is never printed, never sent to the model, and is scrubbed from server output like other known secrets. Saved credentials depend on your OS keyring session: anyone who can read that keyring or run as your user can use them, and a trusted stdio child receives its stored values as ordinary environment variables. An approved tool can still change files, spend money or contact other systems. Connect only servers and models you trust, and read the review before approving a call.
 
 ## Adding a provider
 

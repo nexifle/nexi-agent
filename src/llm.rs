@@ -553,6 +553,8 @@ impl Llm {
             &mut progress,
             &mut on_intermediate,
         );
+        // A late call must not resolve against a finished turn's catalog.
+        tools.clear_mcp();
         // An interruption keeps the original request, delivered steers, and
         // complete tool pairs. Partial model output is never ingested.
         if result.is_err() && !tools.cancelled() {
@@ -591,10 +593,17 @@ impl Llm {
         }
         let caps = self.settings.capabilities.as_ref();
         let prompt = tools.instructions();
+        // Freeze the MCP catalog once per turn: descriptors, dispatch and
+        // observations read the same snapshot, including across retries.
+        tools.freeze_mcp();
         if caps.and_then(|c| c.prompt_caching) == Some(Tristate::Enabled)
             && body.get("prompt_cache_key").is_none()
         {
-            body["prompt_cache_key"] = json!("nexi-v1");
+            // The shared hint stays when no MCP tool is advertised; a session
+            // whose prefix carries MCP descriptors routes to its own identity,
+            // so a supervisor and a child no longer claim the same prefix.
+            body["prompt_cache_key"] =
+                json!(tools.mcp_identity().unwrap_or_else(|| "nexi-v1".to_owned()));
         }
         let system = caps.and_then(|c| c.system_message) != Some(Tristate::Disabled);
         if system {
@@ -714,6 +723,9 @@ impl Llm {
             if tools.cancelled() {
                 bail!("Stopped by user");
             }
+            // Reconcile before the next provider request; a revocation retires
+            // aliases immediately even while an older prefix is in flight.
+            tools.reconcile_mcp();
             body[key].as_array_mut().unwrap().truncate(prefix);
             if continuation && self.policy.due(tools.context.borrow().window, false) {
                 compact(&body, &mut progress, &mut on_intermediate)?;
@@ -731,6 +743,8 @@ impl Llm {
                 }
                 // Discard incomplete tool arguments before replaying the same request.
                 let mut calls = Calls::default();
+                tools.reconcile_mcp();
+                tools.begin_request();
                 // Each request already includes the projected history and tool results.
                 let result = self.request_once(
                     &mut body,
@@ -2727,5 +2741,186 @@ thinking.mapping = {{ off = "omit", high = "deep" }}
         for secret in ["SECRET_START", "SECRET_TOOL", "SECRET_END"] {
             assert!(!rendered_events.contains(secret), "{rendered_events}");
         }
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+    use crate::config::{Capabilities, ModelSettings, Tristate};
+    use std::sync::{Arc, Mutex};
+    use tiny_http::{Response, Server};
+
+    const ALIAS: &str = "mcp__docs__0123456789abcdef01234567";
+
+    fn provider(server: &Server, api: Api) -> Provider {
+        let mut provider = Provider {
+            name: None,
+            api,
+            base_url: format!("http://{}/v1", server.server_addr()),
+            api_key: None,
+            api_key_env: None,
+            models: vec!["test".into()],
+            headers: std::collections::BTreeMap::new(),
+            settings: std::collections::BTreeMap::new(),
+        };
+        provider.settings.insert(
+            "test".into(),
+            ModelSettings {
+                capabilities: Some(Capabilities {
+                    streaming: Some(Tristate::Disabled),
+                    prompt_caching: Some(Tristate::Enabled),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        provider
+    }
+
+    fn attach_mcp(tools: &mut Tools) -> Arc<Mutex<Vec<crate::mcp::manager::SeenInvoke>>> {
+        let invoked = Arc::new(Mutex::new(Vec::new()));
+        let catalog = crate::mcp::manager::Catalog {
+            generation: 11,
+            tools: vec![crate::mcp::manager::ToolDescriptor {
+                alias: ALIAS.to_owned(),
+                server: "docs".into(),
+                tool: "search".into(),
+                description: "MCP server `docs`, tool `search`.".into(),
+                schema: json!({
+                    "type":"object",
+                    "properties":{"q":{"type":"string"}},
+                    "required":["q"]
+                }),
+            }],
+        };
+        tools.mcp = Some(crate::mcp::manager::stub(
+            Some(catalog),
+            crate::mcp::manager::Outcome::Completed {
+                text: "found it".into(),
+                is_error: false,
+            },
+            invoked.clone(),
+            Default::default(),
+        ));
+        invoked
+    }
+
+    #[test]
+    fn mcp_tools_run_inside_a_turn_on_both_protocols() {
+        for api in [Api::ChatCompletions, Api::Responses] {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let provider = provider(&server, api);
+            let dir = tempfile::tempdir().unwrap();
+            let mut tools = Tools::new(dir.path()).unwrap();
+            let invoked = attach_mcp(&mut tools);
+            let worker = std::thread::spawn(move || {
+                Llm::new(&provider, "test")
+                    .unwrap()
+                    .turn(&[], &tools, |_, _| Ok(()), |_| Ok(()))
+                    .map(|reply| reply.text)
+            });
+            let receive = || {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("request");
+                let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                (request, body)
+            };
+            let (request, first) = receive();
+            // The provider sees the frozen descriptor with its provenance.
+            let advertised = first["tools"].as_array().unwrap().last().unwrap();
+            let function = if api == Api::ChatCompletions {
+                &advertised["function"]
+            } else {
+                advertised
+            };
+            assert_eq!(function["name"], ALIAS, "{api:?}");
+            assert_eq!(function["description"], "MCP server `docs`, tool `search`.");
+            let key = first["prompt_cache_key"].as_str().unwrap();
+            assert!(key.starts_with("nexi-v1-mcp-"), "{key}");
+            // Ask for the MCP tool.
+            let call = match api {
+                Api::ChatCompletions => json!({"choices":[{"message":{"content":null,"tool_calls":[
+                    {"id":"call-1","type":"function","function":{"name":ALIAS,"arguments":r#"{"q":"rust"}"#}}
+                ]}}]}),
+                Api::Responses => json!({"output":[
+                    {"type":"function_call","call_id":"call-1","name":ALIAS,"arguments":r#"{"q":"rust"}"#}
+                ]}),
+            };
+            request
+                .respond(Response::from_string(call.to_string()))
+                .unwrap();
+
+            let (request, second) = receive();
+            let output = match api {
+                Api::ChatCompletions => {
+                    second["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find_map(|message| {
+                            (message["role"] == "tool" && message["tool_call_id"] == "call-1")
+                                .then(|| message["content"].as_str().unwrap().to_owned())
+                        })
+                }
+                Api::Responses => second["input"].as_array().unwrap().iter().find_map(|item| {
+                    (item["type"] == "function_call_output" && item["call_id"] == "call-1")
+                        .then(|| item["output"].as_str().unwrap().to_owned())
+                }),
+            };
+            assert_eq!(output.as_deref(), Some("found it"), "{api:?}");
+            // The frozen map keeps the same tools on the follow-up request.
+            assert_eq!(second["tools"], first["tools"]);
+            assert_eq!(second["prompt_cache_key"], first["prompt_cache_key"]);
+            let final_reply = match api {
+                Api::ChatCompletions => json!({"choices":[{"message":{"content":"done"}}]}),
+                Api::Responses => json!({"output":[{"type":"message","content":[
+                    {"type":"output_text","text":"done"}
+                ]}]}),
+            };
+            request
+                .respond(Response::from_string(final_reply.to_string()))
+                .unwrap();
+            assert_eq!(worker.join().unwrap().unwrap(), "done", "{api:?}");
+            let calls = invoked.lock().unwrap().clone();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].generation, 11);
+            assert_eq!(calls[0].alias, ALIAS);
+            assert_eq!(calls[0].call_id, "call-1");
+            assert_eq!(calls[0].request, 1);
+        }
+    }
+
+    #[test]
+    fn a_session_without_mcp_tools_keeps_the_shared_cache_hint() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider = provider(&server, Api::ChatCompletions);
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let worker = std::thread::spawn(move || {
+            Llm::new(&provider, "test")
+                .unwrap()
+                .turn(&[], &tools, |_, _| Ok(()), |_| Ok(()))
+                .map(|reply| reply.text)
+        });
+        let mut request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("request");
+        let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+        assert_eq!(body["prompt_cache_key"], "nexi-v1");
+        assert!(!body["tools"].as_array().unwrap().iter().any(|item| {
+            item["function"]["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("mcp__"))
+        }));
+        request
+            .respond(Response::from_string(
+                json!({"choices":[{"message":{"content":"plain"}}]}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(worker.join().unwrap().unwrap(), "plain");
     }
 }

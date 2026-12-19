@@ -2,7 +2,9 @@
 #[path = "shell.rs"]
 mod shell;
 
+use crate::mcp::manager::{Handle, Invoke, Outcome, PREFIX};
 use rust_agent_tool::*;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{
     fs::{self, File, Metadata},
     io::{self, Read, Write},
@@ -102,6 +104,14 @@ pub struct Tools {
     guide: std::cell::OnceCell<String>,
     pub(crate) context: std::cell::RefCell<super::context::Engine>,
     revision: std::sync::atomic::AtomicU64,
+    /// MCP manager attached to the root conversation only. Children, restored
+    /// agents and standalone completions keep this `None` and never reach a
+    /// server.
+    pub(crate) mcp: Option<Handle>,
+    /// Catalog snapshot frozen for the current provider turn.
+    mcp_turn: std::cell::RefCell<McpTurn>,
+    /// Provider request counter used to bind approvals.
+    request: std::sync::atomic::AtomicU64,
 }
 
 impl Tools {
@@ -127,6 +137,9 @@ impl Tools {
             guide: Default::default(),
             revision: Default::default(),
             context: super::context::Engine::new()?.into(),
+            mcp: None,
+            mcp_turn: Default::default(),
+            request: Default::default(),
             member: None,
         })
     }
@@ -232,6 +245,96 @@ impl Tools {
             .map_or(&self.revision, |member| member.revision())
     }
 
+    /// Snapshot the manager's catalog for one provider turn. Aliases, schemas
+    /// and the generation stay fixed until the next turn, so an old name is
+    /// never redirected to a replacement server or tool.
+    pub(super) fn freeze_mcp(&self) {
+        let Some(handle) = &self.mcp else {
+            return;
+        };
+        handle.reconcile();
+        let mut turn = McpTurn::default();
+        if let Some(catalog) = handle.catalog() {
+            turn.generation = catalog.generation;
+            let mut seen: BTreeSet<String> =
+                self.specs().map(|spec| spec.name().to_owned()).collect();
+            seen.extend(RESERVED.into_iter().map(str::to_owned));
+            for tool in catalog.tools {
+                // Never overwrite a built-in or an earlier alias: a collision is
+                // rejected and the first definition wins.
+                if !tool.alias.starts_with(PREFIX)
+                    || tool.alias.len() > 64
+                    || tool
+                        .alias
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control())
+                    || !tool.schema.is_object()
+                    || tool.description.trim().is_empty()
+                    || !seen.insert(tool.alias.clone())
+                {
+                    continue;
+                }
+                turn.entries.insert(
+                    tool.alias.clone(),
+                    Provenance {
+                        server: tool.server,
+                        tool: tool.tool,
+                    },
+                );
+                turn.definitions.push(serde_json::json!({
+                    "name": tool.alias,
+                    "description": tool.description,
+                    "parameters": tool.schema,
+                }));
+            }
+        }
+        if !turn.definitions.is_empty() {
+            turn.identity = Some(identity(&turn.definitions));
+        }
+        *self.mcp_turn.borrow_mut() = turn;
+    }
+
+    /// Drop the frozen turn so a late call cannot resolve after the turn ends.
+    pub(super) fn clear_mcp(&self) {
+        *self.mcp_turn.borrow_mut() = McpTurn::default();
+    }
+
+    /// Nudge the manager before a provider request. Cheap and idempotent.
+    pub(super) fn reconcile_mcp(&self) {
+        if let Some(handle) = &self.mcp {
+            handle.reconcile();
+        }
+    }
+
+    /// Count one provider request so an approval binds to the request that
+    /// produced the call.
+    pub(super) fn begin_request(&self) -> u64 {
+        self.request
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// Tool descriptors advertised for the frozen turn, in catalog order.
+    pub(super) fn mcp_definitions(&self) -> Vec<serde_json::Value> {
+        self.mcp_turn.borrow().definitions.clone()
+    }
+
+    /// Cache routing identity for the frozen MCP descriptors, if any.
+    pub(super) fn mcp_identity(&self) -> Option<String> {
+        self.mcp_turn.borrow().identity.clone()
+    }
+
+    /// Sanitized `server/tool` provenance for an alias resolved this turn.
+    pub(crate) fn mcp_provenance(&self, name: &str) -> Option<String> {
+        let turn = self.mcp_turn.borrow();
+        let provenance = turn.entries.get(name)?;
+        Some(format!(
+            "{}/{}",
+            super::context::clean_entity(&provenance.server),
+            super::context::clean_entity(&provenance.tool)
+        ))
+    }
+
     // ReadTool locks the shared EditSession *before* lookup. Move only the
     // expensive host I/O outside that lock; register snapshots in call order.
     pub(super) fn prepare_read(root: &Path, input: &serde_json::Value) -> Option<PreparedRead> {
@@ -267,31 +370,31 @@ impl Tools {
             .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()))
     }
 
-    pub(super) fn execute(
-        &self,
-        id: &str,
-        name: &str,
-        args: &str,
-        position: usize,
-    ) -> (ToolOutput, Option<i32>, Option<MailOutcome>) {
+    pub(super) fn execute(&self, id: &str, name: &str, args: &str, position: usize) -> Executed {
         let Ok(input) = serde_json::from_str(args) else {
-            return (ToolOutput::error_text("Invalid JSON arguments"), None, None);
+            return Executed::error("Invalid JSON arguments");
         };
         if let Some(spec) = self.command_specs.iter().find(|spec| spec.name() == name) {
             return match self.command_call(spec, &input) {
-                Ok((output, exit)) => (output, exit, None),
-                Err(error) => (ToolOutput::error_text(error.to_string()), None, None),
+                Ok((output, exit)) => Executed {
+                    output,
+                    exit,
+                    mail: None,
+                    attempted: false,
+                },
+                Err(error) => Executed::error(error.to_string()),
             };
         }
         if matches!(name, "context_recall" | "context_record") {
             let result = self.context.borrow().query_at(name, &input, position);
-            return (
-                result
+            return Executed {
+                output: result
                     .map(ToolOutput::text)
                     .unwrap_or_else(|e| ToolOutput::error_text(e.to_string())),
-                None,
-                None,
-            );
+                exit: None,
+                mail: None,
+                attempted: false,
+            };
         }
         if name == "wait_agent" {
             return match &self.member {
@@ -302,44 +405,189 @@ impl Tools {
                         } else {
                             MailOutcome::Received(mail.summary)
                         };
-                        (ToolOutput::text(mail.text), None, Some(outcome))
+                        Executed {
+                            output: ToolOutput::text(mail.text),
+                            exit: None,
+                            mail: Some(outcome),
+                            attempted: false,
+                        }
                     }
-                    Ok(None) => (
-                        ToolOutput::text(crate::team::NO_MAIL_UPDATES),
-                        None,
-                        Some(MailOutcome::Empty),
-                    ),
-                    Err(err) => (ToolOutput::error_text(err.to_string()), None, None),
+                    Ok(None) => Executed {
+                        output: ToolOutput::text(crate::team::NO_MAIL_UPDATES),
+                        exit: None,
+                        mail: Some(MailOutcome::Empty),
+                        attempted: false,
+                    },
+                    Err(err) => Executed::error(err.to_string()),
                 },
-                None => (ToolOutput::error_text("Unknown tool"), None, None),
+                None => Executed::error("Unknown tool"),
             };
         }
-        (self.workspace_call(id, name, input), None, None)
+        // Reserved aliases only ever route through the frozen catalog and the
+        // manager's live generation, never through workspace or team fallback.
+        if name.starts_with(PREFIX) {
+            return self.mcp_call(id, name, &input);
+        }
+        self.workspace_call(id, name, input)
     }
 
     #[cfg(test)]
     pub(crate) fn call(&self, id: &str, name: &str, args: &str) -> ToolOutput {
-        self.execute(id, name, args, 0).0
+        self.execute(id, name, args, 0).output
     }
 
-    fn workspace_call(&self, id: &str, name: &str, input: serde_json::Value) -> ToolOutput {
+    fn workspace_call(&self, id: &str, name: &str, input: serde_json::Value) -> Executed {
         if name == "read"
             && let Some(source) = Self::prepare_read(&self.root, &input)
         {
-            return self.finish_read(id, input, source);
+            return Executed {
+                output: self.finish_read(id, input, source),
+                exit: None,
+                mail: None,
+                attempted: false,
+            };
         }
         let Some(tool) = self.tools.iter().find(|tool| tool.spec().name() == name) else {
-            return match &self.member {
+            let output = match &self.member {
                 Some(member) => member
                     .call(name, &input)
                     .map(ToolOutput::text)
                     .unwrap_or_else(|err| ToolOutput::error_text(err.to_string())),
                 None => ToolOutput::error_text("Unknown tool"),
             };
+            return Executed {
+                output,
+                exit: None,
+                mail: None,
+                attempted: false,
+            };
         };
-        futures_executor::block_on(tool.call(&CallContext::with_call_id(id), input))
-            .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()))
+        Executed {
+            output: futures_executor::block_on(tool.call(&CallContext::with_call_id(id), input))
+                .unwrap_or_else(|e| ToolOutput::error_text(e.to_string())),
+            exit: None,
+            mail: None,
+            attempted: false,
+        }
     }
+
+    // One accepted provider call id gets exactly one terminal outcome. The
+    // manager decides admission atomically and returns the text the model sees.
+    fn mcp_call(&self, id: &str, name: &str, input: &serde_json::Value) -> Executed {
+        // No handle means this conversation never had MCP access: children,
+        // restored agents, tests and standalone completions stay inert.
+        let Some(handle) = &self.mcp else {
+            return Executed::error("Unknown tool");
+        };
+        // Only aliases frozen for this turn are dispatchable: a tool that became
+        // available after freezing appears next turn, a guessed or retired name
+        // is denied here and never redirected to the live catalog.
+        let (generation, frozen) = {
+            let turn = self.mcp_turn.borrow();
+            (turn.generation, turn.entries.contains_key(name))
+        };
+        if !frozen {
+            return Executed::error(format!(
+                "Unknown MCP tool: {}",
+                crate::mcp::protocol::sanitize_line(name, 64)
+            ));
+        }
+        let outcome = handle.invoke(
+            Invoke {
+                generation,
+                request: self.request.load(std::sync::atomic::Ordering::SeqCst),
+                call_id: id,
+                alias: name,
+                arguments: input,
+            },
+            &self.cancel,
+        );
+        let output = match &outcome {
+            Outcome::Completed {
+                text,
+                is_error: false,
+            } => ToolOutput::text(text),
+            Outcome::Completed {
+                text,
+                is_error: true,
+            }
+            | Outcome::Denied { message: text }
+            | Outcome::Ambiguous { message: text } => ToolOutput::error_text(text),
+        };
+        Executed {
+            output,
+            exit: None,
+            mail: None,
+            attempted: !matches!(outcome, Outcome::Denied { .. }),
+        }
+    }
+}
+
+/// Outcome of one tool dispatch, including what the context journal needs to
+/// score the attempt.
+pub(super) struct Executed {
+    pub(super) output: ToolOutput,
+    pub(super) exit: Option<i32>,
+    pub(super) mail: Option<MailOutcome>,
+    /// True when a remote execution may have reached its peer.
+    pub(super) attempted: bool,
+}
+
+impl Executed {
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            output: ToolOutput::error_text(message),
+            exit: None,
+            mail: None,
+            attempted: false,
+        }
+    }
+}
+
+/// Frozen catalog snapshot for one provider turn.
+#[derive(Default)]
+struct McpTurn {
+    generation: u64,
+    identity: Option<String>,
+    entries: BTreeMap<String, Provenance>,
+    definitions: Vec<serde_json::Value>,
+}
+
+#[derive(Clone)]
+struct Provenance {
+    server: String,
+    tool: String,
+}
+
+// Names the model already has from other sources. An MCP alias never replaces
+// one of them.
+const RESERVED: [&str; 8] = [
+    "context_recall",
+    "context_record",
+    "spawn_agent",
+    "list_agents",
+    "send_message",
+    "wait_agent",
+    "list_models",
+    "stop_agent",
+];
+
+// Cache routing identity for the MCP part of the tool prefix. The shared
+// constant stays when nothing is advertised, so existing sessions and
+// subagents keep the same hint; a different catalog cannot share a key.
+fn identity(definitions: &[serde_json::Value]) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    for definition in definitions {
+        context.update(definition.to_string().as_bytes());
+        context.update(b"\n");
+    }
+    let digest = context.finish();
+    let mut identity = String::from("nexi-v1-mcp-");
+    for byte in &digest.as_ref()[..8] {
+        use std::fmt::Write;
+        let _ = write!(identity, "{byte:02x}");
+    }
+    identity
 }
 
 pub(super) struct PreparedRead {
@@ -1003,5 +1251,326 @@ models = ["m"]
             &json!({"cwd": real_agents, "command": "pwd"}).to_string(),
         );
         assert!(exec_out.is_error(), "{}", exec_out.content());
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+    use crate::mcp::manager::{Catalog, Handle, Outcome, SeenInvoke, ToolDescriptor};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    const ALIAS: &str = "mcp__docs__0123456789abcdef01234567";
+    const OTHER: &str = "mcp__docs__ffffffffffffffffffffffff";
+
+    fn descriptor(alias: &str, server: &str, tool: &str, description: &str) -> ToolDescriptor {
+        ToolDescriptor {
+            alias: alias.to_owned(),
+            server: server.to_owned(),
+            tool: tool.to_owned(),
+            description: description.to_owned(),
+            schema: serde_json::json!({
+                "type":"object",
+                "properties":{"q":{"type":"string"}},
+                "required":["q"],
+                "additionalProperties":false
+            }),
+        }
+    }
+
+    fn stub_handle(
+        catalog: Option<Catalog>,
+        outcome: Outcome,
+    ) -> (Handle, Arc<Mutex<Vec<SeenInvoke>>>, Arc<AtomicBool>) {
+        let invoked = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handle = crate::mcp::manager::stub(catalog, outcome, invoked.clone(), shutdown.clone());
+        (handle, invoked, shutdown)
+    }
+
+    fn calls(invoked: &Arc<Mutex<Vec<SeenInvoke>>>) -> Vec<(u64, u64, String, String)> {
+        invoked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| {
+                (
+                    call.generation,
+                    call.request,
+                    call.call_id.clone(),
+                    call.alias.clone(),
+                )
+            })
+            .collect()
+    }
+
+    // A fresh catalog with one usable tool plus three entries that must be
+    // rejected: a built-in name, a duplicate alias and a blank description.
+    fn catalog(generation: u64) -> Catalog {
+        Catalog {
+            generation,
+            tools: vec![
+                descriptor(ALIAS, "docs", "search", "MCP server `docs`, tool `search`."),
+                descriptor("read", "docs", "read", "MCP server `docs`, tool `read`."),
+                descriptor(
+                    ALIAS,
+                    "other",
+                    "search",
+                    "MCP server `other`, tool `search`.",
+                ),
+                descriptor("mcp__docs__blank", "docs", "blank", "   "),
+            ],
+        }
+    }
+
+    #[test]
+    fn reserved_aliases_stay_unknown_without_a_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        assert!(tools.mcp.is_none());
+        let out = tools.call("c1", ALIAS, r#"{"q":"secret"}"#);
+        assert!(out.is_error());
+        assert_eq!(out.content(), "Unknown tool");
+        assert!(tools.mcp_definitions().is_empty());
+        assert!(tools.mcp_identity().is_none());
+        assert!(tools.mcp_provenance(ALIAS).is_none());
+        // Freezing without a handle is a no-op, never a panic.
+        tools.freeze_mcp();
+        assert!(tools.mcp_definitions().is_empty());
+    }
+
+    #[test]
+    fn a_reserved_alias_never_falls_back_to_team_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = Tools::new(dir.path()).unwrap();
+        let provider: crate::config::Provider = serde_json::from_value(serde_json::json!({
+            "api":"responses",
+            "base_url":"http://127.0.0.1:1/v1",
+            "models":["test"],
+        }))
+        .unwrap();
+        let client = crate::llm::Llm::new(&provider, "test").unwrap();
+        let team = crate::team::Team::new(client, dir.path().to_path_buf());
+        tools.member = Some(team.root());
+        for name in [
+            "mcp__anything__000000000000000000000000",
+            "mcp__spawn_agent__x",
+        ] {
+            let out = tools.call("c1", name, "{}");
+            assert!(out.is_error(), "{name}");
+            assert_eq!(out.content(), "Unknown tool", "{name}");
+        }
+        team.close();
+    }
+
+    #[test]
+    fn freezing_keeps_catalog_order_and_rejects_bad_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = Tools::new(dir.path()).unwrap();
+        tools.mcp = Some(
+            stub_handle(
+                Some(catalog(7)),
+                Outcome::Denied {
+                    message: "x".into(),
+                },
+            )
+            .0,
+        );
+        tools.freeze_mcp();
+        let definitions = tools.mcp_definitions();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0]["name"], ALIAS);
+        assert_eq!(
+            definitions[0]["description"],
+            "MCP server `docs`, tool `search`."
+        );
+        assert_eq!(definitions[0]["parameters"]["type"], "object");
+        assert_eq!(tools.mcp_provenance(ALIAS).as_deref(), Some("docs/search"));
+        assert!(tools.mcp_provenance("read").is_none());
+        assert!(tools.mcp_provenance("mcp__docs__blank").is_none());
+
+        let identity = tools
+            .mcp_identity()
+            .expect("an advertised tool has an identity");
+        assert!(identity.starts_with("nexi-v1-mcp-"), "{identity}");
+        assert_eq!(identity.len(), "nexi-v1-mcp-".len() + 16);
+        // The same catalog keeps the identity byte for byte.
+        let first = definitions[0].to_string();
+        tools.freeze_mcp();
+        assert_eq!(tools.mcp_identity().as_deref(), Some(identity.as_str()));
+        assert_eq!(tools.mcp_definitions()[0].to_string(), first);
+
+        // A changed catalog cannot reuse the previous identity.
+        let changed = Catalog {
+            generation: 8,
+            tools: vec![descriptor(
+                OTHER,
+                "docs",
+                "fetch",
+                "MCP server `docs`, tool `fetch`.",
+            )],
+        };
+        tools.mcp = Some(
+            stub_handle(
+                Some(changed),
+                Outcome::Denied {
+                    message: "x".into(),
+                },
+            )
+            .0,
+        );
+        tools.freeze_mcp();
+        assert_ne!(tools.mcp_identity().as_deref(), Some(identity.as_str()));
+        assert_eq!(tools.mcp_provenance(OTHER).as_deref(), Some("docs/fetch"));
+        assert!(tools.mcp_provenance(ALIAS).is_none());
+
+        // Ending the turn retires every alias.
+        tools.clear_mcp();
+        assert!(tools.mcp_definitions().is_empty());
+        assert!(tools.mcp_identity().is_none());
+        assert!(tools.mcp_provenance(OTHER).is_none());
+    }
+
+    #[test]
+    fn a_blocked_catalog_advertises_nothing_and_denies_without_a_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = Tools::new(dir.path()).unwrap();
+        let (handle, invoked, _) = stub_handle(
+            None,
+            Outcome::Denied {
+                message: "Untrusted server".into(),
+            },
+        );
+        tools.mcp = Some(handle);
+        tools.freeze_mcp();
+        assert!(tools.mcp_definitions().is_empty());
+        assert!(tools.mcp_identity().is_none());
+        // Nothing was frozen, so no alias can be dispatched: the manager is
+        // never asked and nothing is sent.
+        let executed = tools.execute("c1", ALIAS, "{}", 0);
+        assert!(executed.output.is_error());
+        assert!(
+            executed.output.content().starts_with("Unknown MCP tool"),
+            "{}",
+            executed.output.content()
+        );
+        assert!(!executed.attempted, "a denial means nothing was sent");
+        assert!(calls(&invoked).is_empty());
+    }
+
+    #[test]
+    fn a_tool_that_appears_after_the_turn_froze_is_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = Tools::new(dir.path()).unwrap();
+        tools.mcp = Some(
+            stub_handle(
+                None,
+                Outcome::Denied {
+                    message: "Untrusted server".into(),
+                },
+            )
+            .0,
+        );
+        tools.freeze_mcp();
+        // The server becomes ready mid-turn: the frozen map still has no alias.
+        let (handle, invoked, _) = stub_handle(
+            Some(catalog(7)),
+            Outcome::Completed {
+                text: "found it".into(),
+                is_error: false,
+            },
+        );
+        tools.mcp = Some(handle);
+        let late = tools.execute("c1", ALIAS, r#"{"q":"rust"}"#, 0);
+        assert!(late.output.is_error());
+        assert!(
+            late.output.content().starts_with("Unknown MCP tool"),
+            "{}",
+            late.output.content()
+        );
+        assert!(!late.attempted);
+        assert!(calls(&invoked).is_empty(), "a late alias never dispatches");
+        // The next turn freezes the new catalog and may dispatch it once.
+        tools.freeze_mcp();
+        let next = tools.execute("c2", ALIAS, r#"{"q":"rust"}"#, 0);
+        assert!(!next.output.is_error(), "{}", next.output.content());
+        assert_eq!(next.output.content(), "found it");
+        assert_eq!(calls(&invoked).len(), 1);
+    }
+
+    #[test]
+    fn dispatch_binds_the_frozen_generation_request_and_call_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = Tools::new(dir.path()).unwrap();
+        let (handle, invoked, _) = stub_handle(
+            Some(catalog(7)),
+            Outcome::Completed {
+                text: "found it".into(),
+                is_error: false,
+            },
+        );
+        tools.mcp = Some(handle);
+        tools.freeze_mcp();
+        assert_eq!(tools.begin_request(), 1);
+        assert_eq!(tools.begin_request(), 2);
+        let executed = tools.execute("call-9", ALIAS, r#"{"q":"rust"}"#, 0);
+        assert!(!executed.output.is_error());
+        assert_eq!(executed.output.content(), "found it");
+        assert!(executed.attempted);
+        assert!(executed.mail.is_none());
+        assert!(executed.exit.is_none());
+        assert_eq!(
+            calls(&invoked),
+            vec![(7, 2, "call-9".to_owned(), ALIAS.to_owned())]
+        );
+    }
+
+    #[test]
+    fn remote_failures_and_unknown_outcomes_are_attempts() {
+        for (outcome, content) in [
+            (
+                Outcome::Completed {
+                    text: "remote failure".into(),
+                    is_error: true,
+                },
+                "remote failure",
+            ),
+            (
+                Outcome::Ambiguous {
+                    message: "Unknown remote outcome".into(),
+                },
+                "Unknown remote outcome",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut tools = Tools::new(dir.path()).unwrap();
+            tools.mcp = Some(stub_handle(Some(catalog(3)), outcome).0);
+            tools.freeze_mcp();
+            let executed = tools.execute("call-1", ALIAS, "{}", 0);
+            assert!(executed.output.is_error());
+            assert_eq!(executed.output.content(), content);
+            assert!(executed.attempted, "{content}");
+        }
+    }
+
+    #[test]
+    fn request_counter_starts_at_one_and_shutdown_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = Tools::new(dir.path()).unwrap();
+        assert_eq!(tools.begin_request(), 1);
+        let (handle, _, shutdown) = stub_handle(
+            None,
+            Outcome::Denied {
+                message: "x".into(),
+            },
+        );
+        tools.mcp = Some(handle.clone());
+        assert!(!shutdown.load(Ordering::SeqCst));
+        handle.shutdown();
+        handle.shutdown();
+        assert!(shutdown.load(Ordering::SeqCst));
     }
 }

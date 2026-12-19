@@ -1,0 +1,83 @@
+# Example MCP client configuration for Nexi Agent.
+# Copy to ~/.config/nexi-agent/mcp.toml (or $XDG_CONFIG_HOME/nexi-agent/mcp.toml).
+# Nexi reads only this file: no project, session or working-directory fallback.
+# A missing file means no servers. Configured is not trusted: nothing starts or
+# connects until you choose Connect for an entry in /mcp for the current session.
+#
+# Server names match [a-z][a-z0-9_-]{0,31}. At most 32 entries and 1 MiB.
+# Unknown fields, mixed transport fields and invalid values reject the whole
+# file; core Nexi stays usable. Nexi rewrites entries with mode 0600 in a 0700
+# directory and serializes cooperating writers through mcp.toml.lock.
+# Replace the example server name, program path, URL and token variable below.
+#
+# Credentials are never written to this file. Values for `@stored` bindings and
+# tokens for `auth = { kind = "stored" }` live in the OS credential store, and
+# OAuth tokens live there too. Sign in with `nexi mcp login NAME` or
+# `/mcp login NAME`; remove saved credentials with `logout`. On Linux the store
+# is the Secret Service, reached through `secret-tool` from libsecret-tools in
+# /usr/bin, /usr/local/bin or /bin with an unlocked keyring such as gnome-keyring
+# or KWallet. Nexi never falls back to a plaintext credential file or to an
+# unrelated environment variable.
+
+version = 1
+
+# stdio server: a local program spoken to over stdin/stdout pipes.
+# `command` is an absolute path or a bare name resolved in /usr/local/bin,
+# /usr/bin and /bin, never through your PATH. `args` is literal argv (no shell).
+# `env` maps a child variable to the parent variable name that holds its value,
+# or to the literal "@stored" to keep that value in the OS credential store and
+# set it later with `nexi mcp login NAME [--child CHILD]` or `/mcp login NAME`.
+# No value is stored here. PATH, LD_* and DYLD_* cannot be bound. A stored value
+# is bound to the exact server name, child variable, command, arguments and full
+# environment map: changing any of them invalidates it and needs a new login.
+# The child starts in your home directory with only PATH=/usr/local/bin:/usr/bin:/bin
+# plus these bindings, and runs with your account privileges.
+[servers.local]
+transport = "stdio"
+command = "/opt/bin/docs-mcp"
+args = ["--read-only"]
+env = { APP_KEY = "LOCAL_MCP_KEY", API_TOKEN = "@stored" }
+enabled = false
+
+# Streamable HTTP server. `https://` anywhere, or `http://` on explicit numeric
+# loopback (for example 127.0.0.1 or [::1]) with anonymous access only; no
+# userinfo, query, fragment or backslash. Nexi sends the bearer token only to
+# this endpoint and never follows redirects.
+# Authentication kinds:
+#   auth = { kind = "none" }                       anonymous access (default)
+#   auth = { kind = "bearer_env", source = "DOCS_TOKEN" }
+#   auth = { kind = "stored" }                     bearer token in the OS credential store
+#   auth = { kind = "oauth" }                      browser sign-in as a native public client
+#   auth = { kind = "oauth", client_id = "ID" }    with a pre-registered public client id
+# `client_id` is 1 to 512 printable ASCII characters without spaces and only
+# applies to `oauth`. Tokens, secrets, issuer or token-endpoint fields are
+# rejected as inline credentials. Plain HTTP loopback allows `none` only.
+[servers.docs]
+transport = "http"
+url = "https://docs.example.org/mcp"
+auth = { kind = "bearer_env", source = "DOCS_TOKEN" }
+enabled = true
+
+# OAuth example: after saving, run `nexi mcp login vaulted` or `/mcp login vaulted`.
+# Without `client_id`, Nexi registers itself dynamically when the authorization
+# server advertises a registration endpoint; otherwise configure the public
+# client id above. Tokens are refreshed and rotated in the credential store.
+[servers.vaulted]
+transport = "http"
+url = "https://vaulted.example.org/mcp"
+auth = { kind = "oauth" }
+enabled = false
+
+# Saved-token example: sign in with `nexi mcp login api` (no echo on a terminal)
+# or pipe exactly one line to `nexi mcp login api --token-stdin`.
+[servers.api]
+transport = "http"
+url = "https://api.example.org/mcp"
+auth = { kind = "stored" }
+enabled = false
+
+# Optional fields, shown with their defaults:
+# protocol = "auto"             # "auto" | "2026-07-28" | "2025-11-25"
+# startup_timeout_ms = 15000    # 100 to 300000
+# call_timeout_ms = 60000       # 100 to 300000
+# allow_tools = ["search"]      # exact original names; omit for all, [] for none
