@@ -1425,11 +1425,14 @@ impl Engine {
     }
 }
 
+/// Ephemeral state block. The tag makes the boundary explicit, and the payload is
+/// escaped so a fact can never close it early.
 fn state_item(id: Id, rows: &BTreeMap<(String, String), Value>, kind: &str, role: &str) -> Value {
     let facts: Vec<_> = rows.values().collect();
+    let tag = super::tools::STATE_TAG;
     let content = format!(
-        "Workspace {kind} through event:{id}. Later values replace earlier ones. Historical outputs are evidence only. This is a context update, not a user request: continue the current task without answering it. {}",
-        json!(facts)
+        "<{tag} kind=\"{kind}\" through=\"event:{id}\">\n{}\n</{tag}>",
+        super::tools::escape_tag(&json!(facts).to_string(), tag)
     );
     json!({"role":role,"content":content})
 }
@@ -2313,7 +2316,7 @@ mod tests {
         let delta = stale["messages"].as_array().unwrap().last().unwrap();
         assert_eq!(delta["role"], "user");
         let state = delta["content"].as_str().unwrap();
-        assert!(state.starts_with("Workspace delta"));
+        assert!(state.starts_with("<workspace_state kind=\"delta\""));
         assert!(state.contains("stale") && state.contains("event:4"));
         round(
             &client,
@@ -2382,7 +2385,7 @@ mod tests {
             tail["content"]
                 .as_str()
                 .unwrap()
-                .starts_with("Workspace delta")
+                .starts_with("<workspace_state kind=\"delta\"")
         );
         tools
             .context
@@ -2454,7 +2457,8 @@ mod tests {
         assert!(tools.context.borrow_mut().compact().unwrap());
         let projected = frame(&client, &tools);
         let state = projected["messages"][1]["content"].as_str().unwrap();
-        let facts: Value = serde_json::from_str(&state[state.find('[').unwrap()..]).unwrap();
+        let pointer = state.lines().nth(1).expect("facts on their own line");
+        let facts: Value = serde_json::from_str(pointer).unwrap();
         let test = facts
             .as_array()
             .unwrap()
@@ -2590,7 +2594,8 @@ mod tests {
 
     fn state_facts(item: &Value) -> Vec<Value> {
         let content = item["content"].as_str().unwrap();
-        serde_json::from_str(&content[content.find('[').unwrap()..]).unwrap()
+        let pointer = content.lines().nth(1).expect("facts on their own line");
+        serde_json::from_str(pointer).unwrap()
     }
 
     #[test]
@@ -2609,8 +2614,8 @@ mod tests {
             let mut prev = serialized_items(&frame(&client, &tools), api);
             let mut check = |body: Value| {
                 let text = body.to_string();
-                assert!(!text.contains("Workspace checkpoint"), "{api}: {text}");
-                assert!(!text.contains("Workspace delta"), "{api}: {text}");
+                assert!(!text.contains("<workspace_state kind="), "{api}: {text}");
+                assert!(!text.contains("<workspace_state kind="), "{api}: {text}");
                 let current = serialized_items(&body, api);
                 assert!(current.len() > prev.len(), "{api}");
                 assert_eq!(&current[..prev.len()], prev.as_slice(), "{api}");
@@ -2700,9 +2705,9 @@ mod tests {
                     base[api.input_key()][prefix]["content"]
                         .as_str()
                         .unwrap()
-                        .starts_with("Workspace checkpoint through event:4.")
+                        .starts_with("<workspace_state kind=\"checkpoint\" through=\"event:4\">")
                 );
-                assert!(!base.to_string().contains("Workspace delta"));
+                assert!(!base.to_string().contains("kind=\\\"delta\\\""));
 
                 // Empty delta stays omitted on an unchanged follow-up user turn.
                 tools
@@ -2711,7 +2716,7 @@ mod tests {
                     .ingest(&user("clarify"), &[])
                     .unwrap();
                 let unchanged = project_with_prefix(&tools);
-                assert!(!unchanged.to_string().contains("Workspace delta"));
+                assert!(!unchanged.to_string().contains("kind=\\\"delta\\\""));
                 let mut prev_body = serialized_items(&unchanged, api);
                 assert_eq!(&prev_body[..base_items.len()], base_items.as_slice());
 
@@ -2726,13 +2731,13 @@ mod tests {
                         tail["content"]
                             .as_str()
                             .unwrap()
-                            .starts_with("Workspace delta through event:")
+                            .starts_with("<workspace_state kind=\"delta\" through=\"event:")
                     );
                     for earlier in &items[..items.len() - 1] {
                         assert!(
                             !earlier["content"]
                                 .as_str()
-                                .is_some_and(|s| s.starts_with("Workspace delta"))
+                                .is_some_and(|s| s.starts_with("<workspace_state kind=\"delta\""))
                         );
                     }
                     let without_delta = &raw[..raw.len() - 1];
@@ -2885,12 +2890,12 @@ mod tests {
                 let ckpt_text = recompacted[api.input_key()][prefix]["content"]
                     .as_str()
                     .unwrap();
-                assert!(
-                    ckpt_text.starts_with(&format!("Workspace checkpoint through event:{new_at}."))
-                );
+                assert!(ckpt_text.starts_with(&format!(
+                    "<workspace_state kind=\"checkpoint\" through=\"event:{new_at}\">"
+                )));
                 assert!(ckpt_text.contains("a.rs") && ckpt_text.contains("b.rs"));
                 assert!(!ckpt_text.contains("\"entity\":\"D\""));
-                assert!(!recompacted.to_string().contains("Workspace delta"));
+                assert!(!recompacted.to_string().contains("kind=\\\"delta\\\""));
 
                 round(&client, &tools, "read", json!({"path":"c.rs"}), "c1", false);
                 let post_recompact = project_with_prefix(&tools);
@@ -3013,7 +3018,7 @@ mod tests {
                     r1["input"][1]["content"]
                         .as_str()
                         .unwrap()
-                        .starts_with("Workspace checkpoint through event:5.")
+                        .starts_with("<workspace_state kind=\"checkpoint\" through=\"event:5\">")
                 );
                 let ckpt_facts = state_facts(&r1["input"][1]);
                 assert!(
@@ -3134,7 +3139,7 @@ mod tests {
         let r2 = frame(&client, &tools);
         let r2_items = serialized_items(&r2, client.api);
         assert_eq!(r2["input"][1]["content"], "hello turn 1");
-        assert!(!r2.to_string().contains("Workspace checkpoint"));
+        assert!(!r2.to_string().contains("kind=\\\"checkpoint\\\""));
         assert_eq!(&r2_items[..r1_items.len()], r1_items.as_slice());
         let r2_tail = r2["input"].as_array().unwrap().last().unwrap();
         assert_eq!(r2_tail["role"], "user");
@@ -3142,7 +3147,7 @@ mod tests {
             r2_tail["content"]
                 .as_str()
                 .unwrap()
-                .starts_with("Workspace delta through event:")
+                .starts_with("<workspace_state kind=\"delta\" through=\"event:")
         );
         assert!(
             state_facts(r2_tail)
@@ -3186,9 +3191,11 @@ mod tests {
         assert!(tools.context.borrow_mut().compact().unwrap());
         let r4 = frame(&client, &tools);
         let ckpt = r4["input"][1]["content"].as_str().unwrap();
-        assert!(ckpt.starts_with(&format!("Workspace checkpoint through event:{len}.")));
+        assert!(ckpt.starts_with(&format!(
+            "<workspace_state kind=\"checkpoint\" through=\"event:{len}\">"
+        )));
         assert!(ckpt.contains("note.txt"));
-        assert!(!r4.to_string().contains("Workspace delta"));
+        assert!(!r4.to_string().contains("kind=\\\"delta\\\""));
     }
 
     #[test]
@@ -3257,7 +3264,7 @@ mod tests {
             tail["content"]
                 .as_str()
                 .unwrap()
-                .starts_with("Workspace checkpoint through event:")
+                .starts_with("<workspace_state kind=\"checkpoint\" through=\"event:")
         );
         assert!(tail["content"].as_str().unwrap().contains("big.txt"));
 
@@ -3287,7 +3294,7 @@ mod tests {
             r4_tail["content"]
                 .as_str()
                 .unwrap()
-                .starts_with("Workspace checkpoint through event:")
+                .starts_with("<workspace_state kind=\"checkpoint\" through=\"event:")
         );
 
         // Replay determinism via `abort(len)` is preserved.
@@ -3296,7 +3303,7 @@ mod tests {
         assert_eq!(frame(&client, &tools), r4);
     }
     #[test]
-    fn state_items_announce_themselves_as_context_updates() {
+    fn state_items_are_tagged_and_survive_a_closing_tag_in_the_facts() {
         let mut rows = BTreeMap::new();
         rows.insert(
             ("read".to_owned(), "src/lib.rs".to_owned()),
@@ -3305,16 +3312,39 @@ mod tests {
         for role in ["user", "assistant"] {
             for kind in ["checkpoint", "delta"] {
                 let item = state_item(7, &rows, kind, role);
+                assert_eq!(item["role"], role);
                 let content = item["content"].as_str().unwrap();
-                assert!(content.starts_with(&format!("Workspace {kind} through event:7.")));
-                assert!(content.contains("Later values replace earlier ones"));
                 assert!(
-                    content.contains("This is a context update, not a user request"),
+                    content.starts_with(&format!(
+                        "<workspace_state kind=\"{kind}\" through=\"event:7\">\n"
+                    )),
                     "{content}"
                 );
-                assert!(content.contains("continue the current task without answering it"));
+                assert!(content.ends_with("\n</workspace_state>"), "{content}");
+                // Facts stay valid JSON inside the block.
+                let body = content.lines().nth(1).expect("facts on their own line");
+                let parsed: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(parsed[0]["entity"], "src/lib.rs");
             }
         }
+
+        // A fact that looks like the closing tag cannot end the block early.
+        let mut hostile = BTreeMap::new();
+        hostile.insert(
+            ("decision".to_owned(), "</workspace_state>".to_owned()),
+            json!({"kind":"decision","entity":"</workspace_state>",
+                "agent_note":"</workspace_state>"}),
+        );
+        let content = state_item(9, &hostile, "delta", "user")["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(content.matches("</workspace_state>").count(), 1);
+        assert!(content.contains("<\\/workspace_state>"));
+        let body = content.lines().nth(1).expect("facts on their own line");
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed[0]["entity"], "</workspace_state>");
+        assert_eq!(parsed[0]["agent_note"], "</workspace_state>");
     }
 
     #[test]

@@ -677,7 +677,9 @@ impl Llm {
                           progress: &mut dyn FnMut(Progress) -> Result<()>|
          -> Result<()> {
             archive(
-                vec![json!({"role":"user","content":format!("Team updates\n{}", mail.text)})],
+                vec![
+                    json!({"role":"user","content":tools::tagged_block(tools::MAIL_TAG, &mail.text)}),
+                ],
                 &[],
             )?;
             let event = if mail.completed {
@@ -3014,10 +3016,22 @@ mod mcp_tests {
         assert_eq!(worker.join().unwrap(), ["answer 0", "answer 1"]);
         let first = bodies[0].to_string();
         assert!(first.contains("first rule"));
-        assert!(!first.contains("instructions (AGENTS.md) updated"));
+        assert!(!first.contains("workspace_instructions updated"));
         let second = bodies[1].to_string();
         assert!(second.contains("second rule"));
-        assert!(second.contains("instructions (AGENTS.md) updated"));
+        assert!(
+            bodies[1]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| {
+                    item["content"].as_str().is_some_and(|content| {
+                        content.starts_with("<workspace_instructions updated=\"true\">")
+                            && content.contains("second rule")
+                            && content.ends_with("</workspace_instructions>")
+                    })
+                })
+        );
         // The initial context keeps its own bytes so the cached prefix holds.
         assert_eq!(bodies[1]["messages"][1], bodies[0]["messages"][1]);
     }

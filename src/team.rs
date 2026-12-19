@@ -2099,10 +2099,13 @@ mod tests {
             // the prefix keeps the copy the session started with.
             assert_eq!(body.to_string().matches("original guide").count(), 1);
             assert_eq!(body.to_string().matches("modified guide").count(), 1);
-            assert!(
-                body.to_string()
-                    .contains("Workspace instructions (AGENTS.md) updated")
-            );
+            assert!(body[key].as_array().unwrap().iter().any(|item| {
+                item["content"].as_str().is_some_and(|content| {
+                    content.starts_with("<workspace_instructions updated=\"true\">")
+                        && content.contains("modified guide")
+                        && content.ends_with("</workspace_instructions>")
+                })
+            }));
             let text = body.to_string();
             for expected in ["first task", "saved observation", "first answer"] {
                 assert!(text.contains(expected));
@@ -2419,7 +2422,7 @@ mod tests {
                     tail["content"]
                         .as_str()
                         .unwrap()
-                        .starts_with("Workspace checkpoint through event:")
+                        .starts_with("<workspace_state kind=\"checkpoint\" through=\"event:")
                 );
                 let tool_result = &items[items.len() - 2];
                 assert_eq!(
@@ -2431,7 +2434,11 @@ mod tests {
                     "0"
                 );
                 assert!(!body.to_string().contains("private observation line"));
-                assert!(body.to_string().len() <= 24_000);
+                assert!(
+                    body.to_string().len() <= 24_000,
+                    "request is {} bytes",
+                    body.to_string().len()
+                );
                 f.answer(request, "Retrieve event:2");
                 f.calls(
                     f.receive("Retrieve event:2"),
@@ -2444,7 +2451,11 @@ mod tests {
                         .contains("CONTEXT CHECKPOINT COMPACTION")
                 );
                 assert!(body[key].to_string().contains(task));
-                assert!(body.to_string().len() <= 24_000);
+                assert!(
+                    body.to_string().len() <= 24_000,
+                    "request is {} bytes",
+                    body.to_string().len()
+                );
                 f.answer(request, "Recovered");
                 if let Some(worker) = worker {
                     assert_eq!(worker.join().unwrap(), "Recovered");
