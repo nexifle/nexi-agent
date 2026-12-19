@@ -26,6 +26,13 @@ pub mod tools;
 use crate::config::Tristate;
 use crate::config::validate_base_url;
 use crate::config::{Budget, Config, Effort, EffortValue, ModelSettings, Provider, RequestFormat};
+
+/// A reply that carried neither text nor tool calls.
+pub(super) const EMPTY_REPLY: &str = "The provider returned no text";
+/// Sent when the provider answers with nothing, so the turn can continue.
+const EMPTY_REPLY_NUDGE: &str = "The last response was empty: it carried no answer text and no tool call. Pick up where you left off - either run the next tool call you need, or send the user your reply.";
+/// Nudges allowed per turn before the empty reply fails it.
+const EMPTY_REPLY_NUDGES: u8 = 2;
 use crate::usage::{Reply, Usage};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -332,10 +339,7 @@ impl Api {
                 parts.join("\n")
             }
         };
-        ensure!(
-            pending || !text.trim().is_empty(),
-            "The provider returned no text"
-        );
+        ensure!(pending || !text.trim().is_empty(), EMPTY_REPLY);
         Ok(text)
     }
 }
@@ -728,7 +732,8 @@ impl Llm {
             mail_event(mail, &mut progress)?;
         }
         let mut continuation = false;
-        loop {
+        let mut nudges = 0;
+        'rounds: loop {
             if tools.cancelled() {
                 bail!("Stopped by user");
             }
@@ -766,6 +771,16 @@ impl Llm {
                 match result {
                     Ok(reply) => break (reply, calls),
                     Err(error) => {
+                        // An empty reply leaves the turn unfinished. Ask once more
+                        // before failing it, then keep the provider error.
+                        if nudges < EMPTY_REPLY_NUDGES && retry::empty_reply(&error) {
+                            nudges += 1;
+                            archive(
+                                vec![json!({"role":"user","content":EMPTY_REPLY_NUDGE})],
+                                &[],
+                            )?;
+                            continue 'rounds;
+                        }
                         let delay = retry::delay(&error, retries).filter(|_| retries < limit);
                         let Some(delay) = delay else {
                             if retries == 0 {
@@ -3005,5 +3020,77 @@ mod mcp_tests {
         assert!(second.contains("instructions (AGENTS.md) updated"));
         // The initial context keeps its own bytes so the cached prefix holds.
         assert_eq!(bodies[1]["messages"][1], bodies[0]["messages"][1]);
+    }
+
+    #[test]
+    fn an_empty_reply_is_nudged_before_the_turn_fails() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider = provider(&server, Api::ChatCompletions);
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let worker = std::thread::spawn(move || {
+            Llm::new(&provider, "test")
+                .unwrap()
+                .turn(&[], &tools, |_, _| Ok(()), |_| Ok(()))
+                .map(|reply| reply.text)
+        });
+        let mut requests = Vec::new();
+        for answer in ["", "Here it is"] {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("request");
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            requests.push(body);
+            request
+                .respond(Response::from_string(
+                    json!({"choices":[{"message":{"content":answer}}]}).to_string(),
+                ))
+                .unwrap();
+        }
+        assert_eq!(worker.join().unwrap().unwrap(), "Here it is");
+        assert_eq!(requests.len(), 2);
+        let tail = requests[1]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(tail["role"], "user");
+        assert_eq!(tail["content"], EMPTY_REPLY_NUDGE);
+        // The nudge is one extra message; the original request is untouched.
+        assert_eq!(
+            requests[1]["messages"].as_array().unwrap().len(),
+            requests[0]["messages"].as_array().unwrap().len() + 1
+        );
+    }
+
+    #[test]
+    fn repeated_empty_replies_fail_the_turn_with_the_provider_message() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider = provider(&server, Api::ChatCompletions);
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let worker = std::thread::spawn(move || {
+            Llm::new(&provider, "test")
+                .unwrap()
+                .turn(&[], &tools, |_, _| Ok(()), |_| Ok(()))
+        });
+        // One initial reply plus one per allowed nudge.
+        for _ in 0..=EMPTY_REPLY_NUDGES {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("request");
+            request
+                .respond(Response::from_string(
+                    json!({"choices":[{"message":{"content":""}}]}).to_string(),
+                ))
+                .unwrap();
+        }
+        let error = worker.join().unwrap().err().expect("the turn fails");
+        assert_eq!(format!("{error:#}"), EMPTY_REPLY);
+        assert!(
+            server
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap()
+                .is_none(),
+            "no request follows the last nudge"
+        );
     }
 }

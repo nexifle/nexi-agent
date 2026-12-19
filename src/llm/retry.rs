@@ -112,3 +112,9 @@ pub(super) fn delay(error: &anyhow::Error, retries: u32) -> Option<Duration> {
     }
     error.downcast_ref::<std::io::Error>().map(|_| backoff)
 }
+
+/// A well-formed reply that carried neither text nor tool calls. Unlike a
+/// malformed response, the turn can continue by asking the model once more.
+pub(super) fn empty_reply(error: &anyhow::Error) -> bool {
+    format!("{error:#}") == super::EMPTY_REPLY
+}

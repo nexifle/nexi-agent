@@ -239,7 +239,7 @@ pub(super) fn read_with_calls(
     }
     ensure!(
         calls.pending() || !reply.text.trim().is_empty(),
-        "The provider returned no text"
+        super::EMPTY_REPLY
     );
     if reply.usage.output.is_none() {
         reply.estimate.output =
