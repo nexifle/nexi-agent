@@ -1278,6 +1278,7 @@ mod tests {
         let mut action = Action {
             edit_ops: None,
             exec: None,
+            mcp: None,
             at_ms: None,
             name: "exec".into(),
             target: "cd '/work/nexi agent' && cargo test".into(),
@@ -1301,6 +1302,7 @@ mod tests {
         let recent = Action {
             edit_ops: None,
             exec: None,
+            mcp: None,
             at_ms: Some(time.timestamp_millis()),
             name: "exec".into(),
             target: "cd /work/nexi-agent && cargo test".into(),

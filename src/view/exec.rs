@@ -1,6 +1,7 @@
 //! One inline command inspector, with a fixed toolbar and a scrollable body.
 use super::*;
-use crate::chat::{Action, ActionState, Activity, ExecDetail, ExecKey};
+use crate::chat::{Action, ActionState, Activity, ExecDetail, ExecKey, is_mcp_tool};
+use crate::llm::McpDetail;
 
 use std::time::{Duration, Instant};
 
@@ -102,19 +103,88 @@ pub(super) struct Inspector {
     pub epoch: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Exec,
+    Mcp,
+}
+
+#[derive(Clone, Copy)]
+enum Detail<'a> {
+    Exec(&'a ExecDetail),
+    Mcp(&'a McpDetail),
+}
+
+impl<'a> Detail<'a> {
+    fn kind(self) -> Kind {
+        match self {
+            Self::Exec(_) => Kind::Exec,
+            Self::Mcp(_) => Kind::Mcp,
+        }
+    }
+
+    fn primary(self) -> &'a str {
+        match self {
+            Self::Exec(exec) => &exec.command,
+            Self::Mcp(mcp) => &mcp.params,
+        }
+    }
+
+    fn secondary(self) -> &'a str {
+        match self {
+            Self::Exec(exec) => &exec.output,
+            Self::Mcp(mcp) => &mcp.output,
+        }
+    }
+
+    fn has_primary(self) -> bool {
+        !self.primary().is_empty()
+    }
+
+    fn has_secondary(self) -> bool {
+        !self.secondary().is_empty()
+    }
+
+    fn expandable(self, action: &Action, width: usize) -> bool {
+        match self {
+            Self::Exec(exec) => !exec.output.is_empty() || clipped(action, exec, width),
+            Self::Mcp(_) => true,
+        }
+    }
+}
+
+enum Line {
+    Text(String),
+    Muted(String),
+    Divider(&'static str),
+}
+
 struct Panel {
+    kind: Kind,
     cols: usize,
     available: usize,
-    lines: Vec<String>,
-    divider: Option<usize>,
-    has_output: bool,
+    lines: Vec<Line>,
+    has_primary: bool,
+    has_secondary: bool,
     top: usize,
     height: usize,
 }
 
-fn detail(action: &Action) -> Option<&ExecDetail> {
-    (action.name == "exec" && action.state != ActionState::Running)
-        .then_some(action.exec.as_ref())?
+fn detail(action: &Action) -> Option<Detail<'_>> {
+    if action.state == ActionState::Running {
+        return None;
+    }
+    if action.name == "exec" {
+        return action.exec.as_ref().map(Detail::Exec);
+    }
+    if is_mcp_tool(&action.name) {
+        return action
+            .mcp
+            .as_ref()
+            .filter(|mcp| !mcp.params.is_empty() || !mcp.output.is_empty())
+            .map(Detail::Mcp);
+    }
+    None
 }
 
 fn clipped(action: &Action, exec: &ExecDetail, width: usize) -> bool {
@@ -122,52 +192,78 @@ fn clipped(action: &Action, exec: &ExecDetail, width: usize) -> bool {
         || activity::action_label(action).width() + 1 + action.target.width() > width
 }
 
-fn add_lines(lines: &mut Vec<String>, text: &str, width: usize) {
-    let safe = clean(&crate::team::strip_ansi(text));
+fn push_wrapped(lines: &mut Vec<Line>, safe: &str, width: usize, make: fn(String) -> Line) {
     for line in safe.lines() {
         let mut start = 0;
         wrap(line, width, |end| {
             if end > start {
-                lines.push(line[start..end].to_owned());
+                lines.push(make(line[start..end].to_owned()));
                 start = end;
             }
         });
-        lines.push(line[start..].to_owned());
+        lines.push(make(line[start..].to_owned()));
     }
+}
+
+fn add_lines(lines: &mut Vec<Line>, text: &str, width: usize, make: fn(String) -> Line) {
+    let safe = clean(&crate::team::strip_ansi(text));
+    push_wrapped(lines, &safe, width, make);
 }
 
 impl Panel {
     fn new(
         action: &Action,
-        exec: &ExecDetail,
+        detail: Detail<'_>,
         cols: usize,
         available: usize,
         width: usize,
     ) -> Self {
         let mut lines = Vec::new();
         let body_width = cols.saturating_sub(PANEL_INDENT.len() + 6).max(1);
-        let has_output = !exec.output.is_empty();
-        if clipped(action, exec, width.saturating_sub(2)) || !has_output {
-            add_lines(&mut lines, &exec.command, body_width);
-        }
-        let mut divider = None;
-        if has_output {
-            if !lines.is_empty() {
-                divider = Some(lines.len());
-                lines.push(String::new());
+        let kind = detail.kind();
+        let has_primary = detail.has_primary();
+        let has_secondary = detail.has_secondary();
+        match detail {
+            Detail::Exec(exec) => {
+                if clipped(action, exec, width.saturating_sub(2)) || !has_secondary {
+                    add_lines(&mut lines, &exec.command, body_width, Line::Text);
+                }
+                if has_secondary {
+                    if !lines.is_empty() {
+                        lines.push(Line::Divider(" Output "));
+                    }
+                    add_lines(&mut lines, &exec.output, body_width, Line::Text);
+                }
             }
-            add_lines(&mut lines, &exec.output, body_width);
+            Detail::Mcp(mcp) => {
+                if let Some(label) = &mcp.label {
+                    let safe = clean(&crate::team::strip_ansi(label)).replace('\n', " ");
+                    let trimmed = safe.trim();
+                    if !trimmed.is_empty() {
+                        push_wrapped(&mut lines, trimmed, body_width, Line::Muted);
+                    }
+                }
+                if has_primary {
+                    lines.push(Line::Divider(" Params "));
+                    add_lines(&mut lines, &mcp.params, body_width, Line::Text);
+                }
+                if has_secondary {
+                    lines.push(Line::Divider(" Output "));
+                    add_lines(&mut lines, &mcp.output, body_width, Line::Text);
+                }
+            }
         }
         let height = lines
             .len()
             .min((available / 2).clamp(1, 12))
             .min(available - 4);
         Self {
+            kind,
             cols,
             available,
             lines,
-            divider,
-            has_output,
+            has_primary,
+            has_secondary,
             top: 0,
             height,
         }
@@ -178,8 +274,20 @@ impl Panel {
             .min(self.lines.len() - self.height)
     }
 
+    fn compact_text(&self) -> Option<&str> {
+        if self.kind != Kind::Exec || self.lines.len() != 1 {
+            return None;
+        }
+        match &self.lines[0] {
+            Line::Text(text) if text.width() + 3 <= self.cols - PANEL_INDENT.len() - 6 => {
+                Some(text.as_str())
+            }
+            _ => None,
+        }
+    }
+
     fn compact(&self) -> bool {
-        self.lines.len() == 1 && self.lines[0].width() + 3 <= self.cols - PANEL_INDENT.len() - 6
+        self.compact_text().is_some()
     }
 
     fn rows(&self) -> usize {
@@ -187,26 +295,29 @@ impl Panel {
     }
 
     fn buttons(&self) -> impl Iterator<Item = (Part, usize, &'static str)> {
-        let (cmd, out) = if self.cols >= 35 {
-            ("Command", "Output")
-        } else if self.cols >= 25 {
-            ("Cmd", "Out")
-        } else {
-            ("C", "O")
+        let (primary, secondary) = match self.kind {
+            Kind::Exec if self.cols >= 35 => ("Command", "Output"),
+            Kind::Exec if self.cols >= 25 => ("Cmd", "Out"),
+            Kind::Exec => ("C", "O"),
+            Kind::Mcp if self.cols >= 35 => ("Params", "Output"),
+            Kind::Mcp if self.cols >= 25 => ("Args", "Out"),
+            Kind::Mcp => ("P", "O"),
         };
         let right = self.cols - 3;
-        let out_start = right - out.len() - 2;
-        let end = if self.has_output {
+        let out_start = right - secondary.len() - 2;
+        let primary_end = if self.has_secondary {
             out_start - 3
         } else {
             right
         };
         [
-            (Part::Command, end - cmd.len() - 2, cmd),
-            (Part::Output, out_start, out),
+            self.has_primary
+                .then(|| (Part::Command, primary_end - primary.len() - 2, primary)),
+            self.has_secondary
+                .then_some((Part::Output, out_start, secondary)),
         ]
         .into_iter()
-        .take(if self.has_output { 2 } else { 1 })
+        .flatten()
     }
 
     fn draw(
@@ -228,6 +339,7 @@ impl Panel {
         } else {
             ACCENT
         };
+        let muted = if style.level == NoColor { "" } else { MUTED };
         let copy_icon = |part| match feedback {
             Some((p, true)) if p == part => (
                 if style.level == NoColor {
@@ -258,14 +370,13 @@ impl Panel {
             write!(frame, "╭{}╮", "─".repeat(inner)).unwrap();
         } else if row == 1 {
             frame.push('│');
-            if self.compact() {
-                let part = if self.has_output {
+            if let Some(text) = self.compact_text() {
+                let part = if self.has_secondary {
                     Part::Output
                 } else {
                     Part::Command
                 };
                 let (color, icon) = copy_icon(part);
-                let text = &self.lines[0];
                 let gap = " ".repeat(inner - text.width() - 3);
                 write!(frame, " {RESET}{text}{gap}{color}{icon} {edge}│{RESET}").unwrap();
                 return;
@@ -298,15 +409,25 @@ impl Panel {
             write!(frame, "╰{}╯", "─".repeat(inner)).unwrap();
         } else {
             let index = self.top + row - 2;
-            let divider = self.divider == Some(index);
-            if divider {
-                let label = prefix(" Output ", inner);
-                write!(frame, "├{label}{}", "─".repeat(inner - label.width())).unwrap();
-            } else {
-                let text = prefix(&self.lines[index], inner - 2);
-                let gap = " ".repeat(inner - 1 - text.width());
-                write!(frame, "│ {RESET}{text}{gap}").unwrap();
-            }
+            let divider = match &self.lines[index] {
+                Line::Divider(title) => {
+                    let label = prefix(title, inner);
+                    write!(frame, "├{label}{}", "─".repeat(inner - label.width())).unwrap();
+                    true
+                }
+                Line::Muted(line) => {
+                    let text = prefix(line, inner - 2);
+                    let gap = " ".repeat(inner - 1 - text.width());
+                    write!(frame, "│ {RESET}{muted}{text}{RESET}{gap}").unwrap();
+                    false
+                }
+                Line::Text(line) => {
+                    let text = prefix(line, inner - 2);
+                    let gap = " ".repeat(inner - 1 - text.width());
+                    write!(frame, "│ {RESET}{text}{gap}").unwrap();
+                    false
+                }
+            };
             let bar = thumb(self.top, self.lines.len(), self.height);
             let (color, stroke) = match (bar.contains(&(row - 2)), divider) {
                 (true, true) => (accent, '┨'),
@@ -351,19 +472,20 @@ impl Inspector {
             .draw(frame, row, feedback, style, continues);
     }
 
-    fn show_inline_copy(&self, key: Key) -> bool {
-        self.selected != Some(key)
-            || self
-                .panel
-                .as_ref()
-                .is_some_and(|p| p.compact() && p.has_output)
+    fn show_inline_copy(&self, key: Key, detail: Detail<'_>) -> bool {
+        detail.has_primary()
+            && (self.selected != Some(key)
+                || self
+                    .panel
+                    .as_ref()
+                    .is_some_and(|p| p.compact() && p.has_secondary))
     }
 
     pub(super) fn arrow(&self, key: Key, action: &Action, width: usize) -> Option<&'static str> {
-        let exec = detail(action)?;
+        let detail = detail(action)?;
         if self.selected == Some(key) {
             Some("▾")
-        } else if !exec.output.is_empty() || clipped(action, exec, width) {
+        } else if detail.expandable(action, width) {
             Some("▸")
         } else {
             None
@@ -372,7 +494,10 @@ impl Inspector {
 
     pub(super) fn icon(&self, frame: &mut String, key: Key, action: &Action, col: Option<usize>) {
         let Some(col) = col else { return };
-        if detail(action).is_none() || !self.show_inline_copy(key) {
+        let Some(detail) = detail(action) else {
+            return;
+        };
+        if !self.show_inline_copy(key, detail) {
             return;
         }
         let icon = match self.feedback {
@@ -390,7 +515,12 @@ impl History {
         if inspector.selected.is_none() && inspector.panel.is_none() {
             return;
         }
+        let selected_action = inspector
+            .selected
+            .and_then(|(id, index)| chat.activities.get(&id)?.actions.get(index));
+        let current = selected_action.and_then(detail);
         if !inspector.reveal
+            && current.is_some()
             && inspector
                 .panel
                 .as_ref()
@@ -403,13 +533,12 @@ impl History {
         if let Some((id, _)) = inspector.selected {
             inspector.dirty_from = Some(inspector.dirty_from.map_or(id, |prev| prev.min(id)));
         }
-        if let Some((id, index)) = inspector.selected
-            && let Some(action) = chat.activities.get(&id).and_then(|g| g.actions.get(index))
-            && let Some(exec) = detail(action)
+        if let Some(action) = selected_action
+            && let Some(detail) = current
             && cols >= 20
             && visible >= 5
         {
-            let mut panel = Panel::new(action, exec, cols, visible, width);
+            let mut panel = Panel::new(action, detail, cols, visible, width);
             if !inspector.reveal
                 && let Some(old) = old
             {
@@ -418,6 +547,7 @@ impl History {
             inspector.panel = Some(panel);
         } else {
             inspector.selected = None;
+            inspector.feedback = None;
         }
         inspector.epoch = inspector.epoch.wrapping_add(1);
     }
@@ -698,7 +828,7 @@ impl Renderer {
                         return pass_to_chat(panel, n);
                     } else if line == 1 && panel.compact() {
                         if col.abs_diff(cols - 4) <= 1 {
-                            copy = Some(if panel.has_output {
+                            copy = Some(if panel.has_secondary {
                                 Part::Output
                             } else {
                                 Part::Command
@@ -720,19 +850,19 @@ impl Renderer {
                     else {
                         return true;
                     };
-                    let Some(exec) = detail(action) else {
+                    let Some(detail) = detail(action) else {
                         return true;
                     };
                     let key = (id, index);
                     if copy_column(cols) == Some(col) {
-                        if inspector.show_inline_copy(key) {
+                        if inspector.show_inline_copy(key, detail) {
                             inline = Some(key);
                         }
                     } else if copy_column(cols).is_some_and(|x| col.abs_diff(x) == 1) {
                         return false;
                     } else if selected == Some(key) {
                         selected = None;
-                    } else if exec.output.is_empty() && !clipped(action, exec, width) {
+                    } else if !detail.expandable(action, width) {
                         inline = Some(key);
                     } else {
                         selected = Some(key);
@@ -784,15 +914,15 @@ impl Renderer {
         } else {
             (selected?, copy?)
         };
-        let exec = detail(chat.activities.get(&key.0)?.actions.get(key.1)?)?;
+        let detail = detail(chat.activities.get(&key.0)?.actions.get(key.1)?)?;
         let text = match part {
-            Part::Command => &exec.command,
-            Part::Output => &exec.output,
+            Part::Command => detail.primary(),
+            Part::Output => detail.secondary(),
         };
         (!text.is_empty()).then(|| CopyRequest {
             key,
             part,
-            text: text.clone(),
+            text: text.to_owned(),
         })
     }
 }
@@ -929,11 +1059,12 @@ mod tests {
             for cols in [20, 25, 35, 72] {
                 for height in [1, 2] {
                     let panel = Panel {
+                        kind: Kind::Exec,
                         cols,
                         available: 20,
-                        lines: vec!["世界".into(); height],
-                        divider: None,
-                        has_output: true,
+                        lines: (0..height).map(|_| Line::Text("世界".into())).collect(),
+                        has_primary: true,
+                        has_secondary: true,
                         top: 0,
                         height,
                     };
@@ -957,12 +1088,15 @@ mod tests {
 
     #[test]
     fn scrollbar_stays_continuous_across_the_output_divider() {
+        let mut lines: Vec<Line> = (0..16).map(|_| Line::Text(String::new())).collect();
+        lines[4] = Line::Divider(" Output ");
         let mut panel = Panel {
+            kind: Kind::Exec,
             cols: 48,
             available: 16,
-            lines: vec![String::new(); 16],
-            divider: Some(4),
-            has_output: true,
+            lines,
+            has_primary: true,
+            has_secondary: true,
             top: 0,
             height: 8,
         };
@@ -1361,7 +1495,9 @@ mod tests {
         command(&mut chat, "a\nb", "out");
         let saved = serde_json::to_string(&chat.activities[&0]).unwrap();
         let restored: crate::chat::Activity = serde_json::from_str(&saved).unwrap();
-        let exec = detail(&restored.actions[0]).unwrap();
+        let Some(Detail::Exec(exec)) = detail(&restored.actions[0]) else {
+            panic!("expected exec detail");
+        };
         assert_eq!(exec.command, "a\nb");
         assert_eq!(exec.output, "out");
         let legacy: Action =
@@ -1489,5 +1625,363 @@ mod tests {
         assert_eq!(r.viewport.top, r.viewport.total - r.viewport.height);
         assert!(resized.contains("Later 39"), "{resized}");
         assert!(r.history.inspector.selected.is_some());
+    }
+
+    fn mcp_action(
+        chat: &mut Chat,
+        name: &str,
+        target: &str,
+        detail: McpDetail,
+        error: Option<&str>,
+    ) {
+        chat.progress(Progress::Started {
+            edit_ops: None,
+            name: name.into(),
+            target: target.into(),
+        });
+        chat.progress(Progress::McpDetail(detail));
+        chat.progress(Progress::Finished {
+            error: error.map(str::to_owned),
+            name: None,
+            target: None,
+        });
+    }
+
+    fn find_row(renderer: &Renderer, chat: &Chat, target: activity::Row) -> usize {
+        let view = renderer.viewport;
+        let first = view.height.saturating_sub(view.total);
+        (first..view.height)
+            .find(|&row| {
+                renderer
+                    .history
+                    .activity_at(chat, view.top + row - first)
+                    .is_some_and(|(_, _, kind)| kind == target)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn mcp_panel_expands_never_compact_and_renders_sections() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.waiting = true;
+        // Empty params and output are not inspectable.
+        mcp_action(
+            &mut chat,
+            "mcp__docs__ping",
+            "docs/ping",
+            McpDetail {
+                label: Some("docs/ping · 1 ms".into()),
+                params: String::new(),
+                output: String::new(),
+            },
+            None,
+        );
+        assert!(detail(&chat.activities[&0].actions[0]).is_none());
+
+        // Single-line params and output stay non-compact with explicit toolbar buttons.
+        mcp_action(
+            &mut chat,
+            "mcp__docs__lookup",
+            "docs/lookup",
+            McpDetail {
+                label: Some("\x1b[33mdocs/lookup · 12 ms\x1b[0m".into()),
+                params: "{\"q\":\"hi\"}".into(),
+                output: "ok".into(),
+            },
+            None,
+        );
+        // Running MCP call is not inspectable until finished.
+        chat.progress(Progress::Started {
+            edit_ops: None,
+            name: "toolbox".into(),
+            target: "run docs/search".into(),
+        });
+        chat.progress(Progress::McpDetail(McpDetail {
+            label: None,
+            params: "{\"q\":\"running\"}".into(),
+            output: String::new(),
+        }));
+        assert!(detail(&chat.activities[&0].actions[2]).is_none());
+
+        let size = (72, 24);
+        let frame = r.render(&mut chat, size);
+        let plain = crate::team::strip_ansi(frame);
+        assert!(!plain.contains("Called ▸ docs/ping"));
+        assert!(plain.contains("Called ▸ docs/lookup"));
+        assert!(frame.contains("\x1b[68G"));
+
+        // Click row to expand; verify non-compact toolbar, muted label, and both dividers.
+        let action_row = find_row(&r, &chat, activity::Row::Action(1));
+        assert!(press(&mut r, &mut chat, 8, action_row).is_none());
+        let frame = r.render(&mut chat, size);
+        let plain = crate::team::strip_ansi(frame);
+        assert!(plain.contains("Called ▾ docs/lookup"));
+        assert!(plain.contains("Params") && plain.contains("Output"));
+        assert!(plain.contains("docs/lookup · 12 ms"));
+        assert!(!frame.contains("\x1b[33mdocs/lookup"));
+        assert!(plain.contains("├ Params ") && plain.contains("├ Output "));
+        assert!(plain.contains("{\"q\":\"hi\"}") && plain.contains("ok"));
+        let panel = r.history.inspector.panel.as_ref().unwrap();
+        assert!(!panel.compact());
+        assert_eq!(panel.rows(), panel.height + 3);
+        // Inline copy column is hidden while the MCP panel is open.
+        let action_row = find_row(&r, &chat, activity::Row::Action(1));
+        assert!(press(&mut r, &mut chat, 68, action_row).is_none());
+
+        // Click row again collapses; Ctrl+O reopens.
+        assert!(press(&mut r, &mut chat, 8, action_row).is_none());
+        assert!(!r.render(&mut chat, size).contains("╭"));
+        chat.input(b"\x0f");
+        r.exec_input(&mut chat);
+        assert!(r.render(&mut chat, size).contains("├ Params "));
+
+        // Empty params omits Params button and inline copy icon.
+        let mut out_only = Chat::default();
+        let mut ro = Renderer::default();
+        mcp_action(
+            &mut out_only,
+            "mcp__docs__status",
+            "docs/status",
+            McpDetail {
+                label: None,
+                params: String::new(),
+                output: "healthy".into(),
+            },
+            None,
+        );
+        let collapsed = ro.render(&mut out_only, size);
+        assert!(!collapsed.contains("⧉"));
+        out_only.input(b"\x0f");
+        ro.exec_input(&mut out_only);
+        let open = crate::team::strip_ansi(ro.render(&mut out_only, size));
+        assert!(!open.contains("Params") && !open.contains("├ Params "));
+        assert!(open.contains("Output") && open.contains("├ Output "));
+        out_only.input(b"\x07");
+        assert!(ro.exec_input(&mut out_only).is_none());
+        out_only.input(b"\x12");
+        assert_eq!(ro.exec_input(&mut out_only).unwrap().text, "healthy");
+
+        // Empty output omits Output button and still opens on row click.
+        let mut params_only = Chat::default();
+        let mut rp = Renderer::default();
+        mcp_action(
+            &mut params_only,
+            "toolbox",
+            "run docs/touch",
+            McpDetail {
+                label: Some("docs/touch · 5 ms".into()),
+                params: "{\"id\":1}".into(),
+                output: String::new(),
+            },
+            None,
+        );
+        rp.render(&mut params_only, size);
+        let row = find_row(&rp, &params_only, activity::Row::Action(0));
+        assert!(press(&mut rp, &mut params_only, 8, row).is_none());
+        let open = crate::team::strip_ansi(rp.render(&mut params_only, size));
+        assert!(open.contains("Params") && open.contains("├ Params "));
+        assert!(!open.contains("Output") && !open.contains("├ Output "));
+        params_only.input(b"\x12");
+        assert!(rp.exec_input(&mut params_only).is_none());
+        params_only.input(b"\x07");
+        assert_eq!(rp.exec_input(&mut params_only).unwrap().text, "{\"id\":1}");
+    }
+
+    #[test]
+    fn mcp_toolbar_labels_adapt_to_width_and_auto_close_below_minimum() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        mcp_action(
+            &mut chat,
+            "mcp__docs__lookup",
+            "docs/lookup",
+            McpDetail {
+                label: Some("docs/lookup · 8 ms".into()),
+                params: "{\"q\":\"test\"}".into(),
+                output: "result".into(),
+            },
+            None,
+        );
+        r.render(&mut chat, (44, 20));
+        chat.input(b"\x0f");
+        r.exec_input(&mut chat);
+        for (cols, chat_cols, first, second) in [
+            (44, 40, "Params", "Output"),
+            (39, 35, "Params", "Output"),
+            (38, 34, "Args", "Out"),
+            (29, 25, "Args", "Out"),
+            (28, 24, "⧉ P ", "⧉ O "),
+            (24, 24, "⧉ P ", "⧉ O "),
+            (20, 20, "⧉ P ", "⧉ O "),
+        ] {
+            let plain = crate::team::strip_ansi(r.render(&mut chat, (cols, 20)));
+            assert!(
+                plain.contains(first) && plain.contains(second),
+                "cols={cols} chat_cols={chat_cols}: {plain}"
+            );
+            let panel = r.history.inspector.panel.as_ref().unwrap();
+            assert_eq!(panel.cols, chat_cols);
+            for row in 0..panel.rows() {
+                let mut line = String::new();
+                panel.draw(
+                    &mut line,
+                    row,
+                    None,
+                    shimmer::ShimmerStyle {
+                        level: shimmer::ColorLevel::NoColor,
+                        ..Default::default()
+                    },
+                    false,
+                );
+                assert_eq!(crate::team::strip_ansi(&line).width(), chat_cols - 2);
+            }
+        }
+        let narrow = crate::team::strip_ansi(r.render(&mut chat, (19, 20)));
+        assert!(!narrow.contains("╭"));
+        assert!(r.history.inspector.selected.is_none());
+        assert!(r.history.inspector.panel.is_none());
+    }
+
+    #[test]
+    fn mcp_copy_buttons_and_shortcuts_preserve_exact_payloads() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.messages.push(('●', "previous answer".into()));
+        let params = "{\n  \"path\": \"src/main.rs\"\n}";
+        let output = "\x1b[32m{\n  \"lines\": 42\n}\x1b[0m\n";
+        mcp_action(
+            &mut chat,
+            "toolbox",
+            "run docs/read",
+            McpDetail {
+                label: Some("docs/read · 19 ms".into()),
+                params: params.into(),
+                output: output.into(),
+            },
+            None,
+        );
+        let size = (72, 24);
+        r.render(&mut chat, size);
+        chat.input(b"\x0f");
+        r.exec_input(&mut chat);
+        let frame = r.render(&mut chat, size);
+        assert!(!frame.contains("\x1b[32m{"));
+        let buttons: Vec<(Part, usize, &str)> = r
+            .history
+            .inspector
+            .panel
+            .as_ref()
+            .unwrap()
+            .buttons()
+            .collect();
+        let gutter = r.viewport.gutter;
+        let toolbar_row = find_row(&r, &chat, activity::Row::Panel(1));
+        assert_eq!(
+            press(&mut r, &mut chat, gutter + buttons[0].1, toolbar_row).as_deref(),
+            Some(params)
+        );
+        assert_eq!(
+            press(&mut r, &mut chat, gutter + buttons[1].1, toolbar_row).as_deref(),
+            Some(output)
+        );
+        chat.input(b"\x07");
+        assert_eq!(r.exec_input(&mut chat).unwrap().text, params);
+        assert!(r.copy_target(&mut chat).is_none());
+        chat.input(b"\x12");
+        assert_eq!(r.exec_input(&mut chat).unwrap().text, output);
+    }
+
+    #[test]
+    fn mcp_long_output_scrolls_with_page_keys_and_mouse_wheel() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        let output = (0..60).map(|n| format!("item {n}\n")).collect::<String>();
+        mcp_action(
+            &mut chat,
+            "mcp__docs__list",
+            "docs/list",
+            McpDetail {
+                label: Some("docs/list · 1.2s".into()),
+                params: "{}".into(),
+                output,
+            },
+            None,
+        );
+        let size = (72, 30);
+        r.render(&mut chat, size);
+        chat.input(b"\x0f");
+        r.exec_input(&mut chat);
+        let frame = crate::team::strip_ansi(r.render(&mut chat, size));
+        let (total_lines, height) = {
+            let panel = r.history.inspector.panel.as_ref().unwrap();
+            (panel.lines.len(), panel.height)
+        };
+        assert!(total_lines > height);
+        assert!(frame.contains(&format!("1–{height} / {total_lines}")));
+        assert!(frame.contains('┃'));
+
+        chat.input(b"\x1b[6~");
+        r.exec_input(&mut chat);
+        let frame = crate::team::strip_ansi(r.render(&mut chat, size));
+        assert_eq!(r.history.inspector.panel.as_ref().unwrap().top, height);
+        assert!(frame.contains(&format!("{}–{} / {total_lines}", height + 1, height * 2)));
+
+        chat.input(b"\x1b[5~");
+        r.exec_input(&mut chat);
+        r.render(&mut chat, size);
+        assert_eq!(r.history.inspector.panel.as_ref().unwrap().top, 0);
+
+        let body_row = find_row(&r, &chat, activity::Row::Panel(3));
+        chat.input(format!("\x1b[<65;8;{}M", body_row + 1).as_bytes());
+        r.exec_input(&mut chat);
+        r.render(&mut chat, size);
+        let scrolled = r.history.inspector.panel.as_ref().unwrap().top;
+        assert!(scrolled > 0);
+
+        chat.input(format!("\x1b[<64;8;{}M", body_row + 1).as_bytes());
+        r.exec_input(&mut chat);
+        r.render(&mut chat, size);
+        assert!(r.history.inspector.panel.as_ref().unwrap().top < scrolled);
+    }
+
+    #[test]
+    fn mcp_eviction_closes_open_inspector_cleanly() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        mcp_action(
+            &mut chat,
+            "mcp__docs__lookup",
+            "docs/lookup",
+            McpDetail {
+                label: Some("docs/lookup · 4 ms".into()),
+                params: "{\"q\":\"old\"}".into(),
+                output: "value".into(),
+            },
+            None,
+        );
+        let size = (72, 24);
+        r.render(&mut chat, size);
+        chat.input(b"\x0f");
+        r.exec_input(&mut chat);
+        r.render(&mut chat, size);
+        let epoch = r.history.inspector.epoch;
+        assert_eq!(r.history.inspector.selected, Some((0, 0)));
+        assert!(r.history.inspector.panel.is_some());
+
+        chat.activities.get_mut(&0).unwrap().actions[0].mcp = None;
+        let frame = crate::team::strip_ansi(r.render(&mut chat, size));
+        assert!(!frame.is_empty());
+        assert!(!frame.contains("╭"));
+        assert!(!frame.contains("▾") && !frame.contains("▸"));
+        assert!(r.history.inspector.selected.is_none());
+        assert!(r.history.inspector.panel.is_none());
+        assert_eq!(r.history.inspector.rows(0), 0);
+        assert!(r.history.inspector.epoch > epoch);
+
+        chat.input(b"\x07");
+        assert!(r.exec_input(&mut chat).is_none());
+        chat.input(b"\x12");
+        assert!(r.exec_input(&mut chat).is_none());
     }
 }

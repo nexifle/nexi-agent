@@ -49,6 +49,10 @@ impl Drop for Session {
         self.stop();
         self.team.close();
         self.team.background().shutdown();
+        // Deny approvals, release waits and reap owned MCP children last.
+        if let Some(mcp) = &self.mcp {
+            mcp.shutdown();
+        }
     }
 }
 
@@ -59,6 +63,8 @@ pub struct Session {
     generation: std::sync::Arc<std::sync::Mutex<u64>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     steers: std::sync::Arc<std::sync::Mutex<crate::llm::tools::SteerQueue>>,
+    /// The session's own MCP manager handle, kept for the UI and for shutdown.
+    mcp: Option<crate::mcp::manager::Handle>,
     stopping: std::cell::Cell<bool>,
     /// Interior mutability keeps [`Session::reconfigure`] a `&self` method, so
     /// the host can reconfigure while it holds the session.
@@ -273,7 +279,7 @@ impl Session {
                 "--image" => paths.push(args.next().context("--image requires a file path")?),
                 "--help" | "-h" => {
                     println!(
-                        "nexi [--resume [ID]] [--model provider/model] [--image FILE]...\nnexi resume [ID]\nResume the latest session in this directory or specify a unique ID prefix.\nModels can read files anywhere with your permissions, change workspace files, and run unrestricted shell commands automatically.\nConfig: $XDG_CONFIG_HOME/nexi-agent/config.toml (default: ~/.config/nexi-agent/config.toml)"
+                        "nexi [--resume [ID]] [--model provider/model] [--image FILE]...\nnexi resume [ID]\nnexi mcp list|show|add|auth|login|logout|credentials|enable|disable|remove|test|--help\nResume the latest session in this directory or specify a unique ID prefix.\nManage MCP tool servers in $XDG_CONFIG_HOME/nexi-agent/mcp.toml (default: ~/.config/nexi-agent/mcp.toml).\nModels can read files anywhere with your permissions, change workspace files, and run unrestricted shell commands automatically.\nConfig: $XDG_CONFIG_HOME/nexi-agent/config.toml (default: ~/.config/nexi-agent/config.toml)"
                     );
                     std::process::exit(0);
                 }
@@ -357,6 +363,10 @@ impl Session {
             team.close();
             return Err(e);
         }
+        // One MCP manager per live supervisor session. It starts no server on
+        // its own and inherits no trust from an earlier session; children,
+        // restored agents and standalone completions keep inert `Tools::new`.
+        tools.mcp = Some(crate::mcp::manager::start());
         let session = Self::spawn(
             Live {
                 status,
@@ -405,6 +415,7 @@ impl Session {
         let (responses, replies) = mpsc::channel();
         // Keep network I/O and the full multimodal history off the UI thread.
         let mut tools = tools;
+        let mcp = tools.mcp.clone();
 
         team.bind_root(&tools);
         tools.member = Some(team.root());
@@ -561,6 +572,7 @@ impl Session {
             generation,
             cancel,
             steers,
+            mcp,
             stopping: Default::default(),
             live: RefCell::new(live),
             path,
@@ -591,6 +603,11 @@ impl Session {
     /// Configuration the session currently runs with.
     pub fn config(&self) -> Config {
         self.live.borrow().config.clone()
+    }
+
+    /// Clone of this session's MCP manager handle, when one is attached.
+    pub fn mcp(&self) -> Option<crate::mcp::manager::Handle> {
+        self.mcp.clone()
     }
 
     pub fn switch_model(&mut self, config: Config, selection: &str) -> Result<()> {
@@ -2176,5 +2193,49 @@ data: [DONE]
                 ("acme/m3".into(), true, Some("high".into())),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+
+    fn config() -> Config {
+        let provider: Provider = serde_json::from_value(serde_json::json!({
+            "api":"chat-completions",
+            "base_url":"http://127.0.0.1:1/v1",
+            "models":["m"]
+        }))
+        .unwrap();
+        Config {
+            default_model: "acme/m".into(),
+            providers: std::collections::BTreeMap::from([("acme".to_owned(), provider)]),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn a_live_session_owns_one_mcp_manager_handle() {
+        let started = Session::start(config(), PathBuf::new(), None, Vec::new()).expect("session");
+        let session = started.session.expect("a live session");
+        assert!(
+            session.mcp().is_some(),
+            "a live supervisor session owns a manager"
+        );
+        // The handle is cloneable for the UI and the runtime at the same time.
+        let first = session.mcp().unwrap();
+        let second = session.mcp().unwrap();
+        first.reconcile();
+        second.reconcile();
+        // Session-derived starts (CLI `--model`, `/models`, wizard) all go
+        // through the same construction path.
+        let from_parts = Session::from_parts(config(), Some("acme/m".into())).expect("session");
+        assert!(from_parts.mcp().is_some());
+    }
+
+    #[test]
+    fn local_mode_has_no_session_and_therefore_no_manager() {
+        let start = Start::local(None, None);
+        assert!(start.session.is_none());
     }
 }

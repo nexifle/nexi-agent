@@ -78,6 +78,7 @@ impl Default for Registry {
             chat.stash = Some(std::mem::take(&mut chat.draft));
             chat.cursor = 0;
         });
+        commands.register("/mcp", "Manage MCP servers", Chat::open_mcp);
         commands
     }
 }
@@ -105,6 +106,43 @@ pub(super) struct Menu {
 }
 
 impl Chat {
+    /// `/mcp` and its exact deep links. Management input is handled locally:
+    /// it never becomes a prompt, steer or history entry.
+    fn open_mcp(&mut self) {
+        let Some(backend) = self.mcp.clone() else {
+            self.mcp_notice("MCP management is not available in this session.");
+            return;
+        };
+        if !self.attachments.is_empty() {
+            self.mcp_notice("Remove attachments before running /mcp.");
+            return;
+        }
+        let link = match crate::chat::mcp::parse_command(&self.draft) {
+            Ok(link) => link,
+            Err(message) => {
+                self.mcp_notice(message);
+                return;
+            }
+        };
+        let mut panel = crate::wizard::McpPanel::open(backend, link);
+        panel.set_backspace_is_bs(self.backspace_is_bs);
+        // The command is consumed: nothing from it is restored on dismissal.
+        self.stash = None;
+        self.draft.clear();
+        self.cursor = 0;
+        self.attachments.clear();
+        self.composer_panel = Some(ComposerPanel::mcp(panel));
+    }
+
+    /// Local, single-line notice for a rejected management command. The draft
+    /// and attachments stay untouched so nothing unrelated is cleared.
+    fn mcp_notice(&mut self, message: &str) {
+        self.messages
+            .push(('!', super::clean(message).replace('\n', " ")));
+        self.scroll.push(super::Scroll::Bottom);
+        self.menu.dismissed = true;
+    }
+
     fn show_usage(&mut self) {
         self.messages.push(('·', crate::view::usage_details(self)));
         self.scroll.push(super::Scroll::Bottom);
@@ -345,6 +383,7 @@ mod tests {
                 "/config",
                 "/effort",
                 "/exit",
+                "/mcp",
                 "/models",
                 "/name",
                 "/new",
@@ -426,5 +465,211 @@ mod tests {
             assert_eq!(chat.command_range(), None);
             assert_eq!(chat.suggestions().count(), 0);
         }
+    }
+
+    #[test]
+    fn mcp_deep_links_open_the_panel_locally_and_consume_the_command() {
+        use crate::chat::mcp::tests::FakeMcp;
+        for line in [
+            "/mcp",
+            "/mcp list",
+            "/mcp add",
+            "/mcp add docs",
+            "/mcp edit docs",
+            "/mcp auth docs",
+            "/mcp enable docs",
+            "/mcp login docs",
+            "/mcp logout docs",
+            "/mcp disable docs",
+            "/mcp remove docs",
+            "/mcp test docs",
+            "/mcp reload",
+        ] {
+            let mut chat = Chat::default();
+            chat.attach_mcp_backend(FakeMcp::new());
+            chat.input(format!("{line}\r").as_bytes());
+            assert!(chat.has_composer_panel(), "{line}");
+            assert!(chat.draft.is_empty(), "{line}");
+            assert!(chat.stash.is_none(), "{line}");
+            assert!(chat.submission.is_none(), "{line}");
+            assert!(chat.messages.is_empty(), "{line}");
+            assert!(chat.history.is_empty(), "{line}");
+            assert!(chat.steers.is_empty(), "{line}");
+            // Esc backs out one page per press, so a deep-linked form
+            // returns to the server list before closing; it must never trap
+            // the keyboard inside the panel.
+            let mut escapes = 0;
+            while chat.has_composer_panel() && escapes < 4 {
+                chat.input(b"\x1b");
+                chat.expire_escape();
+                escapes += 1;
+            }
+            assert!(!chat.has_composer_panel(), "{line}: {escapes} escapes");
+            assert!(escapes <= 2, "{line} needed {escapes} escapes");
+            assert!(chat.draft.is_empty() && chat.stash.is_none(), "{line}");
+            assert!(chat.attachments.is_empty(), "{line}");
+            assert!(chat.messages.is_empty(), "{line}");
+        }
+    }
+    #[test]
+    fn mcp_completion_uses_the_whole_draft() {
+        let mut chat = Chat::default();
+        chat.input(b"/mc");
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["/mcp"]
+        );
+        chat.input(b"\t");
+        assert_eq!(chat.draft, "/mcp");
+        assert_eq!(chat.suggestions().count(), 0);
+        chat.input(b" list");
+        assert_eq!(chat.suggestions().count(), 0);
+        chat.input(b"\r");
+        assert_eq!(chat.draft, "/mcp list");
+    }
+
+    #[test]
+    fn mcp_rejects_extra_input_and_attachments_without_clearing_the_draft() {
+        use crate::chat::mcp::tests::FakeMcp;
+        use crate::chat::{Attachment, Body};
+        for line in [
+            "/mcp add docs extra",
+            "/mcp remove https://x",
+            "/mcp edit",
+            "/mcp list\n/mcp remove docs",
+            "/mcp frobnicate",
+            "/mcp login",
+            "/mcp login docs token",
+            "/mcp logout",
+            "/mcp logout docs extra",
+        ] {
+            let mut chat = Chat::default();
+            chat.attach_mcp_backend(FakeMcp::new());
+            chat.input(line.as_bytes());
+            chat.input(b"\r");
+            assert!(!chat.has_composer_panel(), "{line:?}");
+            assert_eq!(chat.draft, line, "{line:?}");
+            assert!(chat.submission.is_none(), "{line:?}");
+            assert!(chat.steers.is_empty(), "{line:?}");
+            assert!(chat.history.is_empty(), "{line:?}");
+            let (role, text) = chat.messages.last().unwrap();
+            assert_eq!(*role, '!', "{line:?}");
+            assert!(
+                text.contains("single-line")
+                    || text.contains("Usage")
+                    || text.contains("Server names"),
+                "{line:?}: {text}"
+            );
+        }
+        let mut chat = Chat::default();
+        chat.attach_mcp_backend(FakeMcp::new());
+        chat.input(b"/mcp");
+        chat.attachments.push(Attachment {
+            range: 0..0,
+            body: Body::Text("note".into()),
+        });
+        chat.input(b"\r");
+        assert!(!chat.has_composer_panel());
+        assert_eq!(chat.attachments.len(), 1);
+        assert!(chat.messages.last().unwrap().1.contains("attachments"));
+        assert!(chat.submission.is_none() && chat.steers.is_empty());
+    }
+
+    #[test]
+    fn mcp_management_never_becomes_a_steer_while_waiting() {
+        use crate::chat::mcp::tests::FakeMcp;
+        let backend = FakeMcp::new();
+        for line in [
+            "/mcp",
+            "/mcp list",
+            "/mcp disable docs",
+            "/mcp login docs",
+            "/mcp logout docs",
+        ] {
+            let mut chat = Chat {
+                waiting: true,
+                status: Some("model".into()),
+                ..Default::default()
+            };
+            chat.attach_mcp_backend(backend.clone());
+            chat.input(format!("{line}\r").as_bytes());
+            assert!(chat.has_composer_panel(), "{line}");
+            assert!(chat.steers.is_empty(), "{line}");
+            assert!(chat.submission.is_none(), "{line}");
+            assert!(chat.draft.is_empty(), "{line}");
+        }
+        let mut chat = Chat {
+            waiting: true,
+            status: Some("model".into()),
+            ..Default::default()
+        };
+        chat.attach_mcp_backend(backend.clone());
+        chat.input(b"/mcp remove two names\r");
+        assert!(!chat.has_composer_panel());
+        assert!(chat.steers.is_empty() && chat.submission.is_none());
+        assert_eq!(chat.messages.last().unwrap().0, '!');
+    }
+
+    #[test]
+    fn mcp_login_masks_the_token_and_keeps_it_out_of_the_chat() {
+        use crate::chat::mcp::tests::FakeMcp;
+        use crate::chat::mcp::{
+            DraftAuth, LoginMode, LoginState, McpDraft, ServerState, Transport,
+        };
+        let mut draft = McpDraft::new("docs");
+        draft.clear_for(Transport::Http);
+        draft.url = "https://docs.example.org/mcp".to_owned();
+        draft.auth = DraftAuth::stored();
+        let backend = FakeMcp::new()
+            .with_server("docs", Transport::Http, ServerState::Untrusted)
+            .with_draft(draft)
+            .with_login("docs", LoginMode::StoredToken, LoginState::NotSignedIn);
+        let mut chat = Chat::default();
+        chat.attach_mcp_backend(backend.clone());
+        chat.input(b"/mcp login docs\r");
+        assert!(chat.has_composer_panel());
+        assert!(chat.draft.is_empty() && chat.stash.is_none());
+        let canary = "sk-canary-chat-4242";
+        chat.input(canary.as_bytes());
+        // The masked panel consumes the token; the composer stays untouched.
+        assert!(chat.draft.is_empty());
+        assert!(chat.stash.is_none());
+        assert!(chat.history.is_empty());
+        // Kitty Enter submits the masked entry through the chat input path.
+        chat.input(b"\x1b[13u");
+        for _ in 0..200 {
+            chat.tick();
+            if !backend.state.lock().unwrap().stored_tokens.is_empty()
+                && !chat.composer_panel_busy()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            backend.state.lock().unwrap().stored_tokens,
+            [("docs".to_owned(), canary.to_owned())]
+        );
+        assert!(chat.draft.is_empty());
+        assert!(chat.stash.is_none());
+        assert!(chat.history.is_empty());
+        assert!(chat.messages.is_empty());
+        assert!(chat.steers.is_empty());
+        assert!(chat.submission.is_none());
+        // Closing the panel never restores the token into the draft.
+        chat.input(b"\x1b");
+        chat.expire_escape();
+        assert!(!chat.has_composer_panel());
+        assert!(chat.draft.is_empty());
+        assert!(chat.history.is_empty());
+        assert!(chat.messages.is_empty());
+    }
+    #[test]
+    fn mcp_requires_an_attached_backend() {
+        let mut chat = Chat::default();
+        chat.input(b"/mcp\r");
+        assert!(!chat.has_composer_panel());
+        assert!(chat.messages.last().unwrap().1.contains("not available"));
+        assert!(chat.submission.is_none());
     }
 }

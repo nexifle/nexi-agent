@@ -262,12 +262,13 @@ mod tests {
     fn command_logs_are_paged_and_foreground_status_is_preserved() {
         let root = tempfile::tempdir().unwrap();
         let tools = Tools::new(root.path()).unwrap();
-        let (output, exit, _) = tools.execute(
+        let executed = tools.execute(
             "1",
             "exec",
             r#"{"command":"printf '%040000d' 0; printf end >&2; exit 7"}"#,
             0,
         );
+        let (output, exit) = (executed.output, executed.exit);
         assert!(output.is_error());
         assert_eq!(exit, Some(7));
         let info = header(&output);
@@ -314,7 +315,8 @@ mod tests {
             r#"{"command":"printf failed; exit 3", "background":true}"#,
         );
         let args = json!({"command_id":header(&result)["command_id"]});
-        let (wait, exit, _) = tools.execute("3", "wait_command", &args.to_string(), 0);
+        let executed = tools.execute("3", "wait_command", &args.to_string(), 0);
+        let (wait, exit) = (executed.output, executed.exit);
         assert!(wait.is_error());
         assert_eq!(exit, Some(3));
         assert_eq!(header(&wait)["status"], Status::Failed.to_string());
@@ -371,12 +373,13 @@ mod tests {
                 thread::sleep(Duration::from_millis(10));
             }
         });
-        let (start, exit, _) = tools.execute(
+        let executed = tools.execute(
             "1",
             "exec",
             r#"{"command":"sleep 5", "timeout_ms":7000}"#,
             0,
         );
+        let (start, exit) = (executed.output, executed.exit);
         promote.join().unwrap();
         assert!(!start.is_error());
         assert_eq!(exit, None);

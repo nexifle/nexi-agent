@@ -17,10 +17,12 @@
 
 mod components;
 mod config;
+mod mcp;
 mod provider;
 
 pub use components::Key;
 pub(crate) use components::fit;
+pub use mcp::McpPanel;
 // The `/models` parser and the "fill only unset fields" merge are pure, so the
 // acceptance tests drive them without a terminal. They stay crate visible: the
 // CLI is the only consumer.
@@ -730,6 +732,7 @@ pub(crate) struct PanelScrollbar {
 pub enum ComposerPanel {
     Provider(Box<Wizard>),
     Config(Box<ConfigPanel>),
+    Mcp(Box<McpPanel>),
 }
 
 impl ComposerPanel {
@@ -741,16 +744,21 @@ impl ComposerPanel {
         Self::Config(Box::new(ConfigPanel::new(config, path, context)))
     }
 
+    /// `/mcp` server management panel.
+    pub fn mcp(panel: McpPanel) -> Self {
+        Self::Mcp(Box::new(panel))
+    }
+
     pub(crate) fn set_context(&mut self, context: SettingContext) {
         match self {
-            Self::Provider(_) => {}
+            Self::Provider(_) | Self::Mcp(_) => {}
             Self::Config(panel) => panel.set_context(context),
         }
     }
 
     pub(crate) fn set_query(&mut self, query: &str) {
         match self {
-            Self::Provider(_) => {}
+            Self::Provider(_) | Self::Mcp(_) => {}
             Self::Config(panel) => panel.set_query(query),
         }
     }
@@ -759,6 +767,7 @@ impl ComposerPanel {
         match self {
             Self::Provider(wizard) => wizard.set_backspace_is_bs(value),
             Self::Config(panel) => panel.set_backspace_is_bs(value),
+            Self::Mcp(panel) => panel.set_backspace_is_bs(value),
         }
     }
 
@@ -766,6 +775,7 @@ impl ComposerPanel {
         match self {
             Self::Provider(wizard) => wizard.set_rows(rows),
             Self::Config(panel) => panel.set_rows(rows),
+            Self::Mcp(panel) => panel.set_rows(rows),
         }
     }
 
@@ -773,6 +783,7 @@ impl ComposerPanel {
         match self {
             Self::Provider(wizard) => wizard.set_max_height(max_height),
             Self::Config(panel) => panel.set_max_height(max_height),
+            Self::Mcp(panel) => panel.set_max_height(max_height),
         }
     }
 
@@ -780,6 +791,7 @@ impl ComposerPanel {
         match self {
             Self::Provider(wizard) => wizard.set_bounds(top, height, scroll),
             Self::Config(panel) => panel.set_bounds(top, height, scroll, width),
+            Self::Mcp(panel) => panel.set_bounds(top, height, scroll, width),
         }
     }
 
@@ -787,6 +799,7 @@ impl ComposerPanel {
         match self {
             Self::Provider(wizard) => wizard.desired_height_at(width),
             Self::Config(panel) => panel.desired_height_at(width),
+            Self::Mcp(panel) => panel.desired_height_at(width),
         }
     }
 
@@ -799,6 +812,7 @@ impl ComposerPanel {
                 visible: height,
             },
             Self::Config(panel) => panel.scrollbar(width),
+            Self::Mcp(panel) => panel.scrollbar(width, height),
         }
     }
 
@@ -806,6 +820,7 @@ impl ComposerPanel {
         match self {
             Self::Provider(wizard) => wizard.lines(width),
             Self::Config(panel) => panel.lines(width),
+            Self::Mcp(panel) => panel.lines(width),
         }
     }
 
@@ -820,6 +835,7 @@ impl ComposerPanel {
                 (outcome, bytes.len())
             }
             Self::Config(panel) => panel.input_bytes(bytes),
+            Self::Mcp(panel) => panel.input_bytes(bytes),
         }
     }
 
@@ -827,6 +843,7 @@ impl ComposerPanel {
         match self {
             Self::Provider(wizard) => wizard.escape_pending(),
             Self::Config(panel) => panel.escape_pending(),
+            Self::Mcp(panel) => panel.escape_pending(),
         }
     }
 
@@ -842,6 +859,7 @@ impl ComposerPanel {
                 (outcome, handled)
             }
             Self::Config(panel) => panel.expire_escape(),
+            Self::Mcp(panel) => panel.expire_escape(),
         }
     }
 
@@ -849,6 +867,7 @@ impl ComposerPanel {
         match self {
             Self::Provider(wizard) => wizard.poll(),
             Self::Config(_) => false,
+            Self::Mcp(panel) => panel.poll(),
         }
     }
 
@@ -856,13 +875,14 @@ impl ComposerPanel {
         match self {
             Self::Provider(wizard) => wizard.busy(),
             Self::Config(_) => false,
+            Self::Mcp(panel) => panel.busy(),
         }
     }
 
     /// Setting that asked for the shared model or effort selector.
     pub(crate) fn take_pick_request(&mut self) -> Option<crate::config::SettingId> {
         match self {
-            Self::Provider(_) => None,
+            Self::Provider(_) | Self::Mcp(_) => None,
             Self::Config(panel) => panel.take_pick_request(),
         }
     }
@@ -881,13 +901,30 @@ impl ComposerPanel {
                 affects_client: true,
             }),
             Self::Config(panel) => panel.take_saved(),
+            Self::Mcp(_) => None,
         }
+    }
+
+    /// Committed MCP management change (save, enable/disable, remove, reload).
+    /// Separate from the provider `Config` save path.
+    pub(crate) fn take_mcp_change(&mut self) -> bool {
+        match self {
+            Self::Mcp(panel) => panel.take_mcp_change(),
+            Self::Provider(_) | Self::Config(_) => false,
+        }
+    }
+
+    /// An open management view interrupts without touching the draft or
+    /// attachments the user was composing.
+    pub(crate) fn preserves_draft(&self) -> bool {
+        matches!(self, Self::Mcp(_))
     }
 
     pub(crate) fn restores_draft(&self) -> bool {
         match self {
             Self::Provider(_) => true,
             Self::Config(_) => false,
+            Self::Mcp(_) => true,
         }
     }
 
@@ -895,6 +932,7 @@ impl ComposerPanel {
         match self {
             Self::Provider(_) => false,
             Self::Config(_) => true,
+            Self::Mcp(_) => false,
         }
     }
 }
@@ -942,6 +980,7 @@ fn render_row(view: &RowView, width: usize, column: Option<usize>) -> String {
             | "Delete models"
             | "Remove models"
             | "Remove authentication"
+            | "Sign out"
             | "Discard" => DANGER,
             _ => ACCENT,
         };

@@ -392,6 +392,7 @@ impl Chat {
             self.manual_title = summary.manual_title.then_some(summary.title);
             self.messages = messages;
             self.activities = activities;
+            self.mcp_details.clear();
             self.message_attachments = attachments;
             self.usage = usage;
             self.estimate = estimate;

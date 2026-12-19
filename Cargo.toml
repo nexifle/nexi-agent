@@ -15,7 +15,7 @@ serde_json = "1"
 toml = "1"
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 bytes = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "net", "macros", "process", "io-util", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 png = "0.18"
@@ -26,6 +26,9 @@ rust-agent-tool = "0.2.0"
 futures-executor = "0.3.34"
 tempfile = "3.27.0"
 ring = "0.17"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
 
 [dev-dependencies]
 tiny_http = "0.12"

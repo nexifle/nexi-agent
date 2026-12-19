@@ -1,0 +1,128 @@
+# Example MCP client configuration for Nexi Agent.
+# Copy to ~/.config/nexi-agent/mcp.toml (or $XDG_CONFIG_HOME/nexi-agent/mcp.toml).
+# Nexi reads only this file: no project, session or working-directory fallback.
+# A missing file means no servers. Enabled entries with usable credentials
+# auto-connect in the background when a live interactive session attaches
+# (local mode before provider setup stays passive). CLI `list` and `show`
+# never start servers; `test` probes on demand. Admitted MCP tool calls run
+# automatically without a per-call approval prompt.
+#
+# Server names match [a-z][a-z0-9_-]{0,31}. At most 32 entries and 1 MiB.
+# Unknown fields, mixed transport fields and invalid values reject the whole
+# file; core Nexi stays usable. Nexi rewrites entries with mode 0600 in a 0700
+# directory and serializes cooperating writers through mcp.toml.lock.
+# Replace the example server name, program path, URL and token variable below.
+#
+# Tokens for `auth = { kind = "stored" }`, OAuth sessions, and `"@stored"`
+# values (in stdio `env` or HTTP `headers`) are kept in the credential store,
+# never in this file. Inline credential fields inside `auth` (such as `token`,
+# `client_secret`, `password` or `api_key`) are rejected. Literal values in
+# HTTP `headers` live in this 0600 file; use `"@stored"` or `header_env` to
+# keep secret header values out of `mcp.toml`.
+#
+# Credential storage backend (both optional; omitted when at defaults):
+#   credentials_store = "auto"    # "auto" | "keyring" | "file"
+#   credentials_path = "~/.config/nexi-agent/mcp-auth/credentials.json"
+#
+# In "auto" mode (default), Nexi uses the OS keyring when available (Linux
+# Secret Service via trusted `secret-tool` when DBUS_SESSION_BUS_ADDRESS is
+# set, or macOS login keychain) unless NEXI_DISABLE_KEYCHAIN=1|true, and
+# otherwise falls back to the private 0600 JSON file (for headless Linux, SSH
+# or WSL). "keyring" fails closed without a keyring; "file" always uses the
+# private file. Inspect or change with `nexi mcp credentials`.
+
+version = 1
+# credentials_store = "auto"
+# credentials_path = "~/.config/nexi-agent/mcp-auth/credentials.json"
+
+# stdio server: a local program spoken to over stdin/stdout pipes.
+# `command` is an absolute path, a home-relative `~/...` path, or a bare name
+# resolved through your PATH (ignoring empty, relative, control-character or
+# `..` entries, and falling back to /usr/local/bin, /usr/bin and /bin when none
+# remain). Bare `~`, relative paths with `/` (such as `./` or `../`), `..`
+# components, trailing `/` and control characters are rejected. `args` is
+# literal argv (no shell).
+# `env` maps a child variable to the parent variable name (up to 128 bytes)
+# that holds its value, or to "@stored" to keep it in the credential store and
+# set it later with `nexi mcp login NAME [--child CHILD]` or `/mcp login NAME`.
+# PATH, LD_* and DYLD_* cannot be bound. A stored value is bound to the exact
+# server name, child variable, command, arguments, full environment map and
+# optional `cwd`.
+# `cwd` is optional (absolute or `~/...`, 1–4096 bytes, no control characters,
+# no `..`, no trailing `/` except `/`, omitted when unset). The child starts in
+# `cwd` when set, otherwise in Nexi's current working directory (falling back
+# to your home directory if unavailable), from a cleared environment inheriting
+# only non-empty HOME, LOGNAME, PATH (filtered to absolute directories without
+# `..`, falling back to /usr/local/bin:/usr/bin:/bin), SHELL, TERM and USER
+# (skipping NUL values and shell-function values starting with `()`), plus these
+# bindings (which override any non-blocked inherited variable), and runs with
+# your account privileges.
+[servers.local]
+transport = "stdio"
+command = "/opt/bin/docs-mcp"
+args = ["--read-only"]
+env = { APP_KEY = "LOCAL_MCP_KEY", API_TOKEN = "@stored" }
+# cwd = "~/projects/example"
+enabled = false
+
+# Streamable HTTP server. `https://` anywhere, or `http://` on explicit numeric
+# loopback (for example 127.0.0.1 or [::1], including with auth/OAuth for local
+# development); no userinfo, query, fragment or backslash. Nexi sends auth and
+# headers only to this endpoint and never follows redirects.
+# Authentication kinds:
+#   auth = { kind = "none" }
+#   auth = { kind = "bearer_env", source = "DOCS_TOKEN" }
+#   auth = { kind = "bearer_env", source = "API_KEY", header = "X-API-Key", prefix = "" }
+#   auth = { kind = "stored" }
+#   auth = { kind = "stored", header = "X-API-Key" }
+#   auth = { kind = "oauth" }
+#   auth = { kind = "oauth", client_id = "ID", client_secret_env = "OAUTH_SECRET", scopes = ["read"], callback_port = 8765, login_timeout_secs = 300 }
+# Default `header` is "Authorization" with `prefix = "Bearer "`. A custom
+# `header` defaults to `prefix = ""` unless specified. `client_secret_env`
+# requires `client_id` and names an environment variable (never the secret).
+#
+# Optional extra HTTP headers (up to 32 combined entries; reserved headers such
+# as Host, Content-Type, Accept, mcp-* and case-insensitive duplicates across
+# `headers`, `header_env` and `auth.header` are rejected):
+#   headers = { X-Tenant = "example-tenant", X-Extra = "@stored" }
+#   header_env = { X-Workspace-Key = "WORKSPACE_KEY" }
+[servers.docs]
+transport = "http"
+url = "https://docs.example.org/mcp"
+auth = { kind = "bearer_env", source = "DOCS_TOKEN" }
+enabled = true
+
+# OAuth example: after saving, run `nexi mcp login vaulted [--no-browser]` or
+# `/mcp login vaulted`. Without `client_id`, Nexi uses Dynamic Client
+# Registration when advertised. Tokens live in the credential store.
+[servers.vaulted]
+transport = "http"
+url = "https://vaulted.example.org/mcp"
+auth = { kind = "oauth", scopes = ["read"] }
+enabled = false
+
+# Saved custom-header example: sign in once so you do not have to export the
+# key on every run (`nexi mcp login api`, `--token-stdin`, or `--from-env VAR`).
+# Populate `@stored` headers with `nexi mcp login api --header X-Extra`.
+[servers.api]
+transport = "http"
+url = "https://api.example.org/mcp"
+auth = { kind = "stored", header = "X-API-Key" }
+headers = { X-Tenant = "example-tenant", X-Extra = "@stored" }
+header_env = { X-Trace-Token = "TRACE_TOKEN" }
+enabled = false
+
+# Local development over plain HTTP numeric loopback (auth/OAuth allowed only
+# on explicit loopback like 127.0.0.1 or [::1]):
+# [servers.dev]
+# transport = "http"
+# url = "http://127.0.0.1:8080/mcp"
+# auth = { kind = "oauth", callback_port = 8765 }
+# enabled = false
+
+# Optional fields, shown with their defaults:
+# always_loaded = false         # advertise schemas directly (shared 64 KiB budget; overflow stays in `toolbox`)
+# protocol = "auto"             # "auto" (2026-07-28, fallback to 2025-11-25/06-18/03-26) | "2026-07-28" | "2025-11-25"
+# startup_timeout_ms = 15000    # 100 to 300000
+# call_timeout_ms = 60000       # 100 to 300000
+# allow_tools = ["search"]      # exact original names; omit for all, [] for none
