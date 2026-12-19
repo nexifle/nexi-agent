@@ -334,10 +334,6 @@ impl Inspector {
         (group == id).then_some(index)
     }
 
-    pub(super) fn is_open(&self) -> bool {
-        self.panel.is_some()
-    }
-
     pub(super) fn draw(
         &self,
         frame: &mut String,
@@ -420,14 +416,13 @@ impl History {
                 panel.top = panel.scroll_top(0, old.top as isize);
             }
             inspector.panel = Some(panel);
-            inspector.reveal = true;
         } else {
             inspector.selected = None;
         }
         inspector.epoch = inspector.epoch.wrapping_add(1);
     }
 
-    pub(super) fn reveal_exec(&mut self, visible: usize) {
+    pub(super) fn reveal_exec(&mut self, chat: &Chat, visible: usize) {
         if !std::mem::take(&mut self.inspector.reveal) {
             return;
         }
@@ -449,7 +444,7 @@ impl History {
         let bottom = row + 1 + self.inspector.rows(id);
         let top = self
             .top
-            .unwrap_or_else(|| (self.indexed + self.extra.len()).saturating_sub(visible));
+            .unwrap_or_else(|| self.total_rows(chat).saturating_sub(visible));
         self.top = Some(top.min(row).max(bottom.saturating_sub(visible)));
     }
 }
@@ -1372,5 +1367,127 @@ mod tests {
         let legacy: Action =
             serde_json::from_str(r#"{"name":"exec","target":"a …","state":"Succeeded"}"#).unwrap();
         assert!(detail(&legacy).is_none());
+    }
+
+    #[test]
+    fn open_panel_keeps_auto_follow_at_bottom_and_resumes_after_scroll_or_submit() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        let size = (72, 24);
+        command(&mut chat, "echo first", "line 1\nline 2\nline 3");
+        r.render(&mut chat, size);
+        chat.input(b"\x0f");
+        r.exec_input(&mut chat);
+        r.render(&mut chat, size);
+        assert!(r.history.inspector.selected.is_some());
+        assert_eq!(r.history.top, None);
+
+        for index in 0..30 {
+            chat.messages.push(('●', format!("Message {index}")));
+        }
+        let frame = crate::team::strip_ansi(r.render(&mut chat, size));
+        assert_eq!(r.history.top, None);
+        assert_eq!(r.viewport.top, r.viewport.total - r.viewport.height);
+        assert!(frame.contains("Message 29"), "{frame}");
+
+        // Scrolling up still pauses auto-follow while reading older lines.
+        chat.scroll.push(Scroll::Lines(-6));
+        r.render(&mut chat, size);
+        let pinned = r.viewport.top;
+        assert_eq!(r.history.top, Some(pinned));
+        chat.messages.push(('●', "While scrolled up".into()));
+        r.render(&mut chat, size);
+        assert_eq!(r.viewport.top, pinned);
+        assert_eq!(r.history.top, Some(pinned));
+
+        // Returning to the bottom resumes auto-follow with the panel still open.
+        chat.scroll.push(Scroll::Bottom);
+        r.render(&mut chat, size);
+        assert_eq!(r.history.top, None);
+        chat.messages.push(('●', "After scroll bottom".into()));
+        let frame = crate::team::strip_ansi(r.render(&mut chat, size));
+        assert_eq!(r.history.top, None);
+        assert_eq!(r.viewport.top, r.viewport.total - r.viewport.height);
+        assert!(frame.contains("After scroll bottom"), "{frame}");
+        assert!(r.history.inspector.selected.is_some());
+
+        // Submitting a new prompt while scrolled up resumes auto-follow for streamed output.
+        chat.scroll.push(Scroll::Top);
+        r.render(&mut chat, size);
+        assert_eq!(r.history.top, Some(0));
+        chat.status = Some("test".into());
+        chat.input(b"follow up\r");
+        r.render(&mut chat, size);
+        assert_eq!(r.history.top, None);
+        chat.append_delta("First line\nSecond line\nThird line");
+        let frame = crate::team::strip_ansi(r.render(&mut chat, size));
+        assert_eq!(r.history.top, None);
+        assert_eq!(r.viewport.top, r.viewport.total - r.viewport.height);
+        assert!(frame.contains("Third line"), "{frame}");
+        assert!(r.history.inspector.selected.is_some());
+    }
+
+    #[test]
+    fn opening_panel_while_waiting_preserves_auto_follow_and_tail() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        let size = (72, 24);
+        for index in 0..30 {
+            chat.messages.push(('●', format!("Earlier {index}")));
+        }
+        chat.waiting = true;
+        command(&mut chat, "echo latest", "ok\ndone");
+        let before = crate::team::strip_ansi(r.render(&mut chat, size));
+        assert!(before.contains("Thinking"), "{before}");
+        assert_eq!(r.history.top, None);
+
+        chat.input(b"\x0f");
+        r.exec_input(&mut chat);
+        let opened = crate::team::strip_ansi(r.render(&mut chat, size));
+        assert!(r.history.inspector.selected.is_some());
+        assert!(opened.contains("Ran ▾ echo latest"), "{opened}");
+        assert!(opened.contains("Thinking"), "{opened}");
+        assert_eq!(r.history.top, None);
+        assert_eq!(r.viewport.top, r.viewport.total - r.viewport.height);
+
+        command(&mut chat, "echo next", "next");
+        let after = crate::team::strip_ansi(r.render(&mut chat, size));
+        assert_eq!(r.history.top, None);
+        assert_eq!(r.viewport.top, r.viewport.total - r.viewport.height);
+        assert!(after.contains("echo next"), "{after}");
+    }
+
+    #[test]
+    fn open_panel_does_not_re_reveal_or_pause_follow_on_layout_change() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        let size = (72, 24);
+        command(&mut chat, "echo old", "old 1\nold 2\nold 3");
+        r.render(&mut chat, size);
+        chat.input(b"\x0f");
+        r.exec_input(&mut chat);
+        r.render(&mut chat, size);
+        assert!(r.history.inspector.selected.is_some());
+
+        for index in 0..40 {
+            chat.messages.push(('●', format!("Later {index}")));
+        }
+        r.render(&mut chat, size);
+        chat.scroll.push(Scroll::Bottom);
+        r.render(&mut chat, size);
+
+        // Growing the composer shrinks the chat viewport height without yanking to the old panel.
+        chat.input(b"draft 1\x0adraft 2");
+        let multiline = crate::team::strip_ansi(r.render(&mut chat, size));
+        assert_eq!(r.history.top, None);
+        assert_eq!(r.viewport.top, r.viewport.total - r.viewport.height);
+        assert!(multiline.contains("Later 39"), "{multiline}");
+
+        // Resizing keeps following the bottom while preserving the open panel selection.
+        let resized = crate::team::strip_ansi(r.render(&mut chat, (60, 20)));
+        assert_eq!(r.history.top, None);
+        assert_eq!(r.viewport.top, r.viewport.total - r.viewport.height);
+        assert!(resized.contains("Later 39"), "{resized}");
+        assert!(r.history.inspector.selected.is_some());
     }
 }

@@ -825,6 +825,11 @@ impl History {
         (sep, rows)
     }
 
+    fn total_rows(&self, chat: &Chat) -> usize {
+        let (sep, tail) = self.virtual_tail_count(chat);
+        self.indexed + self.extra.len() + sep + tail
+    }
+
     fn virtual_row(&self, chat: &Chat, i: usize) -> Option<VirtualRow> {
         let base = self.indexed + self.extra.len();
         let rel = i.checked_sub(base)?;
@@ -855,8 +860,7 @@ impl History {
         // blank row above it unless the block above already ends in a
         // base-background blank row (a user bubble's tinted bottom padding does
         // not count).
-        let (sep, tail) = self.virtual_tail_count(chat);
-        let total = self.indexed + self.extra.len() + sep + tail;
+        let total = self.total_rows(chat);
         let max = total.saturating_sub(height);
         let mut top = self.top.unwrap_or(max).min(max);
         let composer = &mut chat.composer;
@@ -938,7 +942,7 @@ impl History {
             .min(max);
         }
 
-        self.top = (top < max || self.inspector.is_open()).then_some(top);
+        self.top = (top < max).then_some(top);
         (top, total)
     }
 
@@ -2170,7 +2174,7 @@ impl Renderer {
             .layout_exec(chat, chat_cols, visible, chat_width);
         self.history
             .update(chat, chat_width, rows >= 8 && cols >= 10 && visible > 1);
-        self.history.reveal_exec(visible);
+        self.history.reveal_exec(chat, visible);
         self.history.reveal_activity(visible);
         let (top, total) = self.history.position(
             chat,
