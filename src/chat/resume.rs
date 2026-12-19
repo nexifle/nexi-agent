@@ -442,6 +442,17 @@ mod tests {
         for post_turn in [false, true] {
             let mut chat = new_chat(root.path());
             chat.input(b"first task\r");
+            if post_turn {
+                chat.progress(crate::llm::Progress::AnswerReady {
+                    text: "done".into(),
+                    usage: Usage {
+                        input: Some(70_000),
+                        output: Some(10),
+                        ..Default::default()
+                    },
+                    estimate: Estimate::default(),
+                });
+            }
             chat.progress(crate::llm::Progress::Compacted {
                 before: 70_000,
                 after: 4_000,

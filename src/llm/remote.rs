@@ -59,6 +59,9 @@ fn collect(
     let (response, usage) = if reader.fill_buf()?.first() == Some(&b'{') {
         let response: Value = serde_json::from_reader(reader)?;
         let usage = Usage::parse(&response["usage"]);
+        if usage != Usage::default() {
+            live("", usage, 0)?;
+        }
         (response, usage)
     } else {
         let mut data = String::new();
@@ -254,6 +257,30 @@ mod tests {
     }
 
     #[test]
+    fn reports_usage_before_rejecting_a_json_checkpoint() {
+        let response = json!({
+            "output": [{"type": "compaction", "encrypted_content": ""}],
+            "usage": {"input_tokens": 100, "output_tokens": 23}
+        })
+        .to_string();
+        let mut updates = Vec::new();
+        let result = collect(response.as_bytes(), &mut |_, usage, _| {
+            updates.push(usage);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            updates,
+            [Usage {
+                input: Some(100),
+                output: Some(23),
+                total: Some(123),
+                cached: None,
+            }]
+        );
+    }
+
+    #[test]
     fn merges_usage_snapshots_when_completion_omits_usage() {
         let stream = concat!(
             "data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":50}}}}\n\n",
@@ -318,7 +345,7 @@ mod tests {
             assert_eq!(actual, expected);
             request.respond(tiny_http::Response::from_string(concat!(
                 "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n\n",
-                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"new\"}}\n\n",
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"new\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":5}}\n\n",
                 "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"total_tokens\":123}}}\n\n"
             ))).unwrap();
         });
@@ -329,9 +356,10 @@ mod tests {
         })
         .unwrap();
         worker.join().unwrap();
-        assert_eq!(live.len(), 1);
+        assert_eq!(live.len(), 2);
         assert_eq!(live[0].0, "");
-        assert_eq!(live[0].1.total, Some(123));
+        assert_eq!(live[0].1.output, Some(5));
+        assert_eq!(live[1].1.output, Some(23));
         assert_eq!(
             items,
             vec![
@@ -341,6 +369,7 @@ mod tests {
             ]
         );
         assert_eq!(reply.usage.total, Some(123));
+        assert_eq!(reply.usage.output, Some(23));
         assert!(reply.text.is_empty());
     }
 }

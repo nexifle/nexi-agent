@@ -525,17 +525,14 @@ impl Session {
                         publish(Event::Delta(delta.to_owned(), usage, estimate))
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
-                    |progress| {
+                    |mut progress| {
                         use crate::llm::Progress;
-                        match progress {
-                            Progress::Compacting => {
-                                answer_elapsed = Some(elapsed.get());
-                                prompt_tokens.set(None);
-                            }
-                            Progress::Compacted {
-                                post_turn: false, ..
-                            } => answer_elapsed = None,
-                            _ => {}
+                        if let Progress::AnswerReady { estimate, .. } = &mut progress {
+                            estimate.elapsed = elapsed.get();
+                            answer_elapsed = Some(estimate.elapsed);
+                        }
+                        if matches!(progress, Progress::Compacting) {
+                            prompt_tokens.set(None);
                         }
                         if matches!(
                             progress,
@@ -769,7 +766,8 @@ impl Session {
                     id,
                     event @ (Event::RequestUsage(_, _)
                     | Event::Progress(
-                        crate::llm::Progress::Compacted { .. }
+                        crate::llm::Progress::AnswerReady { .. }
+                        | crate::llm::Progress::Compacted { .. }
                         | crate::llm::Progress::Steered { .. },
                     )),
                 )) if self.stopping.get() && id + 1 == generation => {
@@ -986,6 +984,59 @@ mod tests {
     }
 
     #[test]
+    fn stopping_post_turn_compaction_before_poll_keeps_buffered_answer_and_usage() {
+        use std::time::{Duration, Instant};
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut config = http_config(&format!("http://{}/v1", server.server_addr()));
+        config.model_post_turn_compact_threshold_percent = 50;
+        let session = Session::from_parts(config, None).unwrap();
+        session
+            .send(Prompt {
+                text: "task".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let receive = || {
+            server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap()
+        };
+        receive().respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"finished answer"}}],"usage":{"prompt_tokens":69990,"completion_tokens":10}}"#
+        )).unwrap();
+        // Hold the maintenance response until cancellation. All answer events
+        // are now queued under the generation that Esc is about to retire.
+        let _summary = receive();
+        session.stop();
+        let mut chat = crate::chat::Chat::default();
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            match session.poll().unwrap() {
+                Some(Event::Progress(progress)) => chat.progress(progress),
+                Some(Event::Finished(result)) => {
+                    chat.finish(result);
+                    break;
+                }
+                None => thread::sleep(Duration::from_millis(5)),
+                _ => panic!("unexpected event after stop"),
+            }
+        }
+        assert_eq!(
+            chat.messages,
+            [
+                ('●', "finished answer".into()),
+                ('!', "Stopped by user".into())
+            ]
+        );
+        assert_eq!(chat.totals.total(), Some(70_000));
+        assert_eq!(chat.totals.last_input, Some(69_990));
+        assert_eq!(chat.displayed_totals(), chat.totals);
+    }
+
+    #[test]
     fn post_turn_compaction_starts_its_own_stream_timing() {
         use crate::llm::Progress;
         use std::time::Duration;
@@ -1031,6 +1082,14 @@ mod tests {
                 .recv_timeout(Duration::from_secs(3))
                 .unwrap();
             match event {
+                Event::Progress(Progress::AnswerReady { estimate, .. }) => {
+                    // A single text delta has no measurable interval. Neither
+                    // provider usage nor the answer boundary counts as output.
+                    assert_eq!(estimate.elapsed, Duration::ZERO);
+                }
+                Event::Delta(text, _, _) if !compacting => {
+                    assert!(text.is_empty() || text == "first answer")
+                }
                 Event::Progress(Progress::Compacting) => compacting = true,
                 Event::Delta(text, _, estimate) if compacting && estimate.output.is_some() => {
                     assert!(text.is_empty());

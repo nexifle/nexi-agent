@@ -663,12 +663,8 @@ pub struct Chat {
     pub context_window: Option<u64>,
     /// An automatic compaction is in progress.
     pub compacting: bool,
-    /// A post-turn notice waiting for an answer without streamed text.
-    post_turn_notice: Option<(char, String)>,
-    /// The final reply predates the checkpoint and must not overwrite its context.
-    post_turn_checkpoint: bool,
-    /// The answer is still pending while the summary request streams separately.
-    summary_usage: SessionUsage,
+    /// Already counted and rendered before optional maintenance started.
+    completed_answer: Option<(Usage, Estimate)>,
     pub workdir: String,
     pub usage: Usage,
     pub estimate: Estimate,
@@ -1120,31 +1116,23 @@ impl Chat {
     }
 
     pub fn displayed_totals(&self) -> SessionUsage {
-        self.totals.plus(self.in_flight).plus(self.summary_usage)
+        self.totals.plus(self.in_flight)
     }
 
     pub fn update_usage(&mut self, usage: Usage, estimate: Estimate) {
         self.usage = usage;
         self.estimate = estimate;
-        let snapshot = SessionUsage::from_request(usage, estimate);
-        if self.compacting {
-            self.summary_usage = snapshot;
-        } else {
-            self.in_flight = snapshot;
-        }
+        self.in_flight = SessionUsage::from_request(usage, estimate);
     }
 
     pub fn commit_usage(&mut self, usage: Usage, estimate: Estimate) {
         self.usage = usage;
         self.estimate = estimate;
+        self.in_flight = SessionUsage::default();
         let mut request = SessionUsage::from_request(usage, estimate);
-        if self.compacting {
-            self.summary_usage = SessionUsage::default();
-        } else {
-            self.in_flight = SessionUsage::default();
-            if self.post_turn_checkpoint {
-                request.last_input = None;
-            }
+        if self.compacting || self.completed_answer.is_some() {
+            // Only a successful checkpoint replaces the active context.
+            request.last_input = None;
         }
         self.totals.add(request);
     }
@@ -1152,7 +1140,6 @@ impl Chat {
     pub fn reset_cache(&mut self) {
         self.totals.reset_cache();
         self.in_flight.reset_cache();
-        self.summary_usage.reset_cache();
     }
 
     /// Update the active cache target. Resets cache counters and returns `true`
@@ -1168,7 +1155,6 @@ impl Chat {
             self.totals.last_input = None;
             self.totals.last_input_estimated = false;
             self.in_flight.last_input = None;
-            self.summary_usage.last_input = None;
             self.reset_cache();
         }
         self.cache_target = Some(next);
@@ -1179,14 +1165,19 @@ impl Chat {
         self.cache_target.as_ref()
     }
 
-    fn compaction_notice(&mut self, notice: (char, String), post_turn: bool) {
-        if post_turn && self.streaming.is_none() {
-            self.post_turn_notice = Some(notice);
+    fn commit_answer(
+        &mut self,
+        partial: Option<usize>,
+        text: &str,
+        usage: Usage,
+        estimate: Estimate,
+    ) {
+        self.commit_usage(usage, estimate);
+        if let Some(id) = partial {
+            self.journal.changed(id);
+            self.messages[id].1 = clean(text);
         } else {
-            if notice.0 == '!' {
-                self.scroll.push(Scroll::Bottom);
-            }
-            self.messages.push(notice);
+            self.messages.push(('●', clean(text)));
         }
     }
 
@@ -1197,42 +1188,40 @@ impl Chat {
             self.journal.changed(id);
         }
         match event {
+            Progress::AnswerReady {
+                text,
+                usage,
+                estimate,
+            } => {
+                let partial = self.streaming.take();
+                self.commit_answer(partial, &text, usage, estimate);
+                self.completed_answer = Some((usage, estimate));
+            }
             Progress::Compacting => {
                 self.compacting = true;
                 self.estimate.elapsed = std::time::Duration::ZERO;
             }
-            Progress::Compacted {
-                before,
-                after,
-                post_turn,
-            } => {
+            Progress::Compacted { before, after, .. } => {
                 self.compacting = false;
                 self.totals.last_input = Some(after);
                 self.totals.last_input_estimated = true;
-                self.in_flight.last_input = None;
-                self.post_turn_checkpoint = post_turn;
-                self.compaction_notice(
-                    (
-                        '·',
-                        format!(
-                            "Context compacted automatically · {} → ~{} tokens",
-                            crate::config::format_context(before),
-                            crate::config::format_context(after)
-                        ),
+                self.messages.push((
+                    '·',
+                    format!(
+                        "Context compacted automatically · {} → ~{} tokens",
+                        crate::config::format_context(before),
+                        crate::config::format_context(after)
                     ),
-                    post_turn,
-                );
+                ));
             }
             Progress::CompactionFailed(error) => {
-                self.summary_usage = SessionUsage::default();
+                self.in_flight = SessionUsage::default();
                 self.compacting = false;
-                self.compaction_notice(
-                    (
-                        '!',
-                        clean(&format!("Automatic context compaction failed: {error}")),
-                    ),
-                    true,
-                );
+                self.messages.push((
+                    '!',
+                    clean(&format!("Automatic context compaction failed: {error}")),
+                ));
+                self.scroll.push(Scroll::Bottom);
             }
             Progress::Calling(calls) => {
                 // Trim trailing blank lines emitted before tool_calls (e.g.
@@ -1453,25 +1442,21 @@ impl Chat {
         self.stopping = false;
         self.cancel_steer_requested = 0;
         let partial = self.detach_turn();
-        self.summary_usage = SessionUsage::default();
-        let notice = self.post_turn_notice.take();
+        let completed = self.completed_answer.take();
+        if let Some((usage, estimate)) = completed {
+            self.in_flight = SessionUsage::default();
+            self.usage = usage;
+            self.estimate = estimate;
+        }
         match result {
             Ok(reply) => {
-                self.commit_usage(reply.usage, reply.estimate);
-                self.post_turn_checkpoint = false;
+                if completed.is_none() {
+                    self.commit_answer(partial, &reply.text, reply.usage, reply.estimate);
+                }
                 self.effort = self
                     .active_effort_override()
                     .map(|level| level.as_str().to_owned())
                     .or(reply.effort);
-                if let Some(id) = partial {
-                    self.journal.changed(id);
-                    self.messages[id].1 = clean(&reply.text);
-                } else {
-                    self.messages.push(('●', clean(&reply.text)));
-                }
-                if let Some(notice) = notice {
-                    self.compaction_notice(notice, false);
-                }
                 if !self.steers.is_empty() && self.status.is_some() {
                     let pending = std::mem::take(&mut self.steers);
                     let mut prompts = Vec::with_capacity(pending.len());
@@ -1486,10 +1471,6 @@ impl Chat {
             }
             Err(error) => {
                 self.in_flight = SessionUsage::default();
-                self.post_turn_checkpoint = false;
-                if let Some(notice) = notice {
-                    self.compaction_notice(notice, false);
-                }
                 self.messages.push(('!', clean(&error.to_string())));
                 // Return any undelivered steering messages to the composer in order.
                 while let Some(steer) = self.steers.pop() {
@@ -2814,6 +2795,11 @@ mod tests {
             },
         );
         chat.append_delta("partial answer");
+        chat.progress(Progress::AnswerReady {
+            text: "answered".into(),
+            usage,
+            estimate: chat.estimate,
+        });
         chat.progress(Progress::Compacting);
         assert!(chat.estimate.rate(500).is_none());
         assert_eq!(chat.displayed_totals().total(), Some(120_500));
@@ -2926,10 +2912,18 @@ mod tests {
             ),
         ] {
             let mut chat = Chat::default();
+            chat.progress(Progress::AnswerReady {
+                text: "answer from JSON".into(),
+                usage: Usage::default(),
+                estimate: Estimate::default(),
+            });
             chat.progress(Progress::Compacting);
             chat.progress(event);
             assert!(!chat.compacting);
-            assert!(chat.messages.is_empty());
+            assert_eq!(
+                chat.messages,
+                [('●', "answer from JSON".into()), notice.clone()]
+            );
 
             chat.finish(Ok(Reply {
                 estimate: Estimate::default(),
@@ -2942,16 +2936,21 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_turn_flushes_a_deferred_compaction_notice_once() {
+    fn interrupted_maintenance_keeps_the_answer_and_notice_once() {
         use crate::llm::Progress;
 
         let mut chat = Chat::default();
+        chat.progress(Progress::AnswerReady {
+            text: "first answer".into(),
+            usage: Usage::default(),
+            estimate: Estimate::default(),
+        });
         chat.progress(Progress::Compacted {
             before: 120_000,
             after: 24_000,
             post_turn: true,
         });
-        assert!(chat.messages.is_empty());
+        assert_eq!(chat.messages.len(), 2);
 
         chat.finish(Err(anyhow::anyhow!("Stopped by user")));
         chat.finish(Ok(Reply {
@@ -2963,6 +2962,7 @@ mod tests {
         assert_eq!(
             chat.messages,
             [
+                ('●', "first answer".into()),
                 (
                     '·',
                     "Context compacted automatically · 120K → ~24K tokens".into()

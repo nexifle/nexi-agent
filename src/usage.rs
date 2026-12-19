@@ -49,6 +49,11 @@ impl Usage {
         self.input = next.input.or(self.input);
         self.output = next.output.or(self.output);
         self.cached = next.cached.or(self.cached);
+        // When the provider reports only a new total, keep the known input
+        // count and reconcile the cumulative output with the new total.
+        if let (Some(total), Some(input), None) = (next.total, self.input, next.output) {
+            self.output = total.checked_sub(input);
+        }
         self.total = next
             .total
             .or_else(|| self.input?.checked_add(self.output?))

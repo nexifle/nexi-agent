@@ -661,8 +661,9 @@ impl Llm {
             self.auto_compact(tools, &target, progress, usage, live)
         };
         if self.policy.due(tools.context.borrow().window, false) {
-            compact(&body, false, &mut progress, &mut on_intermediate, &mut emit)
-                .context("Automatic context compaction failed")?;
+            compact(&body, false, &mut progress, &mut on_intermediate, &mut emit).map_err(
+                |error| anyhow::anyhow!("Automatic context compaction failed: {error:#}"),
+            )?;
         }
         let archive = |items: Vec<Value>, observations: &[context::Observation]| {
             tools.context.borrow_mut().ingest(
@@ -753,8 +754,9 @@ impl Llm {
             tools.reconcile_mcp();
             body[key].as_array_mut().unwrap().truncate(prefix);
             if continuation && self.policy.due(tools.context.borrow().window, false) {
-                compact(&body, false, &mut progress, &mut on_intermediate, &mut emit)
-                    .context("Automatic context compaction failed")?;
+                compact(&body, false, &mut progress, &mut on_intermediate, &mut emit).map_err(
+                    |error| anyhow::anyhow!("Automatic context compaction failed: {error:#}"),
+                )?;
             }
             continuation = true;
             let initial_steers = tools.take_steers();
@@ -897,9 +899,16 @@ impl Llm {
                         .ingest(&Message::Assistant(reply.text.clone()), &[])?;
                     if self.policy.due(tools.context.borrow().window, true) {
                         body[key].as_array_mut().unwrap().truncate(prefix);
-                        // Publish the complete answer snapshot even for buffered JSON.
-                        // The UI keeps it live until the final reply is committed.
-                        emit("", reply.usage, reply.estimated_output())?;
+                        progress(Progress::AnswerReady {
+                            text: reply.text.clone(),
+                            usage: reply.usage,
+                            estimate: crate::usage::Estimate::fallback(
+                                reply.usage,
+                                Some(estimate),
+                                reply.estimated_output(),
+                                Duration::ZERO,
+                            ),
+                        })?;
                         // Optional maintenance must not discard the completed answer.
                         if let Err(error) =
                             compact(&body, true, &mut progress, &mut on_intermediate, &mut emit)
@@ -1351,6 +1360,53 @@ mod tests {
             assert!(error.contains(&format!("reason {expected}")), "{error}");
             assert_eq!(error.contains("after 1 retry"), expected == 2);
         }
+    }
+
+    #[test]
+    fn required_compaction_reports_the_provider_error() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = bare_provider();
+        provider.base_url = format!("http://{}/v1", server.server_addr());
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        tools.context.borrow_mut().window.observe(
+            &Reply {
+                estimate: Default::default(),
+                text: String::new(),
+                usage: Usage {
+                    total: Some(128_000),
+                    ..Default::default()
+                },
+                effort: None,
+            },
+            0,
+        );
+        let worker = std::thread::spawn(move || {
+            Llm::new(&provider, "test")
+                .unwrap()
+                .turn(&[], &tools, |_, _| Ok(()), |_| Ok(()))
+        });
+        server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap()
+            .respond(
+                Response::from_string(
+                    json!({"error":{"message":"Summary generation was rejected"}}).to_string(),
+                )
+                .with_status_code(400),
+            )
+            .unwrap();
+        let error = worker.join().unwrap().err().expect("the turn fails");
+        let message = error.to_string();
+        assert!(
+            message.starts_with("Automatic context compaction failed: "),
+            "{message}"
+        );
+        assert!(
+            message.contains("Summary generation was rejected"),
+            "{message}"
+        );
     }
 
     #[test]

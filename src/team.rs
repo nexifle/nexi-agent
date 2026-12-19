@@ -1595,7 +1595,8 @@ impl Member {
             }
             Progress::CompactionFailed(error) => format!("Compaction failed · {error}"),
             Progress::Superseded => String::new(),
-            Progress::Calling(_)
+            Progress::AnswerReady { .. }
+            | Progress::Calling(_)
             | Progress::ExecOutput(_)
             | Progress::McpDetail(_)
             | Progress::Steered { .. }

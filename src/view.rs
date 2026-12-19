@@ -6096,7 +6096,11 @@ mod tests {
         let mut chat = Chat::default();
         chat.status = Some("(Test) flash".into());
         chat.context_window = Some(200_000);
-        chat.commit_usage(usage, Estimate::default());
+        chat.progress(Progress::AnswerReady {
+            text: "answered".into(),
+            usage,
+            estimate: Estimate::default(),
+        });
         assert!(
             usage_details(&chat).contains("\nContext       60% (120000 / 200000)"),
             "{}",

@@ -459,6 +459,7 @@ fn main() -> anyhow::Result<()> {
                 match event {
                     session::Event::Progress(progress) => {
                         let before = chat.messages.len();
+                        save |= matches!(progress, llm::Progress::AnswerReady { .. });
                         chat.progress(progress);
                         if chat.messages.len() != before {
                             save = true;

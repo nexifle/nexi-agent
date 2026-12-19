@@ -31,6 +31,12 @@ pub struct McpDetail {
 /// Progress is local to the transcript. Keep command output out of team logs.
 #[derive(Debug, PartialEq)]
 pub enum Progress {
+    /// The answer is committed before optional maintenance can be cancelled.
+    AnswerReady {
+        text: String,
+        usage: crate::usage::Usage,
+        estimate: crate::usage::Estimate,
+    },
     /// Automatic compaction started: the active history is being summarized.
     Compacting,
     /// Automatic compaction replaced the active history. `before` and `after`

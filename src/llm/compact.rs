@@ -112,9 +112,24 @@ impl Llm {
         let result = if self.api == Api::Responses {
             // Negotiate remote compaction optimistically. Unsupported Responses
             // endpoints transparently fall back to local handoff generation.
-            match remote::summarize(self, tools, snapshot.clone(), target.prefix, live) {
+            let mut remote_usage = Usage::default();
+            let remote = remote::summarize(
+                self,
+                tools,
+                snapshot.clone(),
+                target.prefix,
+                &mut |text, reported, output| {
+                    remote_usage = reported;
+                    live(text, reported, output)
+                },
+            );
+            match remote {
                 Ok(result) => Ok(result),
                 Err(remote_error) if !tools.cancelled() => {
+                    // Local live updates replace the remote request's snapshot.
+                    if remote_usage != Usage::default() {
+                        usage(remote_usage, 0)?;
+                    }
                     let users = tools.context.borrow().user_texts()?;
                     local::summarize(self, tools, snapshot, target.mode, users, live)
                         .map_err(|local_error| {
@@ -486,5 +501,93 @@ mod tests {
         assert_eq!(committed[0].input, Some(4_500));
         assert_eq!(committed[0].output, Some(20));
         assert_eq!(committed[0].total, Some(4_520));
+    }
+
+    #[test]
+    fn commits_reported_remote_usage_before_local_fallback() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api":"responses", "models":["test"],
+            "base_url":format!("http://{}/v1", server.server_addr())
+        }))
+        .unwrap();
+        let worker = std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let tools = Tools::new(dir.path()).unwrap();
+            let client = Llm::new(&provider, "test").unwrap();
+            let base = json!({"model":"test","input":[],"stream":true});
+            let events = std::cell::RefCell::new(Vec::new());
+            client
+                .auto_compact(
+                    &tools,
+                    &Rewrite {
+                        base: &base,
+                        prefix: 0,
+                        mode: Tristate::Auto,
+                        post_turn: false,
+                    },
+                    &mut |_| Ok(()),
+                    &mut |usage, output| {
+                        events.borrow_mut().push(("commit", usage, output));
+                        Ok(())
+                    },
+                    &mut |text, usage, output| {
+                        assert!(text.is_empty());
+                        events.borrow_mut().push(("live", usage, output));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            events.into_inner()
+        });
+        let receive = || {
+            server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap()
+        };
+        let mut remote = receive();
+        let body: Value = serde_json::from_reader(remote.as_reader()).unwrap();
+        assert_eq!(
+            body["input"].as_array().unwrap().last().unwrap()["type"],
+            "compaction_trigger"
+        );
+        remote
+            .respond(Response::from_string(
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":7}}}\n\n",
+            ))
+            .unwrap();
+        let mut local = receive();
+        let body: Value = serde_json::from_reader(local.as_reader()).unwrap();
+        assert!(
+            body["input"]
+                .to_string()
+                .contains("CONTEXT CHECKPOINT COMPACTION")
+        );
+        local
+            .respond(Response::from_string(concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"private summary\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":9}}}\n\n",
+            )))
+            .unwrap();
+        let events = worker.join().unwrap();
+        let remote_usage = Usage {
+            input: Some(100),
+            output: Some(7),
+            total: Some(107),
+            cached: None,
+        };
+        let local_usage = Usage {
+            input: Some(120),
+            output: Some(9),
+            total: Some(129),
+            cached: None,
+        };
+        assert_eq!(
+            events[..2],
+            [("live", remote_usage, 0), ("commit", remote_usage, 0)]
+        );
+        assert!(events[2..].iter().any(|(kind, _, _)| *kind == "live"));
+        assert_eq!(events.last(), Some(&("commit", local_usage, 0)));
     }
 }
