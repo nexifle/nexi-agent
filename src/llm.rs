@@ -650,17 +650,18 @@ impl Llm {
         let compact = |body: &Value,
                        post_turn: bool,
                        progress: &mut dyn FnMut(Progress) -> Result<()>,
-                       usage: &mut dyn FnMut(Usage, u64) -> Result<()>| {
+                       usage: &mut dyn FnMut(Usage, u64) -> Result<()>,
+                       live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>| {
             let target = compact::Rewrite {
                 base: body,
                 prefix,
                 mode,
                 post_turn,
             };
-            self.auto_compact(tools, &target, progress, usage)
+            self.auto_compact(tools, &target, progress, usage, live)
         };
         if self.policy.due(tools.context.borrow().window, false) {
-            compact(&body, false, &mut progress, &mut on_intermediate)
+            compact(&body, false, &mut progress, &mut on_intermediate, &mut emit)
                 .context("Automatic context compaction failed")?;
         }
         let archive = |items: Vec<Value>, observations: &[context::Observation]| {
@@ -752,7 +753,7 @@ impl Llm {
             tools.reconcile_mcp();
             body[key].as_array_mut().unwrap().truncate(prefix);
             if continuation && self.policy.due(tools.context.borrow().window, false) {
-                compact(&body, false, &mut progress, &mut on_intermediate)
+                compact(&body, false, &mut progress, &mut on_intermediate, &mut emit)
                     .context("Automatic context compaction failed")?;
             }
             continuation = true;
@@ -898,7 +899,7 @@ impl Llm {
                         body[key].as_array_mut().unwrap().truncate(prefix);
                         // Optional maintenance must not discard the completed answer.
                         if let Err(error) =
-                            compact(&body, true, &mut progress, &mut on_intermediate)
+                            compact(&body, true, &mut progress, &mut on_intermediate, &mut emit)
                             && !tools.cancelled()
                         {
                             progress(Progress::CompactionFailed(format!("{error:#}")))?;

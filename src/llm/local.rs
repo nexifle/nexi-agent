@@ -21,6 +21,7 @@ pub(super) fn summarize(
     mut body: Value,
     mode: Tristate,
     users: Vec<String>,
+    live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
 ) -> Result<(Vec<Value>, Reply)> {
     let api = client.api;
     let key = api.input_key();
@@ -38,11 +39,13 @@ pub(super) fn summarize(
             member.check()?;
         }
         let mut calls = Calls::default();
+        // The summary text must never reach the transcript, but its token usage
+        // still drives the live footer counter while compaction is running.
         match client.request_once(
             &mut body,
             mode,
             &mut calls,
-            |_, _, _| Ok(()),
+            |_, usage, output| live("", usage, output),
             |_| Ok(()),
             &tools.cancel,
         ) {

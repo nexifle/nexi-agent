@@ -8,6 +8,7 @@ pub(super) fn summarize(
     tools: &Tools,
     mut body: Value,
     prefix: usize,
+    live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
 ) -> Result<(Vec<Value>, Reply)> {
     ensure!(
         client.api == Api::Responses,
@@ -30,7 +31,7 @@ pub(super) fn summarize(
                 .unwrap_or("Remote compaction failed")
         );
     }
-    let result = collect(BufReader::new(session.reader(response)));
+    let result = collect(BufReader::new(session.reader(response)), live);
     session.check()?;
     let (checkpoint, mut reply) = result?;
     reply.effort = reply.effort.or_else(|| client.effort.clone());
@@ -43,7 +44,10 @@ pub(super) fn summarize(
 
 // Unlike a normal turn, a successful compaction needs no text. Never execute
 // tool calls or install assistant messages emitted alongside the checkpoint.
-fn collect(mut reader: impl BufRead) -> Result<(Value, Reply)> {
+fn collect(
+    mut reader: impl BufRead,
+    live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
+) -> Result<(Value, Reply)> {
     while reader
         .fill_buf()?
         .first()
@@ -58,6 +62,7 @@ fn collect(mut reader: impl BufRead) -> Result<(Value, Reply)> {
         let mut data = String::new();
         let mut event = String::new();
         let mut completed = None;
+        let mut seen_usage = Usage::default();
         for line in reader.lines().chain(std::iter::once(Ok(String::new()))) {
             let line = line?;
             if let Some(value) = line.strip_prefix("data:") {
@@ -70,6 +75,16 @@ fn collect(mut reader: impl BufRead) -> Result<(Value, Reply)> {
                     break;
                 }
                 let mut chunk: Value = serde_json::from_str(&data)?;
+                let usage = Usage::parse(
+                    chunk["response"]
+                        .get("usage")
+                        .filter(|v| !v.is_null())
+                        .unwrap_or(&chunk["usage"]),
+                );
+                if usage != Usage::default() && usage != seen_usage {
+                    seen_usage = usage;
+                    live("", usage, 0)?;
+                }
                 match chunk["type"].as_str().unwrap_or(&event) {
                     "response.output_item.done" if chunk["item"]["type"] == "compaction" => {
                         ensure!(checkpoint.is_none(), "Expected exactly one compaction item");
@@ -221,12 +236,13 @@ mod tests {
     fn refuses_duplicate_or_unfinished_checkpoints() {
         let item = json!({"type":"compaction","encrypted_content":"checkpoint"});
         let repeated = json!({"output":[item, item]}).to_string();
-        assert!(collect(repeated.as_bytes()).is_err());
+        let mut live = |_: &str, _: Usage, _: u64| Ok(());
+        assert!(collect(repeated.as_bytes(), &mut live).is_err());
         let stream =
             format!("data: {{\"type\":\"response.output_item.done\",\"item\":{item}}}\n\n");
-        assert!(collect(stream.as_bytes()).is_err());
+        assert!(collect(stream.as_bytes(), &mut live).is_err());
         let json = json!({"output":[item]}).to_string();
-        assert_eq!(collect(json.as_bytes()).unwrap().0, item);
+        assert_eq!(collect(json.as_bytes(), &mut live).unwrap().0, item);
     }
 
     #[test]
@@ -269,8 +285,16 @@ mod tests {
                 "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"total_tokens\":123}}}\n\n"
             ))).unwrap();
         });
-        let (items, reply) = summarize(&client, &tools, body, 1).unwrap();
+        let mut live = Vec::new();
+        let (items, reply) = summarize(&client, &tools, body, 1, &mut |text, usage, output| {
+            live.push((text.to_owned(), usage, output));
+            Ok(())
+        })
+        .unwrap();
         worker.join().unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].0, "");
+        assert_eq!(live[0].1.total, Some(123));
         assert_eq!(
             items,
             vec![

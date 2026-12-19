@@ -99,6 +99,7 @@ impl Llm {
         target: &Rewrite,
         progress: &mut dyn FnMut(Progress) -> Result<()>,
         usage: &mut dyn FnMut(Usage, u64) -> Result<()>,
+        live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
     ) -> Result<()> {
         ensure!(!tools.cancelled(), "Stopped by user");
         let before = tools.context.borrow().window.active;
@@ -111,21 +112,22 @@ impl Llm {
         let result = if self.api == Api::Responses {
             // Negotiate remote compaction optimistically. Unsupported Responses
             // endpoints transparently fall back to local handoff generation.
-            match remote::summarize(self, tools, snapshot.clone(), target.prefix) {
+            match remote::summarize(self, tools, snapshot.clone(), target.prefix, live) {
                 Ok(result) => Ok(result),
                 Err(remote_error) if !tools.cancelled() => {
                     let users = tools.context.borrow().user_texts()?;
-                    local::summarize(self, tools, snapshot, target.mode, users).map_err(|local_error| {
-                        anyhow::anyhow!(
-                            "Remote compaction unavailable ({remote_error:#}); local compaction failed: {local_error:#}"
-                        )
-                    })
+                    local::summarize(self, tools, snapshot, target.mode, users, live)
+                        .map_err(|local_error| {
+                            anyhow::anyhow!(
+                                "Remote compaction unavailable ({remote_error:#}); local compaction failed: {local_error:#}"
+                            )
+                        })
                 }
                 Err(error) => Err(error),
             }
         } else {
             let users = tools.context.borrow().user_texts()?;
-            local::summarize(self, tools, snapshot, target.mode, users)
+            local::summarize(self, tools, snapshot, target.mode, users, live)
         };
         // A failure is reported by the caller: a required compaction adds the
         // context and fails the turn, an optional one keeps the finished answer.
@@ -349,5 +351,140 @@ mod tests {
         assert_eq!(parts[1][3], "true");
         let after: u64 = parts[1][2].parse().unwrap();
         assert!(after > 0 && after < 70_000, "{events:?}");
+    }
+    #[test]
+    fn streamed_compaction_reports_live_usage_without_exposing_the_summary() {
+        use crate::usage::Usage as ApiUsage;
+        use std::sync::{Arc, Mutex};
+
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api":"chat-completions", "models":["test"],
+            "base_url":format!("http://{}/v1", server.server_addr())
+        }))
+        .unwrap();
+        let config: Config = toml::from_str("model_auto_compact_token_limit = 5000").unwrap();
+        let client = Llm::new(&provider, "test")
+            .unwrap()
+            .with_compaction(&config);
+        let live = Arc::new(Mutex::new(
+            Vec::<(String, Option<u64>, Option<u64>, u64)>::new(),
+        ));
+        let committed = Arc::new(Mutex::new(Vec::<ApiUsage>::new()));
+        let seen_live = live.clone();
+        let seen_committed = committed.clone();
+        let worker = std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let mut tools = Tools::new(dir.path()).unwrap();
+            tools
+                .context
+                .get_mut()
+                .attach(&dir.path().join("journal"))
+                .unwrap();
+            let first = client
+                .turn_with_usage(
+                    &[Message::User {
+                        text: "first task".into(),
+                        images: vec![],
+                    }],
+                    &tools,
+                    |_, _, _| Ok(()),
+                    |_| Ok(()),
+                    |_, _| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(first.text, "first answer");
+            let second = client
+                .turn_with_usage(
+                    &[Message::User {
+                        text: "second task".into(),
+                        images: vec![],
+                    }],
+                    &tools,
+                    |text, usage, output| {
+                        seen_live.lock().unwrap().push((
+                            text.to_owned(),
+                            usage.input,
+                            usage.output,
+                            output,
+                        ));
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                    |usage, _| {
+                        seen_committed.lock().unwrap().push(usage);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(second.text, "second answer");
+        });
+        let respond = |text: &str, input: u64, output: u64, total: u64| {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            request
+                .respond(Response::from_string(
+                    json!({
+                        "choices":[{"message":{"content":text}}],
+                        "usage":{"prompt_tokens":input,"completion_tokens":output,"total_tokens":total}
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            body["messages"].to_string()
+        };
+        assert!(respond("first answer", 4_000, 1_000, 5_000).contains("first task"));
+        // The second turn crosses the limit and compacts before its own request.
+        let mut compaction = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body: Value = serde_json::from_reader(compaction.as_reader()).unwrap();
+        assert!(
+            body["messages"]
+                .to_string()
+                .contains("CONTEXT CHECKPOINT COMPACTION")
+        );
+        compaction
+            .respond(
+                Response::from_string(concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"private \"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"summary\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4500,\"completion_tokens\":20,\"total_tokens\":4520}}\n\n",
+                    "data: [DONE]\n\n",
+                ))
+                .with_header(
+                    tiny_http::Header::from_bytes(
+                        &b"Content-Type"[..],
+                        &b"text/event-stream"[..],
+                    )
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        assert!(respond("second answer", 1_000, 10, 1_010).contains("private summary"));
+        worker.join().unwrap();
+        let live = live.lock().unwrap().clone();
+        assert!(live.len() >= 2, "{live:?}");
+        assert!(
+            live.iter().all(|(text, _, _, _)| text.is_empty()),
+            "{live:?}"
+        );
+        assert!(
+            live.windows(2).any(|pair| pair[0].3 < pair[1].3),
+            "live output estimate should grow while the summary streams: {live:?}"
+        );
+        let last = live.last().unwrap();
+        assert_eq!(last.1, Some(4_500));
+        assert_eq!(last.2, Some(20));
+        let committed = committed.lock().unwrap().clone();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].input, Some(4_500));
+        assert_eq!(committed[0].output, Some(20));
+        assert_eq!(committed[0].total, Some(4_520));
     }
 }
