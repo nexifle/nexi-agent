@@ -1479,6 +1479,17 @@ impl Member {
         }
         Ok(())
     }
+    /// Guide text this session delivered, empty when no file applied.
+    pub fn guide(&self) -> String {
+        self.team
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .guide
+            .clone()
+            .unwrap_or_default()
+    }
     pub fn check(&self) -> Result<()> {
         let s = self.team.0.state.lock().unwrap();
         ensure!(
@@ -2084,8 +2095,14 @@ mod tests {
             assert_eq!(body["instructions"], first["instructions"]);
             assert_eq!(body["tools"], first["tools"]);
             assert_eq!(&resumed[..initial.len()], initial.as_slice());
+            // The edited guide arrives as a replacement block at the tail, while
+            // the prefix keeps the copy the session started with.
             assert_eq!(body.to_string().matches("original guide").count(), 1);
-            assert!(!body.to_string().contains("modified guide"));
+            assert_eq!(body.to_string().matches("modified guide").count(), 1);
+            assert!(
+                body.to_string()
+                    .contains("Workspace instructions (AGENTS.md) updated")
+            );
             let text = body.to_string();
             for expected in ["first task", "saved observation", "first answer"] {
                 assert!(text.contains(expected));
@@ -2533,10 +2550,17 @@ mod tests {
                 let (req, next) = f.capture("Continue");
                 let items = next[key].as_array().unwrap();
                 assert!(items.starts_with(previous));
-                assert_eq!(items.len(), previous.len() + 2);
+                // The deleted guide is announced once before the new user turn.
+                assert_eq!(items.len(), previous.len() + 3);
                 assert_eq!(
                     items[previous.len()],
                     json!({"role":"assistant","content":"Checked"})
+                );
+                assert!(
+                    items[previous.len() + 1]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("no longer provides an AGENTS.md file")
                 );
                 assert_eq!(next["tools"], first["tools"]);
                 f.answer(req, "Finished");

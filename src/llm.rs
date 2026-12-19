@@ -651,9 +651,6 @@ impl Llm {
         if self.policy.due(tools.context.borrow().window, false) {
             compact(&body, &mut progress, &mut on_intermediate)?;
         }
-        for message in incoming {
-            tools.context.borrow_mut().ingest(message, &[])?;
-        }
         let archive = |items: Vec<Value>, observations: &[context::Observation]| {
             tools.context.borrow_mut().ingest(
                 &Message::Exchange {
@@ -664,6 +661,14 @@ impl Llm {
                 observations,
             )
         };
+        // A guideline edited between turns replaces the copy from the initial
+        // context. The prefix stays byte-identical, so prompt caching holds.
+        if let Some(update) = tools.refresh_guide()? {
+            archive(vec![json!({"role":"user","content":update})], &[])?;
+        }
+        for message in incoming {
+            tools.context.borrow_mut().ingest(message, &[])?;
+        }
         let mail_event = |mail: crate::team::Mail,
                           progress: &mut dyn FnMut(Progress) -> Result<()>|
          -> Result<()> {
@@ -2942,5 +2947,63 @@ mod mcp_tests {
             ))
             .unwrap();
         assert_eq!(worker.join().unwrap().unwrap(), "plain");
+    }
+
+    #[test]
+    fn a_guideline_edited_between_turns_replaces_the_earlier_copy() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider = provider(&server, Api::ChatCompletions);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "first rule").unwrap();
+        let tools = Tools::new(&root).unwrap();
+        let worker = std::thread::spawn(move || {
+            let client = Llm::new(&provider, "test").unwrap();
+            let mut replies = Vec::new();
+            for turn in 0..2 {
+                if turn == 1 {
+                    std::fs::write(root.join("AGENTS.md"), "second rule").unwrap();
+                }
+                let reply = client
+                    .turn(
+                        &[Message::User {
+                            text: format!("turn {turn}"),
+                            images: vec![],
+                        }],
+                        &tools,
+                        |_, _| Ok(()),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                replies.push(reply.text);
+            }
+            replies
+        });
+        let mut bodies = Vec::new();
+        for answer in ["answer 0", "answer 1"] {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("request");
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            bodies.push(body);
+            request
+                .respond(Response::from_string(
+                    json!({"choices":[{"message":{"content":answer}}],
+                    "usage":{"total_tokens":2}})
+                    .to_string(),
+                ))
+                .unwrap();
+        }
+        assert_eq!(worker.join().unwrap(), ["answer 0", "answer 1"]);
+        let first = bodies[0].to_string();
+        assert!(first.contains("first rule"));
+        assert!(!first.contains("instructions (AGENTS.md) updated"));
+        let second = bodies[1].to_string();
+        assert!(second.contains("second rule"));
+        assert!(second.contains("instructions (AGENTS.md) updated"));
+        // The initial context keeps its own bytes so the cached prefix holds.
+        assert_eq!(bodies[1]["messages"][1], bodies[0]["messages"][1]);
     }
 }

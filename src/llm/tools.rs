@@ -15,7 +15,14 @@ use std::{
 
 // Only import files in the workspace or its enclosing Git checkout. Never
 // implicitly send arbitrary parent files (e.g. /tmp/AGENTS.md) to a provider.
-pub(crate) fn workspace_guide(root: &Path) -> String {
+const GUIDE_HEADING: &str = "## Workspace instructions (AGENTS.md)";
+const GUIDE_INTRO: &str = "Follow these project guidelines unless they conflict with direct user or higher-priority instructions. Paths below are relative to the project root. More specific guidelines take precedence.";
+const GUIDE_UPDATE_INTRO: &str = "The files below replace the earlier copies in this conversation; earlier text for those files no longer applies. Paths are relative to the project root.";
+const GUIDE_REMOVED: &str = "The workspace no longer provides an AGENTS.md file. Earlier workspace guidelines in this conversation no longer apply.";
+
+struct WorkspaceGuide(Vec<String>);
+
+fn guide_blocks(root: &Path) -> Vec<String> {
     use rustix::fs::{Mode, OFlags, open};
     const LIMIT: usize = 32 * 1024;
     let base = root
@@ -63,14 +70,40 @@ pub(crate) fn workspace_guide(root: &Path) -> String {
             serde_json::Value::from(path.strip_prefix(base).unwrap().to_string_lossy().as_ref());
         blocks.push(format!("### {source}\n{text}"));
     }
-    if blocks.is_empty() {
-        return String::new();
-    }
     blocks.reverse();
-    format!(
-        "\n\n## Workspace instructions (AGENTS.md)\nFollow these project guidelines unless they conflict with direct user or higher-priority instructions. Paths below are relative to the project root. More specific guidelines take precedence.\n\n{}",
-        blocks.join("\n\n")
-    )
+    blocks
+}
+
+impl WorkspaceGuide {
+    fn load(root: &Path) -> Self {
+        Self(guide_blocks(root))
+    }
+
+    /// Block appended to the initial context; empty when no file applies.
+    fn initial(&self) -> String {
+        if self.0.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\n\n{GUIDE_HEADING}\n{GUIDE_INTRO}\n\n{}",
+            self.0.join("\n\n")
+        )
+    }
+
+    /// Replacement delivered after the files changed mid-session.
+    fn update(&self) -> String {
+        if self.0.is_empty() {
+            return format!("{GUIDE_HEADING} updated\n{GUIDE_REMOVED}");
+        }
+        format!(
+            "{GUIDE_HEADING} updated\n{GUIDE_UPDATE_INTRO}\n\n{}",
+            self.0.join("\n\n")
+        )
+    }
+}
+
+pub(crate) fn workspace_guide(root: &Path) -> String {
+    WorkspaceGuide::load(root).initial()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +183,8 @@ pub struct Tools {
     pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) steers: Arc<std::sync::Mutex<SteerQueue>>,
     guide: std::cell::OnceCell<String>,
+    /// Guide text last delivered to the model, so a mid-session edit is sent once.
+    guide_seen: std::cell::RefCell<Option<String>>,
     pub(crate) context: std::cell::RefCell<super::context::Engine>,
     revision: std::sync::atomic::AtomicU64,
     /// MCP manager attached to the root conversation only. Children, restored
@@ -189,6 +224,7 @@ impl Tools {
             cancel: Default::default(),
             steers: Default::default(),
             guide: Default::default(),
+            guide_seen: Default::default(),
             revision: Default::default(),
             context: super::context::Engine::new()?.into(),
             mcp: None,
@@ -282,12 +318,37 @@ impl Tools {
             "Nexi was launched in {}.",
             serde_json::Value::from(self.root.to_string_lossy().as_ref())
         );
-        if let Some(member) = &self.member {
+        let guide = if let Some(member) = &self.member {
             member.append_context(&mut text)?;
+            member.guide()
         } else {
-            text.push_str(self.guide.get_or_init(|| workspace_guide(&self.root)));
-        }
+            let guide = self.guide.get_or_init(|| workspace_guide(&self.root));
+            text.push_str(guide);
+            guide.clone()
+        };
+        // The initial context is rebuilt on every turn, so the watermark keeps
+        // the first delivered text instead of following the cache.
+        self.guide_seen.borrow_mut().get_or_insert(guide);
         Ok(text)
+    }
+
+    /// Replacement block for a guide edited after it was first delivered, and
+    /// `None` while the files still match what the model already received.
+    pub(super) fn refresh_guide(&self) -> anyhow::Result<Option<String>> {
+        let guide = WorkspaceGuide::load(&self.root);
+        let current = guide.initial();
+        let mut seen = self.guide_seen.borrow_mut();
+        let Some(previous) = seen.as_deref() else {
+            return Ok(None);
+        };
+        if previous == current {
+            return Ok(None);
+        }
+        *seen = Some(current);
+        // The session snapshot in `team` stays frozen so resumed sessions and
+        // later children keep a stable prefix; each agent announces the change
+        // for itself on its next turn.
+        Ok(Some(guide.update()))
     }
 
     pub(crate) fn cancelled(&self) -> bool {
@@ -1165,6 +1226,37 @@ mod tests {
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(other, path).unwrap();
         assert!(workspace_guide(root).is_empty());
+    }
+
+    #[test]
+    fn guide_refreshes_once_after_an_edit_and_reports_a_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        let path = root.join("AGENTS.md");
+        fs::write(&path, "first rule").unwrap();
+        let tools = Tools::new(root).unwrap();
+        // Nothing is announced before a baseline exists.
+        assert!(tools.refresh_guide().unwrap().is_none());
+        let first = tools.initial_context().unwrap();
+        assert!(first.contains("first rule"));
+        assert!(tools.refresh_guide().unwrap().is_none());
+
+        fs::write(&path, "second rule").unwrap();
+        let update = tools.refresh_guide().unwrap().unwrap();
+        assert!(update.starts_with("## Workspace instructions (AGENTS.md) updated\n"));
+        assert!(update.contains("replace the earlier copies in this conversation"));
+        assert!(update.contains("second rule"));
+        assert!(!update.contains("first rule"));
+        // The frozen initial context keeps its own copy for prefix stability.
+        assert_eq!(first, tools.initial_context().unwrap());
+        assert!(tools.refresh_guide().unwrap().is_none());
+
+        fs::remove_file(&path).unwrap();
+        let removed = tools.refresh_guide().unwrap().unwrap();
+        assert!(removed.contains("no longer provides an AGENTS.md file"));
+        assert!(tools.refresh_guide().unwrap().is_none());
+        assert_eq!(first, tools.initial_context().unwrap());
     }
 
     #[test]
