@@ -50,8 +50,50 @@ pub(super) fn provider_error(error: &Value) -> bool {
     })
 }
 
+// Gateways may report an interrupted stream as a short message instead of a code.
+// Match whole markers only, and never let one override an explicit client error.
+pub(super) fn stream_error(chunk: &Value, reason: &str) -> bool {
+    let mut transient = false;
+    for error in [&chunk["error"], &chunk["response"]["error"], chunk] {
+        transient |= provider_error(error);
+        for key in ["code", "type", "status"] {
+            let value = &error[key];
+            let name = value.as_str().unwrap_or_default();
+            if matches!(
+                name,
+                "invalid_api_key"
+                    | "authentication_error"
+                    | "permission_error"
+                    | "invalid_request_error"
+                    | "context_length_exceeded"
+                    | "max_output_tokens"
+                    | "insufficient_quota"
+                    | "content_filter"
+            ) || name
+                .parse()
+                .ok()
+                .or_else(|| value.as_u64()?.try_into().ok())
+                .is_some_and(|code| (400..500).contains(&code) && !status(code))
+            {
+                return false;
+            }
+            transient |= interrupted(name);
+        }
+    }
+    transient || interrupted(reason)
+}
+
+fn interrupted(name: &str) -> bool {
+    matches!(
+        name.trim(),
+        "after_output" | "idle_timeout" | "idle timeout" | "upstream_timeout"
+    )
+}
+
 pub(super) fn delay(error: &anyhow::Error, retries: u32) -> Option<Duration> {
-    let backoff = Duration::from_secs(1 << retries.min(4));
+    // Spread concurrent agents across a half-second window without shortening backoff.
+    let backoff = Duration::from_secs(1 << retries.min(4))
+        + Duration::from_millis((uuid::Uuid::new_v4().as_u128() % 500) as u64);
     if let Some(transient) = error.downcast_ref::<Transient>() {
         return Some(
             transient

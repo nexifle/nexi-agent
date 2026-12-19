@@ -228,7 +228,7 @@ Nexi sets no limit on team size or delegation depth. Each subagent uses a worker
 
 ### Streaming responses
 
-Chat Completions and Responses both support server-sent events. Nexi updates a single Markdown message and its token counts as text arrives. Nexi retries temporary connection failures, timeouts, HTTP 408, 429 and 5xx responses, interrupted streams and recognized transient provider errors. By default it retries three times after delays of 1, 2 and 4 seconds. Longer `Retry-After` values extend the delay up to 120 seconds. Set `advanced.max_retries` per model to change the number of retries or set it to `0` to disable them.
+Chat Completions and Responses both support server-sent events. Nexi updates a single Markdown message and its token counts as text arrives. Nexi retries temporary connection failures, timeouts, HTTP 408, 429 and 5xx responses, interrupted streams and recognized transient provider errors. Stream interruptions include gateway errors such as `after_output`, `idle_timeout` and `upstream_timeout`. By default Nexi retries three times after delays of 1, 2 and 4 seconds, plus up to 500 ms of random jitter to stagger concurrent agents. Longer `Retry-After` values extend the delay up to 120 seconds. Set `advanced.max_retries` per model to change the number of retries or set it to `0` to disable them.
 
 The chat shows the retry count and reason. Each retry replaces the interrupted draft and resends only the current model request, including any completed tool results. The provider may charge for additional requests. If retries run out, Nexi displays the last error and keeps any text from the final attempt. It excludes the failed turn from subsequent requests.
 

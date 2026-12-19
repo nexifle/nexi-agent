@@ -122,14 +122,14 @@ pub(super) fn read_with_calls(
                 &chunk["message"],
                 &chunk["response"]["error"]["message"],
                 &chunk["response"]["incomplete_details"]["reason"],
+                &chunk["error"]["code"],
+                &chunk["response"]["error"]["code"],
+                &chunk["code"],
             ]
             .into_iter()
             .find_map(Value::as_str)
             .unwrap_or("Incomplete response");
-            if super::retry::provider_error(&chunk["error"])
-                || super::retry::provider_error(&chunk["response"]["error"])
-                || super::retry::provider_error(&chunk)
-            {
+            if super::retry::stream_error(&chunk, reason) {
                 return Err(super::retry::failure(
                     format!("Provider stream failed: {reason}"),
                     None,
@@ -252,6 +252,43 @@ pub(super) fn read_with_calls(
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn stream_retry_requires_a_transient_error_without_permanent_failure() {
+        for (data, retry) in [
+            (r#"{"error":"after_output"}"#, true),
+            (r#"{"error":{"code":"after_output"}}"#, true),
+            (r#"{"type":"error","message":"idle timeout"}"#, true),
+            (r#"{"error":{"type":"idle_timeout"}}"#, true),
+            (
+                r#"{"type":"response.failed","response":{"error":{"code":"upstream_timeout"}}}"#,
+                true,
+            ),
+            (
+                r#"{"error":{"message":"unexpected after_output field"}}"#,
+                false,
+            ),
+            (
+                r#"{"error":{"message":"after_output","type":"invalid_request_error"}}"#,
+                false,
+            ),
+            (r#"{"error":{"code":"after_output"},"status":401}"#, false),
+            (
+                r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+                false,
+            ),
+        ] {
+            let stream = format!("data: {data}\n\n");
+            let error = read(stream.as_bytes(), Api::Responses, |_, _| Ok(()))
+                .err()
+                .unwrap();
+            assert_eq!(
+                super::super::retry::delay(&error, 1).is_some(),
+                retry,
+                "{data}"
+            );
+        }
+    }
 
     #[test]
     fn streaming_counts_reasoning_and_arguments_without_showing_them() {
