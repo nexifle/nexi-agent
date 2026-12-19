@@ -78,7 +78,13 @@ Press **Alt+↑** to cancel the latest pending steering message before it is sen
 
 Press **Esc** to stop the main turn without sending or clearing your draft. An open menu or panel takes precedence. Nexi cancels network waits, retries and foreground shell commands, skips remaining calls, and returns any undelivered steering messages to the composer. File operations already in progress may finish. Stopping does not undo changes or stop independent subagents; manage them with `/agents`.
 
-## Start or exit a session
+## Mention a file with `@`
+
+Type `@` at the start of a token to open the file picker directly above the composer. The picker is not modal: typing keeps editing the draft, left/right moves the cursor, and the query follows the text between `@` and the cursor. Leaving the token closes the panel. **↑/↓** moves the selection, **Tab** or **Enter** inserts the selected row, and **Esc** closes the panel while keeping the typed token. Selecting a folder drills into it; selecting the folder row itself inserts the folder path. **Enter** with no matches only closes the panel, so it cannot send a half-typed mention by accident.
+
+Bare queries search the workspace index (`@main.rs`, `@btn`). A query with a separator lists one folder instead (`@src/`, `@./`, `@../`, `@/tmp/`, `@~/Downloads`); a relative query that names no folder such as `@core/workspace/file` falls back to the index. Empty queries list recently mentioned paths from the prompt history first, then `AGENTS.md` / `CLAUDE.md`, then index order. Paths with spaces or punctuation are quoted on insert (`@"my dir/my file.txt"`); this quoting is the `@` token grammar, not shell syntax, and mentions stay plain text in the prompt.
+
+The index builds in the background from the working directory using git's ignore rules read as data: Nexi never runs `git`, lists symlinks without following them, skips `.git` and common build folders, and caps files, path length, rows and metadata reads. Snapshots live in `~/.nexi-agent/file-index`. Before a row is inserted, Nexi checks that the path still exists with the same kind and refuses stale rows. Explicit anchored paths (`@/...`, `@~/...`, `@../...`) may list outside the workspace; unanchored `./` paths that resolve outside are refused. Recent history only promotes canonical tokens that name a representable path.
 
 Use `/new` or its alias `/clear` to start a fresh conversation with the same working directory and model settings. Each new session has its own history, token counts and agents. The previous conversation stays available through `/resume`. Use `/exit` to close Nexi, just like Ctrl+D.
 

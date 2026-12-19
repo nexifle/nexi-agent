@@ -31,6 +31,7 @@ rust-agent-tool = "0.2.0"
 futures-executor = "0.3.34"
 tempfile = "3.27.0"
 ring = "0.17"
+nexi_file_index = { path = "crates/file_index" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"

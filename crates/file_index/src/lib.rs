@@ -34,5 +34,8 @@ pub use indexer::{
     CANDIDATE_CAP, COLLECT_FACTOR, DEFAULT_SKIPPED_NAMES, Entry, FolderStamp, Kind, ScanError,
     Snapshot, SourceStamp, Tree, scan,
 };
-pub use path_completion::{Error as PathCompletionError, QueryMode, complete, query_mode};
+pub use path_completion::{
+    Error as PathCompletionError, QueryMode, complete, complete_cancellable,
+    is_current_candidate_kind, is_current_candidate_kind_in, parse_explicit_query, query_mode,
+};
 pub use rank::{MatchScore, MatchSpan, NameQuery};

@@ -4,6 +4,8 @@ pub mod agents;
 pub mod history;
 #[path = "chat/mcp.rs"]
 pub mod mcp;
+#[path = "chat/mention.rs"]
+pub mod mention;
 #[path = "chat/picker.rs"]
 pub mod picker;
 #[path = "chat/resume.rs"]
@@ -639,6 +641,7 @@ pub struct Chat {
     pub(crate) workspace: Option<workspace::Workspace>,
     journal: resume::Transcript,
     pub picker: Option<picker::Picker>,
+    pub mention: mention::Mention,
     pub model_override: Option<String>,
     pub selection: Option<picker::Selection>,
     pub session_action: Option<SessionAction>,
@@ -802,6 +805,7 @@ impl Chat {
                 self.undo.push(inverse);
             }
         }
+        self.sync_mention();
     }
 
     pub fn idle_input(&self) -> bool {
@@ -848,6 +852,7 @@ impl Chat {
         } else {
             self.edit(start..start, &text.replace('\t', "    "));
         }
+        self.sync_mention();
     }
 
     pub fn images(&self, message: Option<usize>) -> impl Iterator<Item = (&Range<usize>, &Path)> {
@@ -1016,6 +1021,7 @@ impl Chat {
         self.menu = slash::Menu::default();
         self.composer.manual = false;
         self.composer.preferred_column = None;
+        self.sync_mention();
     }
 
     fn vertical(&mut self, step: isize) {
@@ -1653,6 +1659,7 @@ impl Chat {
         }
         self.browse = None;
         self.composer.manual = false;
+        self.sync_mention();
     }
 
     /// Poll the active composer panel and MCP management state. Returns `true`
@@ -1681,6 +1688,7 @@ impl Chat {
                 redraw = true;
             }
         }
+        redraw |= self.tick_mention();
         redraw
     }
 
@@ -1745,6 +1753,7 @@ impl Chat {
     /// picker or composer-swapping panel.
     pub fn escape_pending(&self) -> bool {
         self.picker_escape_pending()
+            || self.mention.is_open() && matches!(self.pending.as_slice(), [27] | [27, 27])
             || self.workspace_focused() && matches!(self.pending.as_slice(), [27] | [27, 27])
             || self
                 .composer_panel
@@ -1765,6 +1774,8 @@ impl Chat {
             .is_some_and(workspace::Workspace::escape)
         {
             return true;
+        } else if self.mention.is_open() {
+            self.dismiss_mention();
         } else if self.suggestions().next().is_some() {
             self.menu.dismissed = true;
         } else if self.browsing() {
@@ -1963,7 +1974,11 @@ impl Chat {
                             .as_mut()
                             .is_some_and(|pane| pane.navigate(&action))
                         {
-                            self.run_command(action);
+                            self.sync_mention();
+                            match action {
+                                Command::Vertical(step) if self.mention_navigate(step) => {}
+                                _ => self.run_command(action),
+                            }
                         }
                         self.pending.clear();
                         continue;
@@ -2086,7 +2101,11 @@ impl Chat {
                     self.pending.push(byte);
                 }
                 20 => self.open_agents(),
-                9 => self.complete_slash(),
+                9 => {
+                    if !self.mention_tab() {
+                        self.complete_slash();
+                    }
+                }
                 7 => self.copy_latest = true,
                 15 => self.exec_key = Some(ExecKey::Toggle),
                 21 => self.exec_key = Some(ExecKey::Older),
@@ -2096,9 +2115,11 @@ impl Chat {
                 26 => self.restore(true),
                 25 => self.restore(false),
                 13 => {
-                    self.submit();
-                    if let Some(action) = &self.session_action {
-                        return !matches!(action, SessionAction::Exit);
+                    if !self.mention_enter() {
+                        self.submit();
+                        if let Some(action) = &self.session_action {
+                            return !matches!(action, SessionAction::Exit);
+                        }
                     }
                 }
                 10 => self.edit(self.cursor..self.cursor, "\n"),
@@ -2132,6 +2153,7 @@ impl Chat {
                 }
             }
         }
+        self.sync_mention();
         true
     }
 }

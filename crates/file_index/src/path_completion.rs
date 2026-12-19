@@ -398,10 +398,22 @@ pub fn is_current_candidate_kind(
     path: &str,
     expected: CandidateKind,
 ) -> bool {
+    is_current_candidate_kind_in(workspace_root, None, path, expected)
+}
+
+/// Whether `path` still exists with the kind a folder listing recorded.
+/// `home_dir` resolves a `~/` path, so a caller that listed the home folder
+/// revalidates against the same path it showed.
+pub fn is_current_candidate_kind_in(
+    workspace_root: &str,
+    home_dir: Option<&str>,
+    path: &str,
+    expected: CandidateKind,
+) -> bool {
     if !text::is_terminal_safe(path) {
         return false;
     }
-    let resolved = match resolve_literal_path(workspace_root, path, None) {
+    let resolved = match resolve_literal_path(workspace_root, path, home_dir) {
         Ok(resolved) => resolved,
         Err(_) => return false,
     };
@@ -419,7 +431,7 @@ pub fn is_current_candidate_kind(
 mod tests {
     use super::{
         Error, QueryMode, complete, complete_cancellable, is_current_candidate_kind,
-        parse_explicit_query, query_mode,
+        is_current_candidate_kind_in, parse_explicit_query, query_mode,
     };
     use crate::index::CandidateKind;
     use std::fs;
@@ -544,6 +556,24 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].path, "~");
         assert_eq!(results[1].path, "~/notes.txt");
+        assert!(is_current_candidate_kind_in(
+            "/",
+            Some(home),
+            "~/notes.txt",
+            CandidateKind::File
+        ));
+        assert!(!is_current_candidate_kind_in(
+            "/",
+            Some(home),
+            "~/notes.txt",
+            CandidateKind::Directory
+        ));
+        assert!(!is_current_candidate_kind_in(
+            "/",
+            None,
+            "~/notes.txt",
+            CandidateKind::File
+        ));
     }
 
     #[test]

@@ -149,10 +149,11 @@ limit above. What is different:
   either way, and the collection limit can cut it the same way.
 - **`listImmediateFiles` is not ported.** It serves a different picker path in
   fx; here an explicit path lists its folder directly.
-- **No picker/UI state.** The 32-row window, `@` token parsing, the directory
-  completion job, prompt-history scanning for recent paths and the picker's
-  `stale` bookkeeping live outside this crate. Callers pass recent paths in
-  and receive rows out.
+- **No picker/UI state in the crate.** The 32-row window, `@` token parsing,
+  the directory completion job, prompt-history scanning for recent paths and
+  the picker's `stale` bookkeeping live outside this crate; Nexi's composer
+  implements them in `src/chat/mention.rs` and `src/view/mention.rs`.
+  Callers pass recent paths in and receive rows out.
 - **Snapshot magic differs** (`nexi-file-index-v4` instead of
   `fx-file-index-v4`). The payload layout, digest placement and admission
   checks match fx's v4.

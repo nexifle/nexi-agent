@@ -322,6 +322,9 @@ fn main() -> anyhow::Result<()> {
     chat.model_override = start.pinned;
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
     let cwd = std::env::current_dir()?;
+    let mention_cache =
+        std::env::home_dir().map(|home| home.join(storage::ROOT).join("file-index"));
+    chat.attach_mention_workspace(&cwd, mention_cache.as_deref());
     chat.workspace = Some(chat::workspace::Workspace::new(cwd.clone()));
     chat.workdir = std::env::home_dir()
         .and_then(|home| cwd.strip_prefix(home).ok())
@@ -544,6 +547,7 @@ fn main() -> anyhow::Result<()> {
             || chat.escape_pending()
             || chat.composer_panel_busy()
             || chat.mcp_busy()
+            || chat.mention_busy()
             || animate_shimmer
         {
             wait_input(&stdin(), &mut buffer[..])?.unwrap_or_default()

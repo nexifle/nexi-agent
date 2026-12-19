@@ -8,6 +8,8 @@ mod choices;
 mod exec;
 #[path = "view/logo.rs"]
 mod logo;
+#[path = "view/mention.rs"]
+mod mention;
 #[path = "view/resume.rs"]
 mod resume;
 #[path = "view/shimmer.rs"]
@@ -1660,6 +1662,7 @@ pub struct Renderer {
     pending_steers: usize,
     steer_height: usize,
     menu_height: usize,
+    mention_height: usize,
     hidden: (usize, usize),
     background_hint: &'static str,
     effort: Option<String>,
@@ -2182,13 +2185,26 @@ impl Renderer {
         }
         // Keep at least one history row above the draft and transient overlays.
         let available = divider - pad - field_pad;
-        let count = chat.suggestions().count();
+        let mention_active = chat.mention.is_open() && panel_height.is_none() && !choices_open;
+        let mention_height = if mention_active {
+            mention::height(&chat.mention, available, rows)
+        } else {
+            0
+        };
+        let count = if mention_active {
+            0
+        } else {
+            chat.suggestions().count()
+        };
         let menu_height = if count == 0 {
             0
         } else {
             (count.min(6) + 5).min(available.saturating_sub(1))
         };
-        let steer_height = if panel_height.is_none() && menu_height == 0 && !chat.steers.is_empty()
+        let steer_height = if panel_height.is_none()
+            && menu_height == 0
+            && !mention_active
+            && !chat.steers.is_empty()
         {
             let budget = available.saturating_sub(1);
             if budget == 0 {
@@ -2201,15 +2217,17 @@ impl Renderer {
         } else {
             0
         };
-        let visible = available - menu_height - steer_height;
+        let visible = available - menu_height - steer_height - mention_height;
         let layout_changed = resized
             || geometry_changed
             || old_lines != self.footer_lines
             || self.viewport.height != visible
             || self.menu_height != menu_height
-            || self.steer_height != steer_height;
+            || self.steer_height != steer_height
+            || self.mention_height != mention_height;
         self.menu_height = menu_height;
         self.steer_height = steer_height;
+        self.mention_height = mention_height;
         let chat_gutter = composer_gutter(cols);
         let chat_cols = cols - 2 * chat_gutter;
         let chat_width = if copy_column(chat_cols).is_some() {
@@ -2269,6 +2287,7 @@ impl Renderer {
         let selected_suggestion = chat.selected_suggestion();
         if !footer_dirty
             && !choices_open
+            && !mention_active
             && panel_height.is_none()
             && !layout_changed
             && self.background_hint == hint
@@ -2400,6 +2419,9 @@ impl Renderer {
         }
         if menu_height > 0 {
             draw_suggestions(frame, chat, visible + 1, menu_height, cols, count);
+        }
+        if mention_height > 0 {
+            mention::draw(frame, &chat.mention, visible + 1, mention_height, cols);
         }
         if !choices_open && self.footer_lines > 0 && (footer_dirty || layout_changed) {
             draw_stats(frame, chat, cols, stats_row, self.footer_lines);

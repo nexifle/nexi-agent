@@ -863,6 +863,7 @@ dependencies = [
  "chrono",
  "futures-executor",
  "httpdate",
+ "nexi_file_index",
  "png",
  "pulldown-cmark",
  "reqwest",
