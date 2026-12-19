@@ -952,7 +952,7 @@ async fn auto_never_downgrades_on_recognized_or_fatal_failures() {
         ),
         (
             TransportKind::Http,
-            Reply::RpcError(-32601, "unknown"),
+            Reply::RpcError(-32602, "invalid params"),
             "rpc",
         ),
         (
@@ -1666,4 +1666,63 @@ async fn auth_required_is_not_replayed_and_shared_redactor_adopts_rotated_tokens
     assert!(!result.text.contains("refresh-token-new"));
     assert!(result.text.contains("[redacted]"));
     assert_eq!(transport.journal().requests.len(), 3);
+}
+
+#[test]
+fn schema_accepts_nullable_type_pairs_and_rejects_other_type_arrays() {
+    let valid = json!({
+        "type": "object",
+        "properties": {
+            "cursor": {"type": ["string", "null"], "minLength": 2},
+            "limit": {"type": ["null", "integer"], "minimum": 1},
+            "ratio": {"type": ["number", "null"]},
+            "flag": {"type": ["boolean", "null"]},
+            "tags": {"type": ["array", "null"], "items": {"type": "string"}},
+            "meta": {"type": ["object", "null"]}
+        }
+    });
+    assert!(schema::validate_input_schema(&valid).is_ok());
+    assert!(
+        schema::validate_arguments(
+            &valid,
+            &json!({"cursor": null, "limit": null, "ratio": null, "flag": null, "tags": null, "meta": null})
+        )
+        .is_ok()
+    );
+    assert!(
+        schema::validate_arguments(
+            &valid,
+            &json!({"cursor": "ab", "limit": 5, "ratio": 1.5, "flag": true, "tags": ["x"], "meta": {"a": 1}})
+        )
+        .is_ok()
+    );
+    assert!(schema::validate_arguments(&valid, &json!({"cursor": "a"})).is_err());
+    assert!(schema::validate_arguments(&valid, &json!({"cursor": 123})).is_err());
+    assert!(schema::validate_arguments(&valid, &json!({"limit": 0})).is_err());
+    assert!(schema::validate_arguments(&valid, &json!({"limit": 1.5})).is_err());
+
+    let output_schema =
+        json!({"type": ["object", "null"], "properties": {"x": {"type": ["string", "null"]}}});
+    assert!(schema::validate_output_schema(&output_schema).is_ok());
+    assert!(schema::validate_output_value(&output_schema, &json!(null)).is_ok());
+    assert!(schema::validate_output_value(&output_schema, &json!({"x": null})).is_ok());
+    assert!(schema::validate_output_value(&output_schema, &json!({"x": "ok"})).is_ok());
+
+    for bad in [
+        json!({"type": ["object", "null"]}),
+        json!({"type": "object", "properties": {"a": {"type": []}}}),
+        json!({"type": "object", "properties": {"a": {"type": ["string"]}}}),
+        json!({"type": "object", "properties": {"a": {"type": ["null"]}}}),
+        json!({"type": "object", "properties": {"a": {"type": ["null", "null"]}}}),
+        json!({"type": "object", "properties": {"a": {"type": ["string", "string"]}}}),
+        json!({"type": "object", "properties": {"a": {"type": ["string", "number"]}}}),
+        json!({"type": "object", "properties": {"a": {"type": ["string", "null", "number"]}}}),
+        json!({"type": "object", "properties": {"a": {"type": ["string", 1]}}}),
+        json!({"type": "object", "properties": {"a": {"type": ["bogus", "null"]}}}),
+    ] {
+        assert!(
+            schema::validate_input_schema(&bad).is_err(),
+            "expected rejection for {bad}"
+        );
+    }
 }

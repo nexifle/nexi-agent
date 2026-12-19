@@ -93,6 +93,8 @@ impl Sandbox {
     fn cmd(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_nexi"));
         cmd.env_remove("XDG_CONFIG_HOME")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env("NEXI_DISABLE_KEYCHAIN", "1")
             .env("HOME", &self.home)
             .env_remove("DOCS_TOKEN")
             .env_remove("LOCAL_MCP_KEY");
@@ -215,6 +217,7 @@ fn help_lists_every_verb_and_needs_no_provider_config() {
         "auth",
         "login",
         "logout",
+        "credentials",
         "enable",
         "disable",
         "remove",
@@ -222,9 +225,21 @@ fn help_lists_every_verb_and_needs_no_provider_config() {
         "--bearer-env",
         "--stored",
         "--oauth",
+        "--auth-header",
+        "--auth-prefix",
+        "--header",
+        "--header-env",
+        "--header-stored",
         "--client-id",
+        "--client-secret-env",
+        "--scope",
+        "--callback-port",
+        "--login-timeout",
         "--token-stdin",
+        "--from-env",
         "--child",
+        "--no-browser",
+        "--force",
         "@stored",
         "--env CHILD=SOURCE",
         "--disabled",
@@ -1274,4 +1289,367 @@ fn remove_http_entry_without_saved_credentials_needs_no_keyring() {
     let outcome = sandbox.run(&["remove", "docs"]);
     outcome.expect(1, "remove missing");
     assert!(outcome.stderr.contains("docs"), "{}", outcome.stderr);
+}
+
+#[test]
+fn auto_store_falls_back_to_private_file_for_login_show_and_logout() {
+    let sandbox = Sandbox::new();
+    sandbox.run_ok(&[
+        "add",
+        "docs",
+        "--url",
+        "https://docs.example.org/mcp",
+        "--stored",
+    ]);
+
+    let login = sandbox.run_with_stdin(
+        &["login", "docs", "--token-stdin"],
+        format!("{SECRET}\n").as_bytes(),
+    );
+    login.expect_ok("login --token-stdin");
+    assert_no_secret(&login, "login");
+
+    let creds_file = sandbox
+        .config_path()
+        .parent()
+        .unwrap()
+        .join("mcp-auth/credentials.json");
+    assert!(creds_file.is_file(), "missing {}", creds_file.display());
+    let mode = fs::metadata(&creds_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "credentials.json must be mode 0600");
+
+    let show = sandbox.run_ok(&["show", "docs"]);
+    assert!(show.stdout.contains("health: signed in"), "{}", show.stdout);
+    assert!(
+        show.stdout.contains("credentials_store: file ("),
+        "{}",
+        show.stdout
+    );
+    assert_no_secret(&show, "show signed in");
+
+    let logout = sandbox.run_ok(&["logout", "docs"]);
+    assert!(
+        logout.stdout.contains("signed out of docs"),
+        "{}",
+        logout.stdout
+    );
+    let show = sandbox.run_ok(&["show", "docs"]);
+    assert!(
+        show.stdout.contains("health: not signed in"),
+        "{}",
+        show.stdout
+    );
+}
+
+#[test]
+fn credentials_verb_configures_custom_path_and_default_reset() {
+    let sandbox = Sandbox::new();
+    let initial = sandbox.run_ok(&["credentials"]);
+    assert!(
+        initial.stdout.contains("credentials_store: auto"),
+        "{}",
+        initial.stdout
+    );
+    assert!(
+        initial.stdout.contains("credentials_path: default"),
+        "{}",
+        initial.stdout
+    );
+    assert!(
+        !sandbox.config_path().exists(),
+        "read-only credentials check must not create mcp.toml"
+    );
+
+    let custom = sandbox.run_ok(&[
+        "credentials",
+        "--store",
+        "file",
+        "--path",
+        "~/vault/mcp-creds.json",
+    ]);
+    assert!(
+        custom.stdout.contains("credentials_store: file"),
+        "{}",
+        custom.stdout
+    );
+    assert!(
+        custom
+            .stdout
+            .contains("credentials_path: ~/vault/mcp-creds.json"),
+        "{}",
+        custom.stdout
+    );
+
+    sandbox.run_ok(&[
+        "add",
+        "docs",
+        "--url",
+        "https://docs.example.org/mcp",
+        "--stored",
+    ]);
+    let mut cmd = sandbox.cmd();
+    cmd.env("MY_TOK", SECRET)
+        .args(["mcp", "login", "docs", "--from-env", "MY_TOK"]);
+    let login = output_of(&mut cmd);
+    login.expect_ok("login into custom credentials path");
+    assert_no_secret(&login, "login --from-env");
+    let custom_file = sandbox.home.join("vault/mcp-creds.json");
+    assert!(custom_file.is_file(), "missing {}", custom_file.display());
+    assert_eq!(
+        fs::metadata(&custom_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let reset = sandbox.run_ok(&["credentials", "--default-path"]);
+    assert!(
+        reset.stdout.contains("credentials_path: default"),
+        "{}",
+        reset.stdout
+    );
+    let doc = read_doc(&sandbox.config_path());
+    assert_eq!(doc["credentials_store"].as_str(), Some("file"));
+    assert!(doc.get("credentials_path").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn strict_keyring_mode_fails_closed_without_dbus_and_allows_force_remove() {
+    let sandbox = Sandbox::new();
+    sandbox.run_ok(&["credentials", "--store", "keyring"]);
+    sandbox.run_ok(&[
+        "add",
+        "docs",
+        "--url",
+        "https://docs.example.org/mcp",
+        "--stored",
+    ]);
+
+    let mut cmd = sandbox.cmd();
+    cmd.env("MY_TOK", SECRET)
+        .args(["mcp", "login", "docs", "--from-env", "MY_TOK"]);
+    let login = output_of(&mut cmd);
+    login.expect(1, "strict keyring login without D-Bus");
+    assert!(
+        login.stderr.contains("credential store is unavailable"),
+        "{}",
+        login.stderr
+    );
+    assert_no_secret(&login, "strict keyring login");
+
+    let remove = sandbox.run(&["remove", "docs"]);
+    remove.expect(1, "strict keyring remove without --force");
+    assert!(
+        fs::read_to_string(sandbox.config_path())
+            .unwrap()
+            .contains("docs")
+    );
+
+    let forced = sandbox.run_ok(&["remove", "docs", "--force"]);
+    assert!(
+        forced.stderr.contains("warning:"),
+        "expected warning: {}",
+        forced.stderr
+    );
+    assert!(sandbox.run_ok(&["list"]).stdout.is_empty());
+}
+
+#[test]
+fn custom_auth_header_extra_headers_and_from_env_round_trip() {
+    let sandbox = Sandbox::new();
+    let lit_secret = "literal-header-canary-42";
+    let hdr_secret = "stored-header-canary-42";
+    sandbox.run_ok(&[
+        "add",
+        "open",
+        "--url",
+        "https://open.example.org/mcp",
+        "--none",
+    ]);
+    sandbox.run_ok(&[
+        "add",
+        "api",
+        "--url",
+        "http://127.0.0.1:9443/mcp",
+        "--stored",
+        "--auth-header",
+        "X-API-Key",
+        "--auth-prefix",
+        "Key ",
+        "--header",
+        &format!("X-Tenant={lit_secret}"),
+        "--header-env",
+        "X-Env=ENV_HDR_VAR",
+        "--header-stored",
+        "X-Secret-Hdr",
+    ]);
+    sandbox.run_ok(&["add", "local", "--env", "APP_KEY=@stored", "--", DOCS_MCP]);
+
+    let mut cmd = sandbox.cmd();
+    cmd.env("HDR_VAL", hdr_secret).args([
+        "mcp",
+        "login",
+        "api",
+        "--header",
+        "X-Secret-Hdr",
+        "--from-env",
+        "HDR_VAL",
+    ]);
+    let hdr_login = output_of(&mut cmd);
+    hdr_login.expect_ok("login --header --from-env");
+    assert!(!hdr_login.stdout.contains(hdr_secret) && !hdr_login.stderr.contains(hdr_secret));
+
+    let mut cmd = sandbox.cmd();
+    cmd.env("STDIO_VAL", SECRET)
+        .args(["mcp", "login", "local", "--from-env", "STDIO_VAL"]);
+    let stdio_login = output_of(&mut cmd);
+    stdio_login.expect_ok("stdio login --from-env");
+    assert_no_secret(&stdio_login, "stdio login --from-env");
+
+    let mut cmd = sandbox.cmd();
+    cmd.env("ENV_HDR_VAR", "env-hdr-canary-42")
+        .args(["mcp", "show", "api"]);
+    let show = output_of(&mut cmd);
+    show.expect_ok("show api");
+    for needle in [
+        "auth_header: X-API-Key",
+        "auth_prefix: Key ",
+        "X-Secret-Hdr=(stored: present)",
+        "X-Tenant=(set)",
+        "header_env: X-Env=ENV_HDR_VAR",
+    ] {
+        assert!(
+            show.stdout.contains(needle),
+            "missing {needle}: {}",
+            show.stdout
+        );
+    }
+    for leaked in [lit_secret, hdr_secret, "env-hdr-canary-42"] {
+        assert!(!show.stdout.contains(leaked), "leaked {leaked}");
+    }
+
+    let list = sandbox.run_ok(&["list"]);
+    let local_line = list
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("local"))
+        .expect("local row");
+    assert!(local_line.contains("stored"), "{local_line}");
+
+    // Switching auth preserves headers and rejects conflicting header names.
+    let conflict = sandbox.run(&["auth", "api", "--stored", "--auth-header", "x-tenant"]);
+    conflict.expect_usage("conflicting auth header");
+    sandbox.run_ok(&[
+        "auth",
+        "api",
+        "--bearer-env",
+        "DOCS_TOKEN",
+        "--auth-header",
+        "X-Auth-Token",
+    ]);
+    let doc = read_doc(&sandbox.config_path());
+    let api = entry(&doc, "api");
+    assert_eq!(api["auth"]["kind"].as_str(), Some("bearer_env"));
+    assert_eq!(api["auth"]["header"].as_str(), Some("X-Auth-Token"));
+    assert_eq!(api["headers"]["X-Tenant"].as_str(), Some(lit_secret));
+    assert_eq!(api["header_env"]["X-Env"].as_str(), Some("ENV_HDR_VAR"));
+}
+
+#[test]
+fn oauth_options_persist_and_no_browser_fails_fast_on_closed_loopback() {
+    let sandbox = Sandbox::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    let url = format!("http://127.0.0.1:{port}/mcp");
+
+    sandbox.run_ok(&[
+        "add",
+        "oauthsrv",
+        "--url",
+        &url,
+        "--oauth",
+        "--client-id",
+        "cid-app",
+        "--client-secret-env",
+        "OAUTH_CLIENT_SECRET",
+        "--scope",
+        "read",
+        "--scope",
+        "write",
+        "--callback-port",
+        "43123",
+        "--login-timeout",
+        "120",
+    ]);
+
+    let doc = read_doc(&sandbox.config_path());
+    let auth = &entry(&doc, "oauthsrv")["auth"];
+    assert_eq!(auth["kind"].as_str(), Some("oauth"));
+    assert_eq!(auth["client_id"].as_str(), Some("cid-app"));
+    assert_eq!(
+        auth["client_secret_env"].as_str(),
+        Some("OAUTH_CLIENT_SECRET")
+    );
+    assert_eq!(auth["callback_port"].as_integer(), Some(43123));
+    assert_eq!(auth["login_timeout_secs"].as_integer(), Some(120));
+
+    let mut cmd = sandbox.cmd();
+    cmd.env("OAUTH_CLIENT_SECRET", SECRET)
+        .args(["mcp", "show", "oauthsrv"]);
+    let show = output_of(&mut cmd);
+    show.expect_ok("show oauthsrv");
+    for needle in [
+        "client_id: cid-app",
+        "client_secret_env: OAUTH_CLIENT_SECRET",
+        "scopes: read write",
+        "callback_port: 43123",
+        "login_timeout_secs: 120",
+    ] {
+        assert!(
+            show.stdout.contains(needle),
+            "missing {needle}: {}",
+            show.stdout
+        );
+    }
+    assert_no_secret(&show, "show oauthsrv");
+
+    let mut cmd = sandbox.cmd();
+    cmd.env("OAUTH_CLIENT_SECRET", SECRET)
+        .args(["mcp", "login", "oauthsrv", "--no-browser"]);
+    let login = output_of(&mut cmd);
+    login.expect(1, "oauth login --no-browser against closed loopback");
+    assert_no_secret(&login, "oauth login --no-browser");
+}
+
+#[test]
+fn test_resolves_bare_command_from_user_path() {
+    let sandbox = Sandbox::new();
+    let bin_dir = sandbox.root.join("bin");
+    fs::create_dir_all(&bin_dir).expect("bin dir");
+    let marker = sandbox.root.join("path-mock-started");
+    let _mock = write_mock(&bin_dir, &marker);
+
+    sandbox.run_ok(&["add", "mockpath", "--", "mock-mcp"]);
+    let missing = sandbox.run(&["test", "mockpath"]);
+    missing.expect(1, "bare command absent from PATH");
+    assert!(
+        missing.stderr.contains("was not found on PATH"),
+        "{}",
+        missing.stderr
+    );
+
+    let custom_path =
+        std::env::join_paths([bin_dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .expect("join PATH");
+    let mut cmd = sandbox.cmd();
+    cmd.env("PATH", &custom_path)
+        .args(["mcp", "test", "mockpath"]);
+    let probe = output_of(&mut cmd);
+    probe.expect_ok("bare command resolved from PATH");
+    assert!(
+        probe.stdout.contains("mockpath: ok (2 tools discovered)"),
+        "{}",
+        probe.stdout
+    );
+    assert!(marker.exists(), "mock-mcp should have run from PATH");
 }

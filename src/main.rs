@@ -253,12 +253,14 @@ impl Drop for LocalMcp {
 
 /// Attach a fresh MCP manager to the chat: the live session's handle when
 /// there is one, otherwise a new local-mode handle so `/mcp` management works
-/// before any provider is configured. A superseded local manager is shut
-/// down; trust never carries across sessions or a New/Resume switch.
+/// before any provider is configured. A superseded local manager is shut down;
+/// live sessions auto-connect enabled servers in the background while local
+/// mode stays passive.
 fn attach_fresh_mcp(chat: &mut Chat, session: Option<&session::Session>, local: &mut LocalMcp) {
     let handle = match session.and_then(session::Session::mcp) {
         Some(handle) => {
             local.clear();
+            handle.enable_auto_connect();
             handle
         }
         None => {

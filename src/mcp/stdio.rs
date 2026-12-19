@@ -8,9 +8,10 @@
 
 use crate::mcp::childkey::{self, ChildKeyError};
 use crate::mcp::protocol::{
-    BoxFuture, MAX_FRAME_BYTES, MAX_OPERATION_BYTES, McpError, ProtocolMode, RequestId, RpcMessage,
-    RpcNotification, RpcRequest, RpcResponse, Transport, TransportKind, WireNotification,
-    WireRequest, encode_notification, encode_request, parse_message_str,
+    BoxFuture, MAX_FRAME_BYTES, MAX_OPERATION_BYTES, McpError, ProtocolMode, Redactor, RequestId,
+    RpcMessage, RpcNotification, RpcRequest, RpcResponse, Transport, TransportKind,
+    WireNotification, WireRequest, encode_notification, encode_request, parse_message_str,
+    sanitize_line,
 };
 use crate::mcp::store::{self, Stdio as StoreStdio};
 use rustix::{
@@ -19,28 +20,38 @@ use rustix::{
     process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, setsid, waitid},
 };
 use serde_json::Value;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    ffi::OsStr,
     fmt,
     io::{self, Read, Write},
     os::fd::AsFd,
-    os::unix::process::CommandExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Component, Path, PathBuf},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
-/// Minimal fixed system search path exported to launched MCP servers.
+/// Fallback system search path used when the parent `PATH` is unset or yields
+/// no safe absolute directories.
 pub(crate) const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const SYSTEM_DIRS: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
+/// Safe runtime variables inherited from the parent process.
+const INHERITED_ENV_VARS: [&str; 6] = ["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"];
 const POLL_SLICE: Duration = Duration::from_millis(20);
 const READ_CHUNK: usize = 64 * 1024;
 const STDERR_CHUNK: usize = 8 * 1024;
+const STDERR_TAIL_LINES: usize = 3;
+const STDERR_TAIL_MAX_BYTES: usize = 240;
+const STDERR_LINE_BUF_MAX: usize = 4096;
+const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(200);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(400);
 const KILL_GRACE: Duration = Duration::from_millis(300);
 const CANCEL_BUDGET: Duration = Duration::from_millis(500);
@@ -52,11 +63,11 @@ const MAX_QUEUED_NOTIFICATION_BYTES: usize = 256 * 1024;
 /// -> parent environment variable name or the `@stored` marker), never secrets.
 pub(crate) use crate::mcp::store::Stdio as StdioConfig;
 
-/// Resolve the executable and working directory without touching the
-/// environment, starting a child or revealing argv/env contents.
+/// Resolve the executable and working directory without starting a child or
+/// revealing argv/env contents.
 pub(crate) fn destination(config: &StdioConfig) -> Result<String, McpError> {
     let executable = resolve_program(&config.command).map_err(McpError::Config)?;
-    let cwd = default_working_directory().map_err(McpError::Config)?;
+    let cwd = resolve_working_directory(config.cwd.as_deref()).map_err(McpError::Config)?;
     Ok(format!(
         "{} (working directory {})",
         executable.display(),
@@ -102,16 +113,25 @@ impl PreparedStdio {
 }
 
 /// Resolve the target and all credentials exactly once for `server`.
+#[cfg(test)]
 pub(crate) fn prepare_for(server: &str, config: &StdioConfig) -> Result<PreparedStdio, McpError> {
     let mut lookup = |name: &str| std::env::var(name).ok();
-    let (target, secrets) = resolve_target_for(Some(server), config, &mut lookup)?;
+    prepare_for_with(server, config, &mut lookup)
+}
+
+/// Resolve the target and all credentials using the supplied environment lookup.
+pub(crate) fn prepare_for_with(
+    server: &str,
+    config: &StdioConfig,
+    lookup: &mut dyn FnMut(&str) -> Option<String>,
+) -> Result<PreparedStdio, McpError> {
+    let (target, secrets) = resolve_target_for(Some(server), config, lookup)?;
     Ok(PreparedStdio { target, secrets })
 }
 
 /// Spawn an already prepared launch without further credential reads.
-pub(crate) fn spawn_prepared(prepared: PreparedStdio) -> Result<Arc<dyn Transport>, McpError> {
-    let transport: Arc<dyn Transport> = spawn_target(prepared.target)?;
-    Ok(transport)
+pub(crate) fn spawn_prepared(prepared: PreparedStdio) -> Result<Arc<StdioTransport>, McpError> {
+    spawn_target(prepared.target, Redactor::with_secrets(prepared.secrets))
 }
 
 /// Monotonic per-server revision of stored stdio child secrets; changes on
@@ -125,6 +145,7 @@ fn stdio_entry(env: &BTreeMap<String, String>) -> StoreStdio {
         command: String::new(),
         args: Vec::new(),
         env: env.clone(),
+        cwd: None,
     }
 }
 
@@ -217,6 +238,7 @@ fn credential_problem_with(
         command: String::new(),
         args: Vec::new(),
         env: env.clone(),
+        cwd: None,
     };
     resolve_env_entries(None, &config, lookup)
         .err()
@@ -294,8 +316,8 @@ fn secrets_for_with(
     values
 }
 
-/// Child environment: the fixed system PATH plus reviewed bindings. Values are
-/// never printed by `Debug`.
+/// Child environment: allowlisted parent runtime variables (with a filtered
+/// `PATH`) plus reviewed bindings. Values are never printed by `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ChildEnv {
     vars: Vec<(String, String)>,
@@ -326,8 +348,60 @@ fn build_child_env(
         command: String::new(),
         args: Vec::new(),
         env: env.clone(),
+        cwd: None,
     };
     build_child_env_for(None, &config, lookup).map(|(env, _)| env)
+}
+
+fn is_shell_function_value(value: &str) -> bool {
+    value.trim_start().starts_with("()")
+}
+
+fn is_safe_path_dir(dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() || !dir.is_absolute() {
+        return false;
+    }
+    if dir
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|&byte| byte == 0 || byte < 0x20 || byte == 0x7f)
+    {
+        return false;
+    }
+    if let Some(text) = dir.to_str()
+        && text.chars().any(char::is_control)
+    {
+        return false;
+    }
+    !dir.components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+fn path_dirs(path_var: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(raw) = path_var {
+        for dir in std::env::split_paths(raw) {
+            if is_safe_path_dir(&dir) && seen.insert(dir.clone()) {
+                dirs.push(dir);
+            }
+        }
+    }
+    if dirs.is_empty() {
+        return SYSTEM_DIRS.iter().map(PathBuf::from).collect();
+    }
+    dirs
+}
+
+fn sanitize_path(raw: Option<&str>) -> String {
+    let filtered = raw.filter(|value| !value.contains('\0') && !is_shell_function_value(value));
+    let dirs = path_dirs(filtered.map(OsStr::new));
+    std::env::join_paths(&dirs)
+        .ok()
+        .and_then(|joined| joined.into_string().ok())
+        .filter(|joined| !joined.is_empty())
+        .unwrap_or_else(|| SYSTEM_PATH.to_owned())
 }
 
 fn build_child_env_for(
@@ -338,38 +412,88 @@ fn build_child_env_for(
     validate_bindings(&config.env).map_err(|error| McpError::Config(error.to_string()))?;
     let resolved = resolve_env_entries(server, config, lookup)
         .map_err(|error| McpError::Credential(error.to_string()))?;
-    let mut vars = vec![("PATH".to_owned(), SYSTEM_PATH.to_owned())];
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for name in INHERITED_ENV_VARS {
+        if name == "PATH" {
+            let path_value = lookup("PATH");
+            map.insert("PATH".to_owned(), sanitize_path(path_value.as_deref()));
+            continue;
+        }
+        if let Some(value) = lookup(name)
+            && !value.is_empty()
+            && !value.contains('\0')
+            && !is_shell_function_value(&value)
+        {
+            map.insert(name.to_owned(), value);
+        }
+    }
     let mut values = Vec::new();
     for (child, secret) in resolved {
         let value = secret.into_string();
         push_value(&mut values, value.clone());
-        vars.push((child, value));
+        map.insert(child, value);
     }
-    vars.sort_by(|left, right| left.0.cmp(&right.0));
+    let vars: Vec<(String, String)> = map.into_iter().collect();
     sort_secret_values(&mut values);
     Ok((ChildEnv { vars }, values))
 }
 
 /// Resolve a configured program to an absolute, executable regular file.
 ///
-/// Absolute paths are used directly. Bare names are resolved only through
-/// trusted absolute system directories, never through the parent PATH.
+/// Absolute paths and `~/...` paths are checked directly. Bare names are
+/// searched across safe absolute directories in the parent `PATH`, falling back
+/// to `SYSTEM_DIRS` when `PATH` is unset or yields none.
 pub(crate) fn resolve_program(command: &str) -> Result<PathBuf, String> {
-    let dirs = SYSTEM_DIRS.map(Path::new);
-    resolve_program_in(command, &dirs)
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::home_dir();
+    resolve_program_with_env(command, path_var.as_deref(), home.as_deref())
 }
 
-fn resolve_program_in(command: &str, system_dirs: &[&Path]) -> Result<PathBuf, String> {
+fn resolve_program_with_env(
+    command: &str,
+    path_var: Option<&OsStr>,
+    home: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if command.contains('/') || command == "~" || command.is_empty() {
+        return resolve_program_in_with_home(command, &[], home);
+    }
+    let dirs = path_dirs(path_var);
+    let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    resolve_program_in_with_home(command, &refs, home)
+}
+
+#[cfg(test)]
+fn resolve_program_in(command: &str, search_dirs: &[&Path]) -> Result<PathBuf, String> {
+    resolve_program_in_with_home(command, search_dirs, None)
+}
+
+fn resolve_program_in_with_home(
+    command: &str,
+    search_dirs: &[&Path],
+    home: Option<&Path>,
+) -> Result<PathBuf, String> {
     if command.is_empty() {
         return Err("MCP server command is empty".to_owned());
     }
     if command.chars().any(char::is_control) {
         return Err("MCP server command contains control characters".to_owned());
     }
+    if command == "~" {
+        return Err(
+            "MCP server command must be absolute, start with '~/', or be a bare program name"
+                .to_owned(),
+        );
+    }
+    if let Some(expanded) = expand_tilde(command, home, "command")? {
+        return checked_executable(&expanded);
+    }
     if command.contains('/') {
         let path = Path::new(command);
         if !path.is_absolute() {
-            return Err("MCP server command must be absolute or a bare program name".to_owned());
+            return Err(
+                "MCP server command must be absolute, start with '~/', or be a bare program name"
+                    .to_owned(),
+            );
         }
         if path
             .components()
@@ -382,22 +506,44 @@ fn resolve_program_in(command: &str, system_dirs: &[&Path]) -> Result<PathBuf, S
     if !valid_bare_command(command) {
         return Err("MCP server command is not a valid program name".to_owned());
     }
-    for dir in system_dirs {
+    let mut first_error: Option<String> = None;
+    for dir in search_dirs {
         let candidate = dir.join(command);
         match std::fs::symlink_metadata(&candidate) {
-            Ok(_) => return checked_executable(&candidate),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Ok(meta) => {
+                if meta.is_dir()
+                    || (meta.file_type().is_symlink()
+                        && std::fs::metadata(&candidate).is_ok_and(|target| target.is_dir()))
+                {
+                    continue;
+                }
+                match checked_executable(&candidate) {
+                    Ok(resolved) => return Ok(resolved),
+                    Err(error) => {
+                        let _ = first_error.get_or_insert(error);
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
             Err(error) => {
-                return Err(format!(
-                    "MCP server command '{command}' cannot be inspected: {}",
-                    error.kind()
-                ));
+                let _ = first_error.get_or_insert_with(|| {
+                    format!(
+                        "MCP server command '{command}' cannot be inspected: {}",
+                        error.kind()
+                    )
+                });
             }
         }
     }
-    Err(format!(
-        "MCP server command '{command}' was not found on the system path"
-    ))
+    Err(first_error
+        .unwrap_or_else(|| format!("MCP server command '{command}' was not found on PATH")))
 }
 
 fn valid_bare_command(name: &str) -> bool {
@@ -442,16 +588,117 @@ fn checked_executable(path: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-/// Default working directory for a launched server: the user's home, never the
-/// project directory.
+fn expand_tilde(raw: &str, home: Option<&Path>, label: &str) -> Result<Option<PathBuf>, String> {
+    let Some(rest) = raw.strip_prefix("~/") else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Err(format!("MCP server {label} must name a path after '~/'"));
+    }
+    if rest.starts_with('/') {
+        return Err(format!("MCP server {label} is not a valid path after '~/'"));
+    }
+    if Path::new(rest)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!("MCP server {label} must not contain '..'"));
+    }
+    let Some(home) = home.filter(|path| path.is_absolute()) else {
+        return Err(format!(
+            "MCP server {label} starting with '~/' requires a home directory"
+        ));
+    };
+    let expanded = home.join(rest);
+    if expanded
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!("MCP server {label} must not contain '..'"));
+    }
+    Ok(Some(expanded))
+}
+
+/// Default working directory for a launched server: Nexi's current working
+/// directory (canonicalized when possible), falling back to the user's home
+/// directory only when `current_dir()` fails.
 pub(crate) fn default_working_directory() -> Result<PathBuf, String> {
+    if let Ok(cwd) = std::env::current_dir()
+        && cwd.is_absolute()
+        && std::fs::metadata(&cwd).is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Ok(std::fs::canonicalize(&cwd).unwrap_or(cwd));
+    }
     let home = std::env::home_dir()
         .filter(|path| path.is_absolute())
         .ok_or_else(|| "MCP server working directory requires a home directory".to_owned())?;
     match std::fs::metadata(&home) {
-        Ok(metadata) if metadata.is_dir() => Ok(home),
+        Ok(metadata) if metadata.is_dir() => Ok(std::fs::canonicalize(&home).unwrap_or(home)),
         _ => Err("MCP server home directory is unavailable".to_owned()),
     }
+}
+
+/// Resolve an optional configured stdio working directory, expanding leading
+/// `~/`, rejecting relative/traversal/control paths, checking it is a
+/// directory, and canonicalizing.
+pub(crate) fn resolve_working_directory(cwd: Option<&str>) -> Result<PathBuf, String> {
+    let home = std::env::home_dir();
+    resolve_working_directory_with_home(cwd, home.as_deref())
+}
+
+fn resolve_working_directory_with_home(
+    cwd: Option<&str>,
+    home: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let Some(raw) = cwd else {
+        return default_working_directory();
+    };
+    if raw.is_empty() {
+        return Err("MCP server working directory is empty".to_owned());
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("MCP server working directory contains control characters".to_owned());
+    }
+    if raw == "~" {
+        return Err("MCP server working directory must be absolute or start with '~/'".to_owned());
+    }
+    let path = if let Some(expanded) = expand_tilde(raw, home, "working directory")? {
+        expanded
+    } else {
+        let path = PathBuf::from(raw);
+        if !path.is_absolute() {
+            return Err(
+                "MCP server working directory must be absolute or start with '~/'".to_owned(),
+            );
+        }
+        if path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err("MCP server working directory must not contain '..'".to_owned());
+        }
+        path
+    };
+    let metadata = std::fs::metadata(&path).map_err(|error| {
+        format!(
+            "MCP server working directory '{}' is unavailable: {}",
+            path.display(),
+            error.kind()
+        )
+    })?;
+    if !metadata.is_dir() {
+        return Err(format!(
+            "MCP server working directory '{}' is not a directory",
+            path.display()
+        ));
+    }
+    std::fs::canonicalize(&path).map_err(|error| {
+        format!(
+            "MCP server working directory '{}' cannot be resolved: {}",
+            path.display(),
+            error.kind()
+        )
+    })
 }
 
 struct Target {
@@ -459,14 +706,6 @@ struct Target {
     args: Vec<String>,
     cwd: PathBuf,
     env: ChildEnv,
-}
-
-#[cfg(test)]
-fn resolve_target(
-    config: &StdioConfig,
-    lookup: &mut dyn FnMut(&str) -> Option<String>,
-) -> Result<Target, McpError> {
-    resolve_target_for(None, config, lookup).map(|(target, _)| target)
 }
 
 fn resolve_target_for(
@@ -482,7 +721,7 @@ fn resolve_target_for(
         }
     }
     let executable = resolve_program(&config.command).map_err(McpError::Config)?;
-    let cwd = default_working_directory().map_err(McpError::Config)?;
+    let cwd = resolve_working_directory(config.cwd.as_deref()).map_err(McpError::Config)?;
     let (env, secrets) = build_child_env_for(server, config, lookup)?;
     Ok((
         Target {
@@ -498,6 +737,7 @@ fn resolve_target_for(
 #[derive(Clone)]
 struct Control {
     closed: Arc<AtomicBool>,
+    saw_frame: Arc<AtomicBool>,
     cancelled: Arc<Mutex<BTreeSet<u64>>>,
     notified: Arc<Mutex<BTreeSet<u64>>>,
     queue: Arc<Mutex<NotificationQueue>>,
@@ -507,6 +747,7 @@ impl Control {
     fn new() -> Self {
         Self {
             closed: Arc::new(AtomicBool::new(false)),
+            saw_frame: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(Mutex::new(BTreeSet::new())),
             notified: Arc::new(Mutex::new(BTreeSet::new())),
             queue: Arc::new(Mutex::new(NotificationQueue::new())),
@@ -672,12 +913,13 @@ struct StdioProcess {
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     pending: Vec<u8>,
-    stderr_bytes: Arc<AtomicU64>,
+    stderr: Arc<StderrDrain>,
+    redactor: Redactor,
     reaped: bool,
 }
 
 impl StdioProcess {
-    fn spawn(target: &Target) -> Result<Self, String> {
+    fn spawn(target: &Target, redactor: Redactor) -> Result<Self, String> {
         let mut command = Command::new(&target.executable);
         command
             .args(&target.args)
@@ -719,14 +961,15 @@ impl StdioProcess {
             stdin: Some(stdin),
             stdout,
             pending: Vec::new(),
-            stderr_bytes: Arc::new(AtomicU64::new(0)),
+            stderr: StderrDrain::finished_empty(),
+            redactor,
             reaped: false,
         };
         if let Err(reason) = process.configure_pipes() {
             process.shutdown();
             return Err(reason);
         }
-        process.stderr_bytes = spawn_stderr_drain(stderr);
+        process.stderr = spawn_stderr_drain(stderr);
         Ok(process)
     }
 
@@ -917,6 +1160,46 @@ impl StdioProcess {
         }
     }
 
+    fn reap_if_exited(&mut self) -> Option<ExitStatus> {
+        if self.reaped {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_millis(20);
+        loop {
+            if self.exited() {
+                let _ = kill_process_group(self.pgid, Signal::KILL);
+                let status = self.child.try_wait().ok().flatten();
+                if status.is_some() {
+                    self.stdin.take();
+                    self.pending.clear();
+                    self.reaped = true;
+                }
+                return status;
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn eof_message(&mut self) -> String {
+        let stderr_tail = self.stderr.wait_tail(STDERR_DRAIN_WAIT, &self.redactor);
+        let status = self.reap_if_exited();
+        let mut message = "MCP stdio server closed its output before responding".to_owned();
+        if let Some(status) = status {
+            if let Some(code) = status.code() {
+                message.push_str(&format!("; exited with status {code}"));
+            } else if let Some(signal) = status.signal() {
+                message.push_str(&format!("; terminated by signal {signal}"));
+            }
+        }
+        if let Some(tail) = stderr_tail {
+            message.push_str(&format!("; stderr: \"{tail}\""));
+        }
+        message
+    }
+
     /// Close stdin, wait a bounded grace period, terminate then kill the owned
     /// process group and reap the child. Idempotent.
     fn shutdown(&mut self) {
@@ -954,26 +1237,166 @@ fn write_failure(offset: usize, reason: String) -> WriteFailure {
     }
 }
 
-fn spawn_stderr_drain(mut stderr: ChildStderr) -> Arc<AtomicU64> {
-    let bytes = Arc::new(AtomicU64::new(0));
-    let counter = bytes.clone();
-    let _ = thread::Builder::new()
+struct StderrState {
+    lines: VecDeque<String>,
+    done: bool,
+}
+
+struct StderrDrain {
+    #[cfg(test)]
+    bytes: AtomicU64,
+    state: Mutex<StderrState>,
+    finished: Condvar,
+}
+
+impl StderrDrain {
+    fn new(done: bool) -> Arc<Self> {
+        Arc::new(Self {
+            #[cfg(test)]
+            bytes: AtomicU64::new(0),
+            state: Mutex::new(StderrState {
+                lines: VecDeque::with_capacity(STDERR_TAIL_LINES),
+                done,
+            }),
+            finished: Condvar::new(),
+        })
+    }
+
+    fn finished_empty() -> Arc<Self> {
+        Self::new(true)
+    }
+
+    fn wait_tail(&self, timeout: Duration, redactor: &Redactor) -> Option<String> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let (guard, _) = self
+            .finished
+            .wait_timeout_while(guard, timeout, |state| !state.done)
+            .unwrap_or_else(|poison| poison.into_inner());
+        if guard.lines.is_empty() {
+            return None;
+        }
+        let scrubbed: Vec<String> = guard
+            .lines
+            .iter()
+            .map(|line| sanitize_line(&redactor.scrub(line), STDERR_LINE_BUF_MAX))
+            .filter(|line| !line.is_empty())
+            .collect();
+        if scrubbed.is_empty() {
+            return None;
+        }
+        let mut kept: Vec<&str> = Vec::new();
+        let mut total = 0usize;
+        for line in scrubbed.iter().rev() {
+            let added = if kept.is_empty() {
+                line.len()
+            } else {
+                line.len() + 3
+            };
+            if kept.is_empty() || total + added <= STDERR_TAIL_MAX_BYTES {
+                kept.push(line.as_str());
+                total += added;
+            } else {
+                break;
+            }
+        }
+        kept.reverse();
+        Some(truncate_utf8_bytes(
+            &kept.join(" / "),
+            STDERR_TAIL_MAX_BYTES,
+        ))
+    }
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes <= 3 {
+        let mut end = max_bytes;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_owned();
+    }
+    let mut end = max_bytes - 3;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+fn push_stderr_line(drain: &StderrDrain, raw: &[u8]) {
+    if raw.is_empty() {
+        return;
+    }
+    let text = String::from_utf8_lossy(raw);
+    let cleaned = sanitize_line(&text, STDERR_LINE_BUF_MAX);
+    if cleaned.is_empty() {
+        return;
+    }
+    let mut state = drain
+        .state
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if state.lines.len() == STDERR_TAIL_LINES {
+        state.lines.pop_front();
+    }
+    state.lines.push_back(cleaned);
+}
+
+fn spawn_stderr_drain(mut stderr: ChildStderr) -> Arc<StderrDrain> {
+    let drain = StderrDrain::new(false);
+    let worker = drain.clone();
+    let spawned = thread::Builder::new()
         .name("mcp-stderr".to_owned())
         .spawn(move || {
             let mut buffer = [0u8; STDERR_CHUNK];
+            let mut line = Vec::new();
+            let mut overflow = false;
             loop {
                 match stderr.read(&mut buffer) {
                     Ok(0) => break,
-                    // Discard content: stderr is never protocol and never shown.
                     Ok(count) => {
-                        counter.fetch_add(count as u64, Ordering::Relaxed);
+                        #[cfg(test)]
+                        worker.bytes.fetch_add(count as u64, Ordering::Relaxed);
+                        for &byte in &buffer[..count] {
+                            if byte == b'\n' {
+                                push_stderr_line(&worker, &line);
+                                line.clear();
+                                overflow = false;
+                            } else if !overflow {
+                                if line.len() < STDERR_LINE_BUF_MAX {
+                                    line.push(byte);
+                                } else {
+                                    overflow = true;
+                                }
+                            }
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
+            push_stderr_line(&worker, &line);
+            let mut state = worker
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.done = true;
+            worker.finished.notify_all();
         });
-    bytes
+    if spawned.is_err() {
+        let mut state = drain
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.done = true;
+        drain.finished.notify_all();
+    }
+    drain
 }
 
 /// Outcome of one blocking request attempt.
@@ -1055,6 +1478,9 @@ impl StdioClient {
             let event = self.process.read_frame(deadline, &self.control, Some(id));
             match event {
                 Ok(ReadEvent::Frame(text, consumed)) => {
+                    if !text.trim().is_empty() {
+                        self.control.saw_frame.store(true, Ordering::Release);
+                    }
                     budget = budget.saturating_add(consumed);
                     if budget > MAX_OPERATION_BYTES {
                         self.poison();
@@ -1096,10 +1522,9 @@ impl StdioClient {
                     }
                 }
                 Ok(ReadEvent::Eof) => {
+                    let message = self.process.eof_message();
                     self.poison();
-                    return Err(Failure::UnknownOutcome(
-                        "MCP stdio server closed its output before responding".to_owned(),
-                    ));
+                    return Err(Failure::UnknownOutcome(message));
                 }
                 Ok(ReadEvent::Timeout) => {
                     self.send_cancel(id, "timeout");
@@ -1305,6 +1730,13 @@ pub(crate) struct StdioTransport {
     shared: Arc<Shared>,
 }
 
+impl StdioTransport {
+    /// True once at least one non-empty frame has been read from stdout.
+    pub(crate) fn saw_frame(&self) -> bool {
+        self.shared.control.saw_frame.load(Ordering::Acquire)
+    }
+}
+
 impl Transport for StdioTransport {
     fn kind(&self) -> TransportKind {
         TransportKind::Stdio
@@ -1374,12 +1806,12 @@ fn spawn_config(
     config: &StdioConfig,
     lookup: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<Arc<StdioTransport>, McpError> {
-    let target = resolve_target(config, lookup)?;
-    spawn_target(target)
+    let (target, secrets) = resolve_target_for(None, config, lookup)?;
+    spawn_target(target, Redactor::with_secrets(secrets))
 }
 
-fn spawn_target(target: Target) -> Result<Arc<StdioTransport>, McpError> {
-    let process = StdioProcess::spawn(&target).map_err(McpError::Transport)?;
+fn spawn_target(target: Target, redactor: Redactor) -> Result<Arc<StdioTransport>, McpError> {
+    let process = StdioProcess::spawn(&target, redactor).map_err(McpError::Transport)?;
     let control = Control::new();
     let client = StdioClient::new(process, control.clone());
     Ok(Arc::new(StdioTransport {
@@ -1418,7 +1850,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .process
-            .stderr_bytes
+            .stderr
+            .bytes
             .load(Ordering::Relaxed)
     }
 
@@ -1457,6 +1890,7 @@ mod tests {
                 .iter()
                 .map(|(child, parent)| ((*child).to_owned(), (*parent).to_owned()))
                 .collect(),
+            cwd: None,
         };
         spawn_config(&config, lookup)
     }
@@ -1605,12 +2039,12 @@ mod tests {
         assert!(resolved.is_absolute());
         assert!(resolved.is_file());
 
-        // Bare names resolve only through the supplied system directories:
-        // the parent PATH is never consulted and other directories never match.
+        // Bare names resolve through the supplied search directories.
         let resolved = resolve_program_in("peer-prog", &[dir.path()]).unwrap();
         assert_eq!(resolved, fs::canonicalize(&executable).unwrap());
         let other = tempfile::tempdir().unwrap();
-        assert!(resolve_program_in("peer-prog", &[other.path()]).is_err());
+        let missing = resolve_program_in("peer-prog", &[other.path()]).unwrap_err();
+        assert!(missing.contains("was not found on PATH"), "{missing}");
         assert!(resolve_program_in("plain", &[dir.path()]).is_err());
         let full = executable.to_str().unwrap().to_owned();
         assert!(resolve_program(&full).is_ok());
@@ -1751,6 +2185,7 @@ mod tests {
             env: [("APP_KEY".to_owned(), "PARENT_TOKEN".to_owned())]
                 .into_iter()
                 .collect(),
+            cwd: None,
         };
         let text = destination(&config).unwrap();
         let executable = fs::canonicalize(&script.command).unwrap();
@@ -1823,11 +2258,8 @@ printf '%s\n' "$pid" > "$out/pid"
         }
         assert!(!env_map.contains_key("HOME"));
         let cwd = fs::read_to_string(out.path().join("cwd")).unwrap();
-        let home = default_working_directory().unwrap();
-        assert_eq!(
-            fs::canonicalize(cwd.trim()).unwrap(),
-            fs::canonicalize(home).unwrap()
-        );
+        let expected_cwd = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        assert_eq!(fs::canonicalize(cwd.trim()).unwrap(), expected_cwd);
         assert_eq!(
             fs::read_to_string(out.path().join("tty")).unwrap().trim(),
             "notty"
@@ -2492,6 +2924,7 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
             env: [("APP_KEY".to_owned(), "@stored".to_owned())]
                 .into_iter()
                 .collect(),
+            cwd: None,
         };
         let canary = "stored-stdio-canary-81f3";
         with_fake_backend(FakeBackend::new(), || {
@@ -2515,12 +2948,31 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
                 }
             }
             assert_eq!(env_map.get("APP_KEY").map(String::as_str), Some(canary));
-            assert_eq!(env_map.get("PATH").map(String::as_str), Some(SYSTEM_PATH));
+            let expected_path = sanitize_path(std::env::var("PATH").ok().as_deref());
+            assert_eq!(
+                env_map.get("PATH").map(String::as_str),
+                Some(expected_path.as_str())
+            );
             for key in env_map.keys() {
                 assert!(
-                    matches!(key.as_str(), "PATH" | "APP_KEY" | "PWD" | "SHLVL" | "_"),
+                    matches!(
+                        key.as_str(),
+                        "PATH"
+                            | "APP_KEY"
+                            | "HOME"
+                            | "LOGNAME"
+                            | "SHELL"
+                            | "TERM"
+                            | "USER"
+                            | "PWD"
+                            | "SHLVL"
+                            | "_"
+                    ),
                     "unexpected inherited variable: {key}"
                 );
+            }
+            if std::env::var_os("CARGO_MANIFEST_DIR").is_some() {
+                assert!(!env_map.contains_key("CARGO_MANIFEST_DIR"));
             }
             assert_eq!(
                 fs::read_to_string(out.path().join("secret"))
@@ -2543,6 +2995,7 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
             env: [("APP_KEY".to_owned(), "@stored".to_owned())]
                 .into_iter()
                 .collect(),
+            cwd: None,
         };
         let canary = "blocked-stored-canary-2b7d";
         with_fake_backend(FakeBackend::new(), || {
@@ -2604,6 +3057,7 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
             ]
             .into_iter()
             .collect(),
+            cwd: None,
         };
         let stored_canary = "stored-redaction-canary-9f2c-extra-long";
         let parent_canary = "parent-redaction-canary-4d1e";
@@ -2647,6 +3101,7 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
             env: [("APP_KEY".to_owned(), "@stored".to_owned())]
                 .into_iter()
                 .collect(),
+            cwd: None,
         };
         with_fake_backend(FakeBackend::unavailable("keyring locked"), || {
             let error = prepare_for("docs", &config)
@@ -2661,5 +3116,308 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
             assert!(!marker.exists());
             assert!(stored_revision("docs").is_err());
         });
+    }
+
+    #[test]
+    fn resolve_program_searches_user_path_skips_unsafe_entries_and_expands_tilde() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let real_dir = root.path().join("real");
+        let home = root.path().join("home");
+        let home_bin = home.join(".local/bin");
+        for dir in [&first, &second, &real_dir, &home_bin] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let not_a_dir = root.path().join("file-in-path");
+        fs::write(&not_a_dir, "x").unwrap();
+
+        // A directory matching the command name and a non-executable file earlier
+        // in PATH must not mask an executable later in PATH.
+        fs::create_dir(first.join("tool-dir")).unwrap();
+        let real_exec = real_dir.join("real-tool");
+        fs::write(&real_exec, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&real_exec, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&real_exec, second.join("tool-dir")).unwrap();
+        std::os::unix::fs::symlink(&real_exec, second.join("tool-link")).unwrap();
+
+        let non_exec = first.join("tool-link");
+        fs::write(&non_exec, "not exec").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let only_dir_dir = first.join("only-dir");
+        fs::create_dir(&only_dir_dir).unwrap();
+
+        let only_non_exec = first.join("only-non-exec");
+        fs::write(&only_non_exec, "x").unwrap();
+        fs::set_permissions(&only_non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let joined = std::env::join_paths([
+            Path::new(""),
+            Path::new("."),
+            Path::new("relative/bin"),
+            Path::new("/usr/../bin"),
+            &not_a_dir,
+            &first,
+            &first,
+            &second,
+        ])
+        .unwrap();
+        let canonical_real = fs::canonicalize(&real_exec).unwrap();
+        assert_eq!(
+            resolve_program_with_env("tool-dir", Some(&joined), Some(&home)).unwrap(),
+            canonical_real
+        );
+        assert_eq!(
+            resolve_program_with_env("tool-link", Some(&joined), Some(&home)).unwrap(),
+            canonical_real
+        );
+        let dir_err = resolve_program_with_env("only-dir", Some(&joined), Some(&home)).unwrap_err();
+        assert!(dir_err.contains("was not found on PATH"), "{dir_err}");
+        let non_exec_err =
+            resolve_program_with_env("only-non-exec", Some(&joined), Some(&home)).unwrap_err();
+        assert!(non_exec_err.contains("not executable"), "{non_exec_err}");
+
+        // Fallback to SYSTEM_DIRS when PATH is unset, empty, or contains only unsafe entries.
+        let system: Vec<PathBuf> = SYSTEM_DIRS.iter().map(PathBuf::from).collect();
+        assert_eq!(path_dirs(None), system);
+        assert_eq!(path_dirs(Some(OsStr::new(""))), system);
+        assert_eq!(path_dirs(Some(OsStr::new(".:bin::/usr/../bin"))), system);
+        assert!(resolve_program_with_env("sh", Some(OsStr::new(".:bin")), None).is_ok());
+
+        // Leading `~/` expands against home; traversal and missing home fail closed.
+        let tilde_exec = home_bin.join("fff-mcp");
+        fs::write(&tilde_exec, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&tilde_exec, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve_program_with_env("~/.local/bin/fff-mcp", None, Some(&home)).unwrap(),
+            fs::canonicalize(&tilde_exec).unwrap()
+        );
+        assert!(resolve_program_with_env("~/.local/bin/fff-mcp", None, None).is_err());
+        assert!(resolve_program_with_env("~/../bin/sh", None, Some(&home)).is_err());
+        assert!(resolve_program_with_env("~/", None, Some(&home)).is_err());
+        assert!(resolve_program_with_env("~//bin/sh", None, Some(&home)).is_err());
+        assert!(resolve_program_with_env("~", None, Some(&home)).is_err());
+    }
+
+    #[test]
+    fn child_env_inherits_allowlisted_vars_filters_values_and_allows_overrides() {
+        let mut lookup = |name: &str| -> Option<String> {
+            let value = match name {
+                "HOME" => "/home/alice",
+                "LOGNAME" => "alice",
+                "PATH" => "/opt/bin:.:/opt/bin:relative:/usr/bin",
+                "SHELL" => "/bin/zsh",
+                "TERM" => "xterm-256color",
+                "USER" => "alice",
+                "OPENAI_API_KEY" => "sk-must-not-leak",
+                "CUSTOM_TERM" => "screen-256color",
+                "CUSTOM_HOME" => "/tmp/custom-home",
+                "APP_SECRET" => "app-secret-1",
+                _ => return None,
+            };
+            Some(value.to_owned())
+        };
+        let config = StdioConfig {
+            command: String::new(),
+            args: Vec::new(),
+            env: [("APP_KEY".to_owned(), "APP_SECRET".to_owned())]
+                .into_iter()
+                .collect(),
+            cwd: None,
+        };
+        let (child_env, secrets) = build_child_env_for(None, &config, &mut lookup).unwrap();
+        let map: BTreeMap<&str, &str> = child_env
+            .vars()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(map.get("HOME"), Some(&"/home/alice"));
+        assert_eq!(map.get("LOGNAME"), Some(&"alice"));
+        assert_eq!(map.get("PATH"), Some(&"/opt/bin:/usr/bin"));
+        assert_eq!(map.get("SHELL"), Some(&"/bin/zsh"));
+        assert_eq!(map.get("TERM"), Some(&"xterm-256color"));
+        assert_eq!(map.get("USER"), Some(&"alice"));
+        assert_eq!(map.get("APP_KEY"), Some(&"app-secret-1"));
+        assert!(!map.contains_key("OPENAI_API_KEY"));
+        // Inherited runtime vars must never be added to the redaction list.
+        assert_eq!(secrets, vec!["app-secret-1".to_owned()]);
+
+        // Explicit bindings override inherited TERM/HOME without duplicates.
+        let override_config = StdioConfig {
+            command: String::new(),
+            args: Vec::new(),
+            env: [
+                ("TERM".to_owned(), "CUSTOM_TERM".to_owned()),
+                ("HOME".to_owned(), "CUSTOM_HOME".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            cwd: None,
+        };
+        let (overridden, override_secrets) =
+            build_child_env_for(None, &override_config, &mut lookup).unwrap();
+        assert_eq!(
+            overridden
+                .vars()
+                .iter()
+                .filter(|(k, _)| k == "TERM")
+                .count(),
+            1
+        );
+        assert_eq!(
+            overridden
+                .vars()
+                .iter()
+                .filter(|(k, _)| k == "HOME")
+                .count(),
+            1
+        );
+        let omap: BTreeMap<&str, &str> = overridden
+            .vars()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(omap.get("TERM"), Some(&"screen-256color"));
+        assert_eq!(omap.get("HOME"), Some(&"/tmp/custom-home"));
+        assert_eq!(
+            override_secrets,
+            vec!["/tmp/custom-home".to_owned(), "screen-256color".to_owned()]
+        );
+
+        // Empty, NUL, and shell-function (`()`) inherited values are skipped; bad PATH falls back.
+        let mut hostile = |name: &str| -> Option<String> {
+            let value = match name {
+                "HOME" => "",
+                "LOGNAME" => "() { :; }; echo pwn",
+                "USER" => "  () { :; }",
+                "SHELL" => "/bin/sh\0bad",
+                "PATH" => "() { :; }",
+                "TERM" => "xterm",
+                _ => return None,
+            };
+            Some(value.to_owned())
+        };
+        let empty_config = StdioConfig {
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+        };
+        let (filtered, _) = build_child_env_for(None, &empty_config, &mut hostile).unwrap();
+        let vars: Vec<(&str, &str)> = filtered
+            .vars()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(vars, vec![("PATH", SYSTEM_PATH), ("TERM", "xterm")]);
+    }
+
+    #[test]
+    fn working_directory_defaults_to_current_dir_and_supports_explicit_cwd() {
+        let current = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        assert_eq!(default_working_directory().unwrap(), current);
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let work = home.join("project");
+        fs::create_dir_all(&work).unwrap();
+        let file = root.path().join("not-a-dir");
+        fs::write(&file, "x").unwrap();
+
+        let canonical_work = fs::canonicalize(&work).unwrap();
+        assert_eq!(
+            resolve_working_directory_with_home(Some("~/project"), Some(&home)).unwrap(),
+            canonical_work
+        );
+        assert_eq!(
+            resolve_working_directory_with_home(Some(work.to_str().unwrap()), None).unwrap(),
+            canonical_work
+        );
+        for bad in [
+            "",
+            "relative/dir",
+            "~",
+            "~/",
+            "~//project",
+            "~/../project",
+            "/tmp/../etc",
+            "bad\x07dir",
+            file.to_str().unwrap(),
+            root.path().join("missing").to_str().unwrap(),
+        ] {
+            assert!(
+                resolve_working_directory_with_home(Some(bad), Some(&home)).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        let out = tempfile::tempdir().unwrap();
+        let script = Script::new("pwd > \"$1/cwd\"\nwhile IFS= read -r _; do :; done");
+        let config = StdioConfig {
+            command: script.command.clone(),
+            args: vec![out.path().to_str().unwrap().to_owned()],
+            env: BTreeMap::new(),
+            cwd: Some(work.to_str().unwrap().to_owned()),
+        };
+        let dest = destination(&config).unwrap();
+        assert!(
+            dest.contains(&canonical_work.display().to_string()),
+            "{dest}"
+        );
+        let mut none = |_: &str| None;
+        let transport = spawn_config(&config, &mut none).unwrap();
+        wait_until("explicit cwd output", || out.path().join("cwd").exists());
+        let observed = fs::read_to_string(out.path().join("cwd")).unwrap();
+        assert_eq!(fs::canonicalize(observed.trim()).unwrap(), canonical_work);
+        transport.shared.close().unwrap();
+    }
+
+    #[test]
+    fn eof_reports_exit_status_and_redacted_bounded_stderr_tail() {
+        let canary = "eof-stderr-secret-canary-42";
+        let script = Script::new(
+            r#"IFS= read -r _ || true
+printf 'line1-dropped\n' >&2
+printf 'line2-\033[31mred\033[0m\n' >&2
+printf 'line3-secret=%s\n' "$APP_KEY" >&2
+printf 'line4-final\n' >&2
+exit 3
+"#,
+        );
+        let mut lookup =
+            |name: &str| -> Option<String> { (name == "SECRET_REF").then(|| canary.to_owned()) };
+        let transport =
+            spawn_with(&script, &[], &[("APP_KEY", "SECRET_REF")], &mut lookup).unwrap();
+        assert!(!transport.saw_frame());
+        let error = send(&transport, 1, "server/discover", None, 2000).unwrap_err();
+        let text = error.to_string();
+        assert!(matches!(error, McpError::UnknownOutcome(_)), "{text}");
+        assert!(!transport.saw_frame());
+        assert!(text.contains("exited with status 3"), "{text}");
+        assert!(text.contains("line2-red"), "{text}");
+        assert!(text.contains("line3-secret=[redacted]"), "{text}");
+        assert!(text.contains("line4-final"), "{text}");
+        assert!(!text.contains("line1-dropped"), "{text}");
+        assert!(!text.contains(canary), "{text}");
+        assert!(!text.contains('\x1b'), "{text}");
+
+        // Overlong final stderr line is bounded to STDERR_TAIL_MAX_BYTES.
+        let long_script = Script::new(
+            r#"IFS= read -r _ || true
+head -c 500 /dev/zero | tr '\0' 'z' >&2
+printf '\n' >&2
+exit 1
+"#,
+        );
+        let long_transport = spawn_script(&long_script);
+        let long_err = send(&long_transport, 1, "server/discover", None, 2000)
+            .unwrap_err()
+            .to_string();
+        let tail = long_err
+            .split_once("; stderr: \"")
+            .and_then(|(_, rest)| rest.strip_suffix('"'))
+            .expect("stderr tail present");
+        assert!(tail.len() <= STDERR_TAIL_MAX_BYTES, "len={}", tail.len());
     }
 }

@@ -8,13 +8,15 @@
 
 use crate::mcp::manager::ProbeExclusion;
 use crate::mcp::store::{
-    self, Auth, Error as StoreError, Http, Server, Snapshot, Stdio, Store, Transport,
+    self, Auth, CredentialsStore, Error as StoreError, Http, Server, Snapshot, Stdio, Store,
+    Transport,
 };
 use rustix::termios::{self, LocalModes, OptionalActions, SpecialCodeIndex, Termios};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -24,22 +26,29 @@ Manage MCP (Model Context Protocol) tool servers.
 Usage:
   nexi mcp list
   nexi mcp show NAME
-  nexi mcp add NAME [--disabled] [--env CHILD=SOURCE]... -- PROGRAM [ARG...]
-  nexi mcp add NAME [--disabled] --url URL AUTH
+  nexi mcp add NAME [--disabled] [--always-loaded] [--cwd DIR] [--env CHILD=SOURCE]... -- PROGRAM [ARG...]
+  nexi mcp add NAME [--disabled] [--always-loaded] --url URL [AUTH] [HEADER...]
   nexi mcp auth NAME AUTH
-  nexi mcp login NAME [--token-stdin] [--child CHILD]
+  nexi mcp login NAME [--token-stdin | --from-env VAR] [--child CHILD] [--header HEADER] [--no-browser]
   nexi mcp logout NAME
+  nexi mcp credentials [--store auto|keyring|file] [--path PATH | --default-path]
   nexi mcp enable NAME
   nexi mcp disable NAME
-  nexi mcp remove NAME
+  nexi mcp remove NAME [--force]
   nexi mcp test NAME
   nexi mcp --help
 
 AUTH is one of:
-  --bearer-env SOURCE
-  --stored
-  --oauth [--client-id ID]
-  --none                (auth only; the default for add)
+  --bearer-env SOURCE [--auth-header NAME] [--auth-prefix PREFIX]
+  --stored [--auth-header NAME] [--auth-prefix PREFIX]
+  --oauth [--client-id ID] [--client-secret-env ENV] [--scope SCOPE]...
+          [--callback-port PORT] [--login-timeout SECS]
+  --none                (default for add)
+
+HEADER is any repeatable combination of (http only):
+  --header NAME=VALUE
+  --header-env NAME=ENV_VAR
+  --header-stored NAME
 
 Configuration: $XDG_CONFIG_HOME/nexi-agent/mcp.toml
 (default: ~/.config/nexi-agent/mcp.toml).
@@ -50,27 +59,46 @@ Commands:
   add NAME ...    Add a server; requires exactly one of -- PROGRAM [ARG...] or --url URL
   auth NAME ...   Set HTTP authentication to --bearer-env, --stored, --oauth or --none
   login NAME      Store a credential: prompts without echo on a terminal (or reads
-                  one line with --token-stdin); OAuth prints the browser URL and
-                  waits for the callback until cancelled
+                  one line with --token-stdin, or from --from-env VAR); OAuth prints
+                  the browser URL and waits for the callback until cancelled
   logout NAME     Remove stored credentials for a server (the entry stays configured)
+  credentials     Show or configure where stored MCP credentials are kept
   enable NAME     Enable a server (repeating is a no-op)
   disable NAME    Disable a server (repeating is a no-op)
   remove NAME     Remove a server entry and its stored credentials
   test NAME       Probe discovery only; prints the sanitized target first
 
 Options:
-  --env CHILD=SOURCE   Bind child variable to a parent variable or @stored
-                       (stdio, repeatable; @stored is filled by login)
-  --url URL            Streamable HTTP endpoint
-  --bearer-env SOURCE  Parent variable holding the bearer token (http only)
-  --stored             Store a bearer token in the OS credential store (http)
-  --oauth              Sign in with OAuth (http only)
-  --client-id ID       OAuth client id; omit for dynamic registration
-  --none               Anonymous HTTP access (auth only)
-  --disabled           Add the server disabled
-  --token-stdin        Read a stored secret as one line from standard input
-  --child CHILD        Stdio child variable to store (needed with several @stored bindings)
-  --                    End option parsing; everything after is literal argv
+  --cwd DIR                 Working directory for the server (stdio only; absolute or ~/...)
+  --env CHILD=SOURCE        Bind child variable to a parent variable or @stored
+                            (stdio, repeatable; @stored is filled by login)
+  --url URL                 Streamable HTTP endpoint
+  --bearer-env SOURCE       Parent variable holding the auth credential (http only)
+  --stored                  Store the auth credential in the credential store (http)
+  --auth-header NAME        Custom header name for --bearer-env or --stored
+  --auth-prefix PREFIX      Custom header prefix for --bearer-env or --stored
+  --header NAME=VALUE       Extra literal HTTP header (repeatable, http only)
+  --header-env NAME=VAR     Extra HTTP header read from an environment variable (repeatable)
+  --header-stored NAME      Extra HTTP header stored via login (repeatable, http only)
+  --oauth                   Sign in with OAuth (http only)
+  --client-id ID            OAuth client id; omit for dynamic registration
+  --client-secret-env ENV   Parent variable holding the OAuth client secret
+  --scope SCOPE             OAuth scope to request (repeatable)
+  --callback-port PORT      Fixed loopback port for OAuth callback (1-65535)
+  --login-timeout SECS      OAuth login timeout in seconds (30-600)
+  --none                    Anonymous HTTP access
+  --disabled                Add the server disabled
+  --always-loaded           Advertise this server's schemas directly (up to 64 KiB budget)
+  --token-stdin             Read a stored secret as one line from standard input
+  --from-env VAR            Read a stored secret from environment variable VAR
+  --child CHILD             Stdio child variable to store (needed with several @stored bindings)
+  --header HEADER           HTTP @stored header to store during login
+  --no-browser              Do not launch a browser automatically during OAuth login
+  --store MODE              Credential store mode: auto, keyring or file
+  --path PATH               Custom credential file path (absolute or ~/...)
+  --default-path            Reset credential file path to the default location
+  --force                   Remove an entry even when the credential store is unavailable
+  --                        End option parsing; everything after is literal argv
 
 Exit status: 0 success, 2 usage error, 1 other failure.
 ";
@@ -123,9 +151,10 @@ enum Parsed {
     Auth(AuthArgs),
     Login(LoginArgs),
     Logout(String),
+    Credentials(CredentialsArgs),
     Enable(String),
     Disable(String),
-    Remove(String),
+    Remove(RemoveArgs),
     Test(String),
 }
 
@@ -145,7 +174,23 @@ struct AuthArgs {
 struct LoginArgs {
     name: String,
     token_stdin: bool,
+    from_env: Option<String>,
     child: Option<String>,
+    header: Option<String>,
+    no_browser: bool,
+}
+
+#[derive(Debug)]
+struct CredentialsArgs {
+    store: Option<CredentialsStore>,
+    path: Option<String>,
+    default_path: bool,
+}
+
+#[derive(Debug)]
+struct RemoveArgs {
+    name: String,
+    force: bool,
 }
 
 fn utf8<'a>(arg: &'a OsStr, what: &str) -> Result<&'a str, CliError> {
@@ -202,6 +247,29 @@ fn option_value<'a>(token: &'a str, option: &str) -> Option<&'a str> {
         .and_then(|rest| rest.strip_prefix('='))
 }
 
+fn set_once(slot: &mut Option<String>, option: &str, value: String) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(repeated(option));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn match_value_option(
+    token: &str,
+    args: &[OsString],
+    index: &mut usize,
+    option: &str,
+) -> Result<Option<String>, CliError> {
+    if token == option {
+        Ok(Some(next_value(args, index, option)?))
+    } else if let Some(value) = option_value(token, option) {
+        Ok(Some(value.to_owned()))
+    } else {
+        Ok(None)
+    }
+}
+
 fn single_name(args: &[OsString], verb: &str) -> Result<String, CliError> {
     match args {
         [] => Err(usage(format!("{verb} requires a server name"))),
@@ -219,17 +287,200 @@ fn parse_env_mapping(raw: &str) -> Result<(String, String), CliError> {
     Ok((child.to_owned(), source.to_owned()))
 }
 
+fn has_header_ci(map: &BTreeMap<String, String>, name: &str) -> bool {
+    map.keys().any(|key| key.eq_ignore_ascii_case(name))
+}
+
+fn insert_unique_header(
+    target: &mut BTreeMap<String, String>,
+    other: &BTreeMap<String, String>,
+    name: String,
+    value: String,
+) -> Result<(), CliError> {
+    if has_header_ci(target, &name) || has_header_ci(other, &name) {
+        return Err(usage(format!("duplicate header: {}", display(&name))));
+    }
+    target.insert(name, value);
+    Ok(())
+}
+
+#[derive(Default)]
+struct AuthFlags {
+    bearer_env: Option<String>,
+    stored: bool,
+    oauth: bool,
+    none: bool,
+    auth_header: Option<String>,
+    auth_prefix: Option<String>,
+    client_id: Option<String>,
+    client_secret_env: Option<String>,
+    scopes: Vec<String>,
+    callback_port: Option<u16>,
+    login_timeout: Option<u64>,
+}
+
+impl AuthFlags {
+    fn try_consume(
+        &mut self,
+        token: &str,
+        args: &[OsString],
+        index: &mut usize,
+    ) -> Result<bool, CliError> {
+        if let Some(value) = match_value_option(token, args, index, "--bearer-env")? {
+            set_once(&mut self.bearer_env, "--bearer-env", value)?;
+        } else if token == "--stored" {
+            if self.stored {
+                return Err(repeated("--stored"));
+            }
+            self.stored = true;
+        } else if token == "--oauth" {
+            if self.oauth {
+                return Err(repeated("--oauth"));
+            }
+            self.oauth = true;
+        } else if token == "--none" {
+            if self.none {
+                return Err(repeated("--none"));
+            }
+            self.none = true;
+        } else if let Some(value) = match_value_option(token, args, index, "--auth-header")? {
+            set_once(&mut self.auth_header, "--auth-header", value)?;
+        } else if let Some(value) = match_value_option(token, args, index, "--auth-prefix")? {
+            set_once(&mut self.auth_prefix, "--auth-prefix", value)?;
+        } else if let Some(value) = match_value_option(token, args, index, "--client-id")? {
+            set_once(&mut self.client_id, "--client-id", value)?;
+        } else if let Some(value) = match_value_option(token, args, index, "--client-secret-env")? {
+            set_once(&mut self.client_secret_env, "--client-secret-env", value)?;
+        } else if let Some(value) = match_value_option(token, args, index, "--scope")? {
+            self.scopes.push(value);
+        } else if let Some(value) = match_value_option(token, args, index, "--callback-port")? {
+            if self.callback_port.is_some() {
+                return Err(repeated("--callback-port"));
+            }
+            let port = value
+                .parse::<u16>()
+                .map_err(|_| usage("--callback-port must be an integer from 1 to 65535"))?;
+            self.callback_port = Some(port);
+        } else if let Some(value) = match_value_option(token, args, index, "--login-timeout")? {
+            if self.login_timeout.is_some() {
+                return Err(repeated("--login-timeout"));
+            }
+            let secs = value.parse::<u64>().map_err(|_| {
+                usage("--login-timeout must be an integer number of seconds from 30 to 600")
+            })?;
+            self.login_timeout = Some(secs);
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn reject_for_stdio(&self) -> Result<(), CliError> {
+        if self.bearer_env.is_some() {
+            return Err(usage("--bearer-env applies only to HTTP servers"));
+        }
+        if self.stored || self.oauth || self.none {
+            return Err(usage(
+                "--stored, --oauth and --none apply only to HTTP servers",
+            ));
+        }
+        if self.auth_header.is_some() || self.auth_prefix.is_some() {
+            return Err(usage(
+                "--auth-header and --auth-prefix apply only to HTTP servers",
+            ));
+        }
+        if self.client_id.is_some() {
+            return Err(usage("--client-id applies only to HTTP servers"));
+        }
+        if self.client_secret_env.is_some()
+            || !self.scopes.is_empty()
+            || self.callback_port.is_some()
+            || self.login_timeout.is_some()
+        {
+            return Err(usage("OAuth options apply only to HTTP servers"));
+        }
+        Ok(())
+    }
+
+    fn into_auth(self, require_mode: bool) -> Result<Auth, CliError> {
+        let selected = usize::from(self.bearer_env.is_some())
+            + usize::from(self.stored)
+            + usize::from(self.oauth)
+            + usize::from(self.none);
+        if selected > 1 {
+            return Err(usage(
+                "auth accepts only one of --bearer-env, --stored, --oauth or --none",
+            ));
+        }
+        let is_token_mode = self.bearer_env.is_some() || self.stored;
+        if self.auth_header.is_some() && !is_token_mode {
+            return Err(usage(
+                "--auth-header applies only to --bearer-env or --stored",
+            ));
+        }
+        if self.auth_prefix.is_some() && !is_token_mode {
+            return Err(usage(
+                "--auth-prefix applies only to --bearer-env or --stored",
+            ));
+        }
+        if !self.oauth {
+            if self.client_id.is_some() {
+                return Err(usage("--client-id applies only to --oauth"));
+            }
+            if self.client_secret_env.is_some() {
+                return Err(usage("--client-secret-env applies only to --oauth"));
+            }
+            if !self.scopes.is_empty() {
+                return Err(usage("--scope applies only to --oauth"));
+            }
+            if self.callback_port.is_some() {
+                return Err(usage("--callback-port applies only to --oauth"));
+            }
+            if self.login_timeout.is_some() {
+                return Err(usage("--login-timeout applies only to --oauth"));
+            }
+        }
+        if let Some(source) = self.bearer_env {
+            Auth::new_bearer_env_with(
+                &source,
+                self.auth_header.as_deref(),
+                self.auth_prefix.as_deref(),
+            )
+            .map_err(store_error)
+        } else if self.stored {
+            Auth::new_stored_with(self.auth_header.as_deref(), self.auth_prefix.as_deref())
+                .map_err(store_error)
+        } else if self.oauth {
+            Auth::new_oauth_with(
+                self.client_id.as_deref(),
+                self.client_secret_env.as_deref(),
+                self.scopes,
+                self.callback_port,
+                self.login_timeout,
+            )
+            .map_err(store_error)
+        } else if self.none || !require_mode {
+            Ok(Auth::None)
+        } else {
+            Err(usage(
+                "auth requires --bearer-env SOURCE, --stored, --oauth or --none",
+            ))
+        }
+    }
+}
+
 fn parse_add(args: &[OsString]) -> Result<Parsed, CliError> {
     let Some((name_arg, rest)) = args.split_first() else {
         return Err(usage("add requires a server name"));
     };
     let name = validate_name(utf8(name_arg, "server name")?)?;
     let mut disabled = false;
+    let mut always_loaded = false;
+    let mut cwd: Option<String> = None;
     let mut url: Option<String> = None;
-    let mut bearer_arg: Option<String> = None;
-    let mut stored = false;
-    let mut oauth = false;
-    let mut client_id: Option<String> = None;
+    let mut auth_flags = AuthFlags::default();
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut header_env: BTreeMap<String, String> = BTreeMap::new();
     let mut mappings: Vec<String> = Vec::new();
     let mut program_args: Option<Vec<String>> = None;
     let mut index = 0;
@@ -245,50 +496,36 @@ fn parse_add(args: &[OsString]) -> Result<Parsed, CliError> {
         }
         if token == "--disabled" {
             disabled = true;
-        } else if token == "--url" {
-            if url.is_some() {
-                return Err(repeated("--url"));
+        } else if token == "--always-loaded" {
+            if always_loaded {
+                return Err(repeated("--always-loaded"));
             }
-            url = Some(next_value(rest, &mut index, "--url")?);
-        } else if let Some(value) = option_value(token, "--url") {
-            if url.is_some() {
-                return Err(repeated("--url"));
-            }
-            url = Some(value.to_owned());
-        } else if token == "--bearer-env" {
-            if bearer_arg.is_some() {
-                return Err(repeated("--bearer-env"));
-            }
-            bearer_arg = Some(next_value(rest, &mut index, "--bearer-env")?);
-        } else if let Some(value) = option_value(token, "--bearer-env") {
-            if bearer_arg.is_some() {
-                return Err(repeated("--bearer-env"));
-            }
-            bearer_arg = Some(value.to_owned());
-        } else if token == "--stored" {
-            if stored {
-                return Err(repeated("--stored"));
-            }
-            stored = true;
-        } else if token == "--oauth" {
-            if oauth {
-                return Err(repeated("--oauth"));
-            }
-            oauth = true;
-        } else if token == "--client-id" {
-            if client_id.is_some() {
-                return Err(repeated("--client-id"));
-            }
-            client_id = Some(next_value(rest, &mut index, "--client-id")?);
-        } else if let Some(value) = option_value(token, "--client-id") {
-            if client_id.is_some() {
-                return Err(repeated("--client-id"));
-            }
-            client_id = Some(value.to_owned());
-        } else if token == "--env" {
-            mappings.push(next_value(rest, &mut index, "--env")?);
-        } else if let Some(value) = option_value(token, "--env") {
-            mappings.push(value.to_owned());
+            always_loaded = true;
+        } else if let Some(value) = match_value_option(token, rest, &mut index, "--cwd")? {
+            set_once(&mut cwd, "--cwd", value)?;
+        } else if let Some(value) = match_value_option(token, rest, &mut index, "--url")? {
+            set_once(&mut url, "--url", value)?;
+        } else if auth_flags.try_consume(token, rest, &mut index)? {
+            // Consumed into auth_flags.
+        } else if let Some(raw) = match_value_option(token, rest, &mut index, "--header")? {
+            let Some((key, value)) = raw.split_once('=') else {
+                return Err(usage("--header expects NAME=VALUE"));
+            };
+            insert_unique_header(&mut headers, &header_env, key.to_owned(), value.to_owned())?;
+        } else if let Some(raw) = match_value_option(token, rest, &mut index, "--header-env")? {
+            let Some((key, var)) = raw.split_once('=') else {
+                return Err(usage("--header-env expects NAME=ENV_VAR"));
+            };
+            insert_unique_header(&mut header_env, &headers, key.to_owned(), var.to_owned())?;
+        } else if let Some(key) = match_value_option(token, rest, &mut index, "--header-stored")? {
+            insert_unique_header(
+                &mut headers,
+                &header_env,
+                key,
+                store::STORED_ENV_SOURCE.to_owned(),
+            )?;
+        } else if let Some(value) = match_value_option(token, rest, &mut index, "--env")? {
+            mappings.push(value);
         } else if token.starts_with('-') {
             return Err(usage(format!("unknown option: {}", display(token))));
         } else {
@@ -316,22 +553,24 @@ fn parse_add(args: &[OsString]) -> Result<Parsed, CliError> {
             ));
         }
         (Some(url), None) => {
+            if cwd.is_some() {
+                return Err(usage("--cwd applies only to stdio servers"));
+            }
             if !bindings.is_empty() {
                 return Err(usage("--env applies only to stdio servers"));
             }
-            let auth = selected_http_auth(bearer_arg, stored, oauth, client_id)?;
-            let http = Http::new(url, auth).map_err(store_error)?;
-            Server::with_enabled(Transport::Http(http), !disabled)
+            let auth = auth_flags.into_auth(false)?;
+            let http = Http::with_headers(url, auth, headers, header_env).map_err(store_error)?;
+            let mut server = Server::with_enabled(Transport::Http(http), !disabled);
+            server.always_loaded = always_loaded;
+            server
         }
         (None, Some(mut program)) => {
-            if bearer_arg.is_some() {
-                return Err(usage("--bearer-env applies only to HTTP servers"));
-            }
-            if stored || oauth {
-                return Err(usage("--stored and --oauth apply only to HTTP servers"));
-            }
-            if client_id.is_some() {
-                return Err(usage("--client-id applies only to HTTP servers"));
+            auth_flags.reject_for_stdio()?;
+            if !headers.is_empty() || !header_env.is_empty() {
+                return Err(usage(
+                    "--header, --header-env and --header-stored apply only to HTTP servers",
+                ));
             }
             if program.is_empty() {
                 return Err(usage("add requires a PROGRAM after --"));
@@ -340,85 +579,33 @@ fn parse_add(args: &[OsString]) -> Result<Parsed, CliError> {
             if command.is_empty() {
                 return Err(usage("the PROGRAM after -- must not be empty"));
             }
-            Server::with_enabled(
+            if let Some(ref dir) = cwd {
+                store::validate_cwd(dir).map_err(store_error)?;
+            }
+            let mut server = Server::with_enabled(
                 Transport::Stdio(Stdio {
                     command,
                     args: program,
                     env: bindings,
+                    cwd,
                 }),
                 !disabled,
-            )
+            );
+            server.always_loaded = always_loaded;
+            server
         }
     };
     Ok(Parsed::Add(AddArgs { name, server }))
 }
 
-/// Resolve one HTTP authentication mode from the parsed CLI flags.
-fn selected_http_auth(
-    bearer: Option<String>,
-    stored: bool,
-    oauth: bool,
-    client_id: Option<String>,
-) -> Result<Auth, CliError> {
-    let modes = usize::from(bearer.is_some()) + usize::from(stored) + usize::from(oauth);
-    if modes > 1 {
-        return Err(usage(
-            "auth accepts only one of --bearer-env, --stored or --oauth",
-        ));
-    }
-    if client_id.is_some() && !oauth {
-        return Err(usage("--client-id applies only to --oauth"));
-    }
-    match (bearer, stored, oauth) {
-        (Some(source), false, false) => Auth::new_bearer_env(&source).map_err(store_error),
-        (None, true, false) => Ok(Auth::new_stored()),
-        (None, false, true) => Auth::new_oauth(client_id.as_deref()).map_err(store_error),
-        _ => Ok(Auth::None),
-    }
-}
-
 fn parse_auth(args: &[OsString]) -> Result<Parsed, CliError> {
     let mut name: Option<String> = None;
-    let mut bearer: Option<String> = None;
-    let mut stored = false;
-    let mut oauth = false;
-    let mut client_id: Option<String> = None;
-    let mut none = false;
+    let mut auth_flags = AuthFlags::default();
     let mut index = 0;
     while index < args.len() {
         let token = utf8(&args[index], "argument")?;
-        if token == "--bearer-env" {
-            if bearer.is_some() {
-                return Err(repeated("--bearer-env"));
-            }
-            bearer = Some(next_value(args, &mut index, "--bearer-env")?);
-        } else if let Some(value) = option_value(token, "--bearer-env") {
-            if bearer.is_some() {
-                return Err(repeated("--bearer-env"));
-            }
-            bearer = Some(value.to_owned());
-        } else if token == "--stored" {
-            if stored {
-                return Err(repeated("--stored"));
-            }
-            stored = true;
-        } else if token == "--oauth" {
-            if oauth {
-                return Err(repeated("--oauth"));
-            }
-            oauth = true;
-        } else if token == "--client-id" {
-            if client_id.is_some() {
-                return Err(repeated("--client-id"));
-            }
-            client_id = Some(next_value(args, &mut index, "--client-id")?);
-        } else if let Some(value) = option_value(token, "--client-id") {
-            if client_id.is_some() {
-                return Err(repeated("--client-id"));
-            }
-            client_id = Some(value.to_owned());
-        } else if token == "--none" {
-            none = true;
+        if auth_flags.try_consume(token, args, &mut index)? {
+            // Consumed into auth_flags.
         } else if token.starts_with('-') {
             return Err(usage(format!("unknown option: {}", display(token))));
         } else if name.is_some() {
@@ -431,43 +618,17 @@ fn parse_auth(args: &[OsString]) -> Result<Parsed, CliError> {
     let Some(name) = name else {
         return Err(usage("auth requires a server name"));
     };
-    let selected = usize::from(bearer.is_some())
-        + usize::from(stored)
-        + usize::from(oauth)
-        + usize::from(none);
-    if selected > 1 {
-        return Err(usage(
-            "auth accepts only one of --bearer-env, --stored, --oauth or --none",
-        ));
-    }
-    if client_id.is_some() && !oauth {
-        return Err(usage("--client-id applies only to --oauth"));
-    }
-    let auth = match (bearer, stored, oauth, none) {
-        (None, false, false, false) => {
-            return Err(usage(
-                "auth requires --bearer-env SOURCE, --stored, --oauth or --none",
-            ));
-        }
-        (Some(source), false, false, false) => {
-            Auth::new_bearer_env(&source).map_err(store_error)?
-        }
-        (None, true, false, false) => Auth::new_stored(),
-        (None, false, true, false) => Auth::new_oauth(client_id.as_deref()).map_err(store_error)?,
-        (None, false, false, true) => Auth::None,
-        _ => {
-            return Err(usage(
-                "auth accepts only one of --bearer-env, --stored, --oauth or --none",
-            ));
-        }
-    };
+    let auth = auth_flags.into_auth(true)?;
     Ok(Parsed::Auth(AuthArgs { name, auth }))
 }
 
 fn parse_login(args: &[OsString]) -> Result<Parsed, CliError> {
     let mut name: Option<String> = None;
     let mut token_stdin = false;
+    let mut from_env: Option<String> = None;
     let mut child: Option<String> = None;
+    let mut header: Option<String> = None;
+    let mut no_browser = false;
     let mut index = 0;
     while index < args.len() {
         let token = utf8(&args[index], "argument")?;
@@ -476,19 +637,29 @@ fn parse_login(args: &[OsString]) -> Result<Parsed, CliError> {
                 return Err(repeated("--token-stdin"));
             }
             token_stdin = true;
-        } else if token == "--child" {
+        } else if let Some(value) = match_value_option(token, args, &mut index, "--from-env")? {
+            if from_env.is_some() {
+                return Err(repeated("--from-env"));
+            }
+            store::validate_env_name(&value).map_err(store_error)?;
+            from_env = Some(value);
+        } else if let Some(value) = match_value_option(token, args, &mut index, "--child")? {
             if child.is_some() {
                 return Err(repeated("--child"));
             }
-            let value = next_value(args, &mut index, "--child")?;
             store::validate_env_name(&value).map_err(store_error)?;
             child = Some(value);
-        } else if let Some(value) = option_value(token, "--child") {
-            if child.is_some() {
-                return Err(repeated("--child"));
+        } else if let Some(value) = match_value_option(token, args, &mut index, "--header")? {
+            if header.is_some() {
+                return Err(repeated("--header"));
             }
-            store::validate_env_name(value).map_err(store_error)?;
-            child = Some(value.to_owned());
+            store::validate_header_name(&value).map_err(usage)?;
+            header = Some(value);
+        } else if token == "--no-browser" {
+            if no_browser {
+                return Err(repeated("--no-browser"));
+            }
+            no_browser = true;
         } else if token.starts_with('-') {
             return Err(usage(format!("unknown option: {}", display(token))));
         } else if name.is_some() {
@@ -501,11 +672,91 @@ fn parse_login(args: &[OsString]) -> Result<Parsed, CliError> {
     let Some(name) = name else {
         return Err(usage("login requires a server name"));
     };
+    if token_stdin && from_env.is_some() {
+        return Err(usage(
+            "--token-stdin and --from-env cannot be used together",
+        ));
+    }
+    if child.is_some() && header.is_some() {
+        return Err(usage("--child and --header cannot be used together"));
+    }
+    if no_browser && (token_stdin || from_env.is_some() || child.is_some() || header.is_some()) {
+        return Err(usage("--no-browser applies only to OAuth login"));
+    }
     Ok(Parsed::Login(LoginArgs {
         name,
         token_stdin,
+        from_env,
         child,
+        header,
+        no_browser,
     }))
+}
+
+fn parse_credentials(args: &[OsString]) -> Result<Parsed, CliError> {
+    let mut store: Option<CredentialsStore> = None;
+    let mut path: Option<String> = None;
+    let mut default_path = false;
+    let mut index = 0;
+    while index < args.len() {
+        let token = utf8(&args[index], "argument")?;
+        if let Some(value) = match_value_option(token, args, &mut index, "--store")? {
+            if store.is_some() {
+                return Err(repeated("--store"));
+            }
+            let parsed = CredentialsStore::parse(&value)
+                .ok_or_else(|| usage("--store must be auto, keyring or file"))?;
+            store = Some(parsed);
+        } else if let Some(value) = match_value_option(token, args, &mut index, "--path")? {
+            if path.is_some() {
+                return Err(repeated("--path"));
+            }
+            store::validate_credentials_path(&value).map_err(store_error)?;
+            path = Some(value);
+        } else if token == "--default-path" {
+            if default_path {
+                return Err(repeated("--default-path"));
+            }
+            default_path = true;
+        } else if token.starts_with('-') {
+            return Err(usage(format!("unknown option: {}", display(token))));
+        } else {
+            return Err(usage("credentials accepts no positional arguments"));
+        }
+        index += 1;
+    }
+    if path.is_some() && default_path {
+        return Err(usage("--path and --default-path cannot be used together"));
+    }
+    Ok(Parsed::Credentials(CredentialsArgs {
+        store,
+        path,
+        default_path,
+    }))
+}
+
+fn parse_remove(args: &[OsString]) -> Result<Parsed, CliError> {
+    let mut name: Option<String> = None;
+    let mut force = false;
+    for raw in args {
+        let token = utf8(raw, "argument")?;
+        if token == "--force" {
+            if force {
+                return Err(repeated("--force"));
+            }
+            force = true;
+        } else if token.starts_with('-') {
+            return Err(usage(format!("unknown option: {}", display(token))));
+        } else if name.is_some() {
+            return Err(usage("remove accepts exactly one server name"));
+        } else {
+            name = Some(validate_name(token)?);
+        }
+    }
+    let Some(name) = name else {
+        return Err(usage("remove requires a server name"));
+    };
+    Ok(Parsed::Remove(RemoveArgs { name, force }))
 }
 
 fn parse(args: &[OsString]) -> Result<Parsed, CliError> {
@@ -527,9 +778,10 @@ fn parse(args: &[OsString]) -> Result<Parsed, CliError> {
         "auth" => parse_auth(rest),
         "login" => parse_login(rest),
         "logout" => Ok(Parsed::Logout(single_name(rest, "logout")?)),
+        "credentials" => parse_credentials(rest),
         "enable" => Ok(Parsed::Enable(single_name(rest, "enable")?)),
         "disable" => Ok(Parsed::Disable(single_name(rest, "disable")?)),
-        "remove" => Ok(Parsed::Remove(single_name(rest, "remove")?)),
+        "remove" => parse_remove(rest),
         "test" => Ok(Parsed::Test(single_name(rest, "test")?)),
         other => Err(usage(format!("unknown command: {}", display(other)))),
     }
@@ -585,31 +837,72 @@ fn auth_label(server: &Server) -> String {
     }
 }
 
-/// Whether this entry's health comes from the OS credential store rather than
-/// the process environment alone.
+/// Whether this entry's primary auth health comes from the credential store
+/// rather than the process environment alone.
 fn uses_stored_credentials(server: &Server) -> bool {
     matches!(
         server.http().map(|http| &http.auth),
-        Some(Auth::Stored | Auth::OAuth { .. })
+        Some(Auth::Stored { .. } | Auth::OAuth { .. })
     )
 }
 
+fn active_store_display(path: &Path) -> String {
+    match crate::mcp::auth::active_store_label_at(path) {
+        Ok(label) => label,
+        Err(reason) => format!("unavailable ({reason})"),
+    }
+}
+
+/// First stored HTTP header that blocks the entry, as (label, reason).
+fn stored_header_block(path: &Path, name: &str, server: &Server) -> Option<(String, String)> {
+    let http = server.http()?;
+    for header in http.stored_header_names() {
+        match crate::mcp::auth::header_status_at(path, name, server, header) {
+            Ok(crate::mcp::auth::Status::SignedIn { .. }) => {}
+            Ok(crate::mcp::auth::Status::Unavailable { reason }) | Err(reason) => {
+                return Some(("credential store unavailable".to_owned(), reason));
+            }
+            Ok(_) => {
+                return Some((
+                    "missing credential".to_owned(),
+                    format!("missing credential (header {header})"),
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// Safe health label shared by `list` and `show`. Disabled entries keep the
-/// disabled label; stored/oauth entries ask the shared auth status (one vault
-/// read per entry, never a secret value).
-fn entry_label(name: &str, server: &Server, env: &dyn Environment) -> String {
+/// disabled label; stored/oauth entries ask the shared auth status (never a
+/// secret value).
+fn entry_label(path: &Path, name: &str, server: &Server, env: &dyn Environment) -> String {
     if !server.enabled {
         return "disabled".to_owned();
     }
     if uses_stored_credentials(server) {
-        return crate::mcp::auth::status(name, server).label().to_owned();
+        let status = crate::mcp::auth::status_at(path, name, server);
+        if status.reason().is_some() {
+            return status.label().to_owned();
+        }
+        let health = store::health(server, &|key| env.var(key));
+        if health.reason().is_some() {
+            return health.label().to_owned();
+        }
+        if let Some((label, _)) = stored_header_block(path, name, server) {
+            return label;
+        }
+        return status.label().to_owned();
     }
     let health = store::health(server, &|key| env.var(key));
     if health.reason().is_some() {
         return health.label().to_owned();
     }
+    if let Some((label, _)) = stored_header_block(path, name, server) {
+        return label;
+    }
     if let Some(stdio) = server.stdio()
-        && let Some((label, _)) = stored_child_block(name, stdio)
+        && let Some((label, _)) = stored_child_block(path, name, stdio)
     {
         return label;
     }
@@ -617,9 +910,9 @@ fn entry_label(name: &str, server: &Server, env: &dyn Environment) -> String {
 }
 
 /// First stored stdio child that blocks the entry, as (label, reason).
-fn stored_child_block(name: &str, stdio: &Stdio) -> Option<(String, String)> {
+fn stored_child_block(path: &Path, name: &str, stdio: &Stdio) -> Option<(String, String)> {
     for child in crate::mcp::childkey::stored_children(&stdio.env) {
-        match crate::mcp::childkey::status(name, stdio, &child) {
+        match crate::mcp::childkey::status_at(path, name, stdio, &child) {
             crate::mcp::childkey::StoredStatus::Present => {}
             crate::mcp::childkey::StoredStatus::Missing => {
                 return Some((
@@ -645,19 +938,24 @@ fn stored_child_block(name: &str, stdio: &Stdio) -> Option<(String, String)> {
 }
 
 /// Safe health reason used to gate `test`; `None` when the entry is eligible.
-fn entry_reason(name: &str, server: &Server, env: &dyn Environment) -> Option<String> {
+fn entry_reason(path: &Path, name: &str, server: &Server, env: &dyn Environment) -> Option<String> {
     if !server.enabled {
         return None;
     }
-    if uses_stored_credentials(server) {
-        return crate::mcp::auth::status(name, server).reason();
+    if uses_stored_credentials(server)
+        && let Some(reason) = crate::mcp::auth::status_at(path, name, server).reason()
+    {
+        return Some(reason);
     }
     let health = store::health(server, &|key| env.var(key));
     if let Some(reason) = health.reason() {
         return Some(reason);
     }
+    if let Some((_, reason)) = stored_header_block(path, name, server) {
+        return Some(reason);
+    }
     if let Some(stdio) = server.stdio() {
-        return stored_child_block(name, stdio).map(|(_, reason)| reason);
+        return stored_child_block(path, name, stdio).map(|(_, reason)| reason);
     }
     None
 }
@@ -685,6 +983,7 @@ fn open_store(env: &dyn Environment) -> Result<Store, CliError> {
 }
 
 fn write_list(
+    path: &Path,
     snapshot: &Snapshot,
     env: &dyn Environment,
     out: &mut dyn Write,
@@ -701,7 +1000,7 @@ fn write_list(
                     "disabled".to_owned()
                 },
                 auth_label(server),
-                entry_label(name, server, env),
+                entry_label(path, name, server, env),
             ]
         })
         .collect();
@@ -733,6 +1032,7 @@ fn write_list(
 }
 
 fn write_show(
+    path: &Path,
     name: &str,
     server: &Server,
     env: &dyn Environment,
@@ -750,18 +1050,104 @@ fn write_show(
             }
         ),
         format!("auth: {}", auth_label(server)),
+        format!("credentials_store: {}", active_store_display(path)),
     ];
     if let Some(http) = server.http() {
         lines.push(format!("endpoint: {}", http.url));
+        if let Some((header, prefix)) = http.auth.effective_header()
+            && matches!(http.auth, Auth::BearerEnv { .. } | Auth::Stored { .. })
+            && (!header.eq_ignore_ascii_case("authorization") || prefix != "Bearer ")
+        {
+            lines.push(format!("auth_header: {header}"));
+            let prefix_display = if prefix.is_empty() { "(none)" } else { prefix };
+            lines.push(format!("auth_prefix: {prefix_display}"));
+        }
         if let Some(client_id) = http.auth.client_id() {
             lines.push(format!("client_id: {}", display(client_id)));
         }
+        if let Some(secret_env) = http.auth.client_secret_env() {
+            lines.push(format!("client_secret_env: {secret_env}"));
+        }
+        if !http.auth.scopes().is_empty() {
+            lines.push(format!("scopes: {}", http.auth.scopes().join(" ")));
+        }
+        if let Some(port) = http.auth.callback_port() {
+            lines.push(format!("callback_port: {port}"));
+        }
+        if let Some(timeout) = http.auth.login_timeout_secs() {
+            lines.push(format!("login_timeout_secs: {timeout}"));
+        }
+        if server.enabled
+            && matches!(http.auth, Auth::OAuth { .. })
+            && let Ok(Some(summary)) = crate::mcp::auth::session_summary_at(path, name, server)
+        {
+            lines.push(format!("oauth_issuer: {}", summary.issuer));
+            let granted = if summary.scopes.is_empty() {
+                "none".to_owned()
+            } else {
+                summary.scopes.join(" ")
+            };
+            lines.push(format!("oauth_scopes: {granted}"));
+            if let Some(expires_at) = summary.expires_at {
+                lines.push(format!("oauth_expires_at: {expires_at}"));
+            }
+        }
+        if !http.headers.is_empty() {
+            let formatted: Vec<String> = http
+                .headers
+                .iter()
+                .map(|(header, value)| {
+                    if store::is_stored_env_source(value) {
+                        if !server.enabled {
+                            format!("{header}=(stored)")
+                        } else {
+                            let state = match crate::mcp::auth::header_status_at(
+                                path, name, server, header,
+                            ) {
+                                Ok(crate::mcp::auth::Status::SignedIn { .. }) => "present",
+                                Ok(crate::mcp::auth::Status::Unavailable { .. }) | Err(_) => {
+                                    "unavailable"
+                                }
+                                Ok(_) => "missing",
+                            };
+                            format!("{header}=(stored: {state})")
+                        }
+                    } else {
+                        format!("{header}=(set)")
+                    }
+                })
+                .collect();
+            lines.push(format!("headers: {}", formatted.join(", ")));
+        }
+        if !http.header_env.is_empty() {
+            let formatted: Vec<String> = http
+                .header_env
+                .iter()
+                .map(|(header, var)| format!("{header}={var}"))
+                .collect();
+            lines.push(format!("header_env: {}", formatted.join(", ")));
+        }
     }
     if let Some(stdio) = server.stdio() {
+        if let Some(cwd) = &stdio.cwd {
+            lines.push(format!("cwd: {cwd}"));
+        }
         let bindings: Vec<String> = stdio
             .env
             .iter()
-            .map(|(child, source)| format!("{child}={source}"))
+            .map(|(child, source)| {
+                if server.enabled && store::is_stored_env_source(source) {
+                    let state = match crate::mcp::childkey::status_at(path, name, stdio, child) {
+                        crate::mcp::childkey::StoredStatus::Present => "present",
+                        crate::mcp::childkey::StoredStatus::Missing => "missing",
+                        crate::mcp::childkey::StoredStatus::Invalid => "invalid",
+                        crate::mcp::childkey::StoredStatus::Unavailable => "unavailable",
+                    };
+                    format!("{child}={source} ({state})")
+                } else {
+                    format!("{child}={source}")
+                }
+            })
             .collect();
         let text = if bindings.is_empty() {
             "none".to_owned()
@@ -774,10 +1160,58 @@ fn write_show(
     lines.push(format!("startup_timeout_ms: {}", server.startup_timeout_ms));
     lines.push(format!("call_timeout_ms: {}", server.call_timeout_ms));
     lines.push(format!("allow_tools: {}", allow_tools_label(server)));
-    lines.push(format!("health: {}", entry_label(name, server, env)));
+    if server.always_loaded {
+        lines.push("always_loaded: true".to_owned());
+    }
+    lines.push(format!("health: {}", entry_label(path, name, server, env)));
     for line in lines {
         writeln!(out, "{line}").map_err(io_failure)?;
     }
+    Ok(())
+}
+
+fn should_purge_auth(old: &Auth, new: &Auth) -> bool {
+    let old_header = old.header_name().map(str::to_ascii_lowercase);
+    let new_header = new.header_name().map(str::to_ascii_lowercase);
+    old.kind() != new.kind() || old.client_id() != new.client_id() || old_header != new_header
+}
+
+fn run_credentials(
+    args: &CredentialsArgs,
+    env: &dyn Environment,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = config_path(env)?;
+    let store = Store::new(path.clone());
+    let current = store.load().map_err(store_error)?;
+    let snapshot = if args.store.is_none() && args.path.is_none() && !args.default_path {
+        current
+    } else {
+        let mode = args.store.unwrap_or(current.credentials_store());
+        let next_path = if args.default_path {
+            None
+        } else if let Some(custom) = &args.path {
+            Some(custom.clone())
+        } else {
+            current.credentials_path().map(str::to_owned)
+        };
+        store
+            .set_credentials_store(mode, next_path)
+            .map_err(store_error)?
+    };
+    writeln!(
+        out,
+        "credentials_store: {}",
+        snapshot.credentials_store().as_str()
+    )
+    .map_err(io_failure)?;
+    writeln!(
+        out,
+        "credentials_path: {}",
+        snapshot.credentials_path().unwrap_or("default")
+    )
+    .map_err(io_failure)?;
+    writeln!(out, "active: {}", active_store_display(&path)).map_err(io_failure)?;
     Ok(())
 }
 
@@ -794,15 +1228,17 @@ fn dispatch(
             Ok(())
         }
         Parsed::List => {
-            let snapshot = open_store(env)?.load().map_err(store_error)?;
-            write_list(&snapshot, env, out)
+            let path = config_path(env)?;
+            let snapshot = Store::new(path.clone()).load().map_err(store_error)?;
+            write_list(&path, &snapshot, env, out)
         }
         Parsed::Show(name) => {
-            let snapshot = open_store(env)?.load().map_err(store_error)?;
+            let path = config_path(env)?;
+            let snapshot = Store::new(path.clone()).load().map_err(store_error)?;
             let server = snapshot
                 .get(&name)
                 .ok_or_else(|| failure(format!("no MCP server named '{name}'")))?;
-            write_show(&name, server, env, out)
+            write_show(&path, &name, server, env, out)
         }
         Parsed::Add(args) => {
             open_store(env)?
@@ -811,21 +1247,29 @@ fn dispatch(
             Ok(())
         }
         Parsed::Auth(args) => {
-            let store = open_store(env)?;
+            let path = config_path(env)?;
+            let store = Store::new(path.clone());
             let snapshot = store.load().map_err(store_error)?;
-            if let Some(http) = snapshot.get(&args.name).and_then(|server| server.http())
-                && http.auth != args.auth
-            {
-                // The old binding is being replaced: remove credentials stored
-                // for this server before rewriting the entry so nothing is left
-                // orphaned in the OS credential store.
-                crate::mcp::auth::purge_at(&config_path(env)?, &args.name).map_err(failure)?;
+            if let Some(http) = snapshot.get(&args.name).and_then(|server| server.http()) {
+                // Validate against the existing headers before purging so a
+                // conflicting auth header leaves stored credentials intact.
+                Http::with_headers(
+                    http.url.clone(),
+                    args.auth.clone(),
+                    http.headers.clone(),
+                    http.header_env.clone(),
+                )
+                .map_err(store_error)?;
+                if should_purge_auth(&http.auth, &args.auth) {
+                    crate::mcp::auth::purge_at(&path, &args.name).map_err(failure)?;
+                }
             }
             store.set_auth(&args.name, args.auth).map_err(store_error)?;
             Ok(())
         }
         Parsed::Login(args) => run_login(&args, env, out, err),
         Parsed::Logout(name) => run_logout(&name, env, out),
+        Parsed::Credentials(args) => run_credentials(&args, env, out),
         Parsed::Enable(name) => {
             open_store(env)?
                 .set_enabled(&name, true)
@@ -838,7 +1282,7 @@ fn dispatch(
                 .map_err(store_error)?;
             Ok(())
         }
-        Parsed::Remove(name) => run_remove(&name, env),
+        Parsed::Remove(args) => run_remove(&args, env, err),
         Parsed::Test(name) => run_test(&name, env, probe, out, err),
     }
 }
@@ -850,7 +1294,8 @@ fn run_test(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), CliError> {
-    let snapshot = open_store(env)?.load().map_err(store_error)?;
+    let path = config_path(env)?;
+    let snapshot = Store::new(path.clone()).load().map_err(store_error)?;
     let server = snapshot
         .get(name)
         .ok_or_else(|| failure(format!("no MCP server named '{name}'")))?;
@@ -859,7 +1304,7 @@ fn run_test(
             "test requires an enabled server; '{name}' is disabled"
         )));
     }
-    if let Some(reason) = entry_reason(name, server, env) {
+    if let Some(reason) = entry_reason(&path, name, server, env) {
         return Err(failure(format!("test blocked for '{name}': {reason}")));
     }
     let target = probe
@@ -941,18 +1386,25 @@ fn childkey_error(error: crate::mcp::childkey::ChildKeyError) -> CliError {
 /// current `@stored` binding hold no secret of their own, so an unavailable
 /// credential store must not block removing them; a stale index is still
 /// cleared best-effort when the store is reachable.
-fn purge_stdio_entry(name: &str, server: &Server) -> Result<usize, CliError> {
+fn purge_stdio_entry(
+    path: &Path,
+    name: &str,
+    server: &Server,
+    force: bool,
+    err: &mut dyn Write,
+) -> Result<usize, CliError> {
     let has_bindings = server
         .stdio()
         .is_some_and(|stdio| !crate::mcp::childkey::stored_children(&stdio.env).is_empty());
-    match crate::mcp::childkey::purge(name) {
+    match crate::mcp::childkey::purge_at(path, name) {
         Ok(removed) => Ok(removed),
         Err(error) => {
             let unavailable = matches!(&error, crate::mcp::childkey::ChildKeyError::Unavailable(_))
-                || error
-                    .to_string()
-                    .starts_with("OS credential store is unavailable:");
+                || crate::mcp::credentials::is_unavailable_error(&error.to_string());
             if !has_bindings && unavailable {
+                Ok(0)
+            } else if force && unavailable {
+                warn_forced_remove(name, err)?;
                 Ok(0)
             } else {
                 Err(childkey_error(error))
@@ -961,20 +1413,35 @@ fn purge_stdio_entry(name: &str, server: &Server) -> Result<usize, CliError> {
     }
 }
 
-fn run_remove(name: &str, env: &dyn Environment) -> Result<(), CliError> {
-    let store = open_store(env)?;
+fn warn_forced_remove(name: &str, err: &mut dyn Write) -> Result<(), CliError> {
+    writeln!(
+        err,
+        "warning: credential store is unavailable; removing '{name}' anyway (stored credentials may remain in the unavailable store)"
+    )
+    .map_err(io_failure)
+}
+
+fn run_remove(
+    args: &RemoveArgs,
+    env: &dyn Environment,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = config_path(env)?;
+    let store = Store::new(path.clone());
     let snapshot = store.load().map_err(store_error)?;
     let server = snapshot
-        .get(name)
-        .ok_or_else(|| failure(format!("no MCP server named '{name}'")))?;
+        .get(&args.name)
+        .ok_or_else(|| failure(format!("no MCP server named '{}'", args.name)))?;
     if server.stdio().is_some() {
-        purge_stdio_entry(name, server)?;
-    } else {
-        // Delete every stored HTTP credential for this name before removing
-        // the entry; on failure the entry stays so the user can retry.
-        crate::mcp::auth::purge_at(&config_path(env)?, name).map_err(failure)?;
+        purge_stdio_entry(&path, &args.name, server, args.force, err)?;
+    } else if let Err(message) = crate::mcp::auth::purge_at(&path, &args.name) {
+        if args.force && crate::mcp::credentials::is_unavailable_error(&message) {
+            warn_forced_remove(&args.name, err)?;
+        } else {
+            return Err(failure(message));
+        }
     }
-    store.remove(name).map_err(store_error)?;
+    store.remove(&args.name).map_err(store_error)?;
     Ok(())
 }
 
@@ -1030,7 +1497,7 @@ impl Drop for EchoRestore {
 }
 
 fn tty_prompt_unavailable() -> CliError {
-    usage("interactive login needs a terminal; use --token-stdin for automation")
+    usage("interactive login needs a terminal; use --token-stdin or --from-env for automation")
 }
 
 /// Prompt for one secret on the controlling terminal with echo and canonical
@@ -1111,12 +1578,76 @@ fn read_tty_secret(prompt: &str) -> Result<String, CliError> {
     String::from_utf8(bytes).map_err(|_| usage("credential is not valid UTF-8"))
 }
 
-fn acquire_secret(token_stdin: bool, prompt: &str) -> Result<String, CliError> {
-    if token_stdin {
+fn read_env_secret(env: &dyn Environment, var: &str) -> Result<String, CliError> {
+    let Some(raw) = env.var(var) else {
+        return Err(usage(format!("environment variable {var} is not set")));
+    };
+    let value = raw
+        .to_str()
+        .ok_or_else(|| usage(format!("environment variable {var} is not valid UTF-8")))?;
+    if value.as_bytes().contains(&0) {
+        return Err(usage(format!(
+            "environment variable {var} must not contain NUL bytes"
+        )));
+    }
+    if value.len() > MAX_TOKEN_INPUT_BYTES {
+        return Err(usage(format!("environment variable {var} is too long")));
+    }
+    if value.bytes().any(|byte| byte == b'\n' || byte == b'\r') {
+        return Err(usage(format!(
+            "environment variable {var} must not contain line breaks"
+        )));
+    }
+    if value
+        .trim_matches(|ch: char| ch.is_ascii_whitespace())
+        .is_empty()
+    {
+        return Err(usage(format!("environment variable {var} is empty")));
+    }
+    Ok(value.to_owned())
+}
+
+fn acquire_secret(
+    args: &LoginArgs,
+    env: &dyn Environment,
+    prompt: &str,
+) -> Result<String, CliError> {
+    if let Some(var) = &args.from_env {
+        read_env_secret(env, var)
+    } else if args.token_stdin {
         read_stdin_token()
     } else {
         read_tty_secret(prompt)
     }
+}
+
+fn store_header_login(
+    path: &Path,
+    server: &Server,
+    configured: &str,
+    args: &LoginArgs,
+    env: &dyn Environment,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let prompt = format!("Secret for header {configured} on '{}': ", args.name);
+    let value = acquire_secret(args, env, &prompt)?;
+    if let Some(var) = &args.from_env {
+        let trimmed = value.trim_matches(|ch: char| ch.is_ascii_whitespace());
+        if !store::header_value_usable(trimmed) {
+            return Err(usage(format!(
+                "environment variable {var} contains an invalid header value"
+            )));
+        }
+    }
+    crate::mcp::auth::login_header_at(path, &args.name, server, configured, &value)
+        .map_err(failure)?;
+    writeln!(
+        out,
+        "stored credential for header {configured} on {}",
+        args.name
+    )
+    .map_err(io_failure)?;
+    Ok(())
 }
 
 fn run_login(
@@ -1125,16 +1656,31 @@ fn run_login(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), CliError> {
-    let snapshot = open_store(env)?.load().map_err(store_error)?;
+    let path = config_path(env)?;
+    let snapshot = Store::new(path.clone()).load().map_err(store_error)?;
     let server = snapshot
         .get(&args.name)
         .ok_or_else(|| failure(format!("no MCP server named '{}'", args.name)))?;
     if let Some(stdio) = server.stdio() {
+        if args.header.is_some() {
+            return Err(usage("--header applies only to HTTP servers"));
+        }
+        if args.no_browser {
+            return Err(usage("--no-browser applies only to OAuth login"));
+        }
         let child = crate::mcp::childkey::target_child(&stdio.env, args.child.as_deref())
             .map_err(childkey_error)?;
         let prompt = format!("Secret for {child} on '{}': ", args.name);
-        let secret = acquire_secret(args.token_stdin, &prompt)?;
-        crate::mcp::childkey::save(&args.name, stdio, &child, &secret).map_err(childkey_error)?;
+        let secret = acquire_secret(args, env, &prompt)?;
+        if let Some(var) = &args.from_env
+            && secret.len() > store::MAX_SECRET_BYTES
+        {
+            return Err(usage(format!(
+                "environment variable {var} exceeds the maximum credential size"
+            )));
+        }
+        crate::mcp::childkey::save_at(&path, &args.name, stdio, &child, &secret)
+            .map_err(childkey_error)?;
         writeln!(out, "stored credential for {child} on {}", args.name).map_err(io_failure)?;
         return Ok(());
     }
@@ -1144,12 +1690,47 @@ fn run_login(
     let Some(http) = server.http() else {
         return Err(failure(format!("no MCP server named '{}'", args.name)));
     };
+    if let Some(requested) = &args.header {
+        if args.no_browser {
+            return Err(usage("--no-browser applies only to OAuth login"));
+        }
+        let Some((configured, binding)) = http
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(requested))
+        else {
+            return Err(usage(format!(
+                "header '{}' is not configured on {}",
+                display(requested),
+                args.name
+            )));
+        };
+        if !store::is_stored_env_source(binding) {
+            return Err(usage(format!(
+                "header '{configured}' on {} is not set to @stored",
+                args.name
+            )));
+        }
+        return store_header_login(&path, server, configured, args, env, out);
+    }
     match &http.auth {
-        Auth::Stored => {
-            // Reject an absent terminal or malformed stdin input before touching
-            // the credential store; the async review still precedes the hidden
-            // prompt so a concurrent edit cannot rebind the typed token.
-            let pending = if args.token_stdin {
+        Auth::Stored { .. } => {
+            if args.no_browser {
+                return Err(usage("--no-browser applies only to OAuth login"));
+            }
+            // Reject an absent terminal or malformed stdin/env input before
+            // touching the credential store; the review still precedes the
+            // hidden prompt so a concurrent edit cannot rebind the typed token.
+            let pending = if let Some(var) = &args.from_env {
+                let value = read_env_secret(env, var)?;
+                let trimmed = value.trim_matches(|ch: char| ch.is_ascii_whitespace());
+                if !store::auth_value_usable(trimmed, http.auth.header_prefix()) {
+                    return Err(usage(format!(
+                        "environment variable {var} contains an invalid credential"
+                    )));
+                }
+                Some(value)
+            } else if args.token_stdin {
                 Some(read_stdin_token()?)
             } else {
                 if !std::io::stdin().is_terminal() {
@@ -1157,19 +1738,14 @@ fn run_login(
                 }
                 None
             };
-            let reviewed = crate::mcp::auth::review(&args.name).map_err(failure)?;
+            let reviewed = crate::mcp::auth::review_at(&path, &args.name).map_err(failure)?;
             let prompt = format!("Token for '{}': ", args.name);
             let token = match pending {
                 Some(token) => token,
                 None => read_tty_secret(&prompt)?,
             };
             let cancel = AtomicBool::new(false);
-            let mut present = |line: &str| {
-                let _ = writeln!(err, "{line}");
-                let _ = err.flush();
-            };
-            crate::mcp::auth::login_reviewed(&reviewed, Some(token), &mut present, &cancel)
-                .map_err(failure)?;
+            crate::mcp::auth::login_stored_at(&path, &reviewed, token, &cancel).map_err(failure)?;
             writeln!(out, "signed in to {}", args.name).map_err(io_failure)?;
             Ok(())
         }
@@ -1177,30 +1753,52 @@ fn run_login(
             if args.token_stdin {
                 return Err(usage("--token-stdin applies only to stored credentials"));
             }
-            run_oauth_login(&args.name, out, err)
+            if args.from_env.is_some() {
+                return Err(usage("--from-env applies only to stored credentials"));
+            }
+            run_oauth_login(&path, &args.name, args.no_browser, out, err)
         }
-        Auth::BearerEnv { .. } => Err(usage(format!(
-            "{} uses --bearer-env; login applies only to stored or oauth authentication",
-            args.name
-        ))),
-        Auth::None => Err(usage(format!(
-            "{} does not use stored or oauth authentication",
-            args.name
-        ))),
+        Auth::BearerEnv { .. } | Auth::None => {
+            let stored_headers = http.stored_header_names();
+            if let [configured] = stored_headers.as_slice() {
+                if args.no_browser {
+                    return Err(usage("--no-browser applies only to OAuth login"));
+                }
+                store_header_login(&path, server, configured, args, env, out)
+            } else if stored_headers.len() > 1 {
+                Err(usage(format!(
+                    "{} has multiple @stored headers ({}); select one with --header HEADER",
+                    args.name,
+                    stored_headers.join(", ")
+                )))
+            } else if matches!(http.auth, Auth::BearerEnv { .. }) {
+                Err(usage(format!(
+                    "{} uses --bearer-env; login applies only to stored, oauth or @stored header authentication",
+                    args.name
+                )))
+            } else {
+                Err(usage(format!(
+                    "{} does not use stored or oauth authentication",
+                    args.name
+                )))
+            }
+        }
     }
 }
 
 fn run_logout(name: &str, env: &dyn Environment, out: &mut dyn Write) -> Result<(), CliError> {
-    let snapshot = open_store(env)?.load().map_err(store_error)?;
+    let path = config_path(env)?;
+    let snapshot = Store::new(path.clone()).load().map_err(store_error)?;
     let server = snapshot
         .get(name)
         .ok_or_else(|| failure(format!("no MCP server named '{name}'")))?;
     if let Some(stdio) = server.stdio() {
-        let removed = crate::mcp::childkey::logout(name, stdio).map_err(childkey_error)?;
+        let removed =
+            crate::mcp::childkey::logout_at(&path, name, stdio).map_err(childkey_error)?;
         writeln!(out, "removed {removed} stored credentials for {name}").map_err(io_failure)?;
         return Ok(());
     }
-    let report = crate::mcp::auth::logout_report(name).map_err(failure)?;
+    let report = crate::mcp::auth::logout_report_at(&path, name).map_err(failure)?;
     match report.remote() {
         crate::mcp::auth::RemoteRevocation::Revoked => {
             writeln!(out, "revoked at the authorization server").map_err(io_failure)?;
@@ -1252,19 +1850,91 @@ fn spawn_signal_watcher(cancel: Arc<AtomicBool>) {
     }
 }
 
+fn spawn_manual_callback_reader(tx: std::sync::mpsc::Sender<String>, cancel: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new()
+        .name("nexi-mcp-callback".to_owned())
+        .spawn(move || {
+            use std::io::BufRead;
+            let stdin = std::io::stdin();
+            let mut line = String::new();
+            while !cancel.load(Ordering::SeqCst) {
+                line.clear();
+                match stdin.lock().read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() && tx.send(trimmed.to_owned()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+}
+
 /// Run the shared OAuth login on this thread so every summary line is written
 /// before the browser opens, while the watcher thread sets the cancel flag.
-fn run_oauth_login(name: &str, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+fn run_oauth_login(
+    path: &Path,
+    name: &str,
+    no_browser: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
     // Bind the reviewed configuration before the browser flow starts.
-    let reviewed = crate::mcp::auth::review(name).map_err(failure)?;
+    let reviewed = crate::mcp::auth::review_at(path, name).map_err(failure)?;
     let cancel = Arc::new(AtomicBool::new(false));
     spawn_signal_watcher(Arc::clone(&cancel));
-    let mut present = |line: &str| {
-        let _ = writeln!(err, "{line}");
-        let _ = err.flush();
+    let (manual_tx, manual_rx) = std::sync::mpsc::channel::<String>();
+    let mut manual_tx = Some(manual_tx);
+    let params = crate::mcp::auth::OAuthLoginParams {
+        open_browser: !no_browser,
+        manual_callback: Some(manual_rx),
     };
-    crate::mcp::auth::login_reviewed(&reviewed, None, &mut present, cancel.as_ref())
+    let mut on_event = |event: crate::mcp::oauth::LoginEvent| -> Result<(), String> {
+        match event {
+            crate::mcp::oauth::LoginEvent::Prompt(prompt) => {
+                let scopes = if prompt.scopes.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    prompt.scopes.join(" ")
+                };
+                let _ = writeln!(err, "Resource: {}", prompt.resource);
+                let _ = writeln!(err, "Issuer: {}", prompt.issuer);
+                let _ = writeln!(err, "Scopes: {scopes}");
+                let _ = writeln!(err, "Authorization URL: {}", prompt.url);
+                let _ = err.flush();
+            }
+            crate::mcp::oauth::LoginEvent::Browser { attempted, opened } => {
+                if opened {
+                    let _ = writeln!(err, "Opened browser to complete sign-in.");
+                } else if attempted {
+                    let _ = writeln!(
+                        err,
+                        "Could not open a browser automatically; open the authorization URL above."
+                    );
+                } else {
+                    let _ = writeln!(
+                        err,
+                        "Browser launch skipped; open the authorization URL above."
+                    );
+                }
+                let _ = writeln!(err, "Waiting for callback (press Ctrl+C to cancel)...");
+                if !opened
+                    && std::io::stdin().is_terminal()
+                    && let Some(tx) = manual_tx.take()
+                {
+                    let _ = writeln!(err, "Or paste the full callback URL and press Enter:");
+                    spawn_manual_callback_reader(tx, Arc::clone(&cancel));
+                }
+                let _ = err.flush();
+            }
+        }
+        Ok(())
+    };
+    crate::mcp::auth::login_oauth_at(path, &reviewed, params, &mut on_event, cancel.as_ref())
         .map_err(failure)?;
+    cancel.store(true, Ordering::SeqCst);
     writeln!(out, "signed in to {name}").map_err(io_failure)?;
     Ok(())
 }
@@ -1300,7 +1970,10 @@ fn execute(
 struct LiveProbe;
 
 impl Prober for LiveProbe {
-    fn target(&self, name: &str, _server: &Server) -> Result<String, String> {
+    fn target(&self, name: &str, server: &Server) -> Result<String, String> {
+        if let Some(http) = server.http() {
+            return crate::mcp::http::destination_http(http).map_err(|error| error.to_string());
+        }
         crate::mcp::manager::probe_plan(name)
             .map(|plan| plan.destination)
             .map_err(|error| error.to_string())
@@ -1320,7 +1993,6 @@ impl Prober for LiveProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
     use std::ffi::OsString;
 
     fn store_path(env: &dyn Environment) -> PathBuf {
@@ -1607,7 +2279,13 @@ mod tests {
             matches!(parse(&os(&["disable", "docs"])).unwrap(), Parsed::Disable(name) if name == "docs")
         );
         assert!(
-            matches!(parse(&os(&["remove", "docs"])).unwrap(), Parsed::Remove(name) if name == "docs")
+            matches!(parse(&os(&["remove", "docs"])).unwrap(), Parsed::Remove(args) if args.name == "docs" && !args.force)
+        );
+        assert!(
+            matches!(parse(&os(&["remove", "--force", "docs"])).unwrap(), Parsed::Remove(args) if args.name == "docs" && args.force)
+        );
+        assert!(
+            matches!(parse(&os(&["credentials"])).unwrap(), Parsed::Credentials(args) if args.store.is_none() && args.path.is_none() && !args.default_path)
         );
         assert!(
             matches!(parse(&os(&["test", "docs"])).unwrap(), Parsed::Test(name) if name == "docs")
@@ -1666,6 +2344,7 @@ mod tests {
             vec!["--help", "extra"],
             vec!["auth"],
             vec!["auth", "docs"],
+            vec!["auth", "docs", "--none", "--none"],
             vec!["auth", "docs", "--none", "--bearer-env", "T"],
             vec!["auth", "docs", "--none", "--stored"],
             vec!["auth", "docs", "--stored", "--oauth"],
@@ -1773,7 +2452,17 @@ mod tests {
         assert_eq!(code, 0);
         assert!(err.is_empty());
         for verb in [
-            "list", "show", "add", "auth", "login", "logout", "enable", "disable", "remove", "test",
+            "list",
+            "show",
+            "add",
+            "auth",
+            "login",
+            "logout",
+            "credentials",
+            "enable",
+            "disable",
+            "remove",
+            "test",
         ] {
             assert!(out.contains(verb), "missing verb {verb}");
         }
@@ -1781,9 +2470,25 @@ mod tests {
             "--bearer-env",
             "--stored",
             "--oauth",
+            "--none",
+            "--auth-header",
+            "--auth-prefix",
+            "--header",
+            "--header-env",
+            "--header-stored",
             "--client-id",
+            "--client-secret-env",
+            "--scope",
+            "--callback-port",
+            "--login-timeout",
             "--token-stdin",
+            "--from-env",
             "--child",
+            "--no-browser",
+            "--store",
+            "--path",
+            "--default-path",
+            "--force",
             "@stored",
         ] {
             assert!(out.contains(option), "help is missing {option}");
@@ -2291,7 +2996,10 @@ mod tests {
             panic!("expected add");
         };
         assert_eq!(args.server.auth_kind(), "stored");
-        assert!(matches!(args.server.http().unwrap().auth, Auth::Stored));
+        assert!(matches!(
+            args.server.http().unwrap().auth,
+            Auth::Stored { .. }
+        ));
 
         let Parsed::Add(args) = parse(&os(&[
             "add",
@@ -2414,8 +3122,8 @@ mod tests {
                 "HTTP servers",
             ),
             (
-                &["add", "docs", "--url", "http://127.0.0.1:9/mcp", "--stored"],
-                "anonymous access",
+                &["add", "docs", "--url", "http://example.com/mcp", "--stored"],
+                "loopback",
             ),
             (&["auth", "docs", "--stored", "--oauth"], "only one of"),
             (
@@ -2638,7 +3346,8 @@ mod tests {
         let outcome = crate::mcp::credentials::test_support::with_fake_backend(
             std::sync::Arc::clone(&backend),
             || {
-                crate::mcp::childkey::save("local", &stdio, "APP_KEY", "s3cret-value").unwrap();
+                crate::mcp::childkey::save_at(&path, "local", &stdio, "APP_KEY", "s3cret-value")
+                    .unwrap();
                 assert!(
                     backend
                         .snapshot()
@@ -2894,5 +3603,678 @@ mod tests {
             text.contains("kind = \"stored\""),
             "auth changed despite purge failure: {text}"
         );
+    }
+
+    #[test]
+    fn add_accepts_none_loopback_auth_custom_headers_and_oauth_options() {
+        let Parsed::Add(none_args) = parse(&os(&[
+            "add",
+            "open",
+            "--url",
+            "https://open.example.org/mcp",
+            "--none",
+        ]))
+        .unwrap() else {
+            panic!("expected add");
+        };
+        assert_eq!(none_args.server.auth_kind(), "none");
+
+        let Parsed::Add(loopback) = parse(&os(&[
+            "add",
+            "localhttp",
+            "--url",
+            "http://127.0.0.1:9000/mcp",
+            "--stored",
+            "--auth-header",
+            "X-API-Key",
+            "--auth-prefix=",
+            "--header",
+            "X-Tenant=acme-secret",
+            "--header-env",
+            "X-Region=REGION_VAR",
+            "--header-stored",
+            "X-Extra-Key",
+        ]))
+        .unwrap() else {
+            panic!("expected add");
+        };
+        let http = loopback.server.http().unwrap();
+        assert_eq!(http.auth.effective_header(), Some(("X-API-Key", "")));
+        assert_eq!(
+            http.headers.get("X-Tenant").map(String::as_str),
+            Some("acme-secret")
+        );
+        assert_eq!(
+            http.headers.get("X-Extra-Key").map(String::as_str),
+            Some("@stored")
+        );
+        assert_eq!(
+            http.header_env.get("X-Region").map(String::as_str),
+            Some("REGION_VAR")
+        );
+
+        let Parsed::Add(oauth) = parse(&os(&[
+            "add",
+            "oauthsrv",
+            "--url",
+            "https://oauth.example.org/mcp",
+            "--oauth",
+            "--client-id",
+            "cid-1",
+            "--client-secret-env",
+            "CID_SECRET",
+            "--scope",
+            "read",
+            "--scope=write",
+            "--callback-port",
+            "43123",
+            "--login-timeout",
+            "120",
+        ]))
+        .unwrap() else {
+            panic!("expected add");
+        };
+        let auth = &oauth.server.http().unwrap().auth;
+        assert_eq!(auth.client_id(), Some("cid-1"));
+        assert_eq!(auth.client_secret_env(), Some("CID_SECRET"));
+        assert_eq!(auth.scopes(), &["read".to_owned(), "write".to_owned()]);
+        assert_eq!(auth.callback_port(), Some(43123));
+        assert_eq!(auth.login_timeout_secs(), Some(120));
+    }
+
+    #[test]
+    fn new_flags_reject_invalid_combinations() {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--none",
+                    "--none",
+                ],
+                "only once",
+            ),
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--none",
+                    "--auth-header",
+                    "X-Key",
+                ],
+                "--bearer-env or --stored",
+            ),
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--oauth",
+                    "--auth-prefix",
+                    "Token ",
+                ],
+                "--bearer-env or --stored",
+            ),
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--stored",
+                    "--scope",
+                    "read",
+                ],
+                "only to --oauth",
+            ),
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--stored",
+                    "--client-secret-env",
+                    "SEC",
+                ],
+                "only to --oauth",
+            ),
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--stored",
+                    "--callback-port",
+                    "8080",
+                ],
+                "only to --oauth",
+            ),
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--stored",
+                    "--login-timeout",
+                    "60",
+                ],
+                "only to --oauth",
+            ),
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--oauth",
+                    "--callback-port",
+                    "0",
+                ],
+                "callback_port",
+            ),
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--oauth",
+                    "--login-timeout",
+                    "10",
+                ],
+                "login_timeout",
+            ),
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--header",
+                    "NO_EQUALS",
+                ],
+                "NAME=VALUE",
+            ),
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--header-env",
+                    "NO_EQUALS",
+                ],
+                "NAME=ENV_VAR",
+            ),
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--header",
+                    "X-Key=a",
+                    "--header-env",
+                    "x-key=VAR",
+                ],
+                "duplicate header",
+            ),
+            (
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://a.example/mcp",
+                    "--header-stored",
+                    "X-Key",
+                    "--header",
+                    "X-Key=lit",
+                ],
+                "duplicate header",
+            ),
+            (
+                &["add", "local", "--header", "X-Key=a", "--", "/bin/x"],
+                "HTTP servers",
+            ),
+            (&["add", "local", "--none", "--", "/bin/x"], "HTTP servers"),
+            (
+                &["login", "docs", "--token-stdin", "--from-env", "TOK"],
+                "cannot be used together",
+            ),
+            (
+                &["login", "docs", "--child", "A", "--header", "X-Key"],
+                "cannot be used together",
+            ),
+            (
+                &["login", "docs", "--no-browser", "--token-stdin"],
+                "OAuth login",
+            ),
+            (
+                &["login", "docs", "--no-browser", "--from-env", "TOK"],
+                "OAuth login",
+            ),
+            (
+                &["login", "docs", "--no-browser", "--header", "X-Key"],
+                "OAuth login",
+            ),
+            (&["login", "docs", "--from-env", "1BAD"], "environment"),
+            (&["login", "docs", "--header", "bad header"], "header name"),
+            (
+                &["credentials", "--store", "memory"],
+                "auto, keyring or file",
+            ),
+            (
+                &["credentials", "--store", "file", "--store", "auto"],
+                "only once",
+            ),
+            (
+                &["credentials", "--path", "/tmp/a", "--default-path"],
+                "cannot be used together",
+            ),
+            (
+                &["credentials", "--path", "relative/file"],
+                "credentials_path",
+            ),
+            (&["credentials", "extra"], "positional"),
+            (&["remove", "docs", "--force", "--force"], "only once"),
+        ];
+        for (args, expected) in cases {
+            let error = parse(&os(args)).unwrap_err();
+            assert!(matches!(error, CliError::Usage(_)), "{args:?}");
+            assert!(
+                error.message().contains(expected),
+                "{args:?}: {} !~ {expected}",
+                error.message()
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_verb_reads_and_updates_store_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = FakeEnv::temp(temp.path());
+        let probe = FakeProbe::default();
+
+        let (code, out, err) = run_cmd(&["credentials"], &env, &probe);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("credentials_store: auto"), "{out}");
+        assert!(out.contains("credentials_path: default"), "{out}");
+        assert!(out.contains("active: file ("), "{out}");
+        assert!(!store_path(&env).exists());
+
+        let custom = temp.path().join("custom-creds.json");
+        let custom_str = custom.to_str().unwrap();
+        let (code, out, err) = run_cmd(
+            &["credentials", "--store", "file", "--path", custom_str],
+            &env,
+            &probe,
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("credentials_store: file"), "{out}");
+        assert!(
+            out.contains(&format!("credentials_path: {custom_str}")),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("active: file ({custom_str})")),
+            "{out}"
+        );
+
+        let (code, out, err) = run_cmd(&["credentials", "--default-path"], &env, &probe);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("credentials_store: file"), "{out}");
+        assert!(out.contains("credentials_path: default"), "{out}");
+    }
+
+    #[test]
+    fn from_env_stores_http_header_and_stdio_secrets_without_echoing() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = FakeEnv::temp(temp.path())
+            .with_var("PRIMARY_TOK", "secret-primary-99")
+            .with_var("HDR_TOK", "secret-header-99")
+            .with_var("STDIO_TOK", "secret-stdio-99")
+            .with_var("ENV_HDR", "secret-env-hdr-99")
+            .with_var("BLANK_TOK", "   ")
+            .with_var("BAD_HDR", "bad\x07val");
+        let probe = FakeProbe::default();
+
+        assert_eq!(
+            run_cmd(
+                &[
+                    "add",
+                    "api",
+                    "--url",
+                    "https://api.example.org/mcp",
+                    "--stored",
+                    "--auth-header",
+                    "X-API-Key",
+                    "--header",
+                    "X-Tenant=secret-literal-99",
+                    "--header-env",
+                    "X-Region=ENV_HDR",
+                    "--header-stored",
+                    "X-Extra",
+                ],
+                &env,
+                &probe,
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            run_cmd(
+                &["add", "local", "--env", "APP_KEY=@stored", "--", "/bin/x"],
+                &env,
+                &probe
+            )
+            .0,
+            0
+        );
+
+        let (code, out, err) =
+            run_cmd(&["login", "api", "--from-env", "PRIMARY_TOK"], &env, &probe);
+        assert_eq!(code, 0, "{err}");
+        assert!(!out.contains("secret-primary-99") && !err.contains("secret-primary-99"));
+
+        // `test` stays blocked until the @stored HTTP header is stored.
+        let (code, _, err) = run_cmd(&["test", "api"], &env, &probe);
+        assert_eq!(code, 1);
+        assert!(err.contains("X-Extra"), "{err}");
+
+        let (code, out, err) = run_cmd(
+            &[
+                "login",
+                "api",
+                "--header",
+                "x-extra",
+                "--from-env",
+                "HDR_TOK",
+            ],
+            &env,
+            &probe,
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("X-Extra"), "{out}");
+        assert!(!out.contains("secret-header-99") && !err.contains("secret-header-99"));
+
+        let (code, out, err) =
+            run_cmd(&["login", "local", "--from-env", "STDIO_TOK"], &env, &probe);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("APP_KEY"), "{out}");
+        assert!(!out.contains("secret-stdio-99") && !err.contains("secret-stdio-99"));
+
+        let (code, out, err) = run_cmd(&["show", "api"], &env, &probe);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("credentials_store: file ("), "{out}");
+        assert!(out.contains("auth_header: X-API-Key"), "{out}");
+        assert!(out.contains("auth_prefix: (none)"), "{out}");
+        assert!(out.contains("X-Extra=(stored: present)"), "{out}");
+        assert!(out.contains("X-Tenant=(set)"), "{out}");
+        assert!(out.contains("header_env: X-Region=ENV_HDR"), "{out}");
+        assert!(out.contains("health: signed in"), "{out}");
+        for secret in [
+            "secret-primary-99",
+            "secret-header-99",
+            "secret-literal-99",
+            "secret-env-hdr-99",
+        ] {
+            assert!(!out.contains(secret), "leaked {secret}: {out}");
+        }
+
+        let (code, out, err) = run_cmd(&["show", "local"], &env, &probe);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("auth: stored"), "{out}");
+        assert!(out.contains("env: APP_KEY=@stored (present)"), "{out}");
+        assert!(!out.contains("secret-stdio-99"), "{out}");
+
+        // Missing, blank, and invalid env values fail with exit 2 without echoing.
+        let (code, _, err) = run_cmd(&["login", "api", "--from-env", "MISSING_TOK"], &env, &probe);
+        assert_eq!(code, 2);
+        assert!(err.contains("MISSING_TOK"), "{err}");
+
+        let (code, _, err) = run_cmd(&["login", "api", "--from-env", "BLANK_TOK"], &env, &probe);
+        assert_eq!(code, 2);
+        assert!(err.contains("empty"), "{err}");
+
+        let (code, _, err) = run_cmd(
+            &[
+                "login",
+                "api",
+                "--header",
+                "X-Extra",
+                "--from-env",
+                "BAD_HDR",
+            ],
+            &env,
+            &probe,
+        );
+        assert_eq!(code, 2);
+        assert!(!err.contains("bad\x07val"), "{err}");
+
+        // Single @stored header is inferred when auth is none.
+        assert_eq!(
+            run_cmd(
+                &[
+                    "add",
+                    "hdr-only",
+                    "--url",
+                    "https://h.example.org/mcp",
+                    "--header-stored",
+                    "X-Only",
+                ],
+                &env,
+                &probe,
+            )
+            .0,
+            0
+        );
+        let (code, out, err) = run_cmd(
+            &["login", "hdr-only", "--from-env", "HDR_TOK"],
+            &env,
+            &probe,
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("X-Only"), "{out}");
+    }
+
+    #[test]
+    fn auth_preserves_headers_and_rejects_conflicts_without_purging() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = FakeEnv::temp(temp.path())
+            .with_var("TOK", "secret-tok")
+            .with_var("REG", "us-east-1");
+        let probe = FakeProbe::default();
+
+        assert_eq!(
+            run_cmd(
+                &[
+                    "add",
+                    "api",
+                    "--url",
+                    "https://api.example.org/mcp",
+                    "--stored",
+                    "--header",
+                    "X-Tenant=acme",
+                    "--header-env",
+                    "X-Region=REG",
+                ],
+                &env,
+                &probe,
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            run_cmd(&["login", "api", "--from-env", "TOK"], &env, &probe).0,
+            0
+        );
+
+        // Conflicting --auth-header must fail with exit 2 and keep the stored token.
+        let (code, _, err) = run_cmd(
+            &["auth", "api", "--stored", "--auth-header", "x-tenant"],
+            &env,
+            &probe,
+        );
+        assert_eq!(code, 2, "{err}");
+        let (_, out, _) = run_cmd(&["show", "api"], &env, &probe);
+        assert!(out.contains("health: signed in"), "{out}");
+
+        // Changing header name purges the old token and keeps extra headers.
+        let (code, _, err) = run_cmd(
+            &[
+                "auth",
+                "api",
+                "--stored",
+                "--auth-header",
+                "X-API-Key",
+                "--auth-prefix",
+                "Key ",
+            ],
+            &env,
+            &probe,
+        );
+        assert_eq!(code, 0, "{err}");
+        let (_, out, _) = run_cmd(&["show", "api"], &env, &probe);
+        assert!(out.contains("auth_header: X-API-Key"), "{out}");
+        assert!(out.contains("auth_prefix: Key "), "{out}");
+        assert!(out.contains("X-Tenant=(set)"), "{out}");
+        assert!(out.contains("header_env: X-Region=REG"), "{out}");
+        assert!(out.contains("health: not signed in"), "{out}");
+    }
+
+    #[test]
+    fn remove_force_removes_entries_when_store_is_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = FakeEnv::temp(temp.path());
+        let probe = FakeProbe::default();
+        assert_eq!(
+            run_cmd(
+                &[
+                    "add",
+                    "docs",
+                    "--url",
+                    "https://docs.example.org/mcp",
+                    "--stored",
+                ],
+                &env,
+                &probe,
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            run_cmd(
+                &["add", "local", "--env", "APP_KEY=@stored", "--", "/bin/x"],
+                &env,
+                &probe
+            )
+            .0,
+            0
+        );
+        seed_indexed_credential(&env, "docs", "mcp-auth/force-docs");
+        let backend = crate::mcp::credentials::test_support::FakeBackend::unavailable(
+            "session bus is not running",
+        );
+        let (http_res, stdio_res) =
+            crate::mcp::credentials::test_support::with_fake_backend(backend, || {
+                (
+                    run_cmd(&["remove", "docs", "--force"], &env, &probe),
+                    run_cmd(&["remove", "local", "--force"], &env, &probe),
+                )
+            });
+        assert_eq!(http_res.0, 0, "{}", http_res.2);
+        assert!(http_res.2.contains("warning:"), "{}", http_res.2);
+        assert_eq!(stdio_res.0, 0, "{}", stdio_res.2);
+        assert!(stdio_res.2.contains("warning:"), "{}", stdio_res.2);
+        assert_eq!(run_cmd(&["list"], &env, &probe).1, "");
+    }
+
+    #[test]
+    fn add_cwd_is_stdio_only_validated_and_shown() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = FakeEnv::temp(temp.path());
+        let probe = FakeProbe::default();
+
+        let (code, _, err) = run_cmd(
+            &["add", "local", "--cwd", "/tmp/work", "--", "/bin/x"],
+            &env,
+            &probe,
+        );
+        assert_eq!(code, 0, "{err}");
+        let (code, out, err) = run_cmd(&["show", "local"], &env, &probe);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("cwd: /tmp/work"), "{out}");
+
+        let (code, _, err) = run_cmd(
+            &["add", "tilde", "--cwd=~/projects", "--", "/bin/x"],
+            &env,
+            &probe,
+        );
+        assert_eq!(code, 0, "{err}");
+        let (_, out, _) = run_cmd(&["show", "tilde"], &env, &probe);
+        assert!(out.contains("cwd: ~/projects"), "{out}");
+        assert!(!out.contains("always_loaded:"), "{out}");
+
+        let (code, _, err) = run_cmd(
+            &["add", "eager", "--always-loaded", "--", "/bin/x"],
+            &env,
+            &probe,
+        );
+        assert_eq!(code, 0, "{err}");
+        let (_, out, _) = run_cmd(&["show", "eager"], &env, &probe);
+        assert!(out.contains("always_loaded: true"), "{out}");
+
+        let (code, _, err) = run_cmd(
+            &[
+                "add",
+                "eagerhttp",
+                "--always-loaded",
+                "--url",
+                "https://eager.example.org/mcp",
+            ],
+            &env,
+            &probe,
+        );
+        assert_eq!(code, 0, "{err}");
+        let (_, out, _) = run_cmd(&["show", "eagerhttp"], &env, &probe);
+        assert!(out.contains("always_loaded: true"), "{out}");
+
+        for args in [
+            vec![
+                "add",
+                "http",
+                "--url",
+                "https://docs.example.org/mcp",
+                "--cwd",
+                "/tmp/work",
+            ],
+            vec![
+                "add", "dup", "--cwd", "/tmp/a", "--cwd", "/tmp/b", "--", "/bin/x",
+            ],
+            vec!["add", "rel", "--cwd", "relative/dir", "--", "/bin/x"],
+            vec![
+                "add",
+                "dup-al",
+                "--always-loaded",
+                "--always-loaded",
+                "--",
+                "/bin/x",
+            ],
+        ] {
+            let error = parse(&os(&args)).unwrap_err();
+            assert!(
+                matches!(error, CliError::Usage(_)),
+                "{args:?}: {}",
+                error.message()
+            );
+        }
     }
 }

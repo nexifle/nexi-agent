@@ -1,16 +1,18 @@
-//! `/mcp` composer wizard seam: deep-link parsing, the UI-facing backend
-//! contract and the approval view types.
+//! `/mcp` composer wizard seam: deep-link parsing and the UI-facing backend
+//! contract.
 //!
-//! The wizard and the approval overlay never touch `mcp.toml`, trust state or
-//! transport clients directly. They drive a [`McpBackend`] that the runtime
-//! installs with [`crate::chat::Chat::attach_mcp`]; the backend owns validation,
-//! serialized commits, discovery and single-use approvals. Everything crossing
-//! this seam is already safe to render: English, single-line messages and no
-//! secret values.
+//! The wizard never touches `mcp.toml` or transport clients directly. It drives
+//! a [`McpBackend`] that the runtime installs with
+//! [`crate::chat::Chat::attach_mcp`]; the backend owns validation, serialized
+//! commits and discovery. Everything crossing this seam is already safe to
+//! render: English, single-line messages and no secret values.
 
-use crate::mcp::store;
-use std::sync::Arc;
-use std::time::Instant;
+use crate::mcp::{oauth, store};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 const USAGE: &str = "Usage: /mcp [list|add [NAME]|edit NAME|auth NAME|login NAME|logout NAME|enable NAME|disable NAME|remove NAME|test NAME|reload]";
 const NAME_USAGE: &str = "Server names match [a-z][a-z0-9_-]{0,31}";
@@ -178,30 +180,138 @@ impl Protocol {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DraftAuth {
     None,
-    BearerEnv(String),
-    /// Token held by the OS credential store; the operator signs in with a
-    /// masked entry that never enters the draft.
-    Stored,
-    /// Browser sign-in with an optional pre-registered public client id. An
-    /// empty id lets the server register a client automatically.
+    BearerEnv {
+        source: String,
+        header: String,
+        prefix: String,
+    },
+    /// Token held by the credential store; the operator signs in with a masked
+    /// entry that never enters the draft.
+    Stored {
+        header: String,
+        prefix: String,
+    },
+    /// Browser sign-in with an optional pre-registered client id, optional
+    /// client-secret environment variable name, optional scopes, optional
+    /// fixed loopback callback port and optional login timeout (seconds).
     OAuth {
         client_id: String,
+        client_secret_env: String,
+        scopes: String,
+        callback_port: String,
+        login_timeout_secs: String,
     },
 }
 
+/// Split space- or comma-separated OAuth scope text into tokens.
+pub fn parse_scopes(text: &str) -> Vec<String> {
+    text.split(|ch: char| ch.is_whitespace() || ch == ',')
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn non_empty_trimmed(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn non_empty_raw(text: &str) -> Option<&str> {
+    (!text.is_empty()).then_some(text)
+}
+
 impl DraftAuth {
+    /// Environment-backed credential with the default header and prefix.
+    pub fn bearer_env(source: impl Into<String>) -> Self {
+        Self::BearerEnv {
+            source: source.into(),
+            header: String::new(),
+            prefix: String::new(),
+        }
+    }
+
+    /// Stored credential with the default header and prefix.
+    pub fn stored() -> Self {
+        Self::Stored {
+            header: String::new(),
+            prefix: String::new(),
+        }
+    }
+
+    /// OAuth credential with only an optional client id populated.
+    pub fn oauth(client_id: impl Into<String>) -> Self {
+        Self::OAuth {
+            client_id: client_id.into(),
+            client_secret_env: String::new(),
+            scopes: String::new(),
+            callback_port: String::new(),
+            login_timeout_secs: String::new(),
+        }
+    }
+
+    fn from_store(auth: &store::Auth) -> Self {
+        match auth {
+            store::Auth::None => Self::None,
+            store::Auth::BearerEnv {
+                source,
+                header,
+                prefix,
+            } => Self::BearerEnv {
+                source: source.clone(),
+                header: header.clone().unwrap_or_default(),
+                prefix: prefix.clone().unwrap_or_default(),
+            },
+            store::Auth::Stored { header, prefix } => Self::Stored {
+                header: header.clone().unwrap_or_default(),
+                prefix: prefix.clone().unwrap_or_default(),
+            },
+            store::Auth::OAuth {
+                client_id,
+                client_secret_env,
+                scopes,
+                callback_port,
+                login_timeout_secs,
+            } => Self::OAuth {
+                client_id: client_id.clone().unwrap_or_default(),
+                client_secret_env: client_secret_env.clone().unwrap_or_default(),
+                scopes: scopes.join(" "),
+                callback_port: callback_port.map_or_else(String::new, |port| port.to_string()),
+                login_timeout_secs: login_timeout_secs
+                    .map_or_else(String::new, |secs| secs.to_string()),
+            },
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::None => "No authentication".to_owned(),
-            Self::BearerEnv(source) if source.is_empty() => {
-                "Bearer token from environment".to_owned()
+            Self::BearerEnv { source, header, .. } => {
+                let header = header.trim();
+                let custom = !header.is_empty() && !header.eq_ignore_ascii_case("authorization");
+                if source.is_empty() {
+                    if custom {
+                        format!("Header {header} from environment")
+                    } else {
+                        "Bearer token from environment".to_owned()
+                    }
+                } else if custom {
+                    format!("Header {header} from {source}")
+                } else {
+                    format!("Bearer token from {source}")
+                }
             }
-            Self::BearerEnv(source) => format!("Bearer token from {source}"),
-            Self::Stored => "Saved token (OS keyring)".to_owned(),
-            Self::OAuth { client_id } if client_id.trim().is_empty() => {
+            Self::Stored { header, .. } => {
+                let header = header.trim();
+                if !header.is_empty() && !header.eq_ignore_ascii_case("authorization") {
+                    format!("Saved token ({header})")
+                } else {
+                    "Saved token".to_owned()
+                }
+            }
+            Self::OAuth { client_id, .. } if client_id.trim().is_empty() => {
                 "OAuth (browser)".to_owned()
             }
-            Self::OAuth { client_id } => {
+            Self::OAuth { client_id, .. } => {
                 format!("OAuth (browser), client {}", client_id.trim())
             }
         }
@@ -209,18 +319,26 @@ impl DraftAuth {
 }
 
 /// Editable draft of one server entry. Field-scoped validation belongs to the
-/// backend; this type only carries the values the wizard edits.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// backend; this type only carries the values the wizard edits. `Debug`
+/// redacts literal HTTP header values.
+#[derive(Clone, PartialEq, Eq)]
 pub struct McpDraft {
     pub name: String,
     pub transport: Transport,
     pub command: String,
     pub args: Vec<String>,
+    /// Optional working directory for stdio servers (`None` uses default).
+    pub cwd: Option<String>,
     /// Child environment name → source environment name (never a value).
     pub env: Vec<(String, String)>,
     pub url: String,
     pub auth: DraftAuth,
+    /// Custom HTTP header name → literal value or `"@stored"`.
+    pub headers: Vec<(String, String)>,
+    /// Environment-backed HTTP header name → parent environment variable name.
+    pub header_env: Vec<(String, String)>,
     pub enabled: bool,
+    pub always_loaded: bool,
     pub protocol: Protocol,
     /// Text fields so an inline editor can round-trip invalid input.
     pub startup_timeout_ms: String,
@@ -228,6 +346,42 @@ pub struct McpDraft {
     /// `true` omits `allow_tools` (all eligible tools); `false` keeps the list.
     pub allow_all_tools: bool,
     pub allow_tools: Vec<String>,
+}
+
+impl fmt::Debug for McpDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let safe = if store::is_stored_env_source(value) {
+                    store::STORED_ENV_SOURCE
+                } else {
+                    "<redacted>"
+                };
+                (name.as_str(), safe)
+            })
+            .collect();
+        f.debug_struct("McpDraft")
+            .field("name", &self.name)
+            .field("transport", &self.transport)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env", &self.env)
+            .field("url", &self.url)
+            .field("auth", &self.auth)
+            .field("headers", &headers)
+            .field("header_env", &self.header_env)
+            .field("enabled", &self.enabled)
+            .field("always_loaded", &self.always_loaded)
+            .field("protocol", &self.protocol)
+            .field("startup_timeout_ms", &self.startup_timeout_ms)
+            .field("call_timeout_ms", &self.call_timeout_ms)
+            .field("allow_all_tools", &self.allow_all_tools)
+            .field("allow_tools", &self.allow_tools)
+            .finish()
+    }
 }
 
 impl McpDraft {
@@ -238,10 +392,14 @@ impl McpDraft {
             transport: Transport::Stdio,
             command: String::new(),
             args: Vec::new(),
+            cwd: None,
             env: Vec::new(),
             url: String::new(),
             auth: DraftAuth::None,
+            headers: Vec::new(),
+            header_env: Vec::new(),
             enabled: true,
+            always_loaded: false,
             protocol: Protocol::Auto,
             startup_timeout_ms: "15000".to_owned(),
             call_timeout_ms: "60000".to_owned(),
@@ -257,10 +415,13 @@ impl McpDraft {
             Transport::Stdio => {
                 self.url.clear();
                 self.auth = DraftAuth::None;
+                self.headers.clear();
+                self.header_env.clear();
             }
             Transport::Http => {
                 self.command.clear();
                 self.args.clear();
+                self.cwd = None;
                 self.env.clear();
             }
         }
@@ -270,6 +431,7 @@ impl McpDraft {
     pub fn from_server(name: &str, server: &store::Server) -> Self {
         let mut draft = Self::new(name);
         draft.enabled = server.enabled;
+        draft.always_loaded = server.always_loaded;
         draft.protocol = match server.protocol {
             store::Protocol::Auto => Protocol::Auto,
             store::Protocol::V2026_07_28 => Protocol::Modern,
@@ -284,6 +446,7 @@ impl McpDraft {
                 draft.transport = Transport::Stdio;
                 draft.command = stdio.command.clone();
                 draft.args = stdio.args.clone();
+                draft.cwd = stdio.cwd.clone();
                 draft.env = stdio
                     .env
                     .iter()
@@ -293,14 +456,17 @@ impl McpDraft {
             store::Transport::Http(http) => {
                 draft.transport = Transport::Http;
                 draft.url = http.url.clone();
-                draft.auth = match &http.auth {
-                    store::Auth::None => DraftAuth::None,
-                    store::Auth::BearerEnv { source } => DraftAuth::BearerEnv(source.clone()),
-                    store::Auth::Stored => DraftAuth::Stored,
-                    store::Auth::OAuth { client_id } => DraftAuth::OAuth {
-                        client_id: client_id.clone().unwrap_or_default(),
-                    },
-                };
+                draft.auth = DraftAuth::from_store(&http.auth);
+                draft.headers = http
+                    .headers
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                draft.header_env = http
+                    .header_env
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
             }
         }
         draft
@@ -328,16 +494,34 @@ impl McpDraft {
                     _ => "Stored credentials".to_owned(),
                 }
             }
-            store::Transport::Http(http) => match &http.auth {
-                store::Auth::None => DraftAuth::None.label(),
-                store::Auth::BearerEnv { source } => DraftAuth::BearerEnv(source.clone()).label(),
-                store::Auth::Stored => DraftAuth::Stored.label(),
-                store::Auth::OAuth { client_id } => DraftAuth::OAuth {
-                    client_id: client_id.clone().unwrap_or_default(),
-                }
-                .label(),
-            },
+            store::Transport::Http(http) => DraftAuth::from_store(&http.auth).label(),
         }
+    }
+
+    /// Configured `@stored` HTTP header names of a committed entry, sorted.
+    pub fn stored_headers_of(server: &store::Server) -> Vec<String> {
+        server.http().map_or_else(Vec::new, |http| {
+            http.stored_header_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        })
+    }
+
+    /// Configured `@stored` HTTP header names of this draft, sorted.
+    pub fn stored_headers(&self) -> Vec<String> {
+        if self.transport != Transport::Http {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = self
+            .headers
+            .iter()
+            .filter(|(_, value)| store::is_stored_env_source(value))
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// What sign-in (if any) this committed entry needs, derived from the
@@ -358,9 +542,16 @@ impl McpDraft {
                 }
             }
             store::Transport::Http(http) => match &http.auth {
-                store::Auth::None | store::Auth::BearerEnv { .. } => LoginMode::NotAvailable,
-                store::Auth::Stored => LoginMode::StoredToken,
-                store::Auth::OAuth { client_id } => LoginMode::OAuth {
+                store::Auth::None | store::Auth::BearerEnv { .. } => {
+                    let headers = Self::stored_headers_of(server);
+                    if headers.is_empty() {
+                        LoginMode::NotAvailable
+                    } else {
+                        LoginMode::StoredHeaders(headers)
+                    }
+                }
+                store::Auth::Stored { .. } => LoginMode::StoredToken,
+                store::Auth::OAuth { client_id, .. } => LoginMode::OAuth {
                     client_id: client_id.clone(),
                 },
             },
@@ -384,9 +575,16 @@ impl McpDraft {
                 }
             }
             Transport::Http => match &self.auth {
-                DraftAuth::None | DraftAuth::BearerEnv(_) => LoginMode::NotAvailable,
-                DraftAuth::Stored => LoginMode::StoredToken,
-                DraftAuth::OAuth { client_id } => {
+                DraftAuth::None | DraftAuth::BearerEnv { .. } => {
+                    let headers = self.stored_headers();
+                    if headers.is_empty() {
+                        LoginMode::NotAvailable
+                    } else {
+                        LoginMode::StoredHeaders(headers)
+                    }
+                }
+                DraftAuth::Stored { .. } => LoginMode::StoredToken,
+                DraftAuth::OAuth { client_id, .. } => {
                     let trimmed = client_id.trim();
                     LoginMode::OAuth {
                         client_id: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
@@ -419,31 +617,91 @@ impl McpDraft {
                         Default::default()
                     }
                 };
+                if let Some(cwd) = &self.cwd
+                    && let Err(error) = store::validate_cwd(cwd)
+                {
+                    errors.push(draft_error(&error, DraftField::Command));
+                }
                 store::Transport::Stdio(store::Stdio {
                     command: self.command.clone(),
                     args: self.args.clone(),
                     env,
+                    cwd: self.cwd.clone(),
                 })
             }
             Transport::Http => {
                 let auth = match &self.auth {
                     DraftAuth::None => store::Auth::None,
-                    DraftAuth::BearerEnv(source) => match store::Auth::new_bearer_env(source) {
+                    DraftAuth::BearerEnv {
+                        source,
+                        header,
+                        prefix,
+                    } => match store::Auth::new_bearer_env_with(
+                        source,
+                        non_empty_trimmed(header),
+                        non_empty_raw(prefix),
+                    ) {
                         Ok(auth) => auth,
                         Err(error) => {
                             errors.push(draft_error(&error, DraftField::Auth));
                             store::Auth::None
                         }
                     },
-                    DraftAuth::Stored => store::Auth::new_stored(),
-                    DraftAuth::OAuth { client_id } => {
-                        let trimmed = client_id.trim();
-                        let id = if trimmed.is_empty() {
-                            None
-                        } else {
-                            Some(trimmed)
+                    DraftAuth::Stored { header, prefix } => {
+                        match store::Auth::new_stored_with(
+                            non_empty_trimmed(header),
+                            non_empty_raw(prefix),
+                        ) {
+                            Ok(auth) => auth,
+                            Err(error) => {
+                                errors.push(draft_error(&error, DraftField::Auth));
+                                store::Auth::None
+                            }
+                        }
+                    }
+                    DraftAuth::OAuth {
+                        client_id,
+                        client_secret_env,
+                        scopes,
+                        callback_port,
+                        login_timeout_secs,
+                    } => {
+                        let port = match non_empty_trimmed(callback_port) {
+                            None => None,
+                            Some(text) => match text.parse::<u16>() {
+                                Ok(value) => Some(value),
+                                Err(_) => {
+                                    errors.push(DraftFieldError {
+                                        field: DraftField::Auth,
+                                        message:
+                                            "callback_port must be an integer between 1 and 65535"
+                                                .to_owned(),
+                                    });
+                                    None
+                                }
+                            },
                         };
-                        match store::Auth::new_oauth(id) {
+                        let timeout = match non_empty_trimmed(login_timeout_secs) {
+                            None => None,
+                            Some(text) => match text.parse::<u64>() {
+                                Ok(value) => Some(value),
+                                Err(_) => {
+                                    errors.push(DraftFieldError {
+                                        field: DraftField::Auth,
+                                        message: "login_timeout_secs must be an integer between 30 and 600"
+                                            .to_owned(),
+                                    });
+                                    None
+                                }
+                            },
+                        };
+                        match store::Auth::new_oauth_with(
+                            non_empty_trimmed(client_id),
+                            non_empty_trimmed(client_secret_env),
+                            parse_scopes(scopes),
+                            port,
+                            timeout,
+                        ) {
                             Ok(auth) => auth,
                             Err(error) => {
                                 errors.push(draft_error(&error, DraftField::Auth));
@@ -452,10 +710,17 @@ impl McpDraft {
                         }
                     }
                 };
-                match store::Http::new(self.url.clone(), auth) {
+                let headers =
+                    collect_header_map(&self.headers, DraftField::Headers, false, &mut errors);
+                let header_env =
+                    collect_header_map(&self.header_env, DraftField::HeaderEnv, true, &mut errors);
+                match store::Http::with_headers(self.url.clone(), auth, headers, header_env) {
                     Ok(http) => store::Transport::Http(http),
                     Err(error) => {
-                        errors.push(draft_error(&error, DraftField::Url));
+                        let mapped = draft_error(&error, DraftField::Url);
+                        if !errors.iter().any(|existing| existing.field == mapped.field) {
+                            errors.push(mapped);
+                        }
                         return Err(errors);
                     }
                 }
@@ -474,13 +739,17 @@ impl McpDraft {
         let server = store::Server {
             transport,
             enabled: self.enabled,
+            always_loaded: self.always_loaded,
             protocol,
             startup_timeout_ms: startup_timeout_ms.unwrap_or(store::DEFAULT_STARTUP_TIMEOUT_MS),
             call_timeout_ms: call_timeout_ms.unwrap_or(store::DEFAULT_CALL_TIMEOUT_MS),
             allow_tools,
         };
         if let Err(error) = server.validate() {
-            errors.push(draft_error(&error, DraftField::Command));
+            let mapped = draft_error(&error, DraftField::Command);
+            if !errors.contains(&mapped) {
+                errors.push(mapped);
+            }
         }
         if !errors.is_empty() {
             return Err(errors);
@@ -522,6 +791,59 @@ impl McpDraft {
     }
 }
 
+/// Build a `BTreeMap` from draft header pairs while flagging case-insensitive
+/// duplicates and invalid names/values with the owning field.
+fn collect_header_map(
+    entries: &[(String, String)],
+    field: DraftField,
+    env_source: bool,
+    errors: &mut Vec<DraftFieldError>,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for (name, value) in entries {
+        let lower = name.to_ascii_lowercase();
+        if !seen.insert(lower) {
+            if !errors.iter().any(|existing| existing.field == field) {
+                errors.push(DraftFieldError {
+                    field,
+                    message: "duplicate header name (case-insensitive)".to_owned(),
+                });
+            }
+            continue;
+        }
+        if let Err(message) = store::validate_header_name(name) {
+            if !errors.iter().any(|existing| existing.field == field) {
+                errors.push(DraftFieldError {
+                    field,
+                    message: message.to_owned(),
+                });
+            }
+            continue;
+        }
+        if env_source {
+            if let Err(error) = store::validate_env_name(value) {
+                if !errors.iter().any(|existing| existing.field == field) {
+                    errors.push(draft_error(&error, field));
+                }
+                continue;
+            }
+        } else if !store::is_stored_env_source(value)
+            && let Err(message) = store::validate_header_value(value)
+        {
+            if !errors.iter().any(|existing| existing.field == field) {
+                errors.push(DraftFieldError {
+                    field,
+                    message: message.to_owned(),
+                });
+            }
+            continue;
+        }
+        map.insert(name.clone(), value.clone());
+    }
+    map
+}
+
 /// Map a store validation error onto the wizard field that owns it.
 fn draft_error(error: &store::Error, fallback: DraftField) -> DraftFieldError {
     let field = error.field().map_or(fallback, draft_field);
@@ -538,11 +860,13 @@ fn draft_error(error: &store::Error, fallback: DraftField) -> DraftFieldError {
 fn draft_field(field: &str) -> DraftField {
     match field {
         "name" => DraftField::Name,
-        "command" | "transport" => DraftField::Command,
+        "command" | "transport" | "cwd" => DraftField::Command,
         "args" => DraftField::Args,
         "env" => DraftField::Env,
         "url" => DraftField::Url,
         "auth" => DraftField::Auth,
+        "headers" => DraftField::Headers,
+        "header_env" => DraftField::HeaderEnv,
         "protocol" => DraftField::Protocol,
         "startup_timeout_ms" => DraftField::StartupTimeout,
         "call_timeout_ms" => DraftField::CallTimeout,
@@ -562,6 +886,8 @@ pub enum DraftField {
     Env,
     Url,
     Auth,
+    Headers,
+    HeaderEnv,
     Protocol,
     StartupTimeout,
     CallTimeout,
@@ -617,7 +943,7 @@ impl ServerState {
     pub fn label(&self) -> String {
         match self {
             Self::Disabled => "disabled".to_owned(),
-            Self::Untrusted => "untrusted".to_owned(),
+            Self::Untrusted => "not connected".to_owned(),
             Self::MissingCredential { source } => format!("missing {source}"),
             Self::Discovering => "discovering…".to_owned(),
             Self::Ready { tools } => format!(
@@ -642,6 +968,8 @@ pub enum LoginMode {
     },
     /// stdio child variables bound to `@stored`, in name order.
     StoredChildren(Vec<String>),
+    /// HTTP headers bound to `@stored` when the server has no primary login.
+    StoredHeaders(Vec<String>),
 }
 
 impl LoginMode {
@@ -660,6 +988,10 @@ impl LoginMode {
                 format!("stored secret for {}", children[0])
             }
             Self::StoredChildren(children) => format!("{} stored secrets", children.len()),
+            Self::StoredHeaders(headers) if headers.len() == 1 => {
+                format!("stored header {}", headers[0])
+            }
+            Self::StoredHeaders(headers) => format!("{} stored headers", headers.len()),
         }
     }
 }
@@ -707,17 +1039,35 @@ impl LoginState {
 }
 
 /// Background OAuth sign-in progress for one server. Display lines and the
-/// browser URL are already safe text; tokens never pass through here.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// browser URL are already safe text; tokens never pass through here. `Debug`
+/// redacts the authorization URL because it carries `state` and PKCE fields.
+#[derive(Clone, PartialEq, Eq)]
 pub struct OAuthView {
     /// True while the sign-in worker is running.
     pub pending: bool,
-    /// Authorization URL offered as a browser fallback, when known.
+    /// Full authorization URL offered as a browser fallback, when known.
     pub url: Option<String>,
     /// Safe display lines emitted by the flow (bounded).
     pub lines: Vec<String>,
+    /// True when the flow attempted to spawn the system browser opener.
+    pub browser_attempted: bool,
+    /// Outcome once the browser launch step ran (`None` until reported).
+    pub browser_opened: Option<bool>,
     /// Outcome once finished; cleared when taken.
     pub outcome: Option<Result<(), String>>,
+}
+
+impl fmt::Debug for OAuthView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthView")
+            .field("pending", &self.pending)
+            .field("url", &self.url.as_ref().map(|_| "<redacted>"))
+            .field("lines", &self.lines)
+            .field("browser_attempted", &self.browser_attempted)
+            .field("browser_opened", &self.browser_opened)
+            .field("outcome", &self.outcome)
+            .finish()
+    }
 }
 
 /// One row of the server list: safe display fields only.
@@ -735,6 +1085,8 @@ pub struct ServerSummary {
     pub login: LoginState,
     /// Per-child state for stdio `@stored` bindings, in name order.
     pub children: Vec<(String, bool)>,
+    /// Per-header state for HTTP `@stored` headers, in name order.
+    pub stored_headers: Vec<(String, bool)>,
 }
 
 impl ServerSummary {
@@ -771,29 +1123,6 @@ impl ServerSummary {
     }
 }
 
-/// A pending single-use approval the UI must show. The manager denies it on
-/// timeout, revocation or loss of the UI.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ApprovalView {
-    pub id: u64,
-    pub server: String,
-    pub tool: String,
-    pub alias: String,
-    /// Exact destination, e.g. `https://docs.example.org/mcp` or a stdio path.
-    pub destination: String,
-    pub generation: u64,
-    /// Reviewable, sanitized arguments (bounded, already safe to render).
-    pub arguments: String,
-    pub deadline: Instant,
-}
-
-impl ApprovalView {
-    /// Whole seconds left before the manager denies the request.
-    pub fn remaining_secs(&self, now: Instant) -> u64 {
-        self.deadline.saturating_duration_since(now).as_secs()
-    }
-}
-
 /// A committed management change the host must apply to the session runtime.
 /// Separate from the provider `Config` save path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -808,12 +1137,18 @@ pub enum McpChange {
 /// discovery run on the backend's own worker and surface through
 /// [`McpBackend::revision`] plus [`McpBackend::servers`].
 pub trait McpBackend: Send + Sync {
-    /// Monotonic counter bumped on any observable change (server state, saved
-    /// configuration, pending approval).
+    /// Monotonic counter bumped on any observable change (server state or saved
+    /// configuration).
     fn revision(&self) -> u64;
 
     /// Servers sorted by name. Never performs I/O or starts a process.
     fn servers(&self) -> Vec<ServerSummary>;
+
+    /// Active credential store label (e.g. `OS keyring` or `file (...)`).
+    /// Never performs blocking I/O on the render thread.
+    fn store_label(&self) -> String {
+        "credential store".to_owned()
+    }
 
     /// Destination shown on the review page, e.g. `~/.config/nexi-agent/mcp.toml`.
     fn config_path(&self) -> String;
@@ -847,15 +1182,8 @@ pub trait McpBackend: Send + Sync {
     /// server is already trusted (`Ready` re-discovers or reports the reason).
     fn connect(&self, name: &str) -> Result<(), String>;
 
-    /// Probe the committed configuration; never calls a tool or grants trust.
+    /// Probe the committed configuration; never calls a tool.
     fn test(&self, name: &str) -> Result<(), String>;
-
-    /// Head of the single queued approval, if any.
-    fn approval(&self) -> Option<ApprovalView>;
-
-    /// Single-use decision. Returns `false` when the id is no longer pending
-    /// (already decided, expired or revoked).
-    fn decide(&self, id: u64, approve: bool) -> bool;
 
     /// Whether a probe/discovery or background sign-in will change state.
     fn busy(&self) -> bool;
@@ -895,6 +1223,18 @@ pub trait McpBackend: Send + Sync {
         None
     }
 
+    /// Store one secret for an HTTP `@stored` header. Blocks; callers run it on
+    /// a worker thread.
+    fn login_header(&self, _name: &str, _header: &str, _value: String) -> Result<(), String> {
+        Err("Stored-header sign-in is not available".to_owned())
+    }
+
+    /// Submit a manually pasted OAuth callback URL to a pending sign-in run.
+    /// Returns `true` when the callback was handed to an active run.
+    fn oauth_submit_callback(&self, _name: &str, _url: &str) -> bool {
+        false
+    }
+
     /// Remove saved credentials for exactly this entry. Idempotent; never
     /// touches `mcp.toml`.
     fn logout(&self, _name: &str) -> Result<(), String> {
@@ -907,9 +1247,8 @@ pub type McpHandle = Arc<dyn McpBackend>;
 
 /// Concrete backend installed by [`crate::chat::Chat::attach_mcp`]: drafts,
 /// validation and persistence go through the shared [`store::Store`]; trust,
-/// discovery, runtime state, admission and single-use approvals stay in the
-/// session's manager [`crate::mcp::manager::Handle`]. No rule is re-implemented
-/// here.
+/// discovery, runtime state and admission stay in the session's manager
+/// [`crate::mcp::manager::Handle`]. No rule is re-implemented here.
 /// Exact file snapshot a draft or confirmation was opened against.
 struct Baseline {
     generation: u64,
@@ -923,21 +1262,25 @@ struct Baseline {
 struct LoginCache {
     state: Option<LoginState>,
     children: Vec<(String, bool)>,
+    headers: Vec<(String, bool)>,
 }
 
 /// One name and exact config entry handed to the status worker.
 type LoginSnapshot = Vec<(String, store::Server)>;
-type StatusSender = std::sync::mpsc::Sender<LoginSnapshot>;
+type StatusSender = mpsc::Sender<LoginSnapshot>;
 
 const MAX_PROGRESS_LINES: usize = 12;
 const MAX_PROGRESS_LINE_CHARS: usize = 512;
+/// Maximum preserved length for an OAuth authorization URL (in bytes).
+pub(crate) const MAX_OAUTH_URL_BYTES: usize = 16_384;
 
 /// One background OAuth sign-in, bound to the exact reviewed entry.
 struct OAuthRun {
     /// Exact entry the sign-in started against; a config change cancels it.
     server: store::Server,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
-    state: Arc<std::sync::Mutex<OAuthRunState>>,
+    cancel: Arc<AtomicBool>,
+    callback_tx: Mutex<Option<mpsc::Sender<String>>>,
+    state: Arc<Mutex<OAuthRunState>>,
 }
 
 #[derive(Default)]
@@ -947,18 +1290,20 @@ struct OAuthRunState {
     stale: bool,
     url: Option<String>,
     lines: Vec<String>,
+    browser_attempted: bool,
+    browser_opened: Option<bool>,
     outcome: Option<Result<(), String>>,
 }
 
 /// Single-flight guard for blocking credential writes.
 struct LoginGuard {
-    set: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    set: Arc<Mutex<BTreeSet<String>>>,
     key: String,
 }
 
 impl LoginGuard {
     fn acquire(
-        set: &Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+        set: &Arc<Mutex<BTreeSet<String>>>,
         key: String,
         name: &str,
     ) -> Result<Self, String> {
@@ -988,45 +1333,236 @@ fn sanitize_progress(text: &str) -> String {
         .to_owned()
 }
 
-/// Fallback browser URL: only a line that itself starts with `http(s)://` counts.
-/// `Resource:` and `Issuer:` lines also contain URLs and must never become the
-/// fallback link, so labelled URLs are ignored here.
-fn extract_url(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return None;
+/// Strip control characters from an OAuth authorization URL and preserve up to
+/// [`MAX_OAUTH_URL_BYTES`] bytes on a UTF-8 boundary (never capped at 512).
+fn sanitize_oauth_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len().min(MAX_OAUTH_URL_BYTES));
+    for ch in url.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_OAUTH_URL_BYTES {
+            break;
+        }
+        out.push(ch);
     }
-    let token = trimmed.split_whitespace().next()?;
-    Some(
-        token
-            .trim_matches(|ch: char| matches!(ch, '<' | '>' | '"' | '\'' | '(' | ')'))
-            .to_owned(),
-    )
+    out
+}
+
+fn push_progress_line(lines: &mut Vec<String>, text: &str) {
+    let safe = sanitize_progress(text);
+    if !safe.is_empty() && lines.len() < MAX_PROGRESS_LINES {
+        lines.push(safe);
+    }
+}
+
+fn apply_oauth_event(state: &mut OAuthRunState, event: oauth::LoginEvent) {
+    match event {
+        oauth::LoginEvent::Prompt(prompt) => {
+            let url = sanitize_oauth_url(&prompt.url);
+            state.url = (!url.is_empty()).then_some(url);
+            push_progress_line(&mut state.lines, &format!("Resource: {}", prompt.resource));
+            push_progress_line(&mut state.lines, &format!("Issuer: {}", prompt.issuer));
+            if prompt.scopes.is_empty() {
+                push_progress_line(&mut state.lines, "Scopes: (none requested)");
+            } else {
+                push_progress_line(
+                    &mut state.lines,
+                    &format!("Scopes: {}", prompt.scopes.join(" ")),
+                );
+            }
+        }
+        oauth::LoginEvent::Browser { attempted, opened } => {
+            state.browser_attempted = attempted;
+            state.browser_opened = Some(opened);
+        }
+    }
+}
+
+/// Shared background status queue and cache, cloneable into OAuth worker
+/// threads so sign-in completion refreshes saved-credential state promptly.
+#[derive(Clone)]
+struct StatusTracker {
+    store_path: Option<PathBuf>,
+    store_label: Arc<Mutex<String>>,
+    cache: Arc<Mutex<BTreeMap<String, LoginCache>>>,
+    revision: Arc<AtomicU64>,
+    pending: Arc<AtomicUsize>,
+    tx: Arc<Mutex<Option<StatusSender>>>,
+}
+
+impl StatusTracker {
+    fn new(store_path: Option<PathBuf>) -> Self {
+        let initial_label = if store_path.is_some() {
+            "checking…".to_owned()
+        } else {
+            "unavailable".to_owned()
+        };
+        Self {
+            store_path,
+            store_label: Arc::new(Mutex::new(initial_label)),
+            cache: Arc::new(Mutex::new(BTreeMap::new())),
+            revision: Arc::new(AtomicU64::new(0)),
+            pending: Arc::new(AtomicUsize::new(0)),
+            tx: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) > 0
+    }
+
+    fn request_refresh(&self, entries: LoginSnapshot) {
+        let Some(store_path) = self.store_path.clone() else {
+            return;
+        };
+        let mut guard = self.tx.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(start_status_worker(
+                store_path,
+                self.store_label.clone(),
+                self.cache.clone(),
+                self.revision.clone(),
+                self.pending.clone(),
+            ));
+        }
+        if let Some(sender) = guard.as_ref() {
+            self.pending.fetch_add(1, Ordering::SeqCst);
+            if sender.send(entries).is_err() {
+                self.pending.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn mark_login(&self, name: &str, state: LoginState, entries: LoginSnapshot) {
+        {
+            let mut cache = self.cache.lock().unwrap();
+            cache.entry(name.to_owned()).or_default().state = Some(state);
+        }
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.request_refresh(entries);
+    }
+
+    fn mark_logged_out(&self, name: &str, entries: LoginSnapshot) {
+        {
+            let mut cache = self.cache.lock().unwrap();
+            let entry = cache.entry(name.to_owned()).or_default();
+            entry.state = Some(LoginState::NotSignedIn);
+            for (_, present) in &mut entry.children {
+                *present = false;
+            }
+            for (_, present) in &mut entry.headers {
+                *present = false;
+            }
+        }
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.request_refresh(entries);
+    }
+
+    fn mark_child_saved(&self, name: &str, child: &str, entries: LoginSnapshot) {
+        {
+            let mut cache = self.cache.lock().unwrap();
+            let entry = cache.entry(name.to_owned()).or_default();
+            if let Some(slot) = entry.children.iter_mut().find(|(item, _)| item == child) {
+                slot.1 = true;
+            } else {
+                entry.children.push((child.to_owned(), true));
+            }
+            let all =
+                !entry.children.is_empty() && entry.children.iter().all(|(_, present)| *present);
+            entry.state = Some(if all {
+                LoginState::SignedIn { expires_at: None }
+            } else {
+                LoginState::NotSignedIn
+            });
+        }
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.request_refresh(entries);
+    }
+
+    fn mark_header_saved(&self, name: &str, header: &str, primary: bool, entries: LoginSnapshot) {
+        {
+            let mut cache = self.cache.lock().unwrap();
+            let entry = cache.entry(name.to_owned()).or_default();
+            if let Some(slot) = entry
+                .headers
+                .iter_mut()
+                .find(|(item, _)| item.eq_ignore_ascii_case(header))
+            {
+                slot.1 = true;
+            } else {
+                entry.headers.push((header.to_owned(), true));
+            }
+            if primary {
+                let all =
+                    !entry.headers.is_empty() && entry.headers.iter().all(|(_, present)| *present);
+                entry.state = Some(if all {
+                    LoginState::SignedIn { expires_at: None }
+                } else {
+                    LoginState::NotSignedIn
+                });
+            }
+        }
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.request_refresh(entries);
+    }
+}
+
+fn snapshot_entries(snapshot: &Mutex<Option<store::Snapshot>>) -> LoginSnapshot {
+    snapshot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|snapshot| {
+            snapshot
+                .entries()
+                .map(|(name, server)| (name.to_owned(), server.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn start_status_worker(
-    cache: Arc<std::sync::Mutex<std::collections::BTreeMap<String, LoginCache>>>,
-    revision: Arc<std::sync::atomic::AtomicU64>,
+    store_path: PathBuf,
+    store_label: Arc<Mutex<String>>,
+    cache: Arc<Mutex<BTreeMap<String, LoginCache>>>,
+    revision: Arc<AtomicU64>,
+    pending: Arc<AtomicUsize>,
 ) -> StatusSender {
-    let (sender, receiver) = std::sync::mpsc::channel::<LoginSnapshot>();
+    let (sender, receiver) = mpsc::channel::<LoginSnapshot>();
     std::thread::spawn(move || {
         while let Ok(mut snapshot) = receiver.recv() {
+            let mut drained = 1usize;
             while let Ok(newer) = receiver.try_recv() {
                 snapshot = newer;
+                drained += 1;
             }
-            let mut next = std::collections::BTreeMap::new();
+            let label = match crate::mcp::auth::active_store_label_at(&store_path) {
+                Ok(label) => label,
+                Err(error) => {
+                    let safe = sanitize_progress(&error);
+                    if safe.is_empty() {
+                        "unavailable".to_owned()
+                    } else {
+                        format!("unavailable ({safe})")
+                    }
+                }
+            };
+            *store_label.lock().unwrap() = label;
+            let mut next = BTreeMap::new();
             for (name, server) in &snapshot {
-                next.insert(name.clone(), compute_login(name, server));
+                next.insert(name.clone(), compute_login(&store_path, name, server));
             }
             *cache.lock().unwrap() = next;
-            revision.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            revision.fetch_add(1, Ordering::SeqCst);
+            pending.fetch_sub(drained, Ordering::SeqCst);
         }
     });
     sender
 }
 
 /// True when replacing `old` with `new` orphans HTTP credentials bound to
-/// the previous auth kind, client ID or URL.
+/// the previous auth kind, client ID, header/prefix or URL.
 fn http_credentials_orphaned(old: &store::Server, new: &store::Server) -> bool {
     match (old.http(), new.http()) {
         (Some(old), Some(new)) => old.auth != new.auth || old.url != new.url,
@@ -1039,9 +1575,10 @@ fn http_credentials_orphaned(old: &store::Server, new: &store::Server) -> bool {
 fn stdio_credentials_orphaned(old: &store::Server, new: &store::Server) -> bool {
     old.stdio().is_some() && new.http().is_some()
 }
-/// Read the saved-credential state of one entry. Blocking (OS keyring), so it
-/// runs only on the status worker thread.
-fn compute_login(name: &str, server: &store::Server) -> LoginCache {
+
+/// Read the saved-credential state of one entry. Blocking (credential store),
+/// so it runs only on the status worker thread.
+fn compute_login(store_path: &Path, name: &str, server: &store::Server) -> LoginCache {
     match &server.transport {
         store::Transport::Stdio(stdio) => {
             let children = crate::mcp::childkey::stored_children(&stdio.env);
@@ -1049,12 +1586,13 @@ fn compute_login(name: &str, server: &store::Server) -> LoginCache {
                 return LoginCache {
                     state: Some(LoginState::NotRequired),
                     children: Vec::new(),
+                    headers: Vec::new(),
                 };
             }
             let mut states = Vec::with_capacity(children.len());
             let mut unavailable = false;
             for child in &children {
-                match crate::mcp::childkey::status(name, stdio, child) {
+                match crate::mcp::childkey::status_at(store_path, name, stdio, child) {
                     crate::mcp::childkey::StoredStatus::Present => {
                         states.push((child.clone(), true));
                     }
@@ -1070,7 +1608,7 @@ fn compute_login(name: &str, server: &store::Server) -> LoginCache {
             }
             let state = if unavailable {
                 LoginState::Unavailable {
-                    reason: "OS credential store is unavailable".to_owned(),
+                    reason: "Credential store is unavailable".to_owned(),
                 }
             } else if states.iter().all(|(_, present)| *present) {
                 LoginState::SignedIn { expires_at: None }
@@ -1080,31 +1618,64 @@ fn compute_login(name: &str, server: &store::Server) -> LoginCache {
             LoginCache {
                 state: Some(state),
                 children: states,
+                headers: Vec::new(),
             }
         }
-        store::Transport::Http(_) => {
-            if !McpDraft::login_mode_of(server).needs_login() {
-                return LoginCache {
-                    state: Some(LoginState::NotRequired),
-                    children: Vec::new(),
-                };
+        store::Transport::Http(http) => {
+            let stored_headers = http.stored_header_names();
+            let mut header_states = Vec::with_capacity(stored_headers.len());
+            let mut header_unavailable: Option<String> = None;
+            for header in stored_headers {
+                match crate::mcp::auth::header_status_at(store_path, name, server, header) {
+                    Ok(crate::mcp::auth::Status::SignedIn { .. }) => {
+                        header_states.push((header.to_owned(), true));
+                    }
+                    Ok(crate::mcp::auth::Status::Unavailable { reason }) => {
+                        header_states.push((header.to_owned(), false));
+                        if header_unavailable.is_none() {
+                            header_unavailable = Some(reason);
+                        }
+                    }
+                    Ok(_) => header_states.push((header.to_owned(), false)),
+                    Err(reason) => {
+                        header_states.push((header.to_owned(), false));
+                        if header_unavailable.is_none() {
+                            header_unavailable = Some(reason);
+                        }
+                    }
+                }
             }
-            let state = match crate::mcp::auth::status(name, server) {
-                crate::mcp::auth::Status::SignedIn { expires_at } => {
-                    LoginState::SignedIn { expires_at }
+            let mode = McpDraft::login_mode_of(server);
+            let state = match mode {
+                LoginMode::NotAvailable => LoginState::NotRequired,
+                LoginMode::StoredHeaders(_) => {
+                    if let Some(reason) = header_unavailable {
+                        LoginState::Unavailable { reason }
+                    } else if header_states.iter().all(|(_, present)| *present) {
+                        LoginState::SignedIn { expires_at: None }
+                    } else {
+                        LoginState::NotSignedIn
+                    }
                 }
-                crate::mcp::auth::Status::NotSignedIn => LoginState::NotSignedIn,
-                crate::mcp::auth::Status::Expired => LoginState::Expired,
-                crate::mcp::auth::Status::Unavailable { reason } => {
-                    LoginState::Unavailable { reason }
-                }
-                crate::mcp::auth::Status::Anonymous | crate::mcp::auth::Status::Env { .. } => {
-                    LoginState::NotRequired
+                LoginMode::StoredToken | LoginMode::OAuth { .. } | LoginMode::StoredChildren(_) => {
+                    match crate::mcp::auth::status_at(store_path, name, server) {
+                        crate::mcp::auth::Status::SignedIn { expires_at } => {
+                            LoginState::SignedIn { expires_at }
+                        }
+                        crate::mcp::auth::Status::NotSignedIn => LoginState::NotSignedIn,
+                        crate::mcp::auth::Status::Expired => LoginState::Expired,
+                        crate::mcp::auth::Status::Unavailable { reason } => {
+                            LoginState::Unavailable { reason }
+                        }
+                        crate::mcp::auth::Status::Anonymous
+                        | crate::mcp::auth::Status::Env { .. } => LoginState::NotRequired,
+                    }
                 }
             };
             LoginCache {
                 state: Some(state),
                 children: Vec::new(),
+                headers: header_states,
             }
         }
     }
@@ -1115,24 +1686,21 @@ pub struct Backend {
     store: Option<store::Store>,
     store_error: Option<String>,
     /// Last observed configuration, kept for cheap list rendering.
-    snapshot: std::sync::Mutex<Option<store::Snapshot>>,
+    snapshot: Arc<Mutex<Option<store::Snapshot>>>,
     /// Last safe load/validation failure, cleared by a successful load.
-    config_error: std::sync::Mutex<Option<String>>,
+    config_error: Mutex<Option<String>>,
     /// One reviewed baseline: the composer is exclusive, so there is never more
     /// than one open draft or confirmation. Mutations commit against it, so a
     /// concurrent edit becomes a conflict instead of touching a replacement
     /// entry.
-    baseline: std::sync::Mutex<Option<Baseline>>,
-    local_revision: Arc<std::sync::atomic::AtomicU64>,
-    handle_revision: std::sync::atomic::AtomicU64,
-    /// Saved-credential state filled by the status worker.
-    login_cache: Arc<std::sync::Mutex<std::collections::BTreeMap<String, LoginCache>>>,
-    /// Coalescing queue to the single status worker.
-    status_tx: std::sync::Mutex<Option<StatusSender>>,
+    baseline: Mutex<Option<Baseline>>,
+    handle_revision: AtomicU64,
+    /// Saved-credential state and active backend label filled off the UI thread.
+    status: StatusTracker,
     /// Background OAuth sign-ins keyed by server name.
-    oauth_runs: Arc<std::sync::Mutex<std::collections::BTreeMap<String, OAuthRun>>>,
+    oauth_runs: Arc<Mutex<BTreeMap<String, OAuthRun>>>,
     /// Single-flight guards for blocking credential writes.
-    active_logins: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    active_logins: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Backend {
@@ -1142,49 +1710,28 @@ impl Backend {
             Ok(path) => (Some(store::Store::new(path)), None),
             Err(error) => (None, Some(error.to_string())),
         };
+        let store_path = store.as_ref().map(|store| store.path().to_path_buf());
         let backend = Self {
             handle,
             store,
             store_error,
-            snapshot: std::sync::Mutex::new(None),
-            config_error: std::sync::Mutex::new(None),
-            baseline: std::sync::Mutex::new(None),
-            local_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            handle_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
-            login_cache: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
-            status_tx: std::sync::Mutex::new(None),
-            oauth_runs: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
-            active_logins: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
+            snapshot: Arc::new(Mutex::new(None)),
+            config_error: Mutex::new(None),
+            baseline: Mutex::new(None),
+            handle_revision: AtomicU64::new(u64::MAX),
+            status: StatusTracker::new(store_path),
+            oauth_runs: Arc::new(Mutex::new(BTreeMap::new())),
+            active_logins: Arc::new(Mutex::new(BTreeSet::new())),
         };
         backend.refresh();
         backend
     }
 
     /// Send the current entries to the status worker (never blocks the UI on
-    /// the OS credential store).
+    /// the credential store).
     fn request_status_refresh(&self) {
-        let entries: Vec<(String, store::Server)> = self
-            .snapshot
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|snapshot| {
-                snapshot
-                    .entries()
-                    .map(|(name, server)| (name.to_owned(), server.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut guard = self.status_tx.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some(start_status_worker(
-                self.login_cache.clone(),
-                self.local_revision.clone(),
-            ));
-        }
-        if let Some(sender) = guard.as_ref() {
-            let _ = sender.send(entries);
-        }
+        self.status
+            .request_refresh(snapshot_entries(&self.snapshot));
     }
 
     /// Cancel OAuth runs whose exact reviewed entry disappeared or changed.
@@ -1219,35 +1766,23 @@ impl Backend {
     /// Record the eager result of a credential write, then let the status
     /// worker re-check the exact store state.
     fn mark_login(&self, name: &str, state: LoginState) {
-        {
-            let mut cache = self.login_cache.lock().unwrap();
-            cache.entry(name.to_owned()).or_default().state = Some(state);
-        }
-        self.local_revision
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.request_status_refresh();
+        self.status
+            .mark_login(name, state, snapshot_entries(&self.snapshot));
+    }
+
+    fn mark_logged_out(&self, name: &str) {
+        self.status
+            .mark_logged_out(name, snapshot_entries(&self.snapshot));
     }
 
     fn mark_child_saved(&self, name: &str, child: &str) {
-        {
-            let mut cache = self.login_cache.lock().unwrap();
-            let entry = cache.entry(name.to_owned()).or_default();
-            if let Some(slot) = entry.children.iter_mut().find(|(item, _)| item == child) {
-                slot.1 = true;
-            } else {
-                entry.children.push((child.to_owned(), true));
-            }
-            let all =
-                !entry.children.is_empty() && entry.children.iter().all(|(_, present)| *present);
-            entry.state = Some(if all {
-                LoginState::SignedIn { expires_at: None }
-            } else {
-                LoginState::NotSignedIn
-            });
-        }
-        self.local_revision
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.request_status_refresh();
+        self.status
+            .mark_child_saved(name, child, snapshot_entries(&self.snapshot));
+    }
+
+    fn mark_header_saved(&self, name: &str, header: &str, primary: bool) {
+        self.status
+            .mark_header_saved(name, header, primary, snapshot_entries(&self.snapshot));
     }
 
     fn store(&self) -> Result<&store::Store, String> {
@@ -1261,11 +1796,16 @@ impl Backend {
     /// Remove stored stdio secrets for `name` before an entry or binding is
     /// removed. An unavailable credential store must not block an entry that
     /// has no `@stored` bindings; a stale index is still cleared best-effort.
-    fn purge_stdio_secrets(&self, name: &str, server: &store::Server) -> Result<(), String> {
+    fn purge_stdio_secrets(
+        &self,
+        store_path: &Path,
+        name: &str,
+        server: &store::Server,
+    ) -> Result<(), String> {
         let has_bindings = server
             .stdio()
             .is_some_and(|stdio| !crate::mcp::childkey::stored_children(&stdio.env).is_empty());
-        match crate::mcp::childkey::purge(name) {
+        match crate::mcp::childkey::purge_at(store_path, name) {
             Ok(_) => Ok(()),
             Err(error) => {
                 let unavailable =
@@ -1296,8 +1836,7 @@ impl Backend {
         drop(cache);
         *self.config_error.lock().unwrap() = loaded.err().map(|error| error.to_string());
         if changed {
-            self.local_revision
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.status.revision.fetch_add(1, Ordering::SeqCst);
         }
         self.reconcile_oauth_runs();
         self.request_status_refresh();
@@ -1307,8 +1846,7 @@ impl Backend {
     fn publish(&self, snapshot: store::Snapshot) {
         *self.snapshot.lock().unwrap() = Some(snapshot);
         *self.config_error.lock().unwrap() = None;
-        self.local_revision
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.status.revision.fetch_add(1, Ordering::SeqCst);
         self.handle.reconcile();
         self.reconcile_oauth_runs();
         self.request_status_refresh();
@@ -1415,10 +1953,7 @@ impl McpBackend for Backend {
         if current != previous {
             self.refresh();
         }
-        current.wrapping_add(
-            self.local_revision
-                .load(std::sync::atomic::Ordering::SeqCst),
-        )
+        current.wrapping_add(self.status.revision.load(Ordering::SeqCst))
     }
 
     fn servers(&self) -> Vec<ServerSummary> {
@@ -1426,7 +1961,7 @@ impl McpBackend for Backend {
         let Some(snapshot) = snapshot else {
             return Vec::new();
         };
-        let cache = self.login_cache.lock().unwrap().clone();
+        let cache = self.status.cache.lock().unwrap().clone();
         snapshot
             .entries()
             .map(|(name, server)| {
@@ -1453,6 +1988,20 @@ impl McpBackend for Backend {
                         .collect(),
                     _ => Vec::new(),
                 };
+                let stored_headers = McpDraft::stored_headers_of(server)
+                    .into_iter()
+                    .map(|header| {
+                        let present = cached
+                            .and_then(|entry| {
+                                entry
+                                    .headers
+                                    .iter()
+                                    .find(|(item, _)| item.eq_ignore_ascii_case(&header))
+                            })
+                            .is_some_and(|(_, present)| *present);
+                        (header, present)
+                    })
+                    .collect();
                 ServerSummary {
                     name: name.to_owned(),
                     transport: McpDraft::kind_of(server),
@@ -1462,9 +2011,14 @@ impl McpBackend for Backend {
                     login_mode,
                     login,
                     children,
+                    stored_headers,
                 }
             })
             .collect()
+    }
+
+    fn store_label(&self) -> String {
+        self.status.store_label.lock().unwrap().clone()
     }
 
     fn config_path(&self) -> String {
@@ -1506,8 +2060,7 @@ impl McpBackend for Backend {
         let baseline = BaselineToken(snapshot.generation());
         self.remember(name, snapshot.clone());
         *self.snapshot.lock().unwrap() = Some(snapshot);
-        self.local_revision
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.status.revision.fetch_add(1, Ordering::SeqCst);
         Ok(DraftSession {
             draft,
             baseline,
@@ -1542,7 +2095,7 @@ impl McpBackend for Backend {
                 crate::mcp::auth::purge_at(store.path(), &session.draft.name)
                     .map_err(SaveError::Failed)?;
             } else if stdio_credentials_orphaned(old, new) {
-                self.purge_stdio_secrets(&session.draft.name, old)
+                self.purge_stdio_secrets(store.path(), &session.draft.name, old)
                     .map_err(SaveError::Failed)?;
             }
         }
@@ -1586,7 +2139,7 @@ impl McpBackend for Backend {
                 self.oauth_cancel(name);
                 crate::mcp::auth::purge_at(store.path(), name)?;
             } else if server.stdio().is_some() {
-                self.purge_stdio_secrets(name, server)?;
+                self.purge_stdio_secrets(store.path(), name, server)?;
             }
         }
         self.commit_reviewed(
@@ -1625,25 +2178,9 @@ impl McpBackend for Backend {
         self.handle.test_reviewed(name, &reviewed)
     }
 
-    fn approval(&self) -> Option<ApprovalView> {
-        self.handle.approval().map(|request| ApprovalView {
-            id: request.id,
-            server: request.server,
-            tool: request.tool,
-            alias: request.alias,
-            destination: request.destination,
-            generation: request.generation,
-            arguments: request.arguments,
-            deadline: request.deadline,
-        })
-    }
-
-    fn decide(&self, id: u64, approve: bool) -> bool {
-        self.handle.decide(id, approve)
-    }
-
     fn login_stored(&self, name: &str, token: String) -> Result<(), String> {
         let _guard = LoginGuard::acquire(&self.active_logins, format!("stored:{name}"), name)?;
+        let store_path = self.store()?.path().to_path_buf();
         let snapshot = self.current_snapshot()?;
         let server = snapshot
             .get(name)
@@ -1651,16 +2188,18 @@ impl McpBackend for Backend {
         if McpDraft::login_mode_of(server) != LoginMode::StoredToken {
             return Err(format!("{name} does not use a saved token"));
         }
-        let mut present = |_line: &str| {};
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        crate::mcp::auth::login(name, Some(token), &mut present, &cancel)?;
+        let reviewed = crate::mcp::auth::review_at(&store_path, name)?;
+        let cancel = AtomicBool::new(false);
+        crate::mcp::auth::login_stored_at(&store_path, &reviewed, token, &cancel)?;
         self.mark_login(name, LoginState::SignedIn { expires_at: None });
+        self.handle.reconcile();
         Ok(())
     }
 
     fn login_child(&self, name: &str, child: &str, token: String) -> Result<(), String> {
         let _guard =
             LoginGuard::acquire(&self.active_logins, format!("child:{name}:{child}"), name)?;
+        let store_path = self.store()?.path().to_path_buf();
         let snapshot = self.current_snapshot()?;
         let server = snapshot
             .get(name)
@@ -1673,13 +2212,36 @@ impl McpBackend for Backend {
         if target != child {
             return Err(format!("{child} is not an @stored binding"));
         }
-        crate::mcp::childkey::save(name, stdio, child, &token)
+        crate::mcp::childkey::save_at(&store_path, name, stdio, child, &token)
             .map_err(|error| error.to_string())?;
         self.mark_child_saved(name, child);
+        self.handle.reconcile();
+        Ok(())
+    }
+
+    fn login_header(&self, name: &str, header: &str, value: String) -> Result<(), String> {
+        let _guard = LoginGuard::acquire(
+            &self.active_logins,
+            format!("header:{name}:{}", header.to_ascii_lowercase()),
+            name,
+        )?;
+        let store_path = self.store()?.path().to_path_buf();
+        let snapshot = self.current_snapshot()?;
+        let server = snapshot
+            .get(name)
+            .ok_or_else(|| format!("Unknown server: {name}"))?;
+        if server.http().is_none() {
+            return Err(format!("{name} does not use stored headers"));
+        }
+        let primary = matches!(McpDraft::login_mode_of(server), LoginMode::StoredHeaders(_));
+        crate::mcp::auth::login_header_at(&store_path, name, server, header, &value)?;
+        self.mark_header_saved(name, header, primary);
+        self.handle.reconcile();
         Ok(())
     }
 
     fn oauth_start(&self, name: &str) -> Result<(), String> {
+        let store_path = self.store()?.path().to_path_buf();
         let snapshot = self.current_snapshot()?;
         let server = snapshot
             .get(name)
@@ -1688,48 +2250,54 @@ impl McpBackend for Backend {
         if !matches!(McpDraft::login_mode_of(&server), LoginMode::OAuth { .. }) {
             return Err(format!("{name} does not use browser sign-in"));
         }
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let state = Arc::new(std::sync::Mutex::new(OAuthRunState::default()));
+        let reviewed = crate::mcp::auth::review_at(&store_path, name)?;
+        let (callback_tx, callback_rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(OAuthRunState::default()));
         {
             let mut runs = self.oauth_runs.lock().unwrap();
             // A second browser sign-in supersedes any run still pending for
             // the same server: cancel it and bind the view to the new run.
-            if let Some(existing) = runs.get(name) {
-                existing
-                    .cancel
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(existing) = runs.remove(name) {
+                existing.cancel.store(true, Ordering::SeqCst);
+                *existing.callback_tx.lock().unwrap() = None;
             }
             runs.insert(
                 name.to_owned(),
                 OAuthRun {
                     server,
                     cancel: cancel.clone(),
+                    callback_tx: Mutex::new(Some(callback_tx)),
                     state: state.clone(),
                 },
             );
         }
         let run_name = name.to_owned();
-        let revision = self.local_revision.clone();
+        let status = self.status.clone();
+        let handle = self.handle.clone();
+        let snapshot_ref = self.snapshot.clone();
         std::thread::spawn(move || {
-            let mut present = |line: &str| {
-                let safe = sanitize_progress(line);
-                if safe.is_empty() {
-                    return;
+            let mut on_event = |event: oauth::LoginEvent| -> Result<(), String> {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("sign-in was cancelled".to_owned());
                 }
                 {
                     let mut guard = state.lock().unwrap();
-                    if let Some(url) = extract_url(&safe) {
-                        guard.url = Some(url);
-                    }
-                    if guard.lines.len() < MAX_PROGRESS_LINES {
-                        guard.lines.push(safe);
-                    }
+                    apply_oauth_event(&mut guard, event);
                 }
-                revision.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                status.revision.fetch_add(1, Ordering::SeqCst);
+                Ok(())
             };
-            let result = crate::mcp::auth::login(&run_name, None, &mut present, &cancel);
+            let params = crate::mcp::auth::OAuthLoginParams {
+                open_browser: true,
+                manual_callback: Some(callback_rx),
+            };
+            let result =
+                crate::mcp::auth::login_oauth_with(&reviewed, params, &mut on_event, &cancel);
+            let succeeded;
             {
                 let mut guard = state.lock().unwrap();
+                succeeded = !guard.stale && !cancel.load(Ordering::SeqCst) && result.is_ok();
                 guard.finished = true;
                 guard.outcome = Some(if guard.stale {
                     Err("sign-in cancelled: server configuration changed".to_owned())
@@ -1737,7 +2305,18 @@ impl McpBackend for Backend {
                     result
                 });
             }
-            revision.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let entries = snapshot_entries(&snapshot_ref);
+            if succeeded {
+                status.mark_login(
+                    &run_name,
+                    LoginState::SignedIn { expires_at: None },
+                    entries,
+                );
+                handle.reconcile();
+            } else {
+                status.revision.fetch_add(1, Ordering::SeqCst);
+                status.request_refresh(entries);
+            }
         });
         Ok(())
     }
@@ -1750,6 +2329,8 @@ impl McpBackend for Backend {
             pending: !state.finished,
             url: state.url.clone(),
             lines: state.lines.clone(),
+            browser_attempted: state.browser_attempted,
+            browser_opened: state.browser_opened,
             outcome: if state.finished {
                 state.outcome.clone()
             } else {
@@ -1759,8 +2340,10 @@ impl McpBackend for Backend {
     }
 
     fn oauth_cancel(&self, name: &str) {
-        if let Some(run) = self.oauth_runs.lock().unwrap().get(name) {
-            run.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(run) = self.oauth_runs.lock().unwrap().remove(name) {
+            run.cancel.store(true, Ordering::SeqCst);
+            *run.callback_tx.lock().unwrap() = None;
+            self.status.revision.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1773,11 +2356,31 @@ impl McpBackend for Backend {
             return None;
         }
         let run = runs.remove(name)?;
+        *run.callback_tx.lock().unwrap() = None;
         run.state.lock().unwrap().outcome.clone()
+    }
+
+    fn oauth_submit_callback(&self, name: &str, url: &str) -> bool {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let runs = self.oauth_runs.lock().unwrap();
+        let Some(run) = runs.get(name) else {
+            return false;
+        };
+        if run.cancel.load(Ordering::SeqCst) || run.state.lock().unwrap().finished {
+            return false;
+        }
+        let guard = run.callback_tx.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|tx| tx.send(trimmed.to_owned()).is_ok())
     }
 
     fn logout(&self, name: &str) -> Result<(), String> {
         let _guard = LoginGuard::acquire(&self.active_logins, format!("logout:{name}"), name)?;
+        let store_path = self.store()?.path().to_path_buf();
         let snapshot = self.current_snapshot()?;
         let server = snapshot
             .get(name)
@@ -1785,18 +2388,22 @@ impl McpBackend for Backend {
         let mode = McpDraft::login_mode_of(server);
         match &server.transport {
             store::Transport::Http(_) => {
-                if !matches!(mode, LoginMode::StoredToken | LoginMode::OAuth { .. }) {
+                if !matches!(
+                    mode,
+                    LoginMode::StoredToken | LoginMode::OAuth { .. } | LoginMode::StoredHeaders(_)
+                ) {
                     return Err(format!("{name} does not use a saved sign-in"));
                 }
                 self.oauth_cancel(name);
-                let result = crate::mcp::auth::logout(name);
+                let result = crate::mcp::auth::logout_at(&store_path, name);
                 let signed_out = result.is_ok()
                     || result
                         .as_ref()
                         .err()
                         .is_some_and(|message| message.starts_with("signed out locally;"));
                 if signed_out {
-                    self.mark_login(name, LoginState::NotSignedIn);
+                    self.mark_logged_out(name);
+                    self.handle.reconcile();
                 }
                 result
             }
@@ -1804,28 +2411,30 @@ impl McpBackend for Backend {
                 if !matches!(mode, LoginMode::StoredChildren(_)) {
                     return Err(format!("{name} does not use stored secrets"));
                 }
-                crate::mcp::childkey::logout(name, stdio).map_err(|error| error.to_string())?;
-                self.mark_login(name, LoginState::NotSignedIn);
+                crate::mcp::childkey::logout_at(&store_path, name, stdio)
+                    .map_err(|error| error.to_string())?;
+                self.mark_logged_out(name);
+                self.handle.reconcile();
                 Ok(())
             }
         }
     }
 
     fn busy(&self) -> bool {
-        if self.handle.busy() {
+        if self.handle.busy() || self.status.is_pending() {
             return true;
         }
-        self.oauth_runs.lock().unwrap().values().any(|run| {
-            !run.state.lock().unwrap().finished
-                && !run.cancel.load(std::sync::atomic::Ordering::SeqCst)
-        })
+        self.oauth_runs
+            .lock()
+            .unwrap()
+            .values()
+            .any(|run| !run.state.lock().unwrap().finished && !run.cancel.load(Ordering::SeqCst))
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     #[test]
     fn deep_links_accept_only_exact_names_and_shapes() {
@@ -1936,7 +2545,7 @@ pub(crate) mod tests {
     #[test]
     fn state_and_summary_labels_are_single_line_english() {
         assert_eq!(ServerState::Disabled.label(), "disabled");
-        assert_eq!(ServerState::Untrusted.label(), "untrusted");
+        assert_eq!(ServerState::Untrusted.label(), "not connected");
         assert_eq!(
             ServerState::MissingCredential {
                 source: "DOCS_TOKEN".into()
@@ -1963,6 +2572,7 @@ pub(crate) mod tests {
             login_mode: LoginMode::NotAvailable,
             login: LoginState::NotRequired,
             children: Vec::new(),
+            stored_headers: Vec::new(),
         };
         assert_eq!(summary.row_note(), "ready · 2 tools · Connected · 2 tools");
         assert_eq!(summary.login_label(), None);
@@ -1974,15 +2584,16 @@ pub(crate) mod tests {
         let signed = ServerSummary {
             name: "docs".into(),
             transport: Transport::Http,
-            auth: DraftAuth::Stored.label(),
+            auth: DraftAuth::stored().label(),
             state: ServerState::Untrusted,
             note: None,
             login_mode: LoginMode::StoredToken,
             login: LoginState::NotSignedIn,
             children: Vec::new(),
+            stored_headers: Vec::new(),
         };
         assert_eq!(signed.login_label().as_deref(), Some("not signed in"));
-        assert_eq!(signed.list_note(), "http · untrusted · not signed in");
+        assert_eq!(signed.list_note(), "http · not connected · not signed in");
         assert_eq!(
             ServerSummary {
                 login: LoginState::SignedIn { expires_at: None },
@@ -2005,24 +2616,32 @@ pub(crate) mod tests {
         assert!(!LoginState::Checking.signed_in());
         assert!(LoginState::Expired.signed_in());
         assert_eq!(DraftAuth::None.label(), "No authentication");
-        assert_eq!(DraftAuth::Stored.label(), "Saved token (OS keyring)");
+        assert_eq!(DraftAuth::stored().label(), "Saved token");
         assert_eq!(
-            DraftAuth::OAuth {
-                client_id: String::new()
+            DraftAuth::Stored {
+                header: "X-API-Key".into(),
+                prefix: String::new(),
             }
             .label(),
-            "OAuth (browser)"
+            "Saved token (X-API-Key)"
         );
+        assert_eq!(DraftAuth::oauth("").label(), "OAuth (browser)");
         assert_eq!(
-            DraftAuth::OAuth {
-                client_id: "nexi-client".into()
-            }
-            .label(),
+            DraftAuth::oauth("nexi-client").label(),
             "OAuth (browser), client nexi-client"
         );
         assert_eq!(
-            DraftAuth::BearerEnv("DOCS_TOKEN".into()).label(),
+            DraftAuth::bearer_env("DOCS_TOKEN").label(),
             "Bearer token from DOCS_TOKEN"
+        );
+        assert_eq!(
+            DraftAuth::BearerEnv {
+                source: "DOCS_KEY".into(),
+                header: "X-API-Key".into(),
+                prefix: String::new(),
+            }
+            .label(),
+            "Header X-API-Key from DOCS_KEY"
         );
         assert_eq!(LoginMode::StoredToken.method_label(), "saved token");
         assert_eq!(
@@ -2036,6 +2655,14 @@ pub(crate) mod tests {
         assert_eq!(
             LoginMode::StoredChildren(vec!["A".into(), "B".into()]).method_label(),
             "2 stored secrets"
+        );
+        assert_eq!(
+            LoginMode::StoredHeaders(vec!["X-API-Key".into()]).method_label(),
+            "stored header X-API-Key"
+        );
+        assert_eq!(
+            LoginMode::StoredHeaders(vec!["X-A".into(), "X-B".into()]).method_label(),
+            "2 stored headers"
         );
         assert!(!LoginMode::NotAvailable.needs_login());
     }
@@ -2065,19 +2692,20 @@ pub(crate) mod tests {
         pub reloads: usize,
         pub connects: Vec<String>,
         pub tests: Vec<String>,
-        pub approval: Option<ApprovalView>,
-        pub decisions: Vec<(u64, bool)>,
         pub busy: bool,
         pub config_error: Option<String>,
         /// Recorded native sign-in writes. Test-only, in memory.
         pub stored_tokens: Vec<(String, String)>,
         pub child_tokens: Vec<(String, String, String)>,
+        pub header_tokens: Vec<(String, String, String)>,
         pub oauth_starts: Vec<String>,
-        pub oauth_runs: std::collections::BTreeMap<String, OAuthView>,
+        pub oauth_runs: BTreeMap<String, OAuthView>,
         pub oauth_cancels: Vec<String>,
+        pub oauth_callbacks: Vec<(String, String)>,
         pub logouts: Vec<String>,
         pub fail_login: Option<String>,
         pub fail_logout: Option<String>,
+        pub store_label: String,
     }
 
     impl FakeMcp {
@@ -2100,18 +2728,19 @@ pub(crate) mod tests {
                     reloads: 0,
                     connects: Vec::new(),
                     tests: Vec::new(),
-                    approval: None,
-                    decisions: Vec::new(),
                     busy: false,
                     config_error: None,
                     stored_tokens: Vec::new(),
                     child_tokens: Vec::new(),
+                    header_tokens: Vec::new(),
                     oauth_starts: Vec::new(),
                     oauth_runs: Default::default(),
                     oauth_cancels: Vec::new(),
+                    oauth_callbacks: Vec::new(),
                     logouts: Vec::new(),
                     fail_login: None,
                     fail_logout: None,
+                    store_label: "OS keyring".to_owned(),
                 }),
                 path: "~/.config/nexi-agent/mcp.toml".to_owned(),
             })
@@ -2133,6 +2762,7 @@ pub(crate) mod tests {
                 login_mode: LoginMode::NotAvailable,
                 login: LoginState::NotRequired,
                 children: Vec::new(),
+                stored_headers: Vec::new(),
             });
             guard.servers.sort_by(|a, b| a.name.cmp(&b.name));
             self.clone()
@@ -2156,15 +2786,44 @@ pub(crate) mod tests {
         ) -> Arc<Self> {
             let mut guard = self.state.lock().unwrap();
             if let Some(server) = guard.servers.iter_mut().find(|s| s.name == name) {
-                if let LoginMode::StoredChildren(children) = &mode {
-                    server.children = children
-                        .iter()
-                        .map(|child| (child.clone(), false))
-                        .collect();
+                match &mode {
+                    LoginMode::StoredChildren(children) => {
+                        server.children = children
+                            .iter()
+                            .map(|child| (child.clone(), false))
+                            .collect();
+                    }
+                    LoginMode::StoredHeaders(headers) => {
+                        server.stored_headers = headers
+                            .iter()
+                            .map(|header| (header.clone(), false))
+                            .collect();
+                    }
+                    _ => {}
                 }
                 server.login_mode = mode;
                 server.login = state;
             }
+            guard.rev += 1;
+            self.clone()
+        }
+
+        pub(crate) fn with_stored_headers(
+            self: &Arc<Self>,
+            name: &str,
+            headers: Vec<(String, bool)>,
+        ) -> Arc<Self> {
+            let mut guard = self.state.lock().unwrap();
+            if let Some(server) = guard.servers.iter_mut().find(|s| s.name == name) {
+                server.stored_headers = headers;
+            }
+            guard.rev += 1;
+            self.clone()
+        }
+
+        pub(crate) fn with_store_label(self: &Arc<Self>, label: &str) -> Arc<Self> {
+            let mut guard = self.state.lock().unwrap();
+            guard.store_label = label.to_owned();
             guard.rev += 1;
             self.clone()
         }
@@ -2180,9 +2839,18 @@ pub(crate) mod tests {
         /// Simulate progress and completion of a background OAuth run.
         pub(crate) fn finish_oauth(self: &Arc<Self>, name: &str, result: Result<(), String>) {
             let mut guard = self.state.lock().unwrap();
+            let succeeded = result.is_ok();
+            let mut had_run = false;
             if let Some(view) = guard.oauth_runs.get_mut(name) {
                 view.pending = false;
                 view.outcome = Some(result);
+                had_run = true;
+            }
+            if had_run
+                && succeeded
+                && let Some(server) = guard.servers.iter_mut().find(|s| s.name == name)
+            {
+                server.login = LoginState::SignedIn { expires_at: None };
             }
             guard.rev += 1;
         }
@@ -2195,6 +2863,20 @@ pub(crate) mod tests {
             guard.rev += 1;
         }
 
+        pub(crate) fn set_oauth_browser(
+            self: &Arc<Self>,
+            name: &str,
+            attempted: bool,
+            opened: bool,
+        ) {
+            let mut guard = self.state.lock().unwrap();
+            if let Some(view) = guard.oauth_runs.get_mut(name) {
+                view.browser_attempted = attempted;
+                view.browser_opened = Some(opened);
+            }
+            guard.rev += 1;
+        }
+
         pub(crate) fn set_conflict(self: &Arc<Self>, conflict: bool) -> Arc<Self> {
             self.state.lock().unwrap().conflict = conflict;
             self.clone()
@@ -2202,13 +2884,6 @@ pub(crate) mod tests {
 
         pub(crate) fn set_invalid(self: &Arc<Self>, errors: Vec<DraftFieldError>) -> Arc<Self> {
             self.state.lock().unwrap().invalid = errors;
-            self.clone()
-        }
-
-        pub(crate) fn set_approval(self: &Arc<Self>, approval: Option<ApprovalView>) -> Arc<Self> {
-            let mut guard = self.state.lock().unwrap();
-            guard.approval = approval;
-            guard.rev += 1;
             self.clone()
         }
 
@@ -2231,6 +2906,10 @@ pub(crate) mod tests {
 
         fn servers(&self) -> Vec<ServerSummary> {
             self.state.lock().unwrap().servers.clone()
+        }
+
+        fn store_label(&self) -> String {
+            self.state.lock().unwrap().store_label.clone()
         }
 
         fn config_path(&self) -> String {
@@ -2349,22 +3028,6 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn approval(&self) -> Option<ApprovalView> {
-            self.state.lock().unwrap().approval.clone()
-        }
-
-        fn decide(&self, id: u64, approve: bool) -> bool {
-            let mut guard = self.state.lock().unwrap();
-            guard.decisions.push((id, approve));
-            if guard.approval.as_ref().is_some_and(|a| a.id == id) {
-                guard.approval = None;
-                guard.rev += 1;
-                true
-            } else {
-                false
-            }
-        }
-
         fn busy(&self) -> bool {
             let guard = self.state.lock().unwrap();
             guard.busy || guard.oauth_runs.values().any(|view| view.pending)
@@ -2407,16 +3070,46 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        fn login_header(&self, name: &str, header: &str, value: String) -> Result<(), String> {
+            let mut guard = self.state.lock().unwrap();
+            if let Some(message) = guard.fail_login.clone() {
+                return Err(message);
+            }
+            if let Some(server) = guard.servers.iter_mut().find(|s| s.name == name) {
+                if let Some(slot) = server
+                    .stored_headers
+                    .iter_mut()
+                    .find(|(item, _)| item.eq_ignore_ascii_case(header))
+                {
+                    slot.1 = true;
+                } else {
+                    server.stored_headers.push((header.to_owned(), true));
+                }
+                if matches!(server.login_mode, LoginMode::StoredHeaders(_)) {
+                    let all = !server.stored_headers.is_empty()
+                        && server.stored_headers.iter().all(|(_, present)| *present);
+                    server.login = if all {
+                        LoginState::SignedIn { expires_at: None }
+                    } else {
+                        LoginState::NotSignedIn
+                    };
+                }
+            }
+            guard
+                .header_tokens
+                .push((name.to_owned(), header.to_owned(), value));
+            guard.rev += 1;
+            Ok(())
+        }
+
         fn oauth_start(&self, name: &str) -> Result<(), String> {
             let mut guard = self.state.lock().unwrap();
             if let Some(message) = guard.fail_login.clone() {
                 return Err(message);
             }
-            if let Some(existing) = guard.oauth_runs.get_mut(name)
+            if let Some(existing) = guard.oauth_runs.remove(name)
                 && existing.pending
             {
-                existing.pending = false;
-                existing.outcome = Some(Err("sign-in was cancelled".to_owned()));
                 guard.oauth_cancels.push(name.to_owned());
             }
             guard.oauth_starts.push(name.to_owned());
@@ -2425,14 +3118,14 @@ pub(crate) mod tests {
                 name.to_owned(),
                 OAuthView {
                     pending: true,
-                    url: Some(url.clone()),
+                    url: Some(url),
                     lines: vec![
                         "Resource: https://docs.example.org/mcp".to_owned(),
                         "Issuer: https://issuer.example.org".to_owned(),
                         "Scopes: openid profile".to_owned(),
-                        url,
-                        "Waiting for browser sign-in…".to_owned(),
                     ],
+                    browser_attempted: true,
+                    browser_opened: Some(true),
                     outcome: None,
                 },
             );
@@ -2447,12 +3140,7 @@ pub(crate) mod tests {
         fn oauth_cancel(&self, name: &str) {
             let mut guard = self.state.lock().unwrap();
             guard.oauth_cancels.push(name.to_owned());
-            if let Some(view) = guard.oauth_runs.get_mut(name)
-                && view.pending
-            {
-                view.pending = false;
-                view.outcome = Some(Err("sign-in was cancelled".to_owned()));
-            }
+            guard.oauth_runs.remove(name);
             guard.rev += 1;
         }
 
@@ -2463,6 +3151,22 @@ pub(crate) mod tests {
                 return None;
             }
             guard.oauth_runs.remove(name).and_then(|view| view.outcome)
+        }
+
+        fn oauth_submit_callback(&self, name: &str, url: &str) -> bool {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let mut guard = self.state.lock().unwrap();
+            if !guard.oauth_runs.get(name).is_some_and(|view| view.pending) {
+                return false;
+            }
+            guard
+                .oauth_callbacks
+                .push((name.to_owned(), trimmed.to_owned()));
+            guard.rev += 1;
+            true
         }
 
         fn logout(&self, name: &str) -> Result<(), String> {
@@ -2476,11 +3180,11 @@ pub(crate) mod tests {
                 for (_, present) in &mut server.children {
                     *present = false;
                 }
+                for (_, present) in &mut server.stored_headers {
+                    *present = false;
+                }
             }
-            if let Some(view) = guard.oauth_runs.get_mut(name) {
-                view.pending = false;
-                view.outcome = Some(Err("sign-in was cancelled".to_owned()));
-            }
+            guard.oauth_runs.remove(name);
             guard.rev += 1;
             Ok(())
         }
@@ -2543,7 +3247,7 @@ pub(crate) mod tests {
         let mut http = McpDraft::new("remote");
         http.clear_for(Transport::Http);
         http.url = "https://docs.example.org/mcp".into();
-        http.auth = DraftAuth::BearerEnv("DOCS_TOKEN".into());
+        http.auth = DraftAuth::bearer_env("DOCS_TOKEN");
         match http.operation(true).unwrap() {
             store::Operation::Replace { name, server } => {
                 assert_eq!(name, "remote");
@@ -2556,7 +3260,7 @@ pub(crate) mod tests {
         bad.url = "http://docs.example.org/mcp".into();
         assert_eq!(bad.operation(false).unwrap_err()[0].field, DraftField::Url);
         let mut bad = http.clone();
-        bad.auth = DraftAuth::BearerEnv("not a name".into());
+        bad.auth = DraftAuth::bearer_env("not a name");
         assert_eq!(bad.operation(false).unwrap_err()[0].field, DraftField::Auth);
         let mut bad = http.clone();
         bad.url = "ftp://docs.example.org/mcp".into();
@@ -2564,7 +3268,7 @@ pub(crate) mod tests {
 
         // Native auth selections build the store auth table from the draft.
         let mut stored = http.clone();
-        stored.auth = DraftAuth::Stored;
+        stored.auth = DraftAuth::stored();
         match stored.operation(false).unwrap() {
             store::Operation::Add { server, .. } => {
                 assert_eq!(server.auth_kind(), "stored");
@@ -2572,9 +3276,7 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         }
         let mut oauth = http.clone();
-        oauth.auth = DraftAuth::OAuth {
-            client_id: String::new(),
-        };
+        oauth.auth = DraftAuth::oauth("");
         match oauth.operation(false).unwrap() {
             store::Operation::Add { server, .. } => {
                 assert_eq!(server.auth_kind(), "oauth");
@@ -2583,9 +3285,7 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         }
         let mut oauth = http.clone();
-        oauth.auth = DraftAuth::OAuth {
-            client_id: " nexi-client ".into(),
-        };
+        oauth.auth = DraftAuth::oauth(" nexi-client ");
         match oauth.operation(false).unwrap() {
             store::Operation::Add { server, .. } => {
                 assert_eq!(server.http().unwrap().auth.client_id(), Some("nexi-client"));
@@ -2593,12 +3293,16 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         }
         let mut bad = http.clone();
-        bad.auth = DraftAuth::OAuth {
-            client_id: "has space".into(),
-        };
+        bad.auth = DraftAuth::oauth("has space");
         assert_eq!(bad.operation(false).unwrap_err()[0].field, DraftField::Auth);
+        // Loopback plain HTTP permits auth; non-loopback stays rejected.
+        for loopback in ["http://127.0.0.1:9/mcp", "http://[::1]:9/mcp"] {
+            let mut ok = stored.clone();
+            ok.url = loopback.into();
+            assert!(ok.operation(false).is_ok(), "{loopback}");
+        }
         let mut bad = stored.clone();
-        bad.url = "http://127.0.0.1:9/mcp".into();
+        bad.url = "http://docs.example.org/mcp".into();
         assert_eq!(bad.operation(false).unwrap_err()[0].field, DraftField::Url);
         assert_eq!(http.login_mode(), LoginMode::NotAvailable);
         assert_eq!(stored.login_mode(), LoginMode::StoredToken);
@@ -2619,23 +3323,47 @@ pub(crate) mod tests {
 
     #[test]
     fn drafts_round_trip_committed_servers() {
-        let server = store::Server::new_stdio(
+        let mut server = store::Server::new_stdio(
             "/opt/bin/docs-mcp",
             vec!["--read-only".into()],
             std::collections::BTreeMap::from([("APP_KEY".to_owned(), "LOCAL_KEY".to_owned())]),
             false,
         );
-        let draft = McpDraft::from_server("docs", &server);
+        if let store::Transport::Stdio(stdio) = &mut server.transport {
+            stdio.cwd = Some("/tmp/docs-work".into());
+        }
+        server.always_loaded = true;
+        let mut draft = McpDraft::from_server("docs", &server);
         assert_eq!(draft.name, "docs");
         assert_eq!(draft.transport, Transport::Stdio);
         assert!(!draft.enabled);
+        assert!(draft.always_loaded);
+        assert_eq!(draft.cwd.as_deref(), Some("/tmp/docs-work"));
         assert_eq!(draft.env, vec![("APP_KEY".into(), "LOCAL_KEY".into())]);
+        match draft.operation(true).unwrap() {
+            store::Operation::Replace { server, .. } => {
+                assert!(server.always_loaded);
+                assert_eq!(
+                    server.stdio().unwrap().cwd.as_deref(),
+                    Some("/tmp/docs-work")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut bad_cwd = draft.clone();
+        bad_cwd.cwd = Some("relative/dir".into());
+        assert_eq!(
+            bad_cwd.operation(true).unwrap_err()[0].field,
+            DraftField::Command
+        );
+        draft.clear_for(Transport::Http);
+        assert_eq!(draft.cwd, None);
         let endpoint = store::Endpoint::parse("https://docs.example.org/mcp").unwrap();
         let auth = store::Auth::new_bearer_env("DOCS_TOKEN").unwrap();
         let server = store::Server::new_http("https://docs.example.org/mcp", endpoint, auth, true);
         let draft = McpDraft::from_server("docs", &server);
         assert_eq!(draft.transport, Transport::Http);
-        assert_eq!(draft.auth, DraftAuth::BearerEnv("DOCS_TOKEN".into()));
+        assert_eq!(draft.auth, DraftAuth::bearer_env("DOCS_TOKEN"));
         assert!(draft.allow_all_tools && draft.allow_tools.is_empty());
 
         let endpoint = store::Endpoint::parse("https://docs.example.org/mcp").unwrap();
@@ -2646,20 +3374,31 @@ pub(crate) mod tests {
             true,
         );
         let draft = McpDraft::from_server("docs", &stored);
-        assert_eq!(draft.auth, DraftAuth::Stored);
+        assert_eq!(draft.auth, DraftAuth::stored());
         assert_eq!(draft.login_mode(), LoginMode::StoredToken);
-        assert_eq!(McpDraft::auth_label(&stored), "Saved token (OS keyring)");
+        assert_eq!(McpDraft::auth_label(&stored), "Saved token");
         let oauth = store::Server::new_http(
             "https://docs.example.org/mcp",
             endpoint.clone(),
-            store::Auth::new_oauth(Some("nexi-client")).unwrap(),
+            store::Auth::new_oauth_with(
+                Some("nexi-client"),
+                Some("CLIENT_SECRET"),
+                vec!["read".into(), "write".into()],
+                Some(8765),
+                Some(120),
+            )
+            .unwrap(),
             true,
         );
         let draft = McpDraft::from_server("docs", &oauth);
         assert_eq!(
             draft.auth,
             DraftAuth::OAuth {
-                client_id: "nexi-client".into()
+                client_id: "nexi-client".into(),
+                client_secret_env: "CLIENT_SECRET".into(),
+                scopes: "read write".into(),
+                callback_port: "8765".into(),
+                login_timeout_secs: "120".into(),
             }
         );
         assert_eq!(
@@ -2675,12 +3414,7 @@ pub(crate) mod tests {
             true,
         );
         let draft = McpDraft::from_server("docs", &oauth);
-        assert_eq!(
-            draft.auth,
-            DraftAuth::OAuth {
-                client_id: String::new()
-            }
-        );
+        assert_eq!(draft.auth, DraftAuth::oauth(""));
         assert_eq!(draft.login_mode(), LoginMode::OAuth { client_id: None });
 
         let server = store::Server::new_stdio(
@@ -2713,16 +3447,20 @@ pub(crate) mod tests {
         let mut http = McpDraft::new("docs");
         http.clear_for(Transport::Http);
         http.url = "https://docs.example.org/mcp".to_owned();
-        http.auth = DraftAuth::Stored;
+        http.auth = DraftAuth::stored();
         let stored = server(http.clone());
         assert!(!http_credentials_orphaned(&stored, &stored));
         let mut other_url = http.clone();
         other_url.url = "https://other.example.org/mcp".to_owned();
         assert!(http_credentials_orphaned(&stored, &server(other_url)));
-        let mut oauth = http.clone();
-        oauth.auth = DraftAuth::OAuth {
-            client_id: String::new(),
+        let mut other_header = http.clone();
+        other_header.auth = DraftAuth::Stored {
+            header: "X-API-Key".into(),
+            prefix: String::new(),
         };
+        assert!(http_credentials_orphaned(&stored, &server(other_header)));
+        let mut oauth = http.clone();
+        oauth.auth = DraftAuth::oauth("");
         assert!(http_credentials_orphaned(&stored, &server(oauth)));
         let mut stdio = McpDraft::new("docs");
         stdio.command = "/bin/docs-mcp".to_owned();
@@ -2730,5 +3468,220 @@ pub(crate) mod tests {
         assert!(http_credentials_orphaned(&stored, &local));
         assert!(stdio_credentials_orphaned(&local, &stored));
         assert!(!stdio_credentials_orphaned(&stored, &stored));
+    }
+
+    #[test]
+    fn oauth_event_preserves_long_url_and_tracks_browser_status() {
+        let long_suffix = "a".repeat(900);
+        let full_url = format!("https://auth.example.org/authorize?state={long_suffix}");
+        let mut state = OAuthRunState::default();
+        apply_oauth_event(
+            &mut state,
+            oauth::LoginEvent::Prompt(oauth::LoginPrompt {
+                resource: "https://docs.example.org/mcp".into(),
+                issuer: "https://auth.example.org".into(),
+                scopes: vec!["openid".into(), "offline_access".into()],
+                url: format!("  {full_url}\n\r"),
+            }),
+        );
+        assert_eq!(state.url.as_deref(), Some(full_url.as_str()));
+        assert!(state.url.as_ref().unwrap().len() > 900);
+        assert!(state.lines.iter().any(|line| line.starts_with("Resource:")));
+        assert!(state.lines.iter().any(|line| line.starts_with("Issuer:")));
+        assert!(
+            state
+                .lines
+                .iter()
+                .any(|line| line == "Scopes: openid offline_access")
+        );
+        assert!(!state.lines.iter().any(|line| line.contains(&long_suffix)));
+        assert_eq!(state.browser_opened, None);
+
+        apply_oauth_event(
+            &mut state,
+            oauth::LoginEvent::Browser {
+                attempted: true,
+                opened: false,
+            },
+        );
+        assert!(state.browser_attempted);
+        assert_eq!(state.browser_opened, Some(false));
+
+        // URLs past MAX_OAUTH_URL_BYTES are capped on a UTF-8 boundary.
+        let huge = format!("https://auth.example.org/?q={}", "x".repeat(20_000));
+        assert_eq!(sanitize_oauth_url(&huge).len(), MAX_OAUTH_URL_BYTES);
+
+        // Debug redacts the authorization URL.
+        let view = OAuthView {
+            pending: true,
+            url: Some(full_url),
+            lines: state.lines,
+            browser_attempted: true,
+            browser_opened: Some(false),
+            outcome: None,
+        };
+        let debug = format!("{view:?}");
+        assert!(!debug.contains(&long_suffix));
+        assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn draft_validates_custom_auth_headers_oauth_options_and_redacts_debug() {
+        let mut draft = McpDraft::new("api");
+        draft.clear_for(Transport::Http);
+        draft.url = "https://api.example.org/mcp".into();
+        draft.auth = DraftAuth::BearerEnv {
+            source: "API_TOKEN".into(),
+            header: "X-API-Key".into(),
+            prefix: "Token ".into(),
+        };
+        draft.headers = vec![
+            ("X-Tenant".into(), "secret-literal-991".into()),
+            ("X-Extra".into(), "@stored".into()),
+        ];
+        draft.header_env = vec![("X-Env".into(), "EXTRA_ENV".into())];
+        let debug = format!("{draft:?}");
+        assert!(!debug.contains("secret-literal-991"));
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("@stored"));
+
+        match draft.operation(false).unwrap() {
+            store::Operation::Add { server, .. } => {
+                let http = server.http().unwrap();
+                assert_eq!(http.auth.effective_header(), Some(("X-API-Key", "Token ")));
+                assert_eq!(
+                    http.headers.get("X-Tenant").map(String::as_str),
+                    Some("secret-literal-991")
+                );
+                assert_eq!(http.stored_header_names(), vec!["X-Extra"]);
+                assert_eq!(
+                    http.header_env.get("X-Env").map(String::as_str),
+                    Some("EXTRA_ENV")
+                );
+                let round = McpDraft::from_server("api", &server);
+                assert_eq!(round.auth, draft.auth);
+                assert_eq!(round.headers.len(), 2);
+                assert_eq!(round.header_env, draft.header_env);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            draft.login_mode(),
+            LoginMode::StoredHeaders(vec!["X-Extra".into()])
+        );
+
+        // Duplicate headers (case-insensitive) fail on Headers.
+        let mut dup = draft.clone();
+        dup.headers.push(("x-tenant".into(), "other".into()));
+        assert_eq!(
+            dup.operation(false).unwrap_err()[0].field,
+            DraftField::Headers
+        );
+
+        // Reserved header fails on Headers.
+        let mut reserved = draft.clone();
+        reserved
+            .headers
+            .push(("Host".into(), "evil.example".into()));
+        assert_eq!(
+            reserved.operation(false).unwrap_err()[0].field,
+            DraftField::Headers
+        );
+
+        // Collision with auth.header_name() fails on Headers.
+        let mut collide = draft.clone();
+        collide.headers.push(("x-api-key".into(), "val".into()));
+        assert_eq!(
+            collide.operation(false).unwrap_err()[0].field,
+            DraftField::Headers
+        );
+
+        // Invalid OAuth port / timeout / client_secret_env without client_id fail on Auth.
+        let mut oauth = McpDraft::new("oauth");
+        oauth.clear_for(Transport::Http);
+        oauth.url = "https://oauth.example.org/mcp".into();
+        oauth.auth = DraftAuth::OAuth {
+            client_id: "cid".into(),
+            client_secret_env: "CSEC".into(),
+            scopes: "read, write  admin".into(),
+            callback_port: "9000".into(),
+            login_timeout_secs: "180".into(),
+        };
+        assert_eq!(
+            parse_scopes("read, write  admin"),
+            vec!["read", "write", "admin"]
+        );
+        assert!(oauth.operation(false).is_ok());
+
+        let mut bad_port = oauth.clone();
+        bad_port.auth = DraftAuth::OAuth {
+            client_id: "cid".into(),
+            client_secret_env: String::new(),
+            scopes: String::new(),
+            callback_port: "not-a-port".into(),
+            login_timeout_secs: String::new(),
+        };
+        assert_eq!(
+            bad_port.operation(false).unwrap_err()[0].field,
+            DraftField::Auth
+        );
+
+        let mut bad_secret = oauth.clone();
+        bad_secret.auth = DraftAuth::OAuth {
+            client_id: String::new(),
+            client_secret_env: "CSEC".into(),
+            scopes: String::new(),
+            callback_port: String::new(),
+            login_timeout_secs: String::new(),
+        };
+        assert_eq!(
+            bad_secret.operation(false).unwrap_err()[0].field,
+            DraftField::Auth
+        );
+    }
+
+    #[test]
+    fn status_tracker_marks_login_and_clears_pending_after_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("mcp.toml");
+        let tracker = StatusTracker::new(Some(store_path));
+        assert!(!tracker.is_pending());
+        let before_rev = tracker.revision.load(Ordering::SeqCst);
+        tracker.mark_login(
+            "docs",
+            LoginState::SignedIn { expires_at: None },
+            Vec::new(),
+        );
+        assert!(tracker.revision.load(Ordering::SeqCst) > before_rev);
+        for _ in 0..2000 {
+            if !tracker.is_pending() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!tracker.is_pending());
+        assert_ne!(*tracker.store_label.lock().unwrap(), "checking…");
+
+        // Use an offline tracker (no store_path) to assert eager cache transitions
+        // deterministically without racing the background refresh worker.
+        let eager = StatusTracker::new(None);
+        assert_eq!(*eager.store_label.lock().unwrap(), "unavailable");
+        eager.mark_header_saved("oauth", "X-Key", false, Vec::new());
+        assert_eq!(eager.cache.lock().unwrap()["oauth"].state, None);
+        eager.mark_header_saved("hdr", "X-Key", true, Vec::new());
+        assert_eq!(
+            eager.cache.lock().unwrap()["hdr"].state,
+            Some(LoginState::SignedIn { expires_at: None })
+        );
+        eager.mark_logged_out("hdr", Vec::new());
+        assert_eq!(
+            eager.cache.lock().unwrap()["hdr"].state,
+            Some(LoginState::NotSignedIn)
+        );
+        assert_eq!(
+            eager.cache.lock().unwrap()["hdr"].headers,
+            vec![("X-Key".to_owned(), false)]
+        );
+        assert!(!eager.is_pending());
     }
 }

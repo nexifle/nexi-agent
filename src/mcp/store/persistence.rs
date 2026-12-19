@@ -5,7 +5,7 @@
 //! the atomic private write. Schema, validation, credentials and error shapes
 //! live in the parent module.
 
-use super::{Auth, Config, Error, Server, apply_operation};
+use super::{Auth, Config, CredentialsStore, Error, Server, apply_operation};
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 use std::collections::BTreeMap;
@@ -33,12 +33,31 @@ const SHARED_WRITE_BITS: u32 = 0o022;
 /// and application (`validate`, `apply`) live in the parent module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Operation {
-    Add { name: String, server: Server },
-    Replace { name: String, server: Server },
-    SetAuth { name: String, auth: Auth },
-    Enable { name: String },
-    Disable { name: String },
-    Remove { name: String },
+    Add {
+        name: String,
+        server: Server,
+    },
+    Replace {
+        name: String,
+        server: Server,
+    },
+    SetAuth {
+        name: String,
+        auth: Auth,
+    },
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
+    Remove {
+        name: String,
+    },
+    SetCredentialsStore {
+        store: CredentialsStore,
+        path: Option<String>,
+    },
 }
 
 /// Resolve `mcp.toml` from the XDG config base and home directory (pure).
@@ -106,6 +125,14 @@ impl Snapshot {
     /// Fresh, monotonic, never reused within the owning [`Store`].
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn credentials_store(&self) -> CredentialsStore {
+        self.config.credentials_store
+    }
+
+    pub(crate) fn credentials_path(&self) -> Option<&str> {
+        self.config.credentials_path.as_deref()
     }
 
     pub(crate) fn servers(&self) -> &BTreeMap<String, Server> {
@@ -300,6 +327,15 @@ impl Store {
                 auth,
             },
         )
+    }
+
+    /// Update the configured credential store mode and optional file path.
+    pub(crate) fn set_credentials_store(
+        &self,
+        store: CredentialsStore,
+        path: Option<String>,
+    ) -> Result<Snapshot, Error> {
+        self.commit(None, Operation::SetCredentialsStore { store, path })
     }
 }
 
@@ -1240,6 +1276,10 @@ mod tests {
                 "docs",
                 Auth::OAuth {
                     client_id: Some("has space".into()),
+                    client_secret_env: None,
+                    scopes: Vec::new(),
+                    callback_port: None,
+                    login_timeout_secs: None,
                 },
             )
             .expect_err("invalid client id");
@@ -1264,5 +1304,43 @@ mod tests {
             "@stored"
         );
         assert_eq!(reloaded.get("docs").unwrap().auth_kind(), "stored");
+        assert_eq!(reloaded.get("local").unwrap().auth_kind(), "stored");
+    }
+
+    #[test]
+    fn set_credentials_store_round_trips_and_omits_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, path) = layout(&dir);
+        let original = "# keep me\nversion = 1\n\n[servers.docs]\ntransport = \"http\"\nurl = \"https://docs.example.org/mcp\"\n";
+        install(&path, original.as_bytes());
+
+        let updated = store
+            .set_credentials_store(CredentialsStore::File, Some("~/creds.json".to_owned()))
+            .expect("set file store");
+        assert_eq!(updated.credentials_store(), CredentialsStore::File);
+        assert_eq!(updated.credentials_path(), Some("~/creds.json"));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep me"), "{text}");
+        assert!(text.contains("credentials_store = \"file\""), "{text}");
+        assert!(
+            text.contains("credentials_path = \"~/creds.json\""),
+            "{text}"
+        );
+
+        let before = fs::read(&path).unwrap();
+        let err = store
+            .set_credentials_store(CredentialsStore::File, Some("relative.json".to_owned()))
+            .expect_err("relative path rejected");
+        assert!(err.is_usage());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let reset = store
+            .set_credentials_store(CredentialsStore::Auto, None)
+            .expect("reset");
+        assert_eq!(reset.credentials_store(), CredentialsStore::Auto);
+        assert_eq!(reset.credentials_path(), None);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("credentials_store"), "{text}");
+        assert!(!text.contains("credentials_path"), "{text}");
     }
 }

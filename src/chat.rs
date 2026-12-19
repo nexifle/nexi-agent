@@ -522,12 +522,20 @@ pub struct ExecDetail {
     pub output: String,
 }
 
+const MAX_RETAINED_MCP_DETAILS: usize = 64;
+
+pub(crate) fn is_mcp_tool(name: &str) -> bool {
+    name == "toolbox" || name.starts_with("mcp__")
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_ops: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<ExecDetail>,
+    #[serde(skip)]
+    pub(crate) mcp: Option<crate::llm::McpDetail>,
     /// Wall-clock time of the most recent action state change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_ms: Option<i64>,
@@ -638,6 +646,7 @@ pub struct Chat {
     pub team: Option<crate::team::Team>,
     pub running_agents: usize,
     pub activities: BTreeMap<usize, Activity>,
+    mcp_details: VecDeque<(usize, usize)>,
     pub pending_calls: Vec<crate::llm::StreamingCall>,
     pub pending_epoch: u64,
     pub messages: Vec<(char, String)>,
@@ -1237,6 +1246,7 @@ impl Chat {
                         command: target,
                         output: String::new(),
                     }),
+                    mcp: None,
                     state: ActionState::Running,
                 });
             }
@@ -1252,6 +1262,27 @@ impl Chat {
                     .and_then(|action| action.exec.as_mut())
                 {
                     exec.output = output;
+                }
+            }
+            Progress::McpDetail(detail) => {
+                if let Some((&id, group)) = self.activities.iter_mut().next_back()
+                    && let Some(index) = group.actions.len().checked_sub(1)
+                    && is_mcp_tool(&group.actions[index].name)
+                {
+                    let had = group.actions[index].mcp.replace(detail).is_some();
+                    if !had {
+                        self.mcp_details.push_back((id, index));
+                        while self.mcp_details.len() > MAX_RETAINED_MCP_DETAILS {
+                            if let Some((old_id, old_index)) = self.mcp_details.pop_front()
+                                && let Some(old_action) = self
+                                    .activities
+                                    .get_mut(&old_id)
+                                    .and_then(|g| g.actions.get_mut(old_index))
+                            {
+                                old_action.mcp = None;
+                            }
+                        }
+                    }
                 }
             }
             Progress::Finished {
@@ -1277,6 +1308,7 @@ impl Chat {
         group.actions.push(Action {
             edit_ops: None,
             exec: None,
+            mcp: None,
             at_ms: Some(chrono::Utc::now().timestamp_millis()),
             name: name.to_owned(),
             target: sanitize_action_target(target),
@@ -1608,7 +1640,7 @@ impl Chat {
             self.mcp_change = Some(mcp::McpChange::Reload);
         }
         if panel.preserves_draft() {
-            // An approval view interrupts without touching the draft or
+            // An open management panel interrupts without touching the draft or
             // attachments the user was composing.
         } else if panel.restores_draft() {
             self.draft = self.stash.take().unwrap_or_default();
@@ -1623,19 +1655,16 @@ impl Chat {
         self.composer.manual = false;
     }
 
-    /// Poll the active composer panel, the MCP management panel and the
-    /// approval queue. Returns `true` when the frame must be redrawn.
+    /// Poll the active composer panel and MCP management state. Returns `true`
+    /// when the frame must be redrawn.
     pub fn tick(&mut self) -> bool {
         let mut redraw = false;
         let mut save = None;
         let mut change = false;
-        let mut close = false;
         if let Some(panel) = &mut self.composer_panel {
             redraw |= panel.poll();
             save = panel.take_saved();
             change = panel.take_mcp_change();
-            redraw |= panel.refresh_approval();
-            close = panel.approval_gone();
         }
         if let Some(save) = save {
             self.apply_panel_save(save);
@@ -1645,46 +1674,14 @@ impl Chat {
             self.mcp_change = Some(mcp::McpChange::Reload);
             redraw = true;
         }
-        if close && let Some(panel) = self.composer_panel.take() {
-            // Denied by timeout/revocation, or already decided elsewhere:
-            // drop the stale view and never decide a second time.
-            self.close_composer_panel(panel);
-            redraw = true;
-        }
-        if let Some(backend) = self.mcp.clone() {
+        if let Some(backend) = &self.mcp {
             let revision = backend.revision();
             if revision != self.mcp_revision {
                 self.mcp_revision = revision;
                 redraw = true;
             }
-            let showing_approval = self
-                .composer_panel
-                .as_ref()
-                .and_then(ComposerPanel::approval_id)
-                .is_some();
-            if !showing_approval
-                && self.approval_available()
-                && let Some(view) = backend.approval()
-            {
-                let mut panel = ComposerPanel::approval(crate::wizard::ApprovalPanel::new(
-                    backend.clone(),
-                    view,
-                ));
-                panel.set_backspace_is_bs(self.backspace_is_bs);
-                self.composer_panel = Some(panel);
-                redraw = true;
-            }
         }
         redraw
-    }
-
-    /// Whether an approval view may take the composer block now. It never
-    /// steals focus from another panel, the picker or the workspace.
-    fn approval_available(&self) -> bool {
-        self.composer_panel.is_none()
-            && self.picker.is_none()
-            && self.panel.is_none()
-            && !self.workspace_focused()
     }
 
     /// Install the MCP backend this chat drives. `main` calls this once per
@@ -1705,16 +1702,13 @@ impl Chat {
         self.mcp_change.take()
     }
 
-    /// Whether MCP background work or a pending approval needs the host loop
-    /// to keep polling instead of blocking on stdin.
+    /// Whether MCP background work needs the host loop to keep polling instead
+    /// of blocking on stdin.
     pub fn mcp_busy(&self) -> bool {
         self.composer_panel
             .as_ref()
             .is_some_and(ComposerPanel::busy)
-            || self
-                .mcp
-                .as_ref()
-                .is_some_and(|backend| backend.busy() || backend.approval().is_some())
+            || self.mcp.as_ref().is_some_and(|backend| backend.busy())
     }
 
     /// Take the configuration the panel saved when it affects the LLM client,
@@ -3989,5 +3983,112 @@ models = [{ id = "m", context_window = 200000 }]
         trimmed.progress(Progress::Retrying("retry".into()));
         assert_eq!(trimmed.messages.len(), 1);
         assert!(trimmed.pending_calls.is_empty());
+    }
+
+    #[test]
+    fn mcp_detail_attaches_without_dirtying_journal_or_serializing() {
+        use crate::llm::Progress;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::pending(temp.path(), chrono::Local::now().date_naive());
+        let mut chat = Chat {
+            directory: Some(dir.clone()),
+            ..Default::default()
+        };
+        chat.messages.push(('›', "hi".into()));
+        chat.progress(Progress::Started {
+            edit_ops: None,
+            name: "toolbox".into(),
+            target: "run docs/lookup".into(),
+        });
+        chat.save_chat().unwrap();
+        let journal = dir.path().join("chat.jsonl");
+        let meta = dir.path().join("metadata.json");
+        let before = std::fs::read(&journal).unwrap();
+        assert!(!meta.exists());
+
+        let detail = crate::llm::McpDetail {
+            label: Some("docs/lookup · 12 ms".into()),
+            params: "{\n  \"token\": \"secret-123\"\n}".into(),
+            output: "{\n  \"ok\": true\n}".into(),
+        };
+        chat.progress(Progress::McpDetail(detail.clone()));
+        assert_eq!(chat.activities[&1].actions[0].mcp.as_ref(), Some(&detail));
+        assert_eq!(chat.mcp_details.len(), 1);
+
+        // Saving after McpDetail alone is a no-op (journal was not marked dirty).
+        chat.save_chat().unwrap();
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+        assert!(!meta.exists());
+
+        // Action JSON and persisted journal never include McpDetail payloads.
+        let serialized = serde_json::to_string(&chat.activities[&1].actions[0]).unwrap();
+        assert!(!serialized.contains("mcp"));
+        assert!(!serialized.contains("secret-123"));
+        assert!(!serialized.contains("docs/lookup · 12 ms"));
+
+        chat.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+        chat.save_chat().unwrap();
+        let saved = std::fs::read_to_string(&journal).unwrap();
+        assert!(!saved.contains("secret-123"));
+        assert!(!saved.contains("docs/lookup · 12 ms"));
+
+        // Non-MCP actions ignore McpDetail, and restore_chat drops mcp details.
+        chat.progress(Progress::Started {
+            edit_ops: None,
+            name: "read".into(),
+            target: "README.md".into(),
+        });
+        chat.progress(Progress::McpDetail(detail.clone()));
+        assert!(chat.activities[&1].actions[1].mcp.is_none());
+        assert_eq!(chat.mcp_details.len(), 1);
+
+        chat.restore_chat(dir).unwrap();
+        assert!(chat.mcp_details.is_empty());
+        assert!(chat.activities[&1].actions[0].mcp.is_none());
+    }
+
+    #[test]
+    fn mcp_detail_evicts_oldest_entries_past_retention_limit() {
+        use crate::llm::Progress;
+        let mut chat = Chat::default();
+        let total = MAX_RETAINED_MCP_DETAILS + 3;
+        for i in 0..total {
+            if i == MAX_RETAINED_MCP_DETAILS / 2 {
+                chat.progress(Progress::Commentary("midpoint".into()));
+            }
+            chat.progress(Progress::Started {
+                edit_ops: None,
+                name: "mcp__docs__lookup".into(),
+                target: format!("docs/lookup #{i}"),
+            });
+            let detail = crate::llm::McpDetail {
+                label: None,
+                params: format!("{{\"i\":{i}}}"),
+                output: String::new(),
+            };
+            chat.progress(Progress::McpDetail(detail.clone()));
+            // Duplicate updates on the same action do not inflate the retention queue.
+            if i == 0 {
+                chat.progress(Progress::McpDetail(detail));
+            }
+            chat.progress(Progress::Finished {
+                error: None,
+                name: None,
+                target: None,
+            });
+        }
+        let retained: Vec<bool> = chat
+            .activities
+            .values()
+            .flat_map(|group| group.actions.iter().map(|action| action.mcp.is_some()))
+            .collect();
+        assert_eq!(retained.len(), total);
+        assert!(retained[..3].iter().all(|has| !has));
+        assert!(retained[3..].iter().all(|has| *has));
+        assert_eq!(chat.mcp_details.len(), MAX_RETAINED_MCP_DETAILS);
     }
 }

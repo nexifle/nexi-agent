@@ -38,13 +38,17 @@ pub(crate) mod urls;
 pub(crate) use urls::resource_of;
 
 use crate::mcp::store::{Endpoint, Scheme};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use crypto::{usable_access_token, usable_client_id, usable_refresh_token};
 use register::Registration;
 use reqwest::Url;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -104,6 +108,10 @@ pub(crate) struct Session {
     /// Loopback redirect URI the client was registered with, when known.
     #[serde(default)]
     pub(crate) redirect_uri: Option<String>,
+    /// Token-endpoint client authentication method (`none`,
+    /// `client_secret_basic`, or `client_secret_post`). Secrets are never stored.
+    #[serde(default)]
+    pub(crate) auth_method: Option<String>,
 }
 
 impl fmt::Debug for Session {
@@ -126,6 +134,7 @@ impl fmt::Debug for Session {
             .field("registration", &self.registration)
             .field("revocation_endpoint", &self.revocation_endpoint)
             .field("redirect_uri", &self.redirect_uri)
+            .field("auth_method", &self.auth_method)
             .finish()
     }
 }
@@ -169,36 +178,128 @@ impl fmt::Debug for LoginPrompt {
     }
 }
 
-/// Interactive sign-in for an MCP server URL.
-///
-/// `present` is called once with the discovered resource, issuer, requested
-/// scopes and authorization URL before the browser opener runs and before the
-/// loopback listener waits. Returning `Err` aborts the login and is propagated
-/// unchanged. The system browser is then opened through a non-shell opener;
-/// failure is ignored so the presented URL is the fallback. `cancel` is polled
-/// while waiting for the loopback callback and between HTTP steps. Starting a
-/// new login for the same server cancels this one. Blocking; run it on a
-/// worker thread.
-pub(crate) fn login(
+/// Events emitted during an interactive OAuth sign-in.
+#[derive(Clone, Debug)]
+pub(crate) enum LoginEvent {
+    /// Discovered resource, issuer, scopes and authorization URL to display.
+    Prompt(LoginPrompt),
+    /// Outcome of attempting to launch the system browser.
+    Browser { attempted: bool, opened: bool },
+}
+
+/// Options controlling an interactive OAuth sign-in.
+pub(crate) struct LoginOptions {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub scopes: Vec<String>,
+    pub callback_port: Option<u16>,
+    pub login_timeout: Duration,
+    pub open_browser: bool,
+    pub manual_callback: Option<Receiver<String>>,
+}
+
+impl Default for LoginOptions {
+    fn default() -> Self {
+        Self {
+            client_id: None,
+            client_secret: None,
+            scopes: Vec::new(),
+            callback_port: None,
+            login_timeout: LOGIN_DEADLINE,
+            open_browser: true,
+            manual_callback: None,
+        }
+    }
+}
+
+impl fmt::Debug for LoginOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LoginOptions")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("scopes", &self.scopes)
+            .field("callback_port", &self.callback_port)
+            .field("login_timeout", &self.login_timeout)
+            .field("open_browser", &self.open_browser)
+            .field("manual_callback", &self.manual_callback.is_some())
+            .finish()
+    }
+}
+
+/// Classification of a failed OAuth refresh request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RefreshError {
+    /// Explicit authorization-server refusal (`invalid_grant`, etc.) or invalid
+    /// stored session: the stored grant should be cleared.
+    Terminal(String),
+    /// Network, timeout, 429, 5xx, cancellation, or unexpected failure: keep
+    /// the stored grant so a transient hiccup does not force re-login.
+    Transient(String),
+}
+
+impl RefreshError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Terminal(message) | Self::Transient(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for RefreshError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl std::error::Error for RefreshError {}
+
+/// Interactive sign-in for an MCP server URL using explicit [`LoginOptions`].
+pub(crate) fn login_with_options(
     url: &str,
-    client_id: Option<&str>,
-    present: &mut dyn FnMut(&LoginPrompt) -> Result<(), String>,
+    options: LoginOptions,
+    on_event: &mut dyn FnMut(LoginEvent) -> Result<(), String>,
     cancel: &AtomicBool,
 ) -> Result<Session, String> {
-    login_inner(
-        url,
-        client_id,
-        present,
+    login_inner(url, options, on_event, cancel, register::register)
+}
+
+/// Refresh an existing session and classify terminal vs transient failures.
+pub(crate) fn refresh_classified(
+    session: &Session,
+    client_secret: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<Session, RefreshError> {
+    refresh_before(
+        session,
+        client_secret,
+        Instant::now() + REQUEST_DEADLINE,
         cancel,
-        true,
-        LOGIN_DEADLINE,
-        register::register,
     )
 }
 
 /// Refresh an existing session. Returns a new session; the caller persists it.
+#[cfg(test)]
 pub(crate) fn refresh(session: &Session) -> Result<Session, String> {
-    refresh_before(session, Instant::now() + REQUEST_DEADLINE)
+    refresh_classified(session, None, &AtomicBool::new(false))
+        .map_err(|error| error.message().to_owned())
+}
+
+/// Revoke the session's tokens using an optional client secret and cancel flag.
+pub(crate) fn revoke_with_secret(
+    session: &Session,
+    client_secret: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    revoke_before(
+        session,
+        client_secret,
+        Instant::now() + REVOKE_DEADLINE,
+        cancel,
+    )
 }
 
 /// Revoke the session's tokens at the server's revocation endpoint.
@@ -207,8 +308,9 @@ pub(crate) fn refresh(session: &Session) -> Result<Session, String> {
 /// answer or a missing revocation endpoint counts as success, because deleting
 /// the local record is the security boundary. Network and other server errors
 /// are reported so the caller can note them, but never keep the local tokens.
+#[cfg(test)]
 pub(crate) fn revoke(session: &Session) -> Result<(), String> {
-    revoke_before(session, Instant::now() + REVOKE_DEADLINE)
+    revoke_with_secret(session, None, &AtomicBool::new(false))
 }
 
 /// Validate a stored session against the configured MCP server URL. Offline;
@@ -222,10 +324,10 @@ pub(crate) fn validate(session: &Session, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Production OAuth traffic requires HTTPS, including for metadata and token
-/// endpoints. Plain HTTP loopback is permitted only in in-crate mock tests.
+/// Remote OAuth traffic requires HTTPS; explicit numeric loopback may use plain
+/// HTTP for local development and loopback testing.
 fn require_secure_endpoint(endpoint: &Endpoint) -> Result<(), String> {
-    if endpoint.scheme == Scheme::Https || cfg!(test) {
+    if endpoint.scheme == Scheme::Https || endpoint.loopback {
         Ok(())
     } else {
         Err("MCP server URL must use https for OAuth".into())
@@ -255,8 +357,8 @@ impl Attempt {
         }
     }
 
-    fn cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
+    fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
     }
 }
 
@@ -273,26 +375,138 @@ impl Drop for Attempt {
     }
 }
 
+type RegisterFn = fn(&Url, &str, bool, Instant, &AtomicBool) -> Result<Registration, String>;
+
+fn usable_client_secret(secret: &str) -> bool {
+    !secret.is_empty()
+        && secret.len() <= crypto::MAX_ACCESS_TOKEN_BYTES
+        && secret.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+}
+
+type ClientAuth = (HeaderMap, Vec<(&'static str, String)>);
+
+fn build_client_auth(
+    auth_method: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+) -> Result<ClientAuth, String> {
+    match auth_method {
+        "none" => Ok((HeaderMap::new(), vec![("client_id", client_id.to_owned())])),
+        "client_secret_basic" => {
+            let Some(secret) = client_secret else {
+                return Err("OAuth client_secret is required for client_secret_basic".into());
+            };
+            if !usable_client_secret(secret) {
+                return Err("configured OAuth client_secret is unusable".into());
+            }
+            let encoded_id = http::form_encode_component(client_id);
+            let encoded_secret = http::form_encode_component(secret);
+            let credentials = STANDARD.encode(format!("{encoded_id}:{encoded_secret}").as_bytes());
+            let mut value =
+                HeaderValue::from_str(&format!("Basic {credentials}")).map_err(|_| {
+                    "configured OAuth client credentials are not header-safe".to_string()
+                })?;
+            value.set_sensitive(true);
+            let mut headers = HeaderMap::new();
+            let _ = headers.insert(AUTHORIZATION, value);
+            Ok((headers, Vec::new()))
+        }
+        "client_secret_post" => {
+            let Some(secret) = client_secret else {
+                return Err("OAuth client_secret is required for client_secret_post".into());
+            };
+            if !usable_client_secret(secret) {
+                return Err("configured OAuth client_secret is unusable".into());
+            }
+            Ok((
+                HeaderMap::new(),
+                vec![
+                    ("client_id", client_id.to_owned()),
+                    ("client_secret", secret.to_owned()),
+                ],
+            ))
+        }
+        _ => Err("unsupported OAuth token endpoint authentication method".into()),
+    }
+}
+
 fn login_inner(
     url: &str,
-    client_id: Option<&str>,
-    present: &mut dyn FnMut(&LoginPrompt) -> Result<(), String>,
+    options: LoginOptions,
+    on_event: &mut dyn FnMut(LoginEvent) -> Result<(), String>,
     cancel: &AtomicBool,
-    open_browser: bool,
-    limit: Duration,
-    register_client: fn(&Url, &str, Instant, &AtomicBool) -> Result<Registration, String>,
+    register_client: RegisterFn,
 ) -> Result<Session, String> {
     if cancelled(cancel) {
         return Err("login cancelled".into());
     }
     let endpoint = Endpoint::parse(url).map_err(|_| "invalid MCP server URL".to_string())?;
     require_secure_endpoint(&endpoint)?;
+    if options.client_secret.is_some() && options.client_id.is_none() {
+        return Err("configured OAuth client_secret requires a client_id".into());
+    }
+    if let Some(secret) = options.client_secret.as_deref()
+        && !usable_client_secret(secret)
+    {
+        return Err("configured OAuth client_secret is unusable".into());
+    }
+    let configured_client = match options.client_id.as_deref() {
+        Some(id) => {
+            if !usable_client_id(id) {
+                return Err("configured OAuth client_id is unusable".into());
+            }
+            Some(id.to_owned())
+        }
+        None => None,
+    };
     let resource = resource_of(&endpoint);
-    let resource_url = Url::parse(&resource).map_err(|_| "invalid MCP server URL".to_string())?;
     let attempt = Attempt::begin(&resource);
+    let combined = attempt.flag();
+    if cancelled(cancel) {
+        combined.store(true, Ordering::Release);
+        return Err("login cancelled".into());
+    }
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let forward = Arc::clone(&combined);
+        let done_ref = &done;
+        scope.spawn(move || {
+            while !done_ref.load(Ordering::Acquire) {
+                if cancelled(cancel) {
+                    forward.store(true, Ordering::Release);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let result = login_body(
+            &endpoint,
+            resource,
+            configured_client,
+            options,
+            on_event,
+            combined.as_ref(),
+            register_client,
+        );
+        done.store(true, Ordering::Release);
+        result
+    })
+}
+
+fn login_body(
+    endpoint: &Endpoint,
+    resource: String,
+    configured_client: Option<String>,
+    options: LoginOptions,
+    on_event: &mut dyn FnMut(LoginEvent) -> Result<(), String>,
+    cancel: &AtomicBool,
+    register_client: RegisterFn,
+) -> Result<Session, String> {
+    let allow_loopback_http = endpoint.scheme == Scheme::Http && endpoint.loopback;
+    let resource_url = Url::parse(&resource).map_err(|_| "invalid MCP server URL".to_string())?;
+    let limit = options.login_timeout;
     let login_deadline = Instant::now() + limit;
     let discovery_deadline = Instant::now() + DISCOVERY_DEADLINE.min(limit);
-    let stopped = || cancelled(cancel) || attempt.cancelled();
 
     let mut budget = discovery::Budget::new(discovery_deadline);
     let (challenge, probe_error) =
@@ -303,45 +517,64 @@ fn login_inner(
             discovery::Probe::Challenge(challenge) => (challenge, None),
             discovery::Probe::Unavailable(error) => (discovery::Challenge::default(), Some(error)),
         };
-    if stopped() {
+    if cancelled(cancel) {
         return Err("login cancelled".into());
     }
-    let prm = match discovery::resource_metadata(
-        &endpoint,
+    let (issuers, prm_scopes, used_origin_fallback, prm_error) = match discovery::resource_metadata(
+        endpoint,
         &resource_url,
         &challenge,
         &mut budget,
         cancel,
     ) {
-        Ok(prm) => prm,
-        Err(error) if error == "protected resource metadata unavailable" => {
-            return Err(probe_error.unwrap_or(error));
-        }
-        Err(error) => return Err(error),
+        Ok(prm) => (prm.authorization_servers, prm.scopes_supported, false, None),
+        Err(discovery::DiscoveryError::Invalid(error)) => return Err(error),
+        Err(discovery::DiscoveryError::Unavailable(error)) => (
+            vec![urls::origin_issuer(endpoint)],
+            Vec::new(),
+            true,
+            Some(error),
+        ),
     };
-    let issuer = prm
-        .authorization_servers
-        .first()
-        .ok_or_else(|| "protected resource metadata omitted authorization servers".to_string())?
-        .clone();
-    let metadata = discovery::server_metadata(&issuer, &mut budget, cancel)?;
-    if stopped() {
+    let has_secret = options.client_secret.is_some();
+    let mut selected: Option<(discovery::ServerMetadata, &'static str)> = None;
+    let mut last_as_error: Option<String> = None;
+    for issuer in &issuers {
+        if cancelled(cancel) {
+            return Err("login cancelled".into());
+        }
+        match discovery::server_metadata(issuer, allow_loopback_http, &mut budget, cancel) {
+            Ok(metadata) => match metadata.select_auth_method(has_secret) {
+                Ok(method) => {
+                    selected = Some((metadata, method));
+                    break;
+                }
+                Err(error) => {
+                    last_as_error = Some(error);
+                }
+            },
+            Err(error) if error == "login cancelled" => return Err(error),
+            Err(error) => {
+                last_as_error = Some(error);
+            }
+        }
+    }
+    let Some((metadata, auth_method)) = selected else {
+        if used_origin_fallback && let Some(error) = probe_error {
+            return Err(error);
+        }
+        return Err(last_as_error
+            .or(prm_error)
+            .unwrap_or_else(|| "authorization server metadata unavailable".to_string()));
+    };
+    if cancelled(cancel) {
         return Err("login cancelled".into());
     }
-    let requested_scopes = requested_scopes(&challenge, &prm, &metadata);
+    let requested_scopes = requested_scopes(&options.scopes, &challenge, &prm_scopes, &metadata);
 
-    let pending = callback::bind()?;
+    let pending = callback::bind_port(options.callback_port)?;
     let redirect_uri = pending.redirect_uri().to_owned();
 
-    let configured_client = match client_id {
-        Some(id) => {
-            if !usable_client_id(id) {
-                return Err("configured OAuth client_id is unusable".into());
-            }
-            Some(id.to_owned())
-        }
-        None => None,
-    };
     let registration = match &configured_client {
         Some(_) => None,
         None => {
@@ -351,10 +584,12 @@ fn login_inner(
                         .into(),
                 );
             };
+            let reg_deadline = login_deadline.min(Instant::now() + REQUEST_DEADLINE);
             Some(register_client(
                 registration_endpoint,
                 &redirect_uri,
-                discovery_deadline.min(Instant::now() + Duration::from_secs(5)),
+                metadata.supports_refresh_token(),
+                reg_deadline,
                 cancel,
             )?)
         }
@@ -379,7 +614,7 @@ fn login_inner(
         &scope_text,
     )?;
 
-    if stopped() {
+    if cancelled(cancel) {
         return Err("login cancelled".into());
     }
     let prompt = LoginPrompt {
@@ -388,35 +623,52 @@ fn login_inner(
         scopes: requested_scopes.clone(),
         url: authorization_url.clone(),
     };
-    present(&prompt)?;
-    if open_browser {
-        let _ = browser::open(&authorization_url);
-    }
+    on_event(LoginEvent::Prompt(prompt))?;
+    let attempted = browser::should_open(options.open_browser);
+    let opened = if attempted {
+        browser::open(&authorization_url)
+    } else {
+        false
+    };
+    on_event(LoginEvent::Browser { attempted, opened })?;
 
-    let callback_cancelled = || cancelled(cancel) || attempt.cancelled();
+    let callback_cancelled = || cancelled(cancel);
     let code = callback::wait(
         pending,
         &state,
         &metadata.issuer,
         metadata.iss_parameter_supported,
         login_deadline,
+        options.manual_callback.as_ref(),
         &callback_cancelled,
     )?;
-    if stopped() {
+    if cancelled(cancel) {
         return Err("login cancelled".into());
     }
 
-    let form = [
-        ("grant_type", "authorization_code"),
-        ("code", code.as_str()),
-        ("redirect_uri", redirect_uri.as_str()),
-        ("client_id", client_id_value.as_str()),
-        ("code_verifier", verifier.as_str()),
-        ("resource", resource.as_str()),
+    let (auth_headers, auth_form) = build_client_auth(
+        auth_method,
+        &client_id_value,
+        options.client_secret.as_deref(),
+    )?;
+    let mut owned_form: Vec<(&str, String)> = vec![
+        ("grant_type", "authorization_code".to_owned()),
+        ("code", code),
+        ("redirect_uri", redirect_uri.clone()),
+        ("code_verifier", verifier),
+        ("resource", resource.clone()),
     ];
+    owned_form.extend(auth_form);
+    let form: Vec<(&str, &str)> = owned_form.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let call_deadline = login_deadline.min(Instant::now() + REQUEST_DEADLINE);
-    let response = http::post_form(&metadata.token_endpoint, &form, call_deadline, cancel)
-        .map_err(|error| classify_exchange_error(&error, "token exchange"))?;
+    let response = http::post_form_with_headers(
+        &metadata.token_endpoint,
+        &form,
+        auth_headers,
+        call_deadline,
+        cancel,
+    )
+    .map_err(|error| classify_exchange_error(&error, "token exchange"))?;
     if !response.is_success() {
         return Err(rejection(
             "token endpoint rejected the code exchange",
@@ -427,14 +679,6 @@ fn login_inner(
     let issued_at = unix_now()?;
     let grant = parse_token_response(&response.body, issued_at)
         .map_err(|failure| token_failure(failure, "token endpoint rejected the code exchange"))?;
-    if !requested_scopes.is_empty()
-        && let Some(granted) = &grant.scopes
-        && granted
-            .iter()
-            .any(|scope| !requested_scopes.contains(scope))
-    {
-        return Err("authorization server granted scopes that were not requested".into());
-    }
     let scopes = grant.scopes.unwrap_or_else(|| requested_scopes.clone());
 
     let session = Session {
@@ -451,23 +695,40 @@ fn login_inner(
         registration,
         revocation_endpoint: metadata.revocation_endpoint.map(|url| url.to_string()),
         redirect_uri: Some(redirect_uri),
+        auth_method: Some(auth_method.to_owned()),
     };
     Ok(session)
 }
 
-/// Initial scope request: the 401 challenge scope when present, otherwise the
-/// protected resource's `scopes_supported`, otherwise none. `offline_access`
-/// is added only when the authorization server advertises it and a scope set
-/// is already being requested.
+/// Initial scope request: when configured scopes and/or a 401 challenge scope
+/// are present, merge them (configured first, deduplicated); otherwise use the
+/// protected resource's `scopes_supported`; otherwise omit `scope`.
+/// `offline_access` is appended only when the authorization server advertises
+/// it and a scope set is already being requested.
 fn requested_scopes(
+    configured: &[String],
     challenge: &discovery::Challenge,
-    prm: &discovery::ResourceMetadata,
+    prm_scopes: &[String],
     metadata: &discovery::ServerMetadata,
 ) -> Vec<String> {
-    let mut scopes = match &challenge.scope {
-        Some(list) => list.clone(),
-        None => prm.scopes_supported.clone(),
+    let mut scopes = Vec::new();
+    let push_unique = |list: &mut Vec<String>, items: &[String]| {
+        for item in items {
+            if list.len() >= 64 {
+                break;
+            }
+            if !item.is_empty() && !list.iter().any(|existing| existing == item) {
+                list.push(item.clone());
+            }
+        }
     };
+    let challenge_scopes = challenge.scope.as_deref().unwrap_or(&[]);
+    if !configured.is_empty() || !challenge_scopes.is_empty() {
+        push_unique(&mut scopes, configured);
+        push_unique(&mut scopes, challenge_scopes);
+    } else {
+        push_unique(&mut scopes, prm_scopes);
+    }
     if !scopes.is_empty()
         && scopes.len() < 64
         && metadata
@@ -481,42 +742,97 @@ fn requested_scopes(
     scopes
 }
 
-fn refresh_before(session: &Session, deadline: Instant) -> Result<Session, String> {
-    validate_fields(session)?;
-    let bound = Endpoint::parse(&session.resource)
-        .map_err(|_| "stored OAuth session has an invalid resource".to_string())?;
-    if !urls::same_resource(&session.resource, &resource_of(&bound)) {
-        return Err("stored OAuth session is bound to a different resource".into());
+fn is_terminal_refresh_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some("invalid_grant" | "invalid_client" | "unauthorized_client" | "invalid_refresh_token")
+    )
+}
+
+fn refresh_before(
+    session: &Session,
+    client_secret: Option<&str>,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<Session, RefreshError> {
+    if cancelled(cancel) {
+        return Err(RefreshError::Transient("refresh cancelled".into()));
     }
-    let Some(refresh_token) = session.refresh_token.as_deref() else {
-        return Err("OAuth session has no refresh token".into());
-    };
-    let token_endpoint = urls::endpoint_url(&session.token_endpoint)
-        .map_err(|_| "stored OAuth session has an invalid token endpoint".to_string())?;
-    let cancel = AtomicBool::new(false);
-    let form = [
-        ("grant_type", "refresh_token"),
-        ("refresh_token", refresh_token),
-        ("client_id", session.client_id.as_str()),
-        ("resource", session.resource.as_str()),
-    ];
-    let response = http::post_form(&token_endpoint, &form, deadline, &cancel)
-        .map_err(|error| classify_exchange_error(&error, "refresh"))?;
-    if !response.is_success() {
-        return Err(rejection(
-            "refresh rejected",
-            response.status,
-            &response.body,
+    validate_fields(session).map_err(RefreshError::Terminal)?;
+    let bound = Endpoint::parse(&session.resource).map_err(|_| {
+        RefreshError::Terminal("stored OAuth session has an invalid resource".into())
+    })?;
+    if !urls::same_resource(&session.resource, &resource_of(&bound)) {
+        return Err(RefreshError::Terminal(
+            "stored OAuth session is bound to a different resource".into(),
         ));
     }
-    let issued_at = unix_now()?;
-    let grant = parse_token_response(&response.body, issued_at)
-        .map_err(|failure| token_failure(failure, "refresh rejected"))?;
+    let Some(refresh_token) = session.refresh_token.as_deref() else {
+        return Err(RefreshError::Terminal(
+            "OAuth session has no refresh token".into(),
+        ));
+    };
+    let token_endpoint = urls::endpoint_url(&session.token_endpoint).map_err(|_| {
+        RefreshError::Terminal("stored OAuth session has an invalid token endpoint".into())
+    })?;
+    let auth_method = session
+        .auth_method
+        .as_deref()
+        .unwrap_or(if client_secret.is_some() {
+            "client_secret_basic"
+        } else {
+            "none"
+        });
+    let (auth_headers, auth_form) =
+        build_client_auth(auth_method, &session.client_id, client_secret)
+            .map_err(RefreshError::Transient)?;
+    let mut owned_form: Vec<(&str, String)> = vec![
+        ("grant_type", "refresh_token".to_owned()),
+        ("refresh_token", refresh_token.to_owned()),
+        ("resource", session.resource.clone()),
+    ];
+    owned_form.extend(auth_form);
+    let form: Vec<(&str, &str)> = owned_form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let response =
+        http::post_form_with_headers(&token_endpoint, &form, auth_headers, deadline, cancel)
+            .map_err(|error| {
+                if error == "operation cancelled" {
+                    RefreshError::Transient("refresh cancelled".into())
+                } else {
+                    RefreshError::Transient(classify_exchange_error(&error, "refresh"))
+                }
+            })?;
+    if !response.is_success() {
+        let code = register::oauth_error_code(&response.body);
+        let message = rejection("refresh rejected", response.status, &response.body);
+        if response.status != 429
+            && (400..500).contains(&response.status)
+            && is_terminal_refresh_code(code.as_deref())
+        {
+            return Err(RefreshError::Terminal(message));
+        }
+        return Err(RefreshError::Transient(message));
+    }
+    let issued_at = unix_now().map_err(RefreshError::Transient)?;
+    let grant = parse_token_response(&response.body, issued_at).map_err(|failure| {
+        let terminal = matches!(
+            &failure,
+            TokenFailure::Rejected(code) if is_terminal_refresh_code(code.as_deref())
+        );
+        let message = token_failure(failure, "refresh rejected");
+        if terminal {
+            RefreshError::Terminal(message)
+        } else {
+            RefreshError::Transient(message)
+        }
+    })?;
     if let Some(scopes) = &grant.scopes
         && !session.scopes.is_empty()
         && scopes.iter().any(|scope| !session.scopes.contains(scope))
     {
-        return Err("refresh granted scopes beyond the stored session".into());
+        return Err(RefreshError::Terminal(
+            "refresh granted scopes beyond the stored session".into(),
+        ));
     }
     let next = Session {
         access_token: grant.access_token,
@@ -534,53 +850,81 @@ fn refresh_before(session: &Session, deadline: Instant) -> Result<Session, Strin
         registration: session.registration.clone(),
         revocation_endpoint: session.revocation_endpoint.clone(),
         redirect_uri: session.redirect_uri.clone(),
+        auth_method: session
+            .auth_method
+            .clone()
+            .or_else(|| Some(auth_method.to_owned())),
     };
-    validate_fields(&next)?;
+    validate_fields(&next).map_err(RefreshError::Transient)?;
     Ok(next)
 }
 
-fn revoke_before(session: &Session, deadline: Instant) -> Result<(), String> {
+fn revoke_before(
+    session: &Session,
+    client_secret: Option<&str>,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if cancelled(cancel) {
+        return Err("revocation cancelled".into());
+    }
     validate_fields(session)?;
     let Some(revocation_endpoint) = session.revocation_endpoint.as_deref() else {
         return Ok(());
     };
     let url = urls::endpoint_url(revocation_endpoint)
         .map_err(|_| "stored OAuth session has an invalid revocation endpoint".to_string())?;
-    let cancel = AtomicBool::new(false);
+    let auth_method = session
+        .auth_method
+        .as_deref()
+        .unwrap_or(if client_secret.is_some() {
+            "client_secret_basic"
+        } else {
+            "none"
+        });
     if let Some(refresh_token) = session.refresh_token.as_deref() {
         revoke_one(
             &url,
+            auth_method,
             &session.client_id,
+            client_secret,
             refresh_token,
             "refresh_token",
             deadline,
-            &cancel,
+            cancel,
         )?;
     }
     revoke_one(
         &url,
+        auth_method,
         &session.client_id,
+        client_secret,
         &session.access_token,
         "access_token",
         deadline,
-        &cancel,
+        cancel,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn revoke_one(
     url: &Url,
+    auth_method: &str,
     client_id: &str,
+    client_secret: Option<&str>,
     token: &str,
     hint: &str,
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let form = [
-        ("token", token),
-        ("token_type_hint", hint),
-        ("client_id", client_id),
+    let (auth_headers, auth_form) = build_client_auth(auth_method, client_id, client_secret)?;
+    let mut owned_form: Vec<(&str, String)> = vec![
+        ("token", token.to_owned()),
+        ("token_type_hint", hint.to_owned()),
     ];
-    match http::post_form(url, &form, deadline, cancel) {
+    owned_form.extend(auth_form);
+    let form: Vec<(&str, &str)> = owned_form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    match http::post_form_with_headers(url, &form, auth_headers, deadline, cancel) {
         Ok(response) if response.is_success() => Ok(()),
         // 404 is not an OAuth error answer; treat the token as already gone.
         Ok(response) if response.status == 404 => Ok(()),
@@ -641,9 +985,15 @@ fn build_authorization_url(
 
 fn classify_exchange_error(error: &str, what: &str) -> String {
     match error {
-        "operation cancelled" => "login cancelled".to_string(),
+        "operation cancelled" => {
+            if what == "token exchange" {
+                "login cancelled".to_string()
+            } else {
+                format!("{what} cancelled")
+            }
+        }
         "request timed out" => format!("{what} timed out"),
-        _ => format!("{what} request failed"),
+        other => format!("{what} request failed: {other}"),
     }
 }
 
@@ -724,17 +1074,7 @@ fn parse_token_response(body: &[u8], issued_at: u64) -> Result<TokenGrant, Token
     }
     let expires_at = match object.get("expires_in") {
         None | Some(serde_json::Value::Null) => None,
-        Some(value) => {
-            let seconds = value.as_u64().ok_or(TokenFailure::Invalid(
-                "OAuth token response had an invalid lifetime",
-            ))?;
-            if seconds > MAX_TOKEN_LIFETIME {
-                return Err(TokenFailure::Invalid(
-                    "OAuth token response had an implausible lifetime",
-                ));
-            }
-            Some(issued_at.saturating_add(seconds))
-        }
+        Some(value) => Some(issued_at.saturating_add(parse_expires_in(value)?)),
     };
     let refresh_token = match object.get("refresh_token") {
         None | Some(serde_json::Value::Null) => None,
@@ -765,6 +1105,53 @@ fn parse_token_response(body: &[u8], issued_at: u64) -> Result<TokenGrant, Token
         expires_at,
         scopes,
     })
+}
+
+fn parse_expires_in(value: &serde_json::Value) -> Result<u64, TokenFailure> {
+    let seconds = match value {
+        serde_json::Value::Number(number) => {
+            if let Some(secs) = number.as_u64() {
+                secs
+            } else if let Some(float) = number.as_f64() {
+                if !float.is_finite() || float < 0.0 || float.fract() != 0.0 {
+                    return Err(TokenFailure::Invalid(
+                        "OAuth token response had an invalid lifetime",
+                    ));
+                }
+                if float > MAX_TOKEN_LIFETIME as f64 {
+                    return Err(TokenFailure::Invalid(
+                        "OAuth token response had an implausible lifetime",
+                    ));
+                }
+                float as u64
+            } else {
+                return Err(TokenFailure::Invalid(
+                    "OAuth token response had an invalid lifetime",
+                ));
+            }
+        }
+        serde_json::Value::String(text) => {
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(TokenFailure::Invalid(
+                    "OAuth token response had an invalid lifetime",
+                ));
+            }
+            text.parse::<u64>().map_err(|_| {
+                TokenFailure::Invalid("OAuth token response had an implausible lifetime")
+            })?
+        }
+        _ => {
+            return Err(TokenFailure::Invalid(
+                "OAuth token response had an invalid lifetime",
+            ));
+        }
+    };
+    if seconds > MAX_TOKEN_LIFETIME {
+        return Err(TokenFailure::Invalid(
+            "OAuth token response had an implausible lifetime",
+        ));
+    }
+    Ok(seconds)
 }
 
 fn parse_scopes(text: &str) -> Result<Vec<String>, TokenFailure> {
@@ -833,19 +1220,37 @@ fn validate_fields(session: &Session) -> Result<(), String> {
             return Err("stored OAuth session has an implausible expiry".into());
         }
     }
-    urls::endpoint_url(&session.issuer)
-        .map_err(|_| "stored OAuth session has an invalid issuer".to_string())?;
     let resource_endpoint = Endpoint::parse(&session.resource)
         .map_err(|_| "stored OAuth session has an invalid resource".to_string())?;
     if !urls::same_resource(&session.resource, &resource_of(&resource_endpoint)) {
         return Err("stored OAuth session has an invalid resource".into());
     }
-    urls::endpoint_url(&session.token_endpoint)
+    let allow_loopback_http =
+        resource_endpoint.scheme == Scheme::Http && resource_endpoint.loopback;
+    let issuer = urls::endpoint_url(&session.issuer)
+        .map_err(|_| "stored OAuth session has an invalid issuer".to_string())?;
+    if issuer.scheme() == "http" && !allow_loopback_http {
+        return Err("stored OAuth session has an invalid issuer".into());
+    }
+    let token_endpoint = urls::endpoint_url(&session.token_endpoint)
         .map_err(|_| "stored OAuth session has an invalid token endpoint".to_string())?;
-    if let Some(revocation_endpoint) = &session.revocation_endpoint
-        && urls::endpoint_url(revocation_endpoint).is_err()
+    if token_endpoint.scheme() == "http" && !allow_loopback_http {
+        return Err("stored OAuth session has an invalid token endpoint".into());
+    }
+    if let Some(revocation_endpoint) = &session.revocation_endpoint {
+        let parsed = urls::endpoint_url(revocation_endpoint)
+            .map_err(|_| "stored OAuth session has an invalid revocation endpoint".to_string())?;
+        if parsed.scheme() == "http" && !allow_loopback_http {
+            return Err("stored OAuth session has an invalid revocation endpoint".into());
+        }
+    }
+    if let Some(method) = &session.auth_method
+        && !matches!(
+            method.as_str(),
+            "none" | "client_secret_basic" | "client_secret_post"
+        )
     {
-        return Err("stored OAuth session has an invalid revocation endpoint".into());
+        return Err("stored OAuth session has an invalid authentication method".into());
     }
     if let Some(redirect_uri) = &session.redirect_uri
         && !valid_loopback_redirect(redirect_uri)

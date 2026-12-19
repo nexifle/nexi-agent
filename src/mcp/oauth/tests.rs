@@ -28,6 +28,7 @@ enum TokenMode {
     Error(String),
     Delay(u64),
     Scope(String),
+    Status(u16, String),
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +43,7 @@ enum RevokeMode {
 enum ProbeMode {
     NotFound,
     Unauthorized(Option<String>),
+    UnauthorizedHeaders(Vec<String>),
     /// 2xx with a valid JSON-RPC result: the server is anonymous.
     Public,
     /// 2xx with JSON-RPC error or a non-JSON body: no information.
@@ -54,17 +56,22 @@ struct Scenario {
     probe_mode: ProbeMode,
     custom_metadata_path: Option<String>,
     prm_path_available: bool,
+    prm_root_available: bool,
     prm_resource: Option<String>,
     prm_scopes: Vec<String>,
+    prm_null_scopes: bool,
     prm_authorization_servers: Option<Vec<String>>,
     metadata_rfc8414_404: bool,
     metadata_issuer: Option<String>,
     metadata_methods: Vec<String>,
     metadata_auth_methods: Option<Vec<String>>,
+    metadata_grant_types: Option<Vec<String>>,
     metadata_scopes: Vec<String>,
     metadata_iss_supported: bool,
     metadata_no_registration: bool,
     metadata_no_revocation: bool,
+    metadata_null_optionals: bool,
+    allow_no_refresh_register: bool,
     registration_error: Option<String>,
     token_mode: TokenMode,
     refresh_mode: TokenMode,
@@ -108,17 +115,22 @@ impl Scenario {
             probe_mode: ProbeMode::NotFound,
             custom_metadata_path: None,
             prm_path_available: true,
+            prm_root_available: true,
             prm_resource: Some(format!("{base}/mcp")),
             prm_scopes: vec!["read".to_owned()],
+            prm_null_scopes: false,
             prm_authorization_servers: None,
             metadata_rfc8414_404: false,
             metadata_issuer: None,
             metadata_methods: vec!["S256".to_owned()],
             metadata_auth_methods: None,
+            metadata_grant_types: None,
             metadata_scopes: Vec::new(),
             metadata_iss_supported: false,
             metadata_no_registration: false,
             metadata_no_revocation: false,
+            metadata_null_optionals: false,
+            allow_no_refresh_register: false,
             registration_error: None,
             token_mode: TokenMode::Normal,
             refresh_mode: TokenMode::Normal,
@@ -226,6 +238,13 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<Scenario>>) {
                     .collect();
                 respond(&mut stream, 401, "application/json", &extra, "{}");
             }
+            ProbeMode::UnauthorizedHeaders(headers) => {
+                let extra: Vec<(&str, String)> = headers
+                    .iter()
+                    .map(|value| ("WWW-Authenticate", value.clone()))
+                    .collect();
+                respond(&mut stream, 401, "application/json", &extra, "{}");
+            }
             ProbeMode::Public => respond(
                 &mut stream,
                 200,
@@ -250,8 +269,12 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<Scenario>>) {
             }
         }
         ("GET", "/.well-known/oauth-protected-resource") => {
-            let body = prm_body(&scenario);
-            respond(&mut stream, 200, "application/json", &[], &body);
+            if scenario.prm_root_available {
+                let body = prm_body(&scenario);
+                respond(&mut stream, 200, "application/json", &[], &body);
+            } else {
+                respond(&mut stream, 404, "application/json", &[], "{}");
+            }
         }
         ("GET", "/.well-known/oauth-authorization-server") => {
             if scenario.metadata_rfc8414_404 {
@@ -283,7 +306,8 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<Scenario>>) {
                     .as_array()
                     .map(|list| list.iter().any(|value| value == "refresh_token"))
                     .unwrap_or(false);
-                if !public || !refresh || redirect.is_empty() {
+                let refresh_ok = scenario.allow_no_refresh_register || refresh;
+                if !public || !refresh_ok || redirect.is_empty() {
                     let body = json!({"error": "invalid_client_metadata"}).to_string();
                     respond(&mut stream, 400, "application/json", &[], &body);
                 } else {
@@ -322,12 +346,16 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<Scenario>>) {
             } else {
                 scenario.token_mode.clone()
             };
+            let has_client = form.get("client_id").is_some_and(|id| !id.is_empty())
+                || request
+                    .header("authorization")
+                    .is_some_and(|value| value.starts_with("Basic "));
             let valid = match grant {
                 "authorization_code" => {
                     form.get("code").map(String::as_str) == Some("test-code-1")
                         && form.get("redirect_uri") == scenario.authorize_redirect.as_ref()
                         && form.get("resource") == Some(&format!("{base}/mcp"))
-                        && form.get("client_id").is_some_and(|id| !id.is_empty())
+                        && has_client
                         && match (
                             form.get("code_verifier"),
                             scenario.authorize_challenge.as_deref(),
@@ -343,7 +371,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<Scenario>>) {
                     form.get("refresh_token")
                         .is_some_and(|token| !token.is_empty())
                         && form.get("resource") == Some(&format!("{base}/mcp"))
-                        && form.get("client_id").is_some_and(|id| !id.is_empty())
+                        && has_client
                 }
                 _ => false,
             };
@@ -402,6 +430,9 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<Scenario>>) {
                     .to_string();
                     respond(&mut stream, 200, "application/json", &[], &body);
                 }
+                TokenMode::Status(status, body) => {
+                    respond(&mut stream, status, "application/json", &[], &body);
+                }
             }
         }
         ("POST", "/revoke") => {
@@ -443,7 +474,9 @@ fn prm_body(scenario: &Scenario) -> String {
         "resource": resource,
         "authorization_servers": servers,
     });
-    if !scenario.prm_scopes.is_empty() {
+    if scenario.prm_null_scopes {
+        body["scopes_supported"] = serde_json::Value::Null;
+    } else if !scenario.prm_scopes.is_empty() {
         body["scopes_supported"] = json!(scenario.prm_scopes);
     }
     body.to_string()
@@ -461,17 +494,27 @@ fn metadata_body(scenario: &Scenario) -> String {
         "token_endpoint": format!("{base}/token"),
         "code_challenge_methods_supported": scenario.metadata_methods,
     });
-    if !scenario.metadata_no_registration {
-        metadata["registration_endpoint"] = json!(format!("{base}/register"));
+    if scenario.metadata_null_optionals {
+        metadata["registration_endpoint"] = serde_json::Value::Null;
+        metadata["revocation_endpoint"] = serde_json::Value::Null;
+        metadata["token_endpoint_auth_methods_supported"] = serde_json::Value::Null;
+        metadata["scopes_supported"] = serde_json::Value::Null;
+    } else {
+        if !scenario.metadata_no_registration {
+            metadata["registration_endpoint"] = json!(format!("{base}/register"));
+        }
+        if !scenario.metadata_no_revocation {
+            metadata["revocation_endpoint"] = json!(format!("{base}/revoke"));
+        }
+        if let Some(methods) = &scenario.metadata_auth_methods {
+            metadata["token_endpoint_auth_methods_supported"] = json!(methods);
+        }
+        if !scenario.metadata_scopes.is_empty() {
+            metadata["scopes_supported"] = json!(scenario.metadata_scopes);
+        }
     }
-    if !scenario.metadata_no_revocation {
-        metadata["revocation_endpoint"] = json!(format!("{base}/revoke"));
-    }
-    if let Some(methods) = &scenario.metadata_auth_methods {
-        metadata["token_endpoint_auth_methods_supported"] = json!(methods);
-    }
-    if !scenario.metadata_scopes.is_empty() {
-        metadata["scopes_supported"] = json!(scenario.metadata_scopes);
+    if let Some(grants) = &scenario.metadata_grant_types {
+        metadata["grant_types_supported"] = json!(grants);
     }
     if scenario.metadata_iss_supported {
         metadata["authorization_response_iss_parameter_supported"] = json!(true);
@@ -689,13 +732,21 @@ fn login_with(
     mut present: impl FnMut(&LoginPrompt) -> Result<(), String>,
 ) -> Result<Session, String> {
     let cancel = AtomicBool::new(false);
+    let options = LoginOptions {
+        client_id: client_id.map(str::to_owned),
+        login_timeout: limit,
+        open_browser: false,
+        ..LoginOptions::default()
+    };
+    let mut on_event = |event: LoginEvent| match event {
+        LoginEvent::Prompt(prompt) => present(&prompt),
+        LoginEvent::Browser { .. } => Ok(()),
+    };
     login_inner(
         &mock.endpoint(),
-        client_id,
-        &mut present,
+        options,
+        &mut on_event,
         &cancel,
-        false,
-        limit,
         register::register,
     )
 }
@@ -1017,15 +1068,33 @@ fn login_reports_authorization_denied_without_description() {
 }
 
 #[test]
-fn login_rejects_callback_state_mismatch() {
+fn login_ignores_stray_callback_state_mismatch_and_continues_waiting() {
     let mock = Mock::start(|_| {});
-    let error = login_with_callback(&mock, |url| {
-        let redirect = query_param(url, "redirect_uri").unwrap();
-        format!("{redirect}?code=test-code-1&state=wrong-state")
+    let bad_statuses = Arc::new(Mutex::new(Vec::new()));
+    let captured = bad_statuses.clone();
+    let session = login_with(&mock, None, Duration::from_secs(5), move |prompt| {
+        let url = prompt.url.clone();
+        let captured = captured.clone();
+        thread::spawn(move || {
+            let client = browser_client();
+            let redirect = query_param(&url, "redirect_uri").unwrap();
+            // Stray callback with wrong state and missing state get 400 and do not abort login.
+            let wrong = client
+                .get(format!("{redirect}?code=stale&state=wrong-state"))
+                .send()
+                .unwrap();
+            captured.lock().unwrap().push(wrong.status().as_u16());
+            let missing = client.get(format!("{redirect}?code=stale")).send().unwrap();
+            captured.lock().unwrap().push(missing.status().as_u16());
+            // The legitimate callback still completes login.
+            let _ = drive_browser(&url);
+        });
+        Ok(())
     })
-    .unwrap_err();
-    assert_eq!(error, "callback state mismatch");
-    assert_eq!(mock.requests_to("/token").len(), 0);
+    .expect("stray bad-state callbacks must not abort a live login");
+    assert_eq!(session.access_token, "access-1");
+    assert_eq!(*bad_statuses.lock().unwrap(), vec![400, 400]);
+    assert_eq!(mock.requests_to("/token").len(), 1);
 }
 
 #[test]
@@ -1097,14 +1166,17 @@ fn login_can_be_cancelled_while_waiting() {
         trigger.store(true, Ordering::Release);
     });
     let started = Instant::now();
-    let mut present = |_prompt: &LoginPrompt| Ok(());
+    let mut on_event = |_event: LoginEvent| Ok(());
+    let options = LoginOptions {
+        login_timeout: Duration::from_secs(10),
+        open_browser: false,
+        ..LoginOptions::default()
+    };
     let error = login_inner(
         &mock.endpoint(),
-        None,
-        &mut present,
+        options,
+        &mut on_event,
         &cancel,
-        false,
-        Duration::from_secs(10),
         register::register,
     )
     .unwrap_err();
@@ -1117,16 +1189,19 @@ fn login_can_be_cancelled_while_waiting() {
 fn login_cancelled_before_start_makes_no_requests() {
     let mock = Mock::start(|_| {});
     let cancel = AtomicBool::new(true);
-    let mut present = |_prompt: &LoginPrompt| -> Result<(), String> {
+    let mut on_event = |_event: LoginEvent| -> Result<(), String> {
         panic!("present must not be called after cancellation")
+    };
+    let options = LoginOptions {
+        login_timeout: Duration::from_secs(10),
+        open_browser: false,
+        ..LoginOptions::default()
     };
     let error = login_inner(
         &mock.endpoint(),
-        None,
-        &mut present,
+        options,
+        &mut on_event,
         &cancel,
-        false,
-        Duration::from_secs(10),
         register::register,
     )
     .unwrap_err();
@@ -1169,7 +1244,10 @@ fn token_response_without_bearer_type_is_rejected_without_leaks() {
 fn token_endpoint_redirects_are_not_followed() {
     let mock = Mock::start(|scenario| scenario.token_mode = TokenMode::Redirect);
     let error = login_auto(&mock, None).unwrap_err();
-    assert_eq!(error, "token exchange request failed");
+    assert!(
+        error.contains("token exchange request failed") && error.contains("redirect"),
+        "{error}"
+    );
     assert_eq!(mock.requests_to("/token").len(), 1);
     assert!(mock.requests_to("/evil").is_empty());
 }
@@ -1527,6 +1605,22 @@ fn token_response_parsing_rules() {
     assert!(grant.refresh_token.is_none());
     assert!(grant.scopes.is_none());
 
+    let string_expiry =
+        json!({"access_token": "abc", "token_type": "Bearer", "expires_in": "3600"});
+    assert_eq!(
+        parse_token_response(string_expiry.to_string().as_bytes(), base)
+            .unwrap()
+            .expires_at,
+        Some(base + 3600)
+    );
+    let float_expiry = json!({"access_token": "abc", "token_type": "Bearer", "expires_in": 3600.0});
+    assert_eq!(
+        parse_token_response(float_expiry.to_string().as_bytes(), base)
+            .unwrap()
+            .expires_at,
+        Some(base + 3600)
+    );
+
     let cases: Vec<(serde_json::Value, &str)> = vec![
         (json!({"token_type": "Bearer"}), "access token"),
         (
@@ -1540,6 +1634,14 @@ fn token_response_parsing_rules() {
         ),
         (
             json!({"access_token": "abc", "token_type": "Bearer", "expires_in": "soon"}),
+            "lifetime",
+        ),
+        (
+            json!({"access_token": "abc", "token_type": "Bearer", "expires_in": 36.5}),
+            "lifetime",
+        ),
+        (
+            json!({"access_token": "abc", "token_type": "Bearer", "expires_in": "+60"}),
             "lifetime",
         ),
         (
@@ -1698,27 +1800,13 @@ fn granted_scope_comparison_is_a_token_set() {
 }
 
 #[test]
-fn deduplicated_superset_with_an_extra_scope_still_fails_closed() {
+fn login_accepts_and_records_extra_granted_scopes() {
     let mock = Mock::start(|scenario| {
         scenario.prm_scopes = vec!["read".to_owned(), "write".to_owned()];
         scenario.token_mode = TokenMode::Scope("read write read admin".to_owned());
     });
-    let error = login_auto(&mock, None).unwrap_err();
-    assert_eq!(
-        error,
-        "authorization server granted scopes that were not requested"
-    );
-}
-
-#[test]
-fn login_rejects_granted_scopes_beyond_the_request() {
-    let mock =
-        Mock::start(|scenario| scenario.token_mode = TokenMode::Scope("read admin".to_owned()));
-    let error = login_auto(&mock, None).unwrap_err();
-    assert_eq!(
-        error,
-        "authorization server granted scopes that were not requested"
-    );
+    let session = login_auto(&mock, None).expect("extra granted scopes should be accepted");
+    assert_eq!(session.scopes, vec!["read", "write", "admin"]);
 }
 
 #[test]
@@ -1872,17 +1960,13 @@ fn probe_transport_failure_is_reported_instead_of_missing_metadata() {
     drop(listener);
     let url = format!("http://127.0.0.1:{port}/mcp");
     let cancel = AtomicBool::new(false);
-    let mut present = |_prompt: &LoginPrompt| Ok(());
-    let error = login_inner(
-        &url,
-        None,
-        &mut present,
-        &cancel,
-        false,
-        Duration::from_secs(3),
-        register::register,
-    )
-    .unwrap_err();
+    let mut on_event = |_event: LoginEvent| Ok(());
+    let options = LoginOptions {
+        login_timeout: Duration::from_secs(3),
+        open_browser: false,
+        ..LoginOptions::default()
+    };
+    let error = login_inner(&url, options, &mut on_event, &cancel, register::register).unwrap_err();
     assert!(!error.contains("metadata unavailable"), "{error}");
     assert!(error.contains("connect"), "{error}");
     assert!(!error.contains("authentication"), "{error}");
@@ -1944,4 +2028,304 @@ fn presenter_failure_aborts_login_before_the_browser() {
     .unwrap_err();
     assert_eq!(error, "could not show the sign-in prompt");
     assert_eq!(mock.requests_to("/token").len(), 0);
+}
+
+#[test]
+fn probe_sends_accept_and_protocol_headers_and_parses_multiple_challenges() {
+    let mock = Mock::start(|scenario| {
+        let base = scenario.base.clone();
+        scenario.probe_mode = ProbeMode::UnauthorizedHeaders(vec![
+            r#"Basic realm="use Bearer token""#.to_owned(),
+            format!(r#"Bearer resource_metadata="{base}/custom-prm?v=2", scope="custom""#),
+        ]);
+        scenario.custom_metadata_path = Some("/custom-prm".to_owned());
+        scenario.token_mode = TokenMode::Scope("custom".to_owned());
+    });
+    let session = login_auto(&mock, None).expect("multi-header challenge should succeed");
+    assert_eq!(session.scopes, vec!["custom"]);
+    let probe = &mock.requests_to("/mcp")[0];
+    assert_eq!(
+        probe.header("accept"),
+        Some("application/json, text/event-stream")
+    );
+    assert_eq!(
+        probe.header("mcp-protocol-version"),
+        Some(crate::mcp::protocol::MODERN_VERSION)
+    );
+    assert_eq!(mock.requests_to("/custom-prm").len(), 1);
+}
+
+#[test]
+fn login_falls_back_to_origin_metadata_when_prm_is_absent() {
+    let mock = Mock::start(|scenario| {
+        scenario.prm_path_available = false;
+        scenario.prm_root_available = false;
+        scenario.token_mode = TokenMode::Scope("read".to_owned());
+    });
+    let session = login_auto(&mock, None).expect("PRM-less origin fallback should succeed");
+    assert_eq!(session.access_token, "access-scoped");
+    assert_eq!(
+        mock.requests_to("/.well-known/oauth-authorization-server")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn login_accepts_json_null_optional_metadata_fields_and_root_resource_prefix() {
+    let mock = Mock::start(|scenario| {
+        scenario.prm_resource = Some(scenario.base.clone());
+        scenario.prm_null_scopes = true;
+        scenario.metadata_null_optionals = true;
+        scenario.token_mode = TokenMode::Scope("read".to_owned());
+    });
+    let session = login_auto(&mock, Some("pre-reg")).expect("null optionals should be ignored");
+    assert_eq!(session.client_id, "pre-reg");
+}
+
+#[test]
+fn login_supports_manual_callback_and_rejects_mismatched_manual_state() {
+    let mock = Mock::start(|_| {});
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = AtomicBool::new(false);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let options = LoginOptions {
+        login_timeout: Duration::from_secs(5),
+        open_browser: false,
+        manual_callback: Some(rx),
+        ..LoginOptions::default()
+    };
+    let mut on_event = move |event: LoginEvent| {
+        match &event {
+            LoginEvent::Prompt(prompt) => {
+                sink.lock().unwrap().push("prompt");
+                let url = prompt.url.clone();
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    let resp = browser_client().get(&url).send().unwrap();
+                    let loc = resp.headers().get("location").unwrap().to_str().unwrap();
+                    let _ = tx.send(loc.to_owned());
+                });
+            }
+            LoginEvent::Browser { attempted, opened } => {
+                assert!(!attempted);
+                assert!(!opened);
+                sink.lock().unwrap().push("browser");
+            }
+        }
+        Ok(())
+    };
+    let session = login_with_options(&mock.endpoint(), options, &mut on_event, &cancel)
+        .expect("manual callback should complete login");
+    assert_eq!(session.access_token, "access-1");
+    assert_eq!(*events.lock().unwrap(), vec!["prompt", "browser"]);
+
+    // Bad manual state fails cleanly without hitting /token.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let options = LoginOptions {
+        login_timeout: Duration::from_secs(5),
+        open_browser: false,
+        manual_callback: Some(rx),
+        ..LoginOptions::default()
+    };
+    let mut on_event = move |event: LoginEvent| {
+        if let LoginEvent::Prompt(prompt) = event {
+            let redirect = query_param(&prompt.url, "redirect_uri").unwrap();
+            let _ = tx.send(format!("{redirect}?code=abc&state=wrong"));
+        }
+        Ok(())
+    };
+    let err = login_with_options(&mock.endpoint(), options, &mut on_event, &cancel).unwrap_err();
+    assert_eq!(err, "callback state mismatch");
+}
+
+#[test]
+fn login_supports_fixed_callback_port_and_merges_scopes() {
+    let probe_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    let mock = Mock::start(|scenario| {
+        scenario.probe_mode =
+            ProbeMode::Unauthorized(Some(r#"Bearer scope="read tools""#.to_owned()));
+        scenario.token_mode = TokenMode::Scope("custom read tools".to_owned());
+    });
+    let cancel = AtomicBool::new(false);
+    let options = LoginOptions {
+        scopes: vec!["custom".to_owned(), "read".to_owned()],
+        callback_port: Some(port),
+        login_timeout: Duration::from_secs(5),
+        open_browser: false,
+        ..LoginOptions::default()
+    };
+    let mut on_event = |event: LoginEvent| {
+        if let LoginEvent::Prompt(prompt) = event {
+            let url = prompt.url.clone();
+            assert_eq!(
+                query_param(&url, "redirect_uri").as_deref(),
+                Some(format!("http://127.0.0.1:{port}/callback").as_str())
+            );
+            assert_eq!(
+                query_param(&url, "scope").as_deref(),
+                Some("custom read tools")
+            );
+            thread::spawn(move || {
+                let _ = drive_browser(&url);
+            });
+        }
+        Ok(())
+    };
+    let session = login_with_options(&mock.endpoint(), options, &mut on_event, &cancel).unwrap();
+    assert_eq!(
+        session.redirect_uri.as_deref(),
+        Some(format!("http://127.0.0.1:{port}/callback").as_str())
+    );
+}
+
+#[test]
+fn login_and_refresh_support_client_secret_basic_and_post() {
+    for (methods, expected_method) in [
+        (vec!["client_secret_basic"], "client_secret_basic"),
+        (vec!["client_secret_post"], "client_secret_post"),
+    ] {
+        let mock = Mock::start(|scenario| {
+            scenario.metadata_auth_methods =
+                Some(methods.iter().map(|s| (*s).to_owned()).collect());
+        });
+        let cancel = AtomicBool::new(false);
+        let options = LoginOptions {
+            client_id: Some("cid:1".to_owned()),
+            client_secret: Some("csec-canary".to_owned()),
+            login_timeout: Duration::from_secs(5),
+            open_browser: false,
+            ..LoginOptions::default()
+        };
+        let mut on_event = |event: LoginEvent| {
+            if let LoginEvent::Prompt(prompt) = event {
+                let url = prompt.url.clone();
+                thread::spawn(move || {
+                    let _ = drive_browser(&url);
+                });
+            }
+            Ok(())
+        };
+        let session =
+            login_with_options(&mock.endpoint(), options, &mut on_event, &cancel).unwrap();
+        assert_eq!(session.auth_method.as_deref(), Some(expected_method));
+        let serialized = serde_json::to_string(&session).unwrap();
+        assert!(!serialized.contains("csec-canary"));
+        let req = &mock.requests_to("/token")[0];
+        if expected_method == "client_secret_basic" {
+            assert!(
+                req.header("authorization")
+                    .is_some_and(|h| h.starts_with("Basic "))
+            );
+            assert!(!req.form().contains_key("client_secret"));
+        } else {
+            assert_eq!(
+                req.form().get("client_secret").map(String::as_str),
+                Some("csec-canary")
+            );
+        }
+        let refreshed =
+            refresh_classified(&session, Some("csec-canary"), &cancel).expect("refresh");
+        assert_eq!(refreshed.access_token, "access-2");
+        assert!(revoke_with_secret(&refreshed, Some("csec-canary"), &cancel).is_ok());
+    }
+}
+
+#[test]
+fn refresh_classified_separates_terminal_and_transient_errors() {
+    let mock = Mock::start(|_| {});
+    let session = successful_session(&mock);
+    let cancel = AtomicBool::new(false);
+    for code in [
+        "invalid_grant",
+        "invalid_client",
+        "unauthorized_client",
+        "invalid_refresh_token",
+    ] {
+        mock.set(|s| s.refresh_mode = TokenMode::Error(code.to_owned()));
+        let err = refresh_classified(&session, None, &cancel).unwrap_err();
+        assert!(
+            matches!(err, RefreshError::Terminal(_)),
+            "{code} should be terminal: {err:?}"
+        );
+    }
+    for (status, body) in [
+        (429, r#"{"error":"invalid_grant"}"#),
+        (500, r#"{"error":"server_error"}"#),
+        (503, "unavailable"),
+        (400, r#"{"error":"temporarily_unavailable"}"#),
+    ] {
+        mock.set(|s| s.refresh_mode = TokenMode::Status(status, body.to_owned()));
+        let err = refresh_classified(&session, None, &cancel).unwrap_err();
+        assert!(
+            matches!(err, RefreshError::Transient(_)),
+            "{status} {body} should be transient: {err:?}"
+        );
+    }
+    let cancelled = AtomicBool::new(true);
+    let err = refresh_classified(&session, None, &cancelled).unwrap_err();
+    assert!(matches!(err, RefreshError::Transient(_)));
+}
+
+#[test]
+fn login_omits_refresh_token_grant_in_dcr_when_unsupported() {
+    let mock = Mock::start(|scenario| {
+        scenario.metadata_grant_types = Some(vec!["authorization_code".to_owned()]);
+        scenario.allow_no_refresh_register = true;
+    });
+    let _ = login_auto(&mock, None).unwrap();
+    let reg_req = &mock.requests_to("/register")[0];
+    let body: serde_json::Value = serde_json::from_slice(&reg_req.body).unwrap();
+    assert_eq!(body["grant_types"], json!(["authorization_code"]));
+}
+
+#[test]
+fn callback_tolerates_non_utf8_cookie_header_and_returns_neutral_html() {
+    let mock = Mock::start(|_| {});
+    let html_body = Arc::new(Mutex::new(String::new()));
+    let captured = html_body.clone();
+    let session = login_with(&mock, None, Duration::from_secs(5), move |prompt| {
+        let url = prompt.url.clone();
+        let captured = captured.clone();
+        thread::spawn(move || {
+            let resp = browser_client().get(&url).send().unwrap();
+            let loc = resp
+                .headers()
+                .get("location")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let parsed = reqwest::Url::parse(&loc).unwrap();
+            let addr = format!("127.0.0.1:{}", parsed.port().unwrap());
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let mut raw = format!(
+                "GET {}?{} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: raw=",
+                parsed.path(),
+                parsed.query().unwrap()
+            )
+            .into_bytes();
+            raw.extend_from_slice(&[0xff, 0xfe]);
+            raw.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+            stream.write_all(&raw).unwrap();
+            stream.flush().unwrap();
+            let mut reply = String::new();
+            let _ = stream.read_to_string(&mut reply);
+            *captured.lock().unwrap() = reply;
+        });
+        Ok(())
+    })
+    .expect("non-UTF-8 cookie header should be tolerated");
+    assert_eq!(session.access_token, "access-1");
+    let reply = html_body.lock().unwrap().clone();
+    assert!(reply.contains("200 OK"), "{reply}");
+    assert!(
+        reply.contains("Callback received. You can close this tab and return to Nexi Agent."),
+        "{reply}"
+    );
+    assert!(!reply.contains("Sign-in complete"), "{reply}");
 }

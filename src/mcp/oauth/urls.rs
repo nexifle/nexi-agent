@@ -60,13 +60,9 @@ pub(crate) fn validate_parsed(url: &Url) -> Result<(), String> {
             Ok(())
         }
         "http" => {
-            // Production OAuth traffic requires HTTPS everywhere, including
-            // loopback authorization-server endpoints. The loopback plain HTTP
-            // exception exists only for in-crate local mock tests; the OAuth
-            // redirect callback itself is a separate loopback listener.
-            if !cfg!(test) {
-                return Err("OAuth endpoints must use https".into());
-            }
+            // Plain HTTP is allowed only on explicit numeric loopback (for
+            // local development and loopback testing); remote OAuth traffic
+            // strictly requires HTTPS.
             let loopback = bare
                 .parse::<IpAddr>()
                 .map(|ip| match ip {
@@ -114,24 +110,43 @@ pub(crate) fn resource_of(endpoint: &Endpoint) -> String {
     format!("{scheme}://{authority}{path}")
 }
 
-/// Compare two resource identifiers per RFC 9728 section 3.3: the identifier
-/// must match after URL normalization (case-insensitive scheme and host,
-/// default port elision, empty path versus `/`). Paths otherwise compare
-/// exactly; query, fragment and userinfo always fail.
-///
-/// Used to validate a metadata `resource` and stored sessions; the value Nexi
-/// sends is always the normalized [`resource_of`] form.
-pub(crate) fn same_resource(left: &str, right: &str) -> bool {
-    let (Ok(left), Ok(right)) = (Url::parse(left), Url::parse(right)) else {
+/// Normalized origin (`scheme://host[:port]`, no default port, no trailing
+/// slash) used as the issuer during RFC 9728-less MCP 2025-03-26 fallback.
+pub(crate) fn origin_issuer(endpoint: &Endpoint) -> String {
+    let (scheme, default_port) = match endpoint.scheme {
+        Scheme::Https => ("https", 443),
+        Scheme::Http => ("http", 80),
+    };
+    let host = if endpoint.host.contains(':') {
+        format!("[{}]", endpoint.host)
+    } else {
+        endpoint.host.clone()
+    };
+    if endpoint.port == default_port {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{}", endpoint.port)
+    }
+}
+
+/// True when two parsed URLs share scheme, normalized host and effective port.
+pub(crate) fn same_origin(left: &Url, right: &Url) -> bool {
+    left.scheme() == right.scheme()
+        && normalized_host(left) == normalized_host(right)
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+/// Compare two resource identifiers after URL normalization (case-insensitive
+/// scheme and host, default port elision, trailing-slash tolerant). Allows an
+/// exact normalized path match or a whole-segment prefix match where `declared`
+/// covers `target` (for example `https://example.com` matches
+/// `https://example.com/mcp`, while `https://example.com/api` does not match
+/// `https://example.com/api2`). Query, fragment and userinfo always fail.
+pub(crate) fn same_resource(declared: &str, target: &str) -> bool {
+    let (Ok(left), Ok(right)) = (Url::parse(declared), Url::parse(target)) else {
         return false;
     };
-    if left.scheme() != right.scheme() {
-        return false;
-    }
-    if normalized_host(&left) != normalized_host(&right) {
-        return false;
-    }
-    if left.port_or_known_default() != right.port_or_known_default() {
+    if !same_origin(&left, &right) {
         return false;
     }
     for url in [&left, &right] {
@@ -143,7 +158,17 @@ pub(crate) fn same_resource(left: &str, right: &str) -> bool {
             return false;
         }
     }
-    normalized_path(&left) == normalized_path(&right)
+    let left_path = left.path().trim_end_matches('/');
+    let right_path = right.path().trim_end_matches('/');
+    if left_path == right_path {
+        return true;
+    }
+    if left_path.is_empty() {
+        return true;
+    }
+    right_path
+        .strip_prefix(left_path)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn normalized_host(url: &Url) -> String {
@@ -152,10 +177,6 @@ fn normalized_host(url: &Url) -> String {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase()
-}
-
-fn normalized_path(url: &Url) -> &str {
-    url.path()
 }
 
 /// RFC 9728 protected-resource metadata URL for a resource.
@@ -286,8 +307,22 @@ mod tests {
             "https://A.Example:443/mcp",
             "https://a.example/mcp"
         ));
-        assert!(!same_resource(
+        assert!(same_resource(
             "https://a.example/mcp/",
+            "https://a.example/mcp"
+        ));
+        assert!(same_resource("https://a.example", "https://a.example/mcp"));
+        assert!(same_resource("https://a.example/", "https://a.example/mcp"));
+        assert!(same_resource(
+            "https://a.example/api",
+            "https://a.example/api/mcp"
+        ));
+        assert!(!same_resource(
+            "https://a.example/api",
+            "https://a.example/api2"
+        ));
+        assert!(!same_resource(
+            "https://a.example/mcp/sub",
             "https://a.example/mcp"
         ));
         assert!(!same_resource(

@@ -1,21 +1,21 @@
-//! `/mcp` composer panel: server list, editor, confirmations and the
-//! single-use approval view.
+//! `/mcp` composer panel: server list, editor and confirmations.
 //!
 //! The panel owns only presentation and navigation. Every read and write goes
-//! through [`McpBackend`], so validation, serialized commits, discovery and
-//! approval decisions stay with the runtime manager. Rendered lines are
-//! background-free and reset with [`super::RESET`] to keep the composer tint.
+//! through [`McpBackend`], so validation, serialized commits and discovery stay
+//! with the runtime manager. Rendered lines are background-free and reset with
+//! [`super::RESET`] to keep the composer tint.
 
 use super::components::{Confirm, Key, KeyParser, Row, SecretInput, Select, TextInput};
 use super::{DANGER, PanelOutcome, PanelScrollbar, TITLE, muted, provider, styled};
 use crate::chat::clean;
 use crate::chat::mcp::{
-    ApprovalView, DeepLink, DraftAuth, DraftField, DraftSession, LoginMode, McpDraft, McpHandle,
-    Protocol, SaveError, ServerState, ServerSummary, Transport,
+    DeepLink, DraftAuth, DraftField, DraftSession, LoginMode, McpDraft, McpHandle, Protocol,
+    SaveError, ServerState, ServerSummary, Transport, parse_scopes,
 };
 use crate::view::ACCENT;
 use std::fmt;
-use std::time::Instant;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 const UNBOUNDED_ROWS: usize = usize::MAX;
 const DEFAULT_WIDTH: usize = 80;
@@ -31,7 +31,15 @@ enum Step {
     Url,
     Auth,
     AuthSource,
+    AuthHeader,
+    AuthPrefix,
     AuthClientId,
+    AuthClientSecretEnv,
+    AuthScopes,
+    AuthCallbackPort,
+    AuthLoginTimeout,
+    Headers,
+    HeaderEnv,
     Options,
     StartupTimeout,
     CallTimeout,
@@ -52,7 +60,15 @@ impl Step {
             Self::Url => "URL",
             Self::Auth => "Authentication",
             Self::AuthSource => "Token environment variable",
+            Self::AuthHeader => "Auth header",
+            Self::AuthPrefix => "Auth prefix",
             Self::AuthClientId => "OAuth client ID",
+            Self::AuthClientSecretEnv => "OAuth client secret env",
+            Self::AuthScopes => "OAuth scopes",
+            Self::AuthCallbackPort => "OAuth callback port",
+            Self::AuthLoginTimeout => "OAuth login timeout",
+            Self::Headers => "Headers",
+            Self::HeaderEnv => "Environment headers",
             Self::Options => "Options",
             Self::StartupTimeout => "Startup timeout",
             Self::CallTimeout => "Call timeout",
@@ -69,7 +85,6 @@ impl Step {
 enum ConfirmAction {
     Remove(String),
     Disable(String),
-    Connect(String),
     Test(String),
     Login(String),
     Logout(String),
@@ -83,7 +98,6 @@ impl ConfirmAction {
         match self {
             Self::Remove(name) => format!("Remove server \"{name}\"?"),
             Self::Disable(name) => format!("Disable server \"{name}\"?"),
-            Self::Connect(name) => format!("Connect and trust server \"{name}\"?"),
             Self::Test(name) => format!("Test server \"{name}\"?"),
             Self::Login(name) => {
                 format!("Sign in to \"{name}\" through the browser?")
@@ -106,7 +120,6 @@ impl ConfirmAction {
         match self {
             Self::Remove(_) => "Remove",
             Self::Disable(_) => "Disable",
-            Self::Connect(_) => "Connect",
             Self::Test(_) => "Test",
             Self::Login(_) => "Sign in",
             Self::Logout(_) => "Sign out",
@@ -120,7 +133,6 @@ impl ConfirmAction {
         match self {
             Self::Remove(name)
             | Self::Disable(name)
-            | Self::Connect(name)
             | Self::Test(name)
             | Self::Login(name)
             | Self::Logout(name) => Some(name),
@@ -161,6 +173,11 @@ enum TaskDone {
     ChildLoggedIn {
         name: String,
         child: String,
+        result: Result<(), String>,
+    },
+    HeaderLoggedIn {
+        name: String,
+        header: String,
         result: Result<(), String>,
     },
     LoggedOut {
@@ -215,12 +232,31 @@ enum LoginPage {
         child: String,
         secret: SecretInput,
     },
-    /// HTTP `Auth::OAuth`: background browser sign-in with URL fallback.
+    /// HTTP `@stored` headers with several entries: pick which one to set.
+    ChooseHeader {
+        name: String,
+        reviewed: McpDraft,
+        headers: Vec<String>,
+        list: Select,
+    },
+    /// HTTP `@stored` header: masked secret entry for one header.
+    HeaderToken {
+        name: String,
+        reviewed: McpDraft,
+        header: String,
+        secret: SecretInput,
+    },
+    /// HTTP `Auth::OAuth`: background browser sign-in with wrapped URL fallback
+    /// and optional manual callback paste.
     OAuth {
         name: String,
         url: Option<String>,
         lines: Vec<String>,
         started: bool,
+        browser_attempted: bool,
+        browser_opened: Option<bool>,
+        paste_open: bool,
+        callback: SecretInput,
     },
 }
 
@@ -235,6 +271,14 @@ impl fmt::Debug for LoginPage {
                 .debug_struct("ChildToken")
                 .field("name", name)
                 .field("child", child)
+                .finish(),
+            Self::ChooseHeader { name, .. } => {
+                f.debug_struct("ChooseHeader").field("name", name).finish()
+            }
+            Self::HeaderToken { name, header, .. } => f
+                .debug_struct("HeaderToken")
+                .field("name", name)
+                .field("header", header)
                 .finish(),
             Self::OAuth { name, .. } => f.debug_struct("OAuth").field("name", name).finish(),
         }
@@ -264,6 +308,8 @@ pub struct McpPanel {
     mcp_change: bool,
     was_busy: bool,
     worker: Option<std::sync::mpsc::Receiver<TaskDone>>,
+    /// Lazily opened clipboard handle (X11 retains copied data while held).
+    clipboard: Option<Result<arboard::Clipboard, arboard::Error>>,
     rows: usize,
     max_height: Option<usize>,
     top: usize,
@@ -305,6 +351,7 @@ impl McpPanel {
             mcp_change: false,
             was_busy: false,
             worker: None,
+            clipboard: None,
             rows: UNBOUNDED_ROWS,
             max_height: None,
             top: 0,
@@ -505,6 +552,19 @@ impl McpPanel {
         );
     }
 
+    fn spawn_login_header(&mut self, name: &str, header: &str, value: String) {
+        let backend = self.backend.clone();
+        let task_name = name.to_owned();
+        let task_header = header.to_owned();
+        self.spawn_task(&format!("Saving header {header} on {name}…"), move || {
+            TaskDone::HeaderLoggedIn {
+                name: task_name.clone(),
+                header: task_header.clone(),
+                result: backend.login_header(&task_name, &task_header, value),
+            }
+        });
+    }
+
     fn spawn_logout(&mut self, name: &str) {
         let backend = self.backend.clone();
         let task_name = name.to_owned();
@@ -523,9 +583,6 @@ impl McpPanel {
             match self.backend.draft(Some(name)) {
                 Ok(session) => {
                     details = review_details(&session.draft);
-                    if let Some(hint) = next_step_hint(&session.draft) {
-                        details.push(hint);
-                    }
                     reviewed = Some((name.to_owned(), session.draft));
                 }
                 Err(message) => {
@@ -598,6 +655,8 @@ impl Editor {
                 Step::Transport,
                 Step::Url,
                 Step::Auth,
+                Step::Headers,
+                Step::HeaderEnv,
                 Step::Options,
                 Step::Review,
             ],
@@ -626,14 +685,48 @@ impl Editor {
             Step::StartupTimeout => self.input.set(draft.startup_timeout_ms.clone()),
             Step::CallTimeout => self.input.set(draft.call_timeout_ms.clone()),
             Step::AuthSource => self.input.set(match &draft.auth {
-                DraftAuth::BearerEnv(source) => source.clone(),
+                DraftAuth::BearerEnv { source, .. } => source.clone(),
+                _ => String::new(),
+            }),
+            Step::AuthHeader => self.input.set(match &draft.auth {
+                DraftAuth::BearerEnv { header, .. } | DraftAuth::Stored { header, .. } => {
+                    header.clone()
+                }
+                _ => String::new(),
+            }),
+            Step::AuthPrefix => self.input.set(match &draft.auth {
+                DraftAuth::BearerEnv { prefix, .. } | DraftAuth::Stored { prefix, .. } => {
+                    prefix.clone()
+                }
                 _ => String::new(),
             }),
             Step::AuthClientId => self.input.set(match &draft.auth {
-                DraftAuth::OAuth { client_id } => client_id.clone(),
+                DraftAuth::OAuth { client_id, .. } => client_id.clone(),
                 _ => String::new(),
             }),
-            Step::Args | Step::Env | Step::Tools => self.input.clear(),
+            Step::AuthClientSecretEnv => self.input.set(match &draft.auth {
+                DraftAuth::OAuth {
+                    client_secret_env, ..
+                } => client_secret_env.clone(),
+                _ => String::new(),
+            }),
+            Step::AuthScopes => self.input.set(match &draft.auth {
+                DraftAuth::OAuth { scopes, .. } => scopes.clone(),
+                _ => String::new(),
+            }),
+            Step::AuthCallbackPort => self.input.set(match &draft.auth {
+                DraftAuth::OAuth { callback_port, .. } => callback_port.clone(),
+                _ => String::new(),
+            }),
+            Step::AuthLoginTimeout => self.input.set(match &draft.auth {
+                DraftAuth::OAuth {
+                    login_timeout_secs, ..
+                } => login_timeout_secs.clone(),
+                _ => String::new(),
+            }),
+            Step::Args | Step::Env | Step::Headers | Step::HeaderEnv | Step::Tools => {
+                self.input.clear();
+            }
             _ => {}
         }
         self.rebuild_rows();
@@ -653,8 +746,8 @@ impl Editor {
                 Row::new(DraftAuth::None.label()).with_note("Anonymous access"),
                 Row::new("Bearer token from environment")
                     .with_note("Read a token from a parent environment variable"),
-                Row::new(DraftAuth::Stored.label())
-                    .with_note("Sign in with a token kept in the OS keyring"),
+                Row::new(DraftAuth::stored().label())
+                    .with_note("Sign in with a token kept in the credential store"),
                 Row::new("OAuth (browser)").with_note("Sign in through the browser"),
             ],
             Step::Protocol => Protocol::ALL
@@ -700,6 +793,32 @@ impl Editor {
                 rows.push(Row::new("Continue"));
                 rows
             }
+            Step::Headers => {
+                let mut rows: Vec<Row> = draft
+                    .headers
+                    .iter()
+                    .map(|(name, value)| {
+                        if crate::mcp::store::is_stored_env_source(value) {
+                            Row::new(format!("{name} ← @stored"))
+                        } else {
+                            Row::new(format!("{name} (set)"))
+                        }
+                    })
+                    .collect();
+                rows.push(Row::new("+ Add header").with_note("NAME=VALUE or NAME=@stored"));
+                rows.push(Row::new("Continue"));
+                rows
+            }
+            Step::HeaderEnv => {
+                let mut rows: Vec<Row> = draft
+                    .header_env
+                    .iter()
+                    .map(|(name, source)| Row::new(format!("{name}={source}")))
+                    .collect();
+                rows.push(Row::new("+ Add env header").with_note("NAME=ENV_VAR"));
+                rows.push(Row::new("Continue"));
+                rows
+            }
             Step::Tools => {
                 let mut rows: Vec<Row> = draft
                     .allow_tools
@@ -724,8 +843,8 @@ impl Editor {
             Step::Auth => {
                 self.list.selected = match self.session.draft.auth {
                     DraftAuth::None => 0,
-                    DraftAuth::BearerEnv(_) => 1,
-                    DraftAuth::Stored => 2,
+                    DraftAuth::BearerEnv { .. } => 1,
+                    DraftAuth::Stored { .. } => 2,
                     DraftAuth::OAuth { .. } => 3,
                 };
             }
@@ -797,8 +916,14 @@ impl McpPanel {
             self.actions = Select::new(Vec::new());
             return;
         };
+        let connect_row = match server.state {
+            ServerState::Ready { .. } | ServerState::Failed { .. } => {
+                Row::new("Reconnect").with_note("Discover tools again")
+            }
+            _ => Row::new("Connect").with_note("Start and discover tools"),
+        };
         let mut rows = vec![
-            Row::new("Connect").with_note("Trust and discover tools"),
+            connect_row,
             Row::new("Test configuration"),
             Row::new("Edit"),
         ];
@@ -820,9 +945,28 @@ impl McpPanel {
                 format!("{state_note} · {method}")
             };
             rows.push(Row::new(label).with_note(clean(&note).replace('\n', " ")));
-            if signed_in {
-                rows.push(Row::new("Sign out").with_note("Remove saved credentials"));
-            }
+        }
+        if !server.stored_headers.is_empty()
+            && !matches!(server.login_mode, LoginMode::StoredHeaders(_))
+        {
+            let total = server.stored_headers.len();
+            let present = server
+                .stored_headers
+                .iter()
+                .filter(|(_, saved)| *saved)
+                .count();
+            let label = if total == 1 {
+                "Set stored header"
+            } else {
+                "Set stored headers"
+            };
+            rows.push(Row::new(label).with_note(format!("{present}/{total} stored")));
+        }
+        let has_saved = server.login.signed_in()
+            || server.stored_headers.iter().any(|(_, saved)| *saved)
+            || server.children.iter().any(|(_, saved)| *saved);
+        if (server.login_mode.needs_login() || !server.stored_headers.is_empty()) && has_saved {
+            rows.push(Row::new("Sign out").with_note("Remove saved credentials"));
         }
         let disabled = matches!(server.state, ServerState::Disabled);
         rows.push(Row::new(if disabled { "Enable" } else { "Disable" }));
@@ -989,11 +1133,12 @@ impl McpPanel {
                     return PanelOutcome::Open;
                 };
                 match label.as_str() {
-                    "Connect" => self.confirm(ConfirmAction::Connect(name)),
+                    "Connect" | "Reconnect" => self.spawn_connect(&name),
                     "Test configuration" => self.confirm(ConfirmAction::Test(name)),
                     "Edit" => self.open_editor(Some(&name), None, false),
                     "Edit authentication" => self.open_editor(Some(&name), None, true),
                     "Sign in" | "Sign in again" => self.start_login(&name),
+                    "Set stored header" | "Set stored headers" => self.start_header_login(&name),
                     "Sign out" => self.confirm(ConfirmAction::Logout(name)),
                     "Enable" => self.spawn_enable(&name, true),
                     "Disable" => self.confirm(ConfirmAction::Disable(name)),
@@ -1078,9 +1223,6 @@ impl McpPanel {
                     return PanelOutcome::Open;
                 }
                 match action {
-                    ConfirmAction::Connect(name) => {
-                        self.spawn_connect(&name);
-                    }
                     ConfirmAction::Test(name) => {
                         self.spawn_test(&name);
                     }
@@ -1202,11 +1344,33 @@ impl McpPanel {
                 return;
             }
         };
-        if !session.draft.login_mode().needs_login() {
+        if !session.draft.login_mode().needs_login() && session.draft.stored_headers().is_empty() {
             self.set_error_status(format!("{name} does not use a saved sign-in"));
             return;
         }
         self.confirm(ConfirmAction::Logout(name.to_owned()));
+    }
+
+    fn start_header_login(&mut self, name: &str) {
+        if self.worker.is_some() {
+            return;
+        }
+        let session = match self.backend.draft(Some(name)) {
+            Ok(session) => session,
+            Err(message) => {
+                self.set_error_status(clean(&message).replace('\n', " "));
+                return;
+            }
+        };
+        let reviewed = session.draft;
+        let headers = reviewed.stored_headers();
+        if headers.is_empty() {
+            self.status = Some(format!(
+                "{name} has no stored headers; use NAME=@stored in Headers."
+            ));
+            return;
+        }
+        self.open_header_login(name, reviewed, headers, false);
     }
 
     fn start_login(&mut self, name: &str) {
@@ -1244,6 +1408,9 @@ impl McpPanel {
             }
             LoginMode::StoredChildren(children) => {
                 self.open_child_login(name, reviewed, children, false)
+            }
+            LoginMode::StoredHeaders(headers) => {
+                self.open_header_login(name, reviewed, headers, false)
             }
         }
     }
@@ -1301,6 +1468,59 @@ impl McpPanel {
         }
     }
 
+    fn open_header_login(
+        &mut self,
+        name: &str,
+        reviewed: McpDraft,
+        headers: Vec<String>,
+        choose: bool,
+    ) {
+        if headers.len() == 1 && !choose {
+            self.open_login_page(LoginPage::HeaderToken {
+                name: name.to_owned(),
+                reviewed,
+                header: headers[0].clone(),
+                secret: SecretInput::new(),
+            });
+        } else {
+            let rows = self.header_login_rows(name, &headers);
+            self.open_login_page(LoginPage::ChooseHeader {
+                name: name.to_owned(),
+                reviewed,
+                headers,
+                list: Select::new(rows),
+            });
+        }
+    }
+
+    fn header_login_rows(&self, name: &str, headers: &[String]) -> Vec<Row> {
+        let stored: Vec<(String, bool)> = self
+            .servers
+            .iter()
+            .find(|server| server.name == name)
+            .map(|server| server.stored_headers.clone())
+            .unwrap_or_default();
+        headers
+            .iter()
+            .map(|header| {
+                let present = stored
+                    .iter()
+                    .find(|(item, _)| item.eq_ignore_ascii_case(header))
+                    .is_some_and(|(_, present)| *present);
+                Row::new(header.clone()).with_note(if present { "stored" } else { "missing" })
+            })
+            .collect()
+    }
+
+    fn selected_header(&self) -> Option<String> {
+        match &self.login {
+            Some(LoginPage::ChooseHeader { list, .. }) => {
+                list.selected_row().map(|row| row.label.clone())
+            }
+            _ => None,
+        }
+    }
+
     fn open_login_page(&mut self, page: LoginPage) {
         self.login = Some(page);
         if !matches!(self.pages.last(), Some(Page::Login)) {
@@ -1339,6 +1559,10 @@ impl McpPanel {
             url: None,
             lines: Vec::new(),
             started: false,
+            browser_attempted: false,
+            browser_opened: None,
+            paste_open: false,
+            callback: SecretInput::new(),
         });
         match self.backend.oauth_start(name) {
             Ok(()) => {
@@ -1347,6 +1571,8 @@ impl McpPanel {
                     started,
                     url,
                     lines,
+                    browser_attempted,
+                    browser_opened,
                     ..
                 }) = &mut self.login
                 {
@@ -1354,6 +1580,8 @@ impl McpPanel {
                     if let Some(view) = view {
                         *url = view.url;
                         *lines = view.lines;
+                        *browser_attempted = view.browser_attempted;
+                        *browser_opened = view.browser_opened;
                     }
                 }
             }
@@ -1386,13 +1614,28 @@ impl McpPanel {
             return true;
         };
         let mut changed = false;
-        if let Some(LoginPage::OAuth { url, lines, .. }) = &mut self.login {
+        if let Some(LoginPage::OAuth {
+            url,
+            lines,
+            browser_attempted,
+            browser_opened,
+            ..
+        }) = &mut self.login
+        {
             if *url != view.url {
                 *url = view.url.clone();
                 changed = true;
             }
             if *lines != view.lines {
                 *lines = view.lines.clone();
+                changed = true;
+            }
+            if *browser_attempted != view.browser_attempted {
+                *browser_attempted = view.browser_attempted;
+                changed = true;
+            }
+            if *browser_opened != view.browser_opened {
+                *browser_opened = view.browser_opened;
                 changed = true;
             }
         }
@@ -1417,11 +1660,17 @@ impl McpPanel {
             return PanelOutcome::Exit;
         }
         match &self.login {
-            Some(LoginPage::Token { .. } | LoginPage::ChildToken { .. }) => {
-                self.login_secret_key(key)
-            }
+            Some(
+                LoginPage::Token { .. }
+                | LoginPage::ChildToken { .. }
+                | LoginPage::HeaderToken { .. },
+            ) => self.login_secret_key(key),
             Some(LoginPage::ChooseChild { .. }) => {
                 self.login_child_key(key);
+                PanelOutcome::Open
+            }
+            Some(LoginPage::ChooseHeader { .. }) => {
+                self.login_header_key(key);
                 PanelOutcome::Open
             }
             Some(LoginPage::OAuth { .. }) => self.login_oauth_key(key),
@@ -1433,28 +1682,43 @@ impl McpPanel {
     }
 
     fn login_secret_key(&mut self, key: Key) -> PanelOutcome {
-        let (name, multi_child) = match &self.login {
-            Some(LoginPage::Token { name, .. }) => (name.clone(), false),
+        let (name, return_to_picker) = match &self.login {
+            Some(LoginPage::Token { name, .. }) => (name.clone(), 0u8),
             Some(LoginPage::ChildToken { name, reviewed, .. }) => (
                 name.clone(),
-                matches!(reviewed.login_mode(), LoginMode::StoredChildren(children) if children.len() > 1),
+                if matches!(reviewed.login_mode(), LoginMode::StoredChildren(children) if children.len() > 1)
+                {
+                    1
+                } else {
+                    0
+                },
+            ),
+            Some(LoginPage::HeaderToken { name, reviewed, .. }) => (
+                name.clone(),
+                if reviewed.stored_headers().len() > 1 {
+                    2
+                } else {
+                    0
+                },
             ),
             _ => return PanelOutcome::Open,
         };
         match key {
-            Key::Esc => {
-                if multi_child {
-                    self.return_to_child_picker();
-                } else {
+            Key::Esc => match return_to_picker {
+                1 => self.return_to_child_picker(),
+                2 => self.return_to_header_picker(),
+                _ => {
                     self.close_login();
                     self.status = Some(format!("Sign-in cancelled for {name}"));
                 }
-            }
+            },
             Key::Enter => self.submit_login_secret(),
             Key::CtrlC => {
                 let empty = match &mut self.login {
                     Some(
-                        LoginPage::Token { secret, .. } | LoginPage::ChildToken { secret, .. },
+                        LoginPage::Token { secret, .. }
+                        | LoginPage::ChildToken { secret, .. }
+                        | LoginPage::HeaderToken { secret, .. },
                     ) => {
                         if secret.is_empty() {
                             true
@@ -1472,15 +1736,20 @@ impl McpPanel {
             }
             Key::CtrlA => {
                 if let Some(
-                    LoginPage::Token { secret, .. } | LoginPage::ChildToken { secret, .. },
+                    LoginPage::Token { secret, .. }
+                    | LoginPage::ChildToken { secret, .. }
+                    | LoginPage::HeaderToken { secret, .. },
                 ) = &mut self.login
                 {
                     secret.home();
                 }
             }
             other => {
-                if let Some(LoginPage::Token { secret, .. } | LoginPage::ChildToken { secret, .. }) =
-                    &mut self.login
+                if let Some(
+                    LoginPage::Token { secret, .. }
+                    | LoginPage::ChildToken { secret, .. }
+                    | LoginPage::HeaderToken { secret, .. },
+                ) = &mut self.login
                     && secret_edit(secret, other).is_some_and(|changed| changed)
                 {
                     self.status = None;
@@ -1504,23 +1773,59 @@ impl McpPanel {
         self.open_child_login(&name, reviewed, children, true);
     }
 
+    fn return_to_header_picker(&mut self) {
+        let Some(LoginPage::HeaderToken { name, reviewed, .. }) = &self.login else {
+            self.close_login();
+            return;
+        };
+        let name = name.clone();
+        let reviewed = reviewed.clone();
+        let headers = reviewed.stored_headers();
+        if headers.is_empty() {
+            self.close_login();
+            return;
+        }
+        self.open_header_login(&name, reviewed, headers, true);
+    }
+
     fn submit_login_secret(&mut self) {
         if self.worker.is_some() {
             self.status = Some("Wait for the current operation to finish.".to_owned());
             return;
         }
-        let (name, reviewed, child) = match &self.login {
-            Some(LoginPage::Token { name, reviewed, .. }) => (name.clone(), reviewed.clone(), None),
+        enum Target {
+            Token,
+            Child(String),
+            Header(String),
+        }
+        let (name, reviewed, target) = match &self.login {
+            Some(LoginPage::Token { name, reviewed, .. }) => {
+                (name.clone(), reviewed.clone(), Target::Token)
+            }
             Some(LoginPage::ChildToken {
                 name,
                 reviewed,
                 child,
                 ..
-            }) => (name.clone(), reviewed.clone(), Some(child.clone())),
+            }) => (name.clone(), reviewed.clone(), Target::Child(child.clone())),
+            Some(LoginPage::HeaderToken {
+                name,
+                reviewed,
+                header,
+                ..
+            }) => (
+                name.clone(),
+                reviewed.clone(),
+                Target::Header(header.clone()),
+            ),
             _ => return,
         };
         let token = match &mut self.login {
-            Some(LoginPage::Token { secret, .. } | LoginPage::ChildToken { secret, .. }) => {
+            Some(
+                LoginPage::Token { secret, .. }
+                | LoginPage::ChildToken { secret, .. }
+                | LoginPage::HeaderToken { secret, .. },
+            ) => {
                 let value = secret.expose().to_owned();
                 secret.clear();
                 value
@@ -1544,15 +1849,10 @@ impl McpPanel {
             self.set_error_status("Server configuration changed on disk; review it again.");
             return;
         }
-        match child {
-            Some(child) => self.spawn_login_child(&name, &child, token),
-            None => {
-                self.login = None;
-                if matches!(self.pages.last(), Some(Page::Login)) {
-                    self.pop();
-                }
-                self.spawn_login_stored(name, token);
-            }
+        match target {
+            Target::Child(child) => self.spawn_login_child(&name, &child, token),
+            Target::Header(header) => self.spawn_login_header(&name, &header, token),
+            Target::Token => self.spawn_login_stored(name, token),
         }
     }
 
@@ -1628,12 +1928,191 @@ impl McpPanel {
         }
     }
 
-    fn login_oauth_key(&mut self, key: Key) -> PanelOutcome {
-        let name = match &self.login {
-            Some(LoginPage::OAuth { name, .. }) => name.clone(),
-            _ => return PanelOutcome::Open,
+    fn login_header_key(&mut self, key: Key) {
+        let Some(name) = self.login.as_ref().and_then(|page| match page {
+            LoginPage::ChooseHeader { name, .. } => Some(name.clone()),
+            _ => None,
+        }) else {
+            return;
         };
         match key {
+            Key::Up | Key::MouseWheelUp => {
+                if let Some(LoginPage::ChooseHeader { list, .. }) = &mut self.login {
+                    list.up(LOGIN_VISIBLE);
+                }
+            }
+            Key::Down | Key::MouseWheelDown => {
+                if let Some(LoginPage::ChooseHeader { list, .. }) = &mut self.login {
+                    list.down(LOGIN_VISIBLE);
+                }
+            }
+            Key::Home => {
+                if let Some(LoginPage::ChooseHeader { list, .. }) = &mut self.login {
+                    list.home();
+                }
+            }
+            Key::End => {
+                if let Some(LoginPage::ChooseHeader { list, .. }) = &mut self.login {
+                    list.end(LOGIN_VISIBLE);
+                }
+            }
+            Key::PageUp => {
+                if let Some(LoginPage::ChooseHeader { list, .. }) = &mut self.login {
+                    list.page(-1, LOGIN_VISIBLE);
+                }
+            }
+            Key::PageDown => {
+                if let Some(LoginPage::ChooseHeader { list, .. }) = &mut self.login {
+                    list.page(1, LOGIN_VISIBLE);
+                }
+            }
+            Key::Esc | Key::CtrlC => {
+                self.close_login();
+                self.status = Some(format!("Sign-in cancelled for {name}"));
+            }
+            Key::Enter => {
+                let selected = self.selected_header();
+                let next = match (&self.login, selected) {
+                    (Some(LoginPage::ChooseHeader { name, reviewed, .. }), Some(header)) => {
+                        Some((name.clone(), reviewed.clone(), header))
+                    }
+                    _ => None,
+                };
+                if let Some((name, reviewed, header)) = next {
+                    self.open_login_page(LoginPage::HeaderToken {
+                        name,
+                        reviewed,
+                        header,
+                        secret: SecretInput::new(),
+                    });
+                }
+            }
+            Key::Click { row, .. } => {
+                let index = self.click_row(row);
+                if let Some(index) = index
+                    && let Some(LoginPage::ChooseHeader { list, headers, .. }) = &mut self.login
+                    && index < headers.len()
+                {
+                    list.click(index, LOGIN_VISIBLE);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn copy_oauth_url(&mut self) {
+        let url = match &self.login {
+            Some(LoginPage::OAuth { url, .. }) => url.clone(),
+            _ => None,
+        };
+        let Some(url) = url else {
+            self.status = Some("Authorization URL is not ready yet.".to_owned());
+            return;
+        };
+        let handle = self.clipboard.get_or_insert_with(arboard::Clipboard::new);
+        let ok = handle.as_mut().is_ok_and(|clip| clip.set_text(url).is_ok());
+        if ok {
+            self.status = Some("Copied authorization URL to clipboard.".to_owned());
+        } else {
+            self.clipboard = None;
+            self.status = Some("Clipboard unavailable; copy the URL above.".to_owned());
+        }
+    }
+
+    fn login_oauth_key(&mut self, key: Key) -> PanelOutcome {
+        let (name, paste_open) = match &self.login {
+            Some(LoginPage::OAuth {
+                name, paste_open, ..
+            }) => (name.clone(), *paste_open),
+            _ => return PanelOutcome::Open,
+        };
+        if paste_open {
+            match key {
+                Key::Esc | Key::Tab => {
+                    if let Some(LoginPage::OAuth {
+                        paste_open,
+                        callback,
+                        ..
+                    }) = &mut self.login
+                    {
+                        *paste_open = false;
+                        callback.clear();
+                    }
+                    self.status = None;
+                }
+                Key::Enter => {
+                    let value = match &mut self.login {
+                        Some(LoginPage::OAuth { callback, .. }) => {
+                            let text = callback.expose().trim().to_owned();
+                            callback.clear();
+                            text
+                        }
+                        _ => return PanelOutcome::Open,
+                    };
+                    if value.is_empty() {
+                        self.set_error_status("Paste the full callback URL first.");
+                    } else if self.backend.oauth_submit_callback(&name, &value) {
+                        if let Some(LoginPage::OAuth { paste_open, .. }) = &mut self.login {
+                            *paste_open = false;
+                        }
+                        self.status = Some("Callback submitted; completing sign-in…".to_owned());
+                    } else {
+                        self.set_error_status(
+                            "Could not submit callback; sign-in is no longer waiting.",
+                        );
+                    }
+                }
+                Key::CtrlC => {
+                    let empty = match &mut self.login {
+                        Some(LoginPage::OAuth { callback, .. }) => {
+                            if callback.is_empty() {
+                                true
+                            } else {
+                                callback.clear();
+                                false
+                            }
+                        }
+                        _ => true,
+                    };
+                    if empty {
+                        self.close_login();
+                        self.status = Some(format!("Sign-in cancelled for {name}"));
+                        return PanelOutcome::Close;
+                    }
+                }
+                Key::CtrlA => {
+                    if let Some(LoginPage::OAuth { callback, .. }) = &mut self.login {
+                        callback.home();
+                    }
+                }
+                other => {
+                    if let Some(LoginPage::OAuth { callback, .. }) = &mut self.login
+                        && secret_edit(callback, other).is_some_and(|changed| changed)
+                    {
+                        self.status = None;
+                    }
+                }
+            }
+            return PanelOutcome::Open;
+        }
+        match key {
+            Key::Char('c' | 'C') => {
+                self.copy_oauth_url();
+                PanelOutcome::Open
+            }
+            Key::Tab => {
+                if let Some(LoginPage::OAuth {
+                    paste_open,
+                    callback,
+                    ..
+                }) = &mut self.login
+                {
+                    *paste_open = true;
+                    callback.clear();
+                }
+                self.status = None;
+                PanelOutcome::Open
+            }
             Key::Esc => {
                 self.close_login();
                 self.status = Some(format!("Sign-in cancelled for {name}"));
@@ -1650,6 +2129,13 @@ impl McpPanel {
 }
 
 impl Editor {
+    fn oauth_has_client_id(&self) -> bool {
+        matches!(
+            &self.session.draft.auth,
+            DraftAuth::OAuth { client_id, .. } if !client_id.trim().is_empty()
+        )
+    }
+
     fn back_step(&self) -> Option<Step> {
         match self.step {
             Step::Name => None,
@@ -1660,9 +2146,24 @@ impl Editor {
             Step::Url => Some(Step::Transport),
             Step::Auth => Some(Step::Url),
             Step::AuthSource | Step::AuthClientId => Some(Step::Auth),
+            Step::AuthHeader => Some(match self.session.draft.auth {
+                DraftAuth::BearerEnv { .. } => Step::AuthSource,
+                _ => Step::Auth,
+            }),
+            Step::AuthPrefix => Some(Step::AuthHeader),
+            Step::AuthClientSecretEnv => Some(Step::AuthClientId),
+            Step::AuthScopes => Some(if self.oauth_has_client_id() {
+                Step::AuthClientSecretEnv
+            } else {
+                Step::AuthClientId
+            }),
+            Step::AuthCallbackPort => Some(Step::AuthScopes),
+            Step::AuthLoginTimeout => Some(Step::AuthCallbackPort),
+            Step::Headers => Some(Step::Auth),
+            Step::HeaderEnv => Some(Step::Headers),
             Step::Options => Some(match self.session.draft.transport {
                 Transport::Stdio => Step::Env,
-                Transport::Http => Step::Auth,
+                Transport::Http => Step::HeaderEnv,
             }),
             Step::StartupTimeout
             | Step::CallTimeout
@@ -1686,13 +2187,25 @@ impl Editor {
             Step::Env => Some(Step::Options),
             Step::Url => Some(Step::Auth),
             Step::Auth => Some(match draft.auth {
-                DraftAuth::BearerEnv(_) => Step::AuthSource,
+                DraftAuth::BearerEnv { .. } => Step::AuthSource,
+                DraftAuth::Stored { .. } => Step::AuthHeader,
                 DraftAuth::OAuth { .. } => Step::AuthClientId,
-                _ => Step::Options,
+                DraftAuth::None => Step::Headers,
             }),
-            Step::AuthSource
-            | Step::AuthClientId
-            | Step::StartupTimeout
+            Step::AuthSource => Some(Step::AuthHeader),
+            Step::AuthHeader => Some(Step::AuthPrefix),
+            Step::AuthPrefix | Step::AuthLoginTimeout => Some(Step::Headers),
+            Step::AuthClientId => Some(if self.oauth_has_client_id() {
+                Step::AuthClientSecretEnv
+            } else {
+                Step::AuthScopes
+            }),
+            Step::AuthClientSecretEnv => Some(Step::AuthScopes),
+            Step::AuthScopes => Some(Step::AuthCallbackPort),
+            Step::AuthCallbackPort => Some(Step::AuthLoginTimeout),
+            Step::Headers => Some(Step::HeaderEnv),
+            Step::HeaderEnv => Some(Step::Options),
+            Step::StartupTimeout
             | Step::CallTimeout
             | Step::Protocol
             | Step::ToolFilter
@@ -1712,7 +2225,17 @@ impl Editor {
             Step::Args => &[DraftField::Args],
             Step::Env => &[DraftField::Env],
             Step::Url => &[DraftField::Url],
-            Step::Auth | Step::AuthSource | Step::AuthClientId => &[DraftField::Auth],
+            Step::Auth
+            | Step::AuthSource
+            | Step::AuthHeader
+            | Step::AuthPrefix
+            | Step::AuthClientId
+            | Step::AuthClientSecretEnv
+            | Step::AuthScopes
+            | Step::AuthCallbackPort
+            | Step::AuthLoginTimeout => &[DraftField::Auth, DraftField::Url],
+            Step::Headers => &[DraftField::Headers],
+            Step::HeaderEnv => &[DraftField::HeaderEnv],
             Step::StartupTimeout => &[DraftField::StartupTimeout],
             Step::CallTimeout => &[DraftField::CallTimeout],
             Step::Protocol => &[DraftField::Protocol],
@@ -1730,7 +2253,13 @@ impl Editor {
                 | Step::StartupTimeout
                 | Step::CallTimeout
                 | Step::AuthSource
+                | Step::AuthHeader
+                | Step::AuthPrefix
                 | Step::AuthClientId
+                | Step::AuthClientSecretEnv
+                | Step::AuthScopes
+                | Step::AuthCallbackPort
+                | Step::AuthLoginTimeout
         )
     }
 }
@@ -1768,25 +2297,92 @@ impl McpPanel {
             return;
         };
         let step = editor.step;
+        let existing = editor.session.existing;
         let text = editor.input.value().to_owned();
         match step {
-            Step::Name => editor.draft_mut().name = text.trim().to_owned(),
+            Step::Name if !existing => editor.draft_mut().name = text.trim().to_owned(),
             Step::Command => editor.draft_mut().command = text,
             Step::Url => editor.draft_mut().url = text.trim().to_owned(),
             Step::StartupTimeout => editor.draft_mut().startup_timeout_ms = text.trim().to_owned(),
             Step::CallTimeout => editor.draft_mut().call_timeout_ms = text.trim().to_owned(),
             Step::AuthSource => {
                 let source = text.trim().to_owned();
-                editor.draft_mut().auth = if source.is_empty() {
-                    DraftAuth::None
-                } else {
-                    DraftAuth::BearerEnv(source)
-                };
+                if let DraftAuth::BearerEnv {
+                    source: current, ..
+                } = &mut editor.draft_mut().auth
+                {
+                    *current = source;
+                }
+            }
+            Step::AuthHeader => {
+                let header = text.trim().to_owned();
+                if let DraftAuth::BearerEnv {
+                    header: current, ..
+                }
+                | DraftAuth::Stored {
+                    header: current, ..
+                } = &mut editor.draft_mut().auth
+                {
+                    *current = header;
+                }
+            }
+            Step::AuthPrefix => {
+                // Keep exact prefix text (e.g. `"Token "` or `"Bearer "`); empty -> default.
+                if let DraftAuth::BearerEnv {
+                    prefix: current, ..
+                }
+                | DraftAuth::Stored {
+                    prefix: current, ..
+                } = &mut editor.draft_mut().auth
+                {
+                    *current = text;
+                }
             }
             Step::AuthClientId => {
                 let client_id = text.trim().to_owned();
-                if let DraftAuth::OAuth { client_id: current } = &mut editor.draft_mut().auth {
+                if let DraftAuth::OAuth {
+                    client_id: current,
+                    client_secret_env,
+                    ..
+                } = &mut editor.draft_mut().auth
+                {
+                    if client_id.is_empty() {
+                        client_secret_env.clear();
+                    }
                     *current = client_id;
+                }
+            }
+            Step::AuthClientSecretEnv => {
+                let env = text.trim().to_owned();
+                if let DraftAuth::OAuth {
+                    client_secret_env, ..
+                } = &mut editor.draft_mut().auth
+                {
+                    *client_secret_env = env;
+                }
+            }
+            Step::AuthScopes => {
+                let scopes = text.trim().to_owned();
+                if let DraftAuth::OAuth {
+                    scopes: current, ..
+                } = &mut editor.draft_mut().auth
+                {
+                    *current = scopes;
+                }
+            }
+            Step::AuthCallbackPort => {
+                let port = text.trim().to_owned();
+                if let DraftAuth::OAuth { callback_port, .. } = &mut editor.draft_mut().auth {
+                    *callback_port = port;
+                }
+            }
+            Step::AuthLoginTimeout => {
+                let timeout = text.trim().to_owned();
+                if let DraftAuth::OAuth {
+                    login_timeout_secs, ..
+                } = &mut editor.draft_mut().auth
+                {
+                    *login_timeout_secs = timeout;
                 }
             }
             _ => {}
@@ -1852,6 +2448,14 @@ impl McpPanel {
         let Some(editor) = &mut self.editor else {
             return PanelOutcome::Open;
         };
+        if editor.step == Step::Name && editor.session.existing {
+            return match key {
+                Key::Esc => self.editor_back(),
+                Key::Enter => self.editor_forward(),
+                Key::CtrlC => PanelOutcome::Close,
+                _ => PanelOutcome::Open,
+            };
+        }
         match key {
             Key::Esc => return self.editor_back(),
             Key::Enter => return self.editor_forward(),
@@ -1942,7 +2546,31 @@ impl McpPanel {
                             _ => env.push(pair),
                         }
                     }
-                    _ => error = Some("Enter CHILD=SOURCE".to_owned()),
+                    _ => error = Some("Enter CHILD=SOURCE or CHILD=@stored".to_owned()),
+                },
+                Step::Headers => match text.split_once('=') {
+                    Some((name, value)) if !name.trim().is_empty() && !value.trim().is_empty() => {
+                        let pair = (name.trim().to_owned(), value.trim().to_owned());
+                        let headers = &mut editor.draft_mut().headers;
+                        match target {
+                            Some(index) if index < headers.len() => headers[index] = pair,
+                            _ => headers.push(pair),
+                        }
+                    }
+                    _ => error = Some("Enter NAME=VALUE or NAME=@stored".to_owned()),
+                },
+                Step::HeaderEnv => match text.split_once('=') {
+                    Some((name, source))
+                        if !name.trim().is_empty() && !source.trim().is_empty() =>
+                    {
+                        let pair = (name.trim().to_owned(), source.trim().to_owned());
+                        let header_env = &mut editor.draft_mut().header_env;
+                        match target {
+                            Some(index) if index < header_env.len() => header_env[index] = pair,
+                            _ => header_env.push(pair),
+                        }
+                    }
+                    _ => error = Some("Enter NAME=ENV_VAR".to_owned()),
                 },
                 Step::Tools if !text.is_empty() => {
                     let tools = &mut editor.draft_mut().allow_tools;
@@ -2031,6 +2659,24 @@ impl McpPanel {
                     .get(i)
                     .map(|(child, source)| format!("{child}={source}"))
             }),
+            Step::Headers => index.and_then(|i| {
+                editor.session.draft.headers.get(i).map(|(name, value)| {
+                    if crate::mcp::store::is_stored_env_source(value) {
+                        format!("{name}={value}")
+                    } else {
+                        // Never reveal a previously saved literal header value.
+                        format!("{name}=")
+                    }
+                })
+            }),
+            Step::HeaderEnv => index.and_then(|i| {
+                editor
+                    .session
+                    .draft
+                    .header_env
+                    .get(i)
+                    .map(|(name, source)| format!("{name}={source}"))
+            }),
             Step::Tools => index.and_then(|i| editor.session.draft.allow_tools.get(i).cloned()),
             _ => None,
         };
@@ -2057,6 +2703,12 @@ impl McpPanel {
             }
             Step::Env if index < editor.session.draft.env.len() => {
                 editor.draft_mut().env.remove(index);
+            }
+            Step::Headers if index < editor.session.draft.headers.len() => {
+                editor.draft_mut().headers.remove(index);
+            }
+            Step::HeaderEnv if index < editor.session.draft.header_env.len() => {
+                editor.draft_mut().header_env.remove(index);
             }
             Step::Tools if index < editor.session.draft.allow_tools.len() => {
                 editor.draft_mut().allow_tools.remove(index);
@@ -2089,10 +2741,16 @@ impl McpPanel {
                 }
                 let incompatible = match target {
                     Transport::Http => {
-                        !draft.command.is_empty() || !draft.args.is_empty() || !draft.env.is_empty()
+                        !draft.command.is_empty()
+                            || !draft.args.is_empty()
+                            || draft.cwd.is_some()
+                            || !draft.env.is_empty()
                     }
                     Transport::Stdio => {
-                        !draft.url.is_empty() || !matches!(draft.auth, DraftAuth::None)
+                        !draft.url.is_empty()
+                            || !matches!(draft.auth, DraftAuth::None)
+                            || !draft.headers.is_empty()
+                            || !draft.header_env.is_empty()
                     }
                 };
                 if incompatible {
@@ -2109,40 +2767,56 @@ impl McpPanel {
                 }
                 PanelOutcome::Open
             }
-            Step::Auth => match selected {
-                0 => {
-                    if let Some(editor) = &mut self.editor {
-                        editor.draft_mut().auth = DraftAuth::None;
-                    }
-                    self.editor_forward()
-                }
-                1 => {
-                    if let Some(editor) = &mut self.editor
-                        && !matches!(editor.session.draft.auth, DraftAuth::BearerEnv(_))
+            Step::Auth => {
+                if selected != 0 {
+                    let mut probe = draft.clone();
+                    probe.auth = DraftAuth::stored();
+                    if let Some(error) = self
+                        .backend
+                        .validate(&probe)
+                        .into_iter()
+                        .find(|error| error.field == DraftField::Url)
                     {
-                        editor.draft_mut().auth = DraftAuth::BearerEnv(String::new());
+                        self.set_error_status(error.message);
+                        return PanelOutcome::Open;
                     }
-                    self.editor_go(Step::AuthSource);
-                    PanelOutcome::Open
                 }
-                2 => {
-                    if let Some(editor) = &mut self.editor {
-                        editor.draft_mut().auth = DraftAuth::Stored;
+                match selected {
+                    0 => {
+                        if let Some(editor) = &mut self.editor {
+                            editor.draft_mut().auth = DraftAuth::None;
+                        }
+                        self.editor_forward()
                     }
-                    self.editor_forward()
-                }
-                _ => {
-                    if let Some(editor) = &mut self.editor
-                        && !matches!(editor.session.draft.auth, DraftAuth::OAuth { .. })
-                    {
-                        editor.draft_mut().auth = DraftAuth::OAuth {
-                            client_id: String::new(),
-                        };
+                    1 => {
+                        if let Some(editor) = &mut self.editor
+                            && !matches!(editor.session.draft.auth, DraftAuth::BearerEnv { .. })
+                        {
+                            editor.draft_mut().auth = DraftAuth::bearer_env("");
+                        }
+                        self.editor_go(Step::AuthSource);
+                        PanelOutcome::Open
                     }
-                    self.editor_go(Step::AuthClientId);
-                    PanelOutcome::Open
+                    2 => {
+                        if let Some(editor) = &mut self.editor
+                            && !matches!(editor.session.draft.auth, DraftAuth::Stored { .. })
+                        {
+                            editor.draft_mut().auth = DraftAuth::stored();
+                        }
+                        self.editor_go(Step::AuthHeader);
+                        PanelOutcome::Open
+                    }
+                    _ => {
+                        if let Some(editor) = &mut self.editor
+                            && !matches!(editor.session.draft.auth, DraftAuth::OAuth { .. })
+                        {
+                            editor.draft_mut().auth = DraftAuth::oauth("");
+                        }
+                        self.editor_go(Step::AuthClientId);
+                        PanelOutcome::Open
+                    }
                 }
-            },
+            }
             Step::Protocol => {
                 let protocol = Protocol::ALL[selected.min(Protocol::ALL.len() - 1)];
                 if let Some(editor) = &mut self.editor {
@@ -2177,7 +2851,7 @@ impl McpPanel {
                 }
                 PanelOutcome::Open
             }
-            Step::Args | Step::Env | Step::Tools => {
+            Step::Args | Step::Env | Step::Headers | Step::HeaderEnv | Step::Tools => {
                 let add = editor.list.len().saturating_sub(2);
                 if selected < add {
                     self.start_entry(Some(selected));
@@ -2232,6 +2906,8 @@ impl McpPanel {
             DraftField::Env => Step::Env,
             DraftField::Url => Step::Url,
             DraftField::Auth => Step::Auth,
+            DraftField::Headers => Step::Headers,
+            DraftField::HeaderEnv => Step::HeaderEnv,
             DraftField::Protocol => Step::Protocol,
             DraftField::StartupTimeout => Step::StartupTimeout,
             DraftField::CallTimeout => Step::CallTimeout,
@@ -2268,36 +2944,64 @@ impl McpPanel {
         self.revision = self.backend.revision();
         self.servers = self.backend.servers();
         self.rebuild_list();
-        if matches!(self.pages.last(), Some(Page::Actions)) {
+        if self.pages.contains(&Page::Actions) {
             self.rebuild_actions();
         }
         self.rebuild_login_rows();
     }
 
-    /// Keep the `@stored` child picker notes in sync with saved credentials.
+    /// Keep the `@stored` child/header picker notes in sync with saved credentials.
     fn rebuild_login_rows(&mut self) {
-        let Some((name, children, previous)) = (match &self.login {
+        enum Picker {
+            Child(String, Vec<String>, Option<String>),
+            Header(String, Vec<String>, Option<String>),
+        }
+        let picker = match &self.login {
             Some(LoginPage::ChooseChild {
                 name,
                 children,
                 list,
                 ..
-            }) => Some((
+            }) => Some(Picker::Child(
                 name.clone(),
                 children.clone(),
                 list.selected_row().map(|row| row.label.clone()),
             )),
+            Some(LoginPage::ChooseHeader {
+                name,
+                headers,
+                list,
+                ..
+            }) => Some(Picker::Header(
+                name.clone(),
+                headers.clone(),
+                list.selected_row().map(|row| row.label.clone()),
+            )),
             _ => None,
-        }) else {
-            return;
         };
-        let rows = self.child_login_rows(&name, &children);
-        if let Some(LoginPage::ChooseChild { list, .. }) = &mut self.login {
-            *list = Select::new(rows);
-            if let Some(label) = previous
-                && let Some(index) = list.rows.iter().position(|row| row.label == label)
-            {
-                list.selected = index;
+        let Some(picker) = picker else { return };
+        match picker {
+            Picker::Child(name, children, previous) => {
+                let rows = self.child_login_rows(&name, &children);
+                if let Some(LoginPage::ChooseChild { list, .. }) = &mut self.login {
+                    *list = Select::new(rows);
+                    if let Some(label) = previous
+                        && let Some(index) = list.rows.iter().position(|row| row.label == label)
+                    {
+                        list.selected = index;
+                    }
+                }
+            }
+            Picker::Header(name, headers, previous) => {
+                let rows = self.header_login_rows(&name, &headers);
+                if let Some(LoginPage::ChooseHeader { list, .. }) = &mut self.login {
+                    *list = Select::new(rows);
+                    if let Some(label) = previous
+                        && let Some(index) = list.rows.iter().position(|row| row.label == label)
+                    {
+                        list.selected = index;
+                    }
+                }
             }
         }
     }
@@ -2331,6 +3035,9 @@ impl McpPanel {
                             ),
                             LoginMode::StoredChildren(_) => format!(
                                 "Saved {name} · Next: Sign in to store the secrets, or /mcp login {name}"
+                            ),
+                            LoginMode::StoredHeaders(_) => format!(
+                                "Saved {name} · Next: Sign in to store the headers, or /mcp login {name}"
                             ),
                             _ => {
                                 format!("Saved {name} · Next: Sign in, or /mcp login {name}")
@@ -2391,13 +3098,7 @@ impl McpPanel {
                 self.changed();
             }
             TaskDone::Connected { name, result } => {
-                let ok = result.is_ok();
                 self.report(result, &format!("Connected {name}"));
-                if ok
-                    && matches!(&self.confirm, Some(ConfirmAction::Connect(target)) if *target == name)
-                {
-                    self.close_confirm();
-                }
                 self.refresh_only();
             }
             TaskDone::Tested { name, result } => {
@@ -2412,7 +3113,18 @@ impl McpPanel {
             }
 
             TaskDone::LoggedIn { name, result } => {
-                self.report(result, &format!("Signed in to {name}"));
+                match result {
+                    Ok(()) => {
+                        if matches!(self.pages.last(), Some(Page::Login))
+                            && matches!(self.login, Some(LoginPage::Token { .. }))
+                        {
+                            self.login = None;
+                            self.pop();
+                        }
+                        self.status = Some(format!("Signed in to {name}"));
+                    }
+                    Err(message) => self.set_error_status(clean(&message).replace('\n', " ")),
+                }
                 self.refresh_only();
             }
             TaskDone::ChildLoggedIn {
@@ -2421,9 +3133,9 @@ impl McpPanel {
                 result,
             } => match result {
                 Ok(()) => {
-                    self.refresh_only();
                     let all_present = self
-                        .servers
+                        .backend
+                        .servers()
                         .iter()
                         .find(|server| server.name == name)
                         .is_some_and(|server| {
@@ -2449,6 +3161,7 @@ impl McpPanel {
                         _ => None,
                     };
                     if let (Some(children), Some(reviewed)) = (next, reviewed) {
+                        self.refresh_only();
                         self.open_child_login(&name, reviewed, children, true);
                         self.status = Some(format!("Saved credential for {child} on {name}"));
                     } else {
@@ -2456,7 +3169,60 @@ impl McpPanel {
                             self.login = None;
                             self.pop();
                         }
+                        self.refresh_only();
                         self.status = Some(format!("Signed in to {name}"));
+                    }
+                }
+                Err(message) => self.set_error_status(clean(&message).replace('\n', " ")),
+            },
+            TaskDone::HeaderLoggedIn {
+                name,
+                header,
+                result,
+            } => match result {
+                Ok(()) => {
+                    let all_present = self
+                        .backend
+                        .servers()
+                        .iter()
+                        .find(|server| server.name == name)
+                        .is_some_and(|server| {
+                            !server.stored_headers.is_empty()
+                                && server.stored_headers.iter().all(|(_, present)| *present)
+                        });
+                    let reviewed = match &self.login {
+                        Some(
+                            LoginPage::HeaderToken { reviewed, .. }
+                            | LoginPage::ChooseHeader { reviewed, .. },
+                        ) => Some(reviewed.clone()),
+                        _ => None,
+                    };
+                    if let Some(reviewed) = reviewed
+                        && !all_present
+                        && reviewed.stored_headers().len() > 1
+                    {
+                        let headers = reviewed.stored_headers();
+                        self.refresh_only();
+                        self.open_header_login(&name, reviewed, headers, true);
+                        self.status = Some(format!("Saved header {header} on {name}"));
+                    } else {
+                        let primary = matches!(
+                            &self.login,
+                            Some(
+                                LoginPage::HeaderToken { reviewed, .. }
+                                | LoginPage::ChooseHeader { reviewed, .. },
+                            ) if matches!(reviewed.login_mode(), LoginMode::StoredHeaders(_))
+                        );
+                        if matches!(self.pages.last(), Some(Page::Login)) {
+                            self.login = None;
+                            self.pop();
+                        }
+                        self.refresh_only();
+                        self.status = Some(if primary {
+                            format!("Signed in to {name}")
+                        } else {
+                            format!("Saved header {header} on {name}")
+                        });
                     }
                 }
                 Err(message) => self.set_error_status(clean(&message).replace('\n', " ")),
@@ -2568,6 +3334,9 @@ fn review_details(draft: &McpDraft) -> Vec<String> {
                     draft.args.join(" ")
                 }
             ));
+            if let Some(cwd) = &draft.cwd {
+                lines.push(format!("Working directory: {cwd}"));
+            }
             for (child, source) in &draft.env {
                 if crate::mcp::store::is_stored_env_source(source) {
                     lines.push(format!("Environment: {child} ← stored credential"));
@@ -2586,12 +3355,58 @@ fn review_details(draft: &McpDraft) -> Vec<String> {
                 }
             ));
             lines.push(format!("Authentication: {}", draft.auth.label()));
+            match &draft.auth {
+                DraftAuth::BearerEnv { header, prefix, .. }
+                | DraftAuth::Stored { header, prefix } => {
+                    if !header.trim().is_empty() {
+                        lines.push(format!("Auth header: {}", header.trim()));
+                    }
+                    if !prefix.is_empty() {
+                        lines.push(format!("Auth prefix: \"{prefix}\""));
+                    }
+                }
+                DraftAuth::OAuth {
+                    client_secret_env,
+                    scopes,
+                    callback_port,
+                    login_timeout_secs,
+                    ..
+                } => {
+                    if !client_secret_env.trim().is_empty() {
+                        lines.push(format!("Client secret env: {}", client_secret_env.trim()));
+                    }
+                    let parsed = parse_scopes(scopes);
+                    if !parsed.is_empty() {
+                        lines.push(format!("Scopes: {}", parsed.join(" ")));
+                    }
+                    if !callback_port.trim().is_empty() {
+                        lines.push(format!("Callback port: {}", callback_port.trim()));
+                    }
+                    if !login_timeout_secs.trim().is_empty() {
+                        lines.push(format!("Login timeout: {}s", login_timeout_secs.trim()));
+                    }
+                }
+                DraftAuth::None => {}
+            }
+            for (name, value) in &draft.headers {
+                if crate::mcp::store::is_stored_env_source(value) {
+                    lines.push(format!("Header: {name} ← @stored"));
+                } else {
+                    lines.push(format!("Header: {name} (set)"));
+                }
+            }
+            for (name, source) in &draft.header_env {
+                lines.push(format!("Header: {name}={source}"));
+            }
         }
     }
     lines.push(format!(
         "Enabled: {}",
         if draft.enabled { "on" } else { "off" }
     ));
+    if draft.always_loaded {
+        lines.push("Always loaded: yes".to_owned());
+    }
     lines.push(format!("Protocol: {}", draft.protocol.label()));
     lines.push(format!(
         "Timeouts: {} ms startup, {} ms call",
@@ -2628,6 +3443,10 @@ fn next_step_hint(draft: &McpDraft) -> Option<String> {
             "Next: save, then run /mcp login {label} to store secrets for {}.",
             children.join(", ")
         )),
+        LoginMode::StoredHeaders(headers) => Some(format!(
+            "Next: save, then run /mcp login {label} to store headers for {}.",
+            headers.join(", ")
+        )),
         LoginMode::NotAvailable => None,
     }
 }
@@ -2659,6 +3478,94 @@ fn writes_summary(config_path: &str, width: usize) -> String {
     }
     let chars: Vec<char> = format!("Writes: {name}").chars().collect();
     chars[chars.len().saturating_sub(max)..].iter().collect()
+}
+
+fn shorten_home_in_store_label(label: &str) -> String {
+    let Some(inner) = label
+        .strip_prefix("file (")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return label.to_owned();
+    };
+    let Some(home) = std::env::home_dir() else {
+        return label.to_owned();
+    };
+    let home_str = home.to_string_lossy();
+    if let Some(rel) = inner.strip_prefix(home_str.as_ref())
+        && (rel.is_empty() || rel.starts_with('/'))
+    {
+        return format!("file (~{rel})");
+    }
+    label.to_owned()
+}
+
+fn store_summary(label: &str, width: usize) -> String {
+    let clean_label = shorten_home_in_store_label(&clean(label).replace('\n', " "));
+    let full = format!("Credentials: {clean_label}");
+    if 2 + UnicodeWidthStr::width(full.as_str()) <= width {
+        return full;
+    }
+    if let Some(inner) = clean_label
+        .strip_prefix("file (")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let mut parts: Vec<&str> = inner.rsplit('/').take(2).collect();
+        parts.reverse();
+        let tail = parts.join("/");
+        let name = inner.rsplit('/').next().unwrap_or(inner);
+        for candidate in [
+            format!("Credentials: file (…/{tail})"),
+            format!("Credentials: file (…/{name})"),
+            format!("Creds: …/{name}"),
+        ] {
+            if 2 + UnicodeWidthStr::width(candidate.as_str()) <= width {
+                return candidate;
+            }
+        }
+    }
+    let short = format!("Creds: {clean_label}");
+    if 2 + UnicodeWidthStr::width(short.as_str()) <= width {
+        return short;
+    }
+    full
+}
+
+/// Wrap `url` into contiguous display-width chunks without dropping characters.
+fn wrap_url(url: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    for grapheme in url.graphemes(true) {
+        let cells = UnicodeWidthStr::width(grapheme);
+        if used > 0 && used + cells > width {
+            lines.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        current.push_str(grapheme);
+        used += cells;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Mask the literal value portion of an inline `NAME=VALUE` header entry while
+/// keeping `@stored` (and its partial prefixes while typing) visible.
+fn mask_header_entry(raw: &str) -> String {
+    let Some((name, value)) = raw.split_once('=') else {
+        return raw.to_owned();
+    };
+    let trimmed = value.trim_start();
+    if trimmed.is_empty() || crate::mcp::store::STORED_ENV_SOURCE.starts_with(trimmed) {
+        raw.to_owned()
+    } else {
+        let masked: String = value.graphemes(true).map(|_| '•').collect();
+        format!("{name}={masked}")
+    }
 }
 
 impl McpPanel {
@@ -2696,6 +3603,10 @@ impl McpPanel {
         let mut frame = Frame::new();
         frame.lines.push(styled("  MCP servers", width, TITLE));
         if !compact_head {
+            let store = self.backend.store_label();
+            frame
+                .lines
+                .push(muted(&format!("  {}", store_summary(&store, width)), width));
             frame.lines.push(String::new());
         }
         if let Some(error) = self.backend.config_error() {
@@ -2972,12 +3883,76 @@ impl McpPanel {
                 }
                 frame.hint = "↑↓ select    enter continue    esc cancel".to_owned();
             }
+            LoginPage::HeaderToken {
+                name,
+                reviewed,
+                header,
+                secret,
+            } => {
+                frame.lines.push(styled(
+                    &format!("  MCP servers / {name} / Sign in"),
+                    width,
+                    TITLE,
+                ));
+                frame.lines.push(String::new());
+                frame
+                    .lines
+                    .push(muted(&format!("  Value for header {header}"), width));
+                let line = frame.lines.len();
+                frame.lines.push(styled(
+                    &format!("  {}▏", secret_caret(secret)),
+                    width,
+                    ACCENT,
+                ));
+                frame.focus = line;
+                let details: Vec<String> = review_details(reviewed)
+                    .into_iter()
+                    .filter(|detail| {
+                        detail.starts_with("Endpoint:") || detail.starts_with("Header:")
+                    })
+                    .collect();
+                if !details.is_empty() {
+                    frame.lines.push(String::new());
+                    for detail in details {
+                        frame.lines.push(muted(
+                            &format!("  {}", clean(&detail).replace('\n', " ")),
+                            width,
+                        ));
+                    }
+                }
+                frame.hint = if reviewed.stored_headers().len() > 1 {
+                    "enter save    esc back".to_owned()
+                } else {
+                    "enter save    esc cancel".to_owned()
+                };
+            }
+            LoginPage::ChooseHeader { name, list, .. } => {
+                frame.lines.push(styled(
+                    &format!("  MCP servers / {name} / Sign in"),
+                    width,
+                    TITLE,
+                ));
+                frame.lines.push(String::new());
+                frame.lines.push(muted("  Select stored header", width));
+                for (index, row) in list.view_indexed(LOGIN_VISIBLE) {
+                    let line = frame.lines.len();
+                    if row.marker {
+                        frame.focus = line;
+                    }
+                    frame.rows.push((line, index));
+                    frame.lines.push(super::row_line(&row, width));
+                }
+                frame.hint = "↑↓ select    enter continue    esc cancel".to_owned();
+            }
             LoginPage::OAuth {
                 name,
                 url,
                 lines,
                 started,
-                ..
+                browser_attempted,
+                browser_opened,
+                paste_open,
+                callback,
             } => {
                 frame.lines.push(styled(
                     &format!("  MCP servers / {name} / Sign in"),
@@ -2994,14 +3969,35 @@ impl McpPanel {
                     frame
                         .lines
                         .push(muted("  Open this URL in your browser:", width));
-                    let line = frame.lines.len();
-                    frame.lines.push(muted(&format!("  {}", clean(url)), width));
-                    frame.focus = line;
+                    let safe_url = clean(url);
+                    let first = frame.lines.len();
+                    if width >= 3 {
+                        for chunk in wrap_url(&safe_url, width - 2) {
+                            frame.lines.push(muted(&format!("  {chunk}"), width));
+                        }
+                    } else if width > 0 {
+                        for chunk in wrap_url(&safe_url, width) {
+                            frame.lines.push(muted(&chunk, width));
+                        }
+                    }
+                    if !*paste_open && first < frame.lines.len() {
+                        frame.focus = first;
+                    }
                 }
-                // The standalone authorize URL is rendered above; keep the
-                // Resource/Issuer/Scopes and progress lines as details. Lines
-                // are filtered by shape, not by substring, so a labelled
-                // endpoint URL elsewhere never suppresses useful context.
+                if let Some(opened) = browser_opened {
+                    let message = if *browser_attempted {
+                        if *opened {
+                            "Browser opened — finish sign-in there."
+                        } else {
+                            "Could not open browser — open the URL above."
+                        }
+                    } else {
+                        "Browser skipped — open the URL above."
+                    };
+                    frame.lines.push(muted(&format!("  {message}"), width));
+                }
+                // The standalone authorize URL is rendered wrapped above; keep
+                // Resource/Issuer/Scopes and progress lines as details.
                 let extra: Vec<&String> = lines
                     .iter()
                     .filter(|line| {
@@ -3011,15 +4007,27 @@ impl McpPanel {
                             && !text.starts_with("https://")
                     })
                     .collect();
-                if !extra.is_empty() {
-                    for line in extra {
-                        frame.lines.push(muted(
-                            &format!("  {}", clean(line).replace('\n', " ")),
-                            width,
-                        ));
-                    }
+                for line in extra {
+                    frame.lines.push(muted(
+                        &format!("  {}", clean(line).replace('\n', " ")),
+                        width,
+                    ));
                 }
-                frame.hint = "esc cancel".to_owned();
+                if *paste_open {
+                    frame
+                        .lines
+                        .push(muted("  Paste callback URL (hidden):", width));
+                    let line = frame.lines.len();
+                    frame.lines.push(styled(
+                        &format!("  {}", secret_caret(callback)),
+                        width,
+                        ACCENT,
+                    ));
+                    frame.focus = line;
+                    frame.hint = "enter submit    esc cancel paste".to_owned();
+                } else {
+                    frame.hint = "c copy URL · Tab paste callback · Esc cancel".to_owned();
+                }
             }
         }
         frame
@@ -3079,26 +4087,57 @@ impl McpPanel {
                 Step::StartupTimeout => "Startup timeout (ms)",
                 Step::CallTimeout => "Call timeout (ms)",
                 Step::AuthSource => "Environment variable name",
+                Step::AuthHeader => "Auth header name (optional)",
+                Step::AuthPrefix => "Auth prefix (optional)",
                 Step::AuthClientId => "OAuth client ID (optional)",
+                Step::AuthClientSecretEnv => "OAuth client secret env (optional)",
+                Step::AuthScopes => "OAuth scopes (optional)",
+                Step::AuthCallbackPort => "OAuth callback port (optional)",
+                Step::AuthLoginTimeout => "OAuth login timeout in seconds (optional)",
                 _ => "",
             };
             frame.lines.push(muted(&format!("  {label}"), width));
             let line = frame.lines.len();
-            frame.lines.push(styled(
-                &format!("  {}▏", editor.input.value()),
-                width,
-                ACCENT,
-            ));
-            frame.focus = line;
-            if editor.step == Step::Name && !self.status_is_error() {
-                frame
-                    .lines
-                    .push(muted("  Server names match [a-z][a-z0-9_-]{0,31}", width));
-            } else if editor.step == Step::AuthClientId {
+            if editor.step == Step::Name && editor.session.existing {
                 frame.lines.push(muted(
-                    "  Leave blank to register a client automatically",
+                    &format!("  {}", clean(&editor.session.draft.name)),
                     width,
                 ));
+                frame.focus = line;
+                frame
+                    .lines
+                    .push(muted("  Rename by removing and adding", width));
+            } else {
+                frame.lines.push(styled(
+                    &format!("  {}▏", editor.input.value()),
+                    width,
+                    ACCENT,
+                ));
+                frame.focus = line;
+                let helper = match editor.step {
+                    Step::Name if !self.status_is_error() => {
+                        Some("Server names match [a-z][a-z0-9_-]{0,31}")
+                    }
+                    Step::AuthHeader => Some("Leave blank for Authorization"),
+                    Step::AuthPrefix => {
+                        Some("Leave blank for Bearer  (or empty for a custom header)")
+                    }
+                    Step::AuthClientId => Some("Leave blank to register a client automatically"),
+                    Step::AuthClientSecretEnv => {
+                        Some("Parent environment variable holding the client secret")
+                    }
+                    Step::AuthScopes => {
+                        Some("Space- or comma-separated; leave blank for server default")
+                    }
+                    Step::AuthCallbackPort => {
+                        Some("Loopback port 1–65535; leave blank for automatic")
+                    }
+                    Step::AuthLoginTimeout => Some("30–600 seconds; leave blank for default"),
+                    _ => None,
+                };
+                if let Some(helper) = helper {
+                    frame.lines.push(muted(&format!("  {helper}"), width));
+                }
             }
         } else {
             let config_path = self.backend.config_path();
@@ -3122,6 +4161,9 @@ fn editor_hint(editor: &Editor) -> String {
     if editor.entry_input {
         return "enter save    esc cancel".to_owned();
     }
+    if editor.step == Step::Name && editor.session.existing {
+        return "enter continue    esc back".to_owned();
+    }
     match editor.step {
         Step::Name
         | Step::Transport
@@ -3129,12 +4171,18 @@ fn editor_hint(editor: &Editor) -> String {
         | Step::Url
         | Step::Auth
         | Step::AuthSource
+        | Step::AuthHeader
+        | Step::AuthPrefix
         | Step::AuthClientId
+        | Step::AuthClientSecretEnv
+        | Step::AuthScopes
+        | Step::AuthCallbackPort
+        | Step::AuthLoginTimeout
         | Step::StartupTimeout
         | Step::CallTimeout
         | Step::Protocol
         | Step::ToolFilter => "↑↓ select    enter continue    esc back".to_owned(),
-        Step::Args | Step::Env | Step::Tools => {
+        Step::Args | Step::Env | Step::Headers | Step::HeaderEnv | Step::Tools => {
             "↑↓ select    enter edit    delete remove    esc back".to_owned()
         }
         Step::Options => "↑↓ select    enter change    esc back".to_owned(),
@@ -3159,6 +4207,8 @@ fn editor_body(
         Step::Options => Some("Server options"),
         Step::Args => Some("Arguments"),
         Step::Env => Some("Environment mappings"),
+        Step::Headers => Some("HTTP headers (literal or @stored)"),
+        Step::HeaderEnv => Some("HTTP headers from environment"),
         Step::Tools => Some("Allowed tools"),
         Step::Review => Some("Review and save"),
         _ => None,
@@ -3179,16 +4229,27 @@ fn editor_body(
                 }
             }
             Step::Env => "Mapping (CHILD=SOURCE or @stored)",
+            Step::Headers => {
+                if editor.editing.is_some() {
+                    "Replace header (NAME=VALUE or NAME=@stored)"
+                } else {
+                    "Header (NAME=VALUE or NAME=@stored)"
+                }
+            }
+            Step::HeaderEnv => "Header mapping (NAME=ENV_VAR)",
             Step::Tools => "Tool name",
             _ => "Entry",
         };
         frame.lines.push(muted(&format!("  {entry_label}"), width));
         let line = frame.lines.len();
-        frame.lines.push(styled(
-            &format!("  {}▏", editor.input.value()),
-            width,
-            ACCENT,
-        ));
+        let display = if editor.step == Step::Headers {
+            mask_header_entry(editor.input.value())
+        } else {
+            editor.input.value().to_owned()
+        };
+        frame
+            .lines
+            .push(styled(&format!("  {display}▏"), width, ACCENT));
         frame.focus = line;
         frame.lines.push(String::new());
     }
@@ -3294,309 +4355,6 @@ fn editor_body(
     }
 }
 
-/// Single-use MCP tool approval view. It shows the exact reviewed destination,
-/// tool and arguments; timeout, revocation or loss of the view denies it.
-pub struct ApprovalPanel {
-    backend: McpHandle,
-    view: ApprovalView,
-    parser: KeyParser,
-    confirm: Confirm,
-    decided: bool,
-    gone: bool,
-    last_remaining: u64,
-    rows: usize,
-    max_height: Option<usize>,
-    top: usize,
-    viewport_height: usize,
-    scroll: usize,
-    last_width: usize,
-}
-
-impl fmt::Debug for ApprovalPanel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ApprovalPanel")
-            .field("id", &self.view.id)
-            .field("server", &self.view.server)
-            .field("tool", &self.view.tool)
-            .finish_non_exhaustive()
-    }
-}
-
-impl ApprovalPanel {
-    pub fn new(backend: McpHandle, view: ApprovalView) -> Self {
-        let last_remaining = view.remaining_secs(Instant::now());
-        Self {
-            backend,
-            view,
-            parser: KeyParser::new(),
-            confirm: Confirm::new(),
-            decided: false,
-            gone: false,
-            last_remaining,
-            rows: UNBOUNDED_ROWS,
-            max_height: None,
-            top: 0,
-            viewport_height: usize::MAX,
-            scroll: 0,
-            last_width: DEFAULT_WIDTH,
-        }
-    }
-
-    pub fn id(&self) -> u64 {
-        self.view.id
-    }
-
-    pub fn set_backspace_is_bs(&mut self, value: bool) {
-        self.parser.set_backspace_is_bs(value);
-    }
-
-    pub fn set_rows(&mut self, rows: usize) {
-        self.rows = rows.max(1);
-        self.max_height = None;
-    }
-
-    pub fn set_max_height(&mut self, max_height: usize) {
-        self.max_height = Some(max_height.max(1));
-    }
-
-    pub fn set_bounds(&mut self, top: usize, height: usize, scroll: usize, width: usize) {
-        self.top = top;
-        self.viewport_height = height;
-        self.scroll = scroll;
-        self.last_width = width;
-    }
-
-    /// Re-read the pending head; true when the view or countdown changed.
-    pub fn refresh(&mut self) -> bool {
-        let mut redraw = false;
-        match self.backend.approval() {
-            Some(head) if head.id == self.view.id => {
-                if head != self.view {
-                    self.view = head;
-                    redraw = true;
-                }
-                self.gone = false;
-            }
-            _ => {
-                if !self.gone {
-                    self.gone = true;
-                    redraw = true;
-                }
-            }
-        }
-        let remaining = self.view.remaining_secs(Instant::now());
-        if remaining != self.last_remaining {
-            self.last_remaining = remaining;
-            redraw = true;
-        }
-        redraw
-    }
-
-    /// True when this view is no longer the backend's pending head.
-    pub fn gone(&self) -> bool {
-        self.gone
-            || self
-                .backend
-                .approval()
-                .is_none_or(|head| head.id != self.view.id)
-            || self.view.remaining_secs(Instant::now()) == 0
-    }
-
-    pub fn poll(&mut self) -> bool {
-        self.refresh()
-    }
-
-    pub fn busy(&self) -> bool {
-        false
-    }
-
-    pub fn escape_pending(&self) -> bool {
-        self.parser.escape_pending()
-    }
-}
-
-impl ApprovalPanel {
-    pub fn input_bytes(&mut self, bytes: &[u8]) -> (PanelOutcome, usize) {
-        for (index, byte) in bytes.iter().enumerate() {
-            let keys = self.parser.push(std::slice::from_ref(byte));
-            let outcome = self.handle_keys(&keys);
-            if outcome != PanelOutcome::Open {
-                return (outcome, index + 1);
-            }
-        }
-        (PanelOutcome::Open, bytes.len())
-    }
-
-    pub fn expire_escape(&mut self) -> (PanelOutcome, bool) {
-        if !self.parser.escape_pending() {
-            return (PanelOutcome::Open, false);
-        }
-        let keys = self.parser.flush();
-        (self.handle_keys(&keys), !keys.is_empty())
-    }
-
-    fn handle_keys(&mut self, keys: &[Key]) -> PanelOutcome {
-        for &key in keys {
-            match key {
-                Key::Up | Key::Down | Key::MouseWheelUp | Key::MouseWheelDown => {
-                    self.confirm.up();
-                }
-                Key::Click { row, .. } => {
-                    if let Some(index) = self.click_row(row)
-                        && index < 2
-                    {
-                        self.confirm.selected = index;
-                    }
-                }
-                Key::Enter => {
-                    let approve = !self.confirm.is_cancel();
-                    self.decide(approve);
-                    return PanelOutcome::Close;
-                }
-                Key::Esc | Key::CtrlC => {
-                    self.decide(false);
-                    return PanelOutcome::Close;
-                }
-                Key::CtrlD => {
-                    self.decide(false);
-                    return PanelOutcome::Exit;
-                }
-                _ => {}
-            }
-        }
-        PanelOutcome::Open
-    }
-    /// Single-use: only the first decision reaches the backend. A view that is
-    /// no longer pending (expired, revoked or replaced) can never approve, so
-    /// a late key press only ever records a deny.
-    fn decide(&mut self, approve: bool) {
-        if self.decided {
-            return;
-        }
-        self.decided = true;
-        let approve = approve && !self.gone();
-        self.backend.decide(self.view.id, approve);
-    }
-}
-
-impl ApprovalPanel {
-    fn frame(&self, width: usize) -> Frame {
-        let mut frame = Frame::new();
-        frame
-            .lines
-            .push(styled("  MCP tool approval", width, TITLE));
-        frame.lines.push(String::new());
-        for detail in [
-            format!("Server: {}", clean(&self.view.server)),
-            format!("Tool: {}", clean(&self.view.tool)),
-            format!("Alias: {}", clean(&self.view.alias)),
-            format!("Destination: {}", clean(&self.view.destination)),
-            format!("Generation: {}", self.view.generation),
-        ] {
-            frame
-                .lines
-                .push(muted(&format!("  {}", detail.replace('\n', " ")), width));
-        }
-        let remaining = self.view.remaining_secs(Instant::now());
-        frame
-            .lines
-            .push(muted(&format!("  Expires in {remaining}s"), width));
-        frame.lines.push(String::new());
-        frame.lines.push(muted("  Arguments", width));
-        let arguments = clean(&self.view.arguments);
-        if arguments.trim().is_empty() {
-            frame.lines.push(muted("    (none)", width));
-        } else {
-            for (count, line) in arguments.lines().enumerate() {
-                if count == 8 {
-                    frame.lines.push(muted("    …", width));
-                    break;
-                }
-                frame.lines.push(muted(&format!("    {line}"), width));
-            }
-        }
-        frame.lines.push(String::new());
-        let labels = ["Deny", "Approve"];
-        let selected = self.confirm.selected();
-        for (index, label) in labels.iter().enumerate() {
-            let view = super::components::RowView {
-                marker: index == selected,
-                checkbox: None,
-                label: (*label).to_owned(),
-                note: String::new(),
-            };
-            let line = frame.lines.len();
-            if index == selected {
-                frame.focus = line;
-            }
-            frame.rows.push((line, index));
-            frame.lines.push(super::row_line(&view, width));
-        }
-        frame.hint = "↑↓ select    enter confirm    esc deny".to_owned();
-        frame
-    }
-
-    fn window_limit(&self) -> usize {
-        match self.max_height {
-            Some(limit) => limit.max(1),
-            None => (self.rows.saturating_mul(3) / 5).max(1),
-        }
-    }
-
-    fn window_offset(&self, frame: &Frame) -> usize {
-        let limit = self.window_limit();
-        let len = frame.lines.len();
-        if len <= limit {
-            return 0;
-        }
-        let start = if frame.focus >= limit {
-            frame.focus + 1 - limit
-        } else {
-            0
-        };
-        start.min(len - limit)
-    }
-
-    pub fn desired_height_at(&self, width: usize) -> usize {
-        self.frame(width).lines.len()
-    }
-
-    pub fn lines(&self, width: usize) -> Vec<String> {
-        let frame = self.frame(width);
-        let limit = self.window_limit();
-        if frame.lines.len() <= limit {
-            return frame.lines;
-        }
-        let start = self.window_offset(&frame);
-        frame.lines.into_iter().skip(start).take(limit).collect()
-    }
-
-    pub fn scrollbar(&self, width: usize, _height: usize) -> PanelScrollbar {
-        let frame = self.frame(width);
-        let limit = self.window_limit().min(frame.lines.len().max(1));
-        PanelScrollbar {
-            top: self.window_offset(&frame),
-            total: frame.lines.len().max(limit),
-            start_row: 0,
-            visible: limit,
-        }
-    }
-
-    fn click_row(&self, row: usize) -> Option<usize> {
-        let local = row.checked_sub(self.top)?;
-        if local == 0 || local > self.viewport_height {
-            return None;
-        }
-        let content_line = (local - 1).saturating_add(self.scroll);
-        let frame = self.frame(self.last_width);
-        frame
-            .rows
-            .iter()
-            .find(|(line, _)| *line == content_line)
-            .map(|(_, row)| *row)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3636,19 +4394,6 @@ mod tests {
         draft
     }
 
-    fn approval_view(id: u64, deadline: Instant) -> ApprovalView {
-        ApprovalView {
-            id,
-            server: "docs".into(),
-            tool: "search".into(),
-            alias: "mcp__docs__abc".into(),
-            destination: "https://docs.example.org/mcp".into(),
-            generation: 3,
-            arguments: "{\"q\":\"x\"}".into(),
-            deadline,
-        }
-    }
-
     #[test]
     fn list_shows_states_actions_and_config_errors() {
         let backend = FakeMcp::new()
@@ -3665,10 +4410,11 @@ mod tests {
         let screen = text(&panel, 80);
         for needle in [
             "MCP servers",
+            "Credentials: OS keyring",
             "docs",
             "ready · 2 tools",
             "local",
-            "untrusted",
+            "not connected",
             "broken",
             "failed · boom",
             "Add server",
@@ -3697,7 +4443,7 @@ mod tests {
         let screen = text(&panel, 80);
         for needle in [
             "MCP servers / docs",
-            "Connect",
+            "Reconnect",
             "Test configuration",
             "Edit",
             "Edit authentication",
@@ -3825,7 +4571,7 @@ mod tests {
         let mut expected = McpDraft::new("remote");
         expected.clear_for(Transport::Http);
         expected.url = "https://docs.example.org/mcp".into();
-        expected.auth = DraftAuth::BearerEnv("DOCS_TOKEN".into());
+        expected.auth = DraftAuth::bearer_env("DOCS_TOKEN");
         let backend = FakeMcp::new()
             .with_server("remote", Transport::Http, ServerState::Untrusted)
             .with_draft(expected);
@@ -3845,26 +4591,30 @@ mod tests {
         let mut panel = open(&backend, DeepLink::List);
         keys(&mut panel, b"\r");
         assert_eq!(panel.pages.last(), Some(&Page::Actions));
-        assert!(text(&panel, 80).contains("Edit authentication"));
-        keys(&mut panel, b"\r");
         let screen = text(&panel, 80);
-        for needle in [
-            "Connect and trust server \"remote\"?",
-            "Endpoint: https://docs.example.org/mcp",
-            "Authentication: Bearer token from DOCS_TOKEN",
-            "Cancel",
-        ] {
-            assert!(screen.contains(needle), "{needle}\n{screen}");
-        }
+        assert!(screen.contains("Edit authentication"), "{screen}");
+        assert!(screen.contains("Connect"), "{screen}");
+        assert!(screen.contains("Start and discover tools"), "{screen}");
+        // Selecting Connect runs directly without a confirmation modal.
         keys(&mut panel, b"\r");
-        assert!(backend.state.lock().unwrap().connects.is_empty());
         assert_eq!(panel.pages.last(), Some(&Page::Actions));
-        keys(&mut panel, b"\r");
-        keys(&mut panel, b"\x1b[B");
-        keys(&mut panel, b"\r");
         wait(&mut panel);
         assert_eq!(backend.state.lock().unwrap().connects, ["remote"]);
         assert!(!panel.take_mcp_change());
+
+        // Ready or Failed servers show Reconnect and also run directly.
+        backend.state.lock().unwrap().servers[0].state = ServerState::Failed {
+            reason: "timeout".into(),
+        };
+        backend.bump();
+        panel.poll();
+        let screen = text(&panel, 80);
+        assert!(screen.contains("Reconnect"), "{screen}");
+        assert!(screen.contains("Discover tools again"), "{screen}");
+        keys(&mut panel, b"\r");
+        assert_eq!(panel.pages.last(), Some(&Page::Actions));
+        wait(&mut panel);
+        assert_eq!(backend.state.lock().unwrap().connects, ["remote", "remote"]);
     }
 
     #[test]
@@ -3969,7 +4719,10 @@ mod tests {
 
     #[test]
     fn conflict_retains_the_draft_and_offers_reload_or_cancel() {
-        let backend = FakeMcp::new().with_draft(draft("docs")).set_conflict(true);
+        let mut existing = draft("docs");
+        existing.cwd = Some("/tmp/docs-work".into());
+        existing.always_loaded = true;
+        let backend = FakeMcp::new().with_draft(existing).set_conflict(true);
         let mut panel = open(&backend, DeepLink::Edit("docs".into()));
         {
             let editor = panel.editor.as_mut().unwrap();
@@ -3977,6 +4730,9 @@ mod tests {
             editor.enter_step();
             editor.dirty = true;
         }
+        let review = text(&panel, 80);
+        assert!(review.contains("Working directory: /tmp/docs-work"));
+        assert!(review.contains("Always loaded: yes"));
         keys(&mut panel, b"\r");
         wait(&mut panel);
         assert_eq!(panel.pages.last(), Some(&Page::Confirm));
@@ -3995,7 +4751,10 @@ mod tests {
         keys(&mut panel, b"\r");
         wait(&mut panel);
         assert!(panel.editor.is_none());
-        assert_eq!(backend.state.lock().unwrap().saved.len(), 1);
+        let saved = backend.state.lock().unwrap().saved.clone();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].cwd.as_deref(), Some("/tmp/docs-work"));
+        assert!(saved[0].always_loaded);
         assert_eq!(panel.status.as_deref(), Some("Saved docs"));
     }
 
@@ -4028,83 +4787,6 @@ mod tests {
     }
 
     #[test]
-    fn approval_view_shows_review_details_and_denies_by_default() {
-        let backend = FakeMcp::new();
-        let view = approval_view(7, Instant::now() + Duration::from_secs(30));
-        backend.set_approval(Some(view.clone()));
-        let mut panel = ApprovalPanel::new(backend.clone(), view);
-        assert_eq!(panel.id(), 7);
-        assert!(!panel.gone());
-        let screen = panel.lines(80).join("\n");
-        for needle in [
-            "MCP tool approval",
-            "Server: docs",
-            "Tool: search",
-            "Alias: mcp__docs__abc",
-            "Destination: https://docs.example.org/mcp",
-            "Generation: 3",
-            "{\"q\":\"x\"}",
-            "Deny",
-            "Approve",
-            "Expires in",
-        ] {
-            assert!(screen.contains(needle), "{needle}\n{screen}");
-        }
-        let (outcome, _) = panel.input_bytes(b"\r");
-        assert_eq!(outcome, PanelOutcome::Close);
-        assert_eq!(backend.state.lock().unwrap().decisions, [(7, false)]);
-        let _ = panel.input_bytes(b"\r");
-        assert_eq!(backend.state.lock().unwrap().decisions.len(), 1);
-    }
-
-    #[test]
-    fn approval_enter_after_down_approves_and_deferred_escape_denies() {
-        let backend = FakeMcp::new();
-        let view = approval_view(9, Instant::now() + Duration::from_secs(30));
-        backend.set_approval(Some(view.clone()));
-        let mut panel = ApprovalPanel::new(backend.clone(), view);
-        let (outcome, _) = panel.input_bytes(b"\x1b[B\r");
-        assert_eq!(outcome, PanelOutcome::Close);
-        assert_eq!(backend.state.lock().unwrap().decisions, [(9, true)]);
-
-        let view = approval_view(10, Instant::now() + Duration::from_secs(30));
-        backend.set_approval(Some(view.clone()));
-        let mut panel = ApprovalPanel::new(backend.clone(), view);
-        let (outcome, _) = panel.input_bytes(b"\x1b");
-        assert_eq!(outcome, PanelOutcome::Open);
-        assert!(panel.escape_pending());
-        let (outcome, handled) = panel.expire_escape();
-        assert!(handled);
-        assert_eq!(outcome, PanelOutcome::Close);
-        assert_eq!(
-            backend.state.lock().unwrap().decisions.last(),
-            Some(&(10, false))
-        );
-    }
-
-    #[test]
-    fn approval_view_closes_when_the_head_is_replaced_or_removed() {
-        let backend = FakeMcp::new();
-        let view = approval_view(7, Instant::now() + Duration::from_secs(30));
-        backend.set_approval(Some(view.clone()));
-        let mut panel = ApprovalPanel::new(backend.clone(), view);
-        assert!(!panel.gone());
-        assert!(!panel.refresh());
-        backend.set_approval(Some(approval_view(
-            8,
-            Instant::now() + Duration::from_secs(30),
-        )));
-        assert!(panel.gone());
-        assert!(panel.refresh());
-        assert!(!panel.refresh());
-        assert!(backend.state.lock().unwrap().decisions.is_empty());
-
-        let view = approval_view(11, Instant::now() + Duration::from_secs(0));
-        let panel = ApprovalPanel::new(backend.clone(), view);
-        assert!(panel.gone());
-    }
-
-    #[test]
     fn panels_render_at_narrow_widths_without_panicking() {
         let backend = FakeMcp::new()
             .with_server("docs", Transport::Http, ServerState::Ready { tools: 2 })
@@ -4120,13 +4802,6 @@ mod tests {
                 let _ = panel.lines(width);
                 let _ = panel.desired_height_at(width);
             }
-        }
-        let view = approval_view(12, Instant::now() + Duration::from_secs(30));
-        backend.set_approval(Some(view.clone()));
-        let panel = ApprovalPanel::new(backend.clone(), view);
-        for width in [0, 1, 2, 8, 20, 40] {
-            let _ = panel.lines(width);
-            let _ = panel.desired_height_at(width);
         }
     }
 
@@ -4241,32 +4916,6 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_or_replaced_approval_can_never_be_approved() {
-        let backend = FakeMcp::new();
-        let view = approval_view(21, Instant::now() + Duration::from_secs(30));
-        backend.set_approval(Some(view.clone()));
-        let mut panel = ApprovalPanel::new(backend.clone(), view);
-        // The head is revoked and replaced before the user confirms.
-        backend.set_approval(Some(approval_view(
-            22,
-            Instant::now() + Duration::from_secs(30),
-        )));
-        let (outcome, _) = panel.input_bytes(b"\x1b[B\r");
-        assert_eq!(outcome, PanelOutcome::Close);
-        assert_eq!(backend.state.lock().unwrap().decisions, [(21, false)]);
-
-        let expired = approval_view(23, Instant::now());
-        backend.set_approval(Some(expired.clone()));
-        let mut panel = ApprovalPanel::new(backend.clone(), expired);
-        let (outcome, _) = panel.input_bytes(b"\x1b[B\r");
-        assert_eq!(outcome, PanelOutcome::Close);
-        assert_eq!(
-            backend.state.lock().unwrap().decisions.last(),
-            Some(&(23, false))
-        );
-    }
-
-    #[test]
     fn entering_a_list_step_starts_at_its_first_row() {
         let backend = FakeMcp::new();
         let mut panel = open(&backend, DeepLink::Add { name: None });
@@ -4295,9 +4944,12 @@ mod tests {
     impl McpPanel {
         fn login_secret_len(&self) -> usize {
             match &self.login {
-                Some(LoginPage::Token { secret, .. } | LoginPage::ChildToken { secret, .. }) => {
-                    secret.masked().chars().count()
-                }
+                Some(
+                    LoginPage::Token { secret, .. }
+                    | LoginPage::ChildToken { secret, .. }
+                    | LoginPage::HeaderToken { secret, .. },
+                ) => secret.masked().chars().count(),
+                Some(LoginPage::OAuth { callback, .. }) => callback.masked().chars().count(),
                 _ => 0,
             }
         }
@@ -4319,18 +4971,26 @@ mod tests {
             "Select authentication",
             "No authentication",
             "Bearer token from environment",
-            "Saved token (OS keyring)",
+            "Saved token",
             "OAuth (browser)",
-            "Sign in with a token kept in the OS keyring",
+            "Sign in with a token kept in the credential store",
         ] {
             assert!(screen.contains(needle), "{needle}\n{screen}");
         }
-        // Saved token advances straight to Options without a text page.
+        // Saved token walks optional AuthHeader and AuthPrefix, then Headers/HeaderEnv.
         keys(&mut panel, b"\x1b[B\x1b[B\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::AuthHeader);
+        keys(&mut panel, b"\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::AuthPrefix);
+        keys(&mut panel, b"\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::Headers);
+        keys(&mut panel, b"\x1b[F\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::HeaderEnv);
+        keys(&mut panel, b"\x1b[F\r");
         assert_eq!(panel.editor.as_ref().unwrap().step, Step::Options);
         assert_eq!(
             panel.editor.as_ref().unwrap().session.draft.auth,
-            DraftAuth::Stored
+            DraftAuth::stored()
         );
 
         let mut panel = open(&backend, DeepLink::Auth("docs".into()));
@@ -4356,19 +5016,42 @@ mod tests {
         );
         backend.state.lock().unwrap().invalid.clear();
         keys(&mut panel, b"\x03nexi-client\r");
+        assert_eq!(
+            panel.editor.as_ref().unwrap().step,
+            Step::AuthClientSecretEnv
+        );
+        keys(&mut panel, b"CLIENT_SECRET\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::AuthScopes);
+        keys(&mut panel, b"read write\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::AuthCallbackPort);
+        keys(&mut panel, b"8765\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::AuthLoginTimeout);
+        keys(&mut panel, b"120\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::Headers);
+        keys(&mut panel, b"\x1b[F\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::HeaderEnv);
+        keys(&mut panel, b"\x1b[F\r");
         assert_eq!(panel.editor.as_ref().unwrap().step, Step::Options);
         assert_eq!(
             panel.editor.as_ref().unwrap().session.draft.auth,
             DraftAuth::OAuth {
-                client_id: "nexi-client".into()
+                client_id: "nexi-client".into(),
+                client_secret_env: "CLIENT_SECRET".into(),
+                scopes: "read write".into(),
+                callback_port: "8765".into(),
+                login_timeout_secs: "120".into(),
             }
         );
-        // Review names the next step, and saving offers sign-in directly.
+        // Review names the next step and OAuth options, and saving offers sign-in directly.
         keys(&mut panel, b"\x1b[F\r");
         assert_eq!(panel.editor.as_ref().unwrap().step, Step::Review);
         let screen = text(&panel, 80);
         for needle in [
             "Authentication: OAuth (browser), client nexi-client",
+            "Client secret env: CLIENT_SECRET",
+            "Scopes: read write",
+            "Callback port: 8765",
+            "Login timeout: 120s",
             "Next: save, then run /mcp login docs to sign in through the browser.",
         ] {
             assert!(screen.contains(needle), "{needle}\n{screen}");
@@ -4389,7 +5072,7 @@ mod tests {
     fn saved_token_login_masks_input_and_never_leaks_the_token() {
         let backend = FakeMcp::new()
             .with_server("docs", Transport::Http, ServerState::Untrusted)
-            .with_draft(http_draft("docs", DraftAuth::Stored))
+            .with_draft(http_draft("docs", DraftAuth::stored()))
             .with_login("docs", LoginMode::StoredToken, LoginState::NotSignedIn);
         let mut panel = open(&backend, DeepLink::Login("docs".into()));
         assert_eq!(panel.pages.last(), Some(&Page::Login));
@@ -4398,7 +5081,7 @@ mod tests {
             "MCP servers / docs / Sign in",
             "Enter token",
             "Endpoint: https://docs.example.org/mcp",
-            "Authentication: Saved token (OS keyring)",
+            "Authentication: Saved token",
             "enter save    esc cancel",
         ] {
             assert!(screen.contains(needle), "{needle}\n{screen}");
@@ -4456,15 +5139,19 @@ mod tests {
         wait(&mut panel);
         assert_eq!(panel.status.as_deref(), Some("token rejected by server"));
         assert!(!text(&panel, 80).contains(canary));
-        // A failed sign-in returns to the list with the safe error; it never
-        // leaves a stray confirmation page open.
+        // A failed sign-in keeps the masked page open with the safe error
+        // (matching ChildToken) so the user can retry or press Esc.
+        assert_eq!(panel.pages.last(), Some(&Page::Login));
+        assert_eq!(panel.login_secret_len(), 0);
+        keys(&mut panel, b"\x1b");
+        panel.expire_escape();
         assert_eq!(panel.pages.last(), Some(&Page::List));
         // A configuration change while typing dismisses the stale entry.
         backend.state.lock().unwrap().fail_login = None;
         let mut panel = open(&backend, DeepLink::Login("docs".into()));
         keys(&mut panel, canary.as_bytes());
         backend.with_draft({
-            let mut changed = http_draft("docs", DraftAuth::Stored);
+            let mut changed = http_draft("docs", DraftAuth::stored());
             changed.url = "https://other.example.org/mcp".into();
             changed
         });
@@ -4481,7 +5168,7 @@ mod tests {
     fn masked_entry_handles_terminal_key_variants() {
         let backend = FakeMcp::new()
             .with_server("docs", Transport::Http, ServerState::Untrusted)
-            .with_draft(http_draft("docs", DraftAuth::Stored))
+            .with_draft(http_draft("docs", DraftAuth::stored()))
             .with_login("docs", LoginMode::StoredToken, LoginState::NotSignedIn);
         let mut panel = open(&backend, DeepLink::Login("docs".into()));
         keys(&mut panel, b"abc");
@@ -4529,10 +5216,7 @@ mod tests {
     fn login_without_saved_auth_explains_the_next_step() {
         let backend = FakeMcp::new()
             .with_server("beta", Transport::Http, ServerState::Untrusted)
-            .with_draft(http_draft(
-                "beta",
-                DraftAuth::BearerEnv("BETA_TOKEN".into()),
-            ));
+            .with_draft(http_draft("beta", DraftAuth::bearer_env("BETA_TOKEN")));
         let panel = open(&backend, DeepLink::Login("beta".into()));
         assert_eq!(panel.pages.last(), Some(&Page::List));
         assert!(
@@ -4571,12 +5255,7 @@ mod tests {
     fn oauth_login_confirms_then_shows_url_fallback_and_cancels() {
         let backend = FakeMcp::new()
             .with_server("docs", Transport::Http, ServerState::Untrusted)
-            .with_draft(http_draft(
-                "docs",
-                DraftAuth::OAuth {
-                    client_id: String::new(),
-                },
-            ))
+            .with_draft(http_draft("docs", DraftAuth::oauth("")))
             .with_login(
                 "docs",
                 LoginMode::OAuth { client_id: None },
@@ -4614,10 +5293,11 @@ mod tests {
             "Waiting for browser sign-in…",
             "Open this URL in your browser:",
             "https://auth.example.org/authorize?state=abc",
+            "Browser opened — finish sign-in there.",
             "Resource: https://docs.example.org/mcp",
             "Issuer: https://issuer.example.org",
             "Scopes: openid profile",
-            "esc cancel",
+            "c copy URL · Tab paste callback · Esc cancel",
         ] {
             assert!(screen.contains(needle), "{needle}\n{screen}");
         }
@@ -4642,14 +5322,38 @@ mod tests {
         assert_eq!(panel.status.as_deref(), Some("Sign-in cancelled for docs"));
         assert_eq!(panel.pages.last(), Some(&Page::List));
 
-        // Success surfaces once and consumes the run.
-        let mut panel = open(&backend, DeepLink::Login("docs".into()));
+        // Success surfaces once, consumes the run, and refreshes Actions/list.
+        let mut panel = open(&backend, DeepLink::List);
+        keys(&mut panel, b"\r");
+        assert_eq!(panel.pages.last(), Some(&Page::Actions));
+        let sign_in_idx = panel
+            .actions
+            .rows
+            .iter()
+            .position(|row| row.label == "Sign in")
+            .unwrap();
+        panel.actions.selected = sign_in_idx;
+        keys(&mut panel, b"\r");
+        assert_eq!(panel.pages.last(), Some(&Page::Confirm));
         keys(&mut panel, b"\x1b[B\r");
+        assert_eq!(panel.pages.last(), Some(&Page::Login));
         backend.finish_oauth("docs", Ok(()));
         panel.poll();
         assert_eq!(panel.status.as_deref(), Some("Signed in to docs"));
-        assert_eq!(panel.pages.last(), Some(&Page::List));
+        assert_eq!(panel.pages.last(), Some(&Page::Actions));
         assert!(panel.backend.oauth_view("docs").is_none());
+        let actions_screen = text(&panel, 80);
+        assert!(actions_screen.contains("Sign in again"), "{actions_screen}");
+        assert!(actions_screen.contains("Sign out"), "{actions_screen}");
+        assert_eq!(
+            panel
+                .servers
+                .iter()
+                .find(|s| s.name == "docs")
+                .unwrap()
+                .login,
+            LoginState::SignedIn { expires_at: None }
+        );
 
         // Failure shows only the sanitized reason.
         let mut panel = open(&backend, DeepLink::Login("docs".into()));
@@ -4679,7 +5383,7 @@ mod tests {
     fn logout_confirms_defaults_to_cancel_and_reports_the_outcome() {
         let backend = FakeMcp::new()
             .with_server("docs", Transport::Http, ServerState::Untrusted)
-            .with_draft(http_draft("docs", DraftAuth::Stored))
+            .with_draft(http_draft("docs", DraftAuth::stored()))
             .with_login(
                 "docs",
                 LoginMode::StoredToken,
@@ -4693,7 +5397,7 @@ mod tests {
             "Cancel",
             "Sign out",
             "Endpoint: https://docs.example.org/mcp",
-            "Authentication: Saved token (OS keyring)",
+            "Authentication: Saved token",
         ] {
             assert!(screen.contains(needle), "{needle}\n{screen}");
         }
@@ -4907,7 +5611,7 @@ mod tests {
         // The sign-out prompt and its URL-like endpoint stay visible as well.
         let backend = FakeMcp::new()
             .with_server("docs", Transport::Http, ServerState::Untrusted)
-            .with_draft(http_draft("docs", DraftAuth::Stored))
+            .with_draft(http_draft("docs", DraftAuth::stored()))
             .with_login(
                 "docs",
                 LoginMode::StoredToken,
@@ -4975,7 +5679,7 @@ mod tests {
         let reason = "OS credential store is unavailable: secret-tool lookup failed";
         let backend = FakeMcp::new()
             .with_server("docs", Transport::Http, ServerState::Untrusted)
-            .with_draft(http_draft("docs", DraftAuth::Stored))
+            .with_draft(http_draft("docs", DraftAuth::stored()))
             .with_login(
                 "docs",
                 LoginMode::StoredToken,
@@ -4997,12 +5701,7 @@ mod tests {
     fn oauth_pending_page_keeps_the_url_visible_at_narrow_heights() {
         let backend = FakeMcp::new()
             .with_server("docs", Transport::Http, ServerState::Untrusted)
-            .with_draft(http_draft(
-                "docs",
-                DraftAuth::OAuth {
-                    client_id: String::new(),
-                },
-            ))
+            .with_draft(http_draft("docs", DraftAuth::oauth("")))
             .with_login(
                 "docs",
                 LoginMode::OAuth { client_id: None },
@@ -5041,10 +5740,7 @@ mod tests {
     fn list_status_and_hint_stay_visible_at_short_heights() {
         let mut backend = FakeMcp::new()
             .with_server("beta", Transport::Http, ServerState::Untrusted)
-            .with_draft(http_draft(
-                "beta",
-                DraftAuth::BearerEnv("BETA_TOKEN".into()),
-            ));
+            .with_draft(http_draft("beta", DraftAuth::bearer_env("BETA_TOKEN")));
         for name in ["alpha", "gamma", "delta", "epsilon", "zeta", "eta"] {
             backend = backend.with_server(name, Transport::Http, ServerState::Untrusted);
         }
@@ -5066,5 +5762,239 @@ mod tests {
                 "rows={rows}\n{screen}"
             );
         }
+    }
+
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for inner in chars.by_ref() {
+                    if ('@'..='~').contains(&inner) {
+                        break;
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn oauth_long_url_wraps_without_truncation_and_supports_manual_callback_and_browser_states() {
+        let backend = FakeMcp::new()
+            .with_server("docs", Transport::Http, ServerState::Untrusted)
+            .with_draft(http_draft("docs", DraftAuth::oauth("")))
+            .with_login(
+                "docs",
+                LoginMode::OAuth { client_id: None },
+                LoginState::NotSignedIn,
+            );
+        let mut panel = open(&backend, DeepLink::Login("docs".into()));
+        keys(&mut panel, b"\x1b[B\r");
+        let tail: String = (0..620)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let long_url = format!("https://auth.example.org/authorize?state={tail}&end=ok");
+        assert!(long_url.len() > 650);
+        backend.set_oauth_progress("docs", Some(long_url.clone()));
+        backend.set_oauth_browser("docs", true, false);
+        panel.poll();
+        let screen = strip_ansi(&text(&panel, 60));
+        assert!(
+            screen.contains("Could not open browser — open the URL above."),
+            "{screen}"
+        );
+        // Joining the wrapped URL lines reproduces the exact full URL without ellipsis.
+        let url_lines: Vec<&str> = screen
+            .lines()
+            .skip_while(|line| !line.contains("Open this URL"))
+            .skip(1)
+            .take_while(|line| !line.contains("Could not open browser"))
+            .map(str::trim)
+            .collect();
+        assert!(url_lines.len() > 8, "expected wrapped URL: {url_lines:?}");
+        assert_eq!(url_lines.concat(), long_url);
+
+        // Skipped browser state renders cleanly.
+        backend.set_oauth_browser("docs", false, false);
+        panel.poll();
+        let screen = strip_ansi(&text(&panel, 80));
+        assert!(
+            screen.contains("Browser skipped — open the URL above."),
+            "{screen}"
+        );
+
+        // Tab opens masked callback paste input; Enter submits it without echoing.
+        keys(&mut panel, b"\t");
+        let screen = strip_ansi(&text(&panel, 80));
+        assert!(screen.contains("Paste callback URL (hidden):"), "{screen}");
+        let callback = "http://127.0.0.1:8765/callback?code=secret-code-77&state=xyz";
+        keys(&mut panel, callback.as_bytes());
+        let screen = strip_ansi(&text(&panel, 80));
+        assert!(!screen.contains("secret-code-77"), "{screen}");
+        assert!(screen.contains('•'), "{screen}");
+        assert!(!format!("{:?}", panel.login).contains("secret-code-77"));
+        keys(&mut panel, b"\r");
+        assert_eq!(
+            backend.state.lock().unwrap().oauth_callbacks,
+            [("docs".to_owned(), callback.to_owned())]
+        );
+        assert!(
+            panel
+                .status
+                .as_deref()
+                .unwrap_or("")
+                .contains("Callback submitted"),
+            "{:?}",
+            panel.status
+        );
+    }
+
+    #[test]
+    fn stored_header_login_and_secondary_action_mask_values_and_update_state() {
+        // Primary: auth = None with two @stored headers.
+        let mut api = http_draft("api", DraftAuth::None);
+        api.headers = vec![
+            ("X-API-Key".into(), "@stored".into()),
+            ("X-Org-Secret".into(), "@stored".into()),
+        ];
+        let backend = FakeMcp::new()
+            .with_server("api", Transport::Http, ServerState::Untrusted)
+            .with_draft(api)
+            .with_login(
+                "api",
+                LoginMode::StoredHeaders(vec!["X-API-Key".into(), "X-Org-Secret".into()]),
+                LoginState::NotSignedIn,
+            );
+        let mut panel = open(&backend, DeepLink::Login("api".into()));
+        let screen = strip_ansi(&text(&panel, 80));
+        assert!(screen.contains("Select stored header"), "{screen}");
+        assert!(screen.contains("X-API-Key"), "{screen}");
+        keys(&mut panel, b"\r");
+        let screen = strip_ansi(&text(&panel, 80));
+        assert!(screen.contains("Value for header X-API-Key"), "{screen}");
+        keys(&mut panel, b"hdr-secret-11\r");
+        let screen_before = strip_ansi(&text(&panel, 80));
+        assert!(!screen_before.contains("hdr-secret-11"));
+        wait(&mut panel);
+        assert_eq!(
+            backend.state.lock().unwrap().header_tokens,
+            [("api".into(), "X-API-Key".into(), "hdr-secret-11".into())]
+        );
+        assert!(
+            panel
+                .status
+                .as_deref()
+                .unwrap_or("")
+                .contains("Saved header X-API-Key")
+        );
+        // Second header remains missing so the picker stays open.
+        keys(&mut panel, b"\x1b[B\r");
+        keys(&mut panel, b"hdr-secret-22\r");
+        wait(&mut panel);
+        assert_eq!(panel.pages.last(), Some(&Page::List));
+        assert_eq!(panel.status.as_deref(), Some("Signed in to api"));
+
+        // Secondary: auth = Stored plus a single @stored header exposes `Set stored header`.
+        let mut dual = http_draft("dual", DraftAuth::stored());
+        dual.headers = vec![("X-Extra".into(), "@stored".into())];
+        let backend = FakeMcp::new()
+            .with_server("dual", Transport::Http, ServerState::Untrusted)
+            .with_draft(dual)
+            .with_login("dual", LoginMode::StoredToken, LoginState::NotSignedIn)
+            .with_stored_headers("dual", vec![("X-Extra".into(), false)]);
+        let mut panel = open(&backend, DeepLink::List);
+        keys(&mut panel, b"\r");
+        let screen = strip_ansi(&text(&panel, 80));
+        assert!(screen.contains("Set stored header"), "{screen}");
+        assert!(screen.contains("0/1 stored"), "{screen}");
+        let idx = panel
+            .actions
+            .rows
+            .iter()
+            .position(|row| row.label == "Set stored header")
+            .unwrap();
+        panel.actions.selected = idx;
+        keys(&mut panel, b"\r");
+        assert!(strip_ansi(&text(&panel, 80)).contains("Value for header X-Extra"));
+        keys(&mut panel, b"extra-val\r");
+        wait(&mut panel);
+        assert_eq!(panel.pages.last(), Some(&Page::Actions));
+        let screen = strip_ansi(&text(&panel, 80));
+        assert!(screen.contains("1/1 stored"), "{screen}");
+        assert!(screen.contains("Sign out"), "{screen}");
+    }
+
+    #[test]
+    fn custom_auth_header_prefix_and_headers_editor_hide_literal_values_and_lock_edit_name() {
+        let backend = FakeMcp::new()
+            .with_server("svc", Transport::Http, ServerState::Untrusted)
+            .with_draft(http_draft("svc", DraftAuth::None))
+            .with_store_label("file (/tmp/nexi-agent/mcp-auth/credentials.json)");
+        let panel = open(&backend, DeepLink::List);
+        let list_narrow = strip_ansi(&text(&panel, 36));
+        assert!(list_narrow.contains("credentials.json"), "{list_narrow}");
+
+        // Edit locks the server name to read-only.
+        let mut panel = open(&backend, DeepLink::Edit("svc".into()));
+        let screen = strip_ansi(&text(&panel, 80));
+        assert!(screen.contains("Rename by removing and adding"), "{screen}");
+        keys(&mut panel, b"other\x7f\r");
+        assert_eq!(panel.editor.as_ref().unwrap().session.draft.name, "svc");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::Transport);
+
+        // Configure BearerEnv with custom header/prefix, literal + @stored header, and header_env.
+        let mut panel = open(&backend, DeepLink::Auth("svc".into()));
+        keys(&mut panel, b"\x1b[B\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::AuthSource);
+        keys(&mut panel, b"SVC_KEY\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::AuthHeader);
+        keys(&mut panel, b"X-API-Key\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::AuthPrefix);
+        keys(&mut panel, b"Token \r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::Headers);
+        keys(&mut panel, b"\r");
+        keys(&mut panel, b"X-Tenant=lit-secret-999");
+        let typing = strip_ansi(&text(&panel, 80));
+        assert!(!typing.contains("lit-secret-999"), "{typing}");
+        assert!(typing.contains("X-Tenant=•"), "{typing}");
+        keys(&mut panel, b"\r");
+        // Selection stays on `+ Add header` after inserting a row.
+        keys(&mut panel, b"\r");
+        keys(&mut panel, b"X-Stored=@stored\r");
+        let headers_screen = strip_ansi(&text(&panel, 80));
+        assert!(
+            headers_screen.contains("X-Tenant (set)"),
+            "{headers_screen}"
+        );
+        assert!(
+            !headers_screen.contains("lit-secret-999"),
+            "{headers_screen}"
+        );
+        assert!(
+            headers_screen.contains("X-Stored ← @stored"),
+            "{headers_screen}"
+        );
+        // Continue to HeaderEnv.
+        keys(&mut panel, b"\x1b[F\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::HeaderEnv);
+        keys(&mut panel, b"\rX-Region=REGION_ENV\r");
+        keys(&mut panel, b"\x1b[F\r");
+        assert_eq!(panel.editor.as_ref().unwrap().step, Step::Options);
+        keys(&mut panel, b"\x1b[F\r");
+        let review = strip_ansi(&text(&panel, 80));
+        for needle in [
+            "Auth header: X-API-Key",
+            "Auth prefix: \"Token \"",
+            "Header: X-Tenant (set)",
+            "Header: X-Stored ← @stored",
+            "Header: X-Region=REGION_ENV",
+        ] {
+            assert!(review.contains(needle), "{needle}\n{review}");
+        }
+        assert!(!review.contains("lit-secret-999"), "{review}");
     }
 }

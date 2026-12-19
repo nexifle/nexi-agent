@@ -19,6 +19,15 @@ pub struct StreamingCall {
     pub bytes: usize,
 }
 
+/// Bounded in-memory breakdown payload for one MCP tool call.
+/// Kept out of team logs and session journals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpDetail {
+    pub label: Option<String>,
+    pub params: String,
+    pub output: String,
+}
+
 /// Progress is local to the transcript. Keep command output out of team logs.
 #[derive(Debug, PartialEq)]
 pub enum Progress {
@@ -38,6 +47,7 @@ pub enum Progress {
         target: String,
     },
     ExecOutput(String),
+    McpDetail(McpDetail),
     Finished {
         error: Option<String>,
         name: Option<&'static str>,
@@ -67,6 +77,69 @@ pub(super) struct Calls {
 }
 
 const MAX_PARTIAL_TARGET_BYTES: usize = 4096;
+const MAX_MCP_DETAIL_BYTES: usize = 64 * 1024;
+const MCP_TRUNCATION_MARKER: &str = "\n[truncated]";
+
+fn is_mcp_call(name: &str) -> bool {
+    name == crate::mcp::manager::TOOLBOX || name.starts_with(crate::mcp::manager::PREFIX)
+}
+
+fn truncate_detail(text: String) -> String {
+    if text.len() <= MAX_MCP_DETAIL_BYTES {
+        return text;
+    }
+    let mut end = MAX_MCP_DETAIL_BYTES.saturating_sub(MCP_TRUNCATION_MARKER.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].to_owned();
+    out.push_str(MCP_TRUNCATION_MARKER);
+    out
+}
+
+fn format_duration(elapsed: std::time::Duration) -> String {
+    let ms = elapsed.as_millis();
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1}s", elapsed.as_secs_f64())
+    }
+}
+
+fn format_mcp_params(raw: &str) -> String {
+    let formatted = if raw.len() <= MAX_MCP_DETAIL_BYTES
+        && let Ok(val) = serde_json::from_str::<Value>(raw)
+    {
+        serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw.trim().to_owned())
+    } else {
+        raw.trim().to_owned()
+    };
+    truncate_detail(formatted)
+}
+
+fn format_mcp_output(raw: &str) -> String {
+    let formatted = if raw.len() <= MAX_MCP_DETAIL_BYTES
+        && let Ok(val) = serde_json::from_str::<Value>(raw)
+    {
+        serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw.to_owned())
+    } else {
+        raw.to_owned()
+    };
+    truncate_detail(formatted)
+}
+
+fn build_mcp_label(base: &str, is_error: bool, elapsed: std::time::Duration) -> Option<String> {
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    let clean_base = base.trim();
+    if !clean_base.is_empty() {
+        parts.push(clean_base.to_owned());
+    }
+    if is_error {
+        parts.push("failed".to_owned());
+    }
+    parts.push(format_duration(elapsed));
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
 
 enum TargetSpec {
     Field(&'static str),
@@ -74,6 +147,45 @@ enum TargetSpec {
     /// Sanitized provenance instead of a model argument: an MCP alias never
     /// shows an argument value as its transcript target.
     Name,
+    /// Deferred MCP proxy tool (`search`, `open`, `run`).
+    Toolbox,
+}
+
+fn toolbox_target(args: &Value) -> String {
+    if let Some(tool) = args["run"].as_str() {
+        let clean = crate::mcp::protocol::sanitize_line(tool, 64);
+        if let Some(server) = args["server"].as_str().filter(|s| !s.trim().is_empty()) {
+            let server = crate::mcp::protocol::sanitize_line(server, 32);
+            return format!("run {server}/{clean}");
+        }
+        return format!("run {clean}");
+    }
+    if let Some(tool) = args["open"].as_str() {
+        return format!("open {}", crate::mcp::protocol::sanitize_line(tool, 64));
+    }
+    if let Some(query) = args["search"].as_str() {
+        return format!(
+            "search \"{}\"",
+            crate::mcp::protocol::sanitize_line(query, 48)
+        );
+    }
+    "toolbox".to_owned()
+}
+
+fn toolbox_streaming_target(raw: &str) -> String {
+    if let Some(tool) = extract_partial_json_string(raw, "run") {
+        return format!("run {}", crate::mcp::protocol::sanitize_line(&tool, 64));
+    }
+    if let Some(tool) = extract_partial_json_string(raw, "open") {
+        return format!("open {}", crate::mcp::protocol::sanitize_line(&tool, 64));
+    }
+    if let Some(query) = extract_partial_json_string(raw, "search") {
+        return format!(
+            "search \"{}\"",
+            crate::mcp::protocol::sanitize_line(&query, 48)
+        );
+    }
+    String::new()
 }
 
 // Only expose known operation names and counts, never provider-supplied text.
@@ -114,6 +226,9 @@ fn edit_summary(name: &str, args: &Value) -> Option<String> {
 fn target_spec(name: &str) -> TargetSpec {
     if name.starts_with(crate::mcp::manager::PREFIX) {
         return TargetSpec::Name;
+    }
+    if name == crate::mcp::manager::TOOLBOX {
+        return TargetSpec::Toolbox;
     }
     match name {
         "exec" => TargetSpec::Field("command"),
@@ -495,6 +610,7 @@ impl Calls {
                         // The frozen catalog only exists once the turn is built,
                         // so a preview shows the reserved alias itself.
                         TargetSpec::Name => call.name.clone(),
+                        TargetSpec::Toolbox => toolbox_streaming_target(&call.arguments),
                     }
                 } else {
                     String::new()
@@ -654,7 +770,10 @@ impl Calls {
                 TargetSpec::Name => tools
                     .mcp_provenance(&call.name)
                     .unwrap_or_else(|| call.name.clone()),
+                TargetSpec::Toolbox => toolbox_target(&args),
             };
+            let mcp_call = is_mcp_call(&call.name);
+            let mcp_fallback_target = mcp_call.then(|| target.clone());
             notify(Progress::Started {
                 edit_ops: edit_summary(&call.name, &args),
                 name: call.name.clone(),
@@ -668,6 +787,7 @@ impl Calls {
                     prepared = prepare_reads(&tools.root, &calls[index..]).into_iter();
                 }
             }
+            let mcp_started_at = mcp_call.then(std::time::Instant::now);
             let executed = match prepared.next().flatten() {
                 Some(source) => Executed {
                     output: tools.finish_read(&call.id, args.clone(), source),
@@ -729,6 +849,19 @@ impl Calls {
             };
             if call.name == "exec" {
                 notify(Progress::ExecOutput(exec_body(result.content()).to_owned()))?;
+            } else if let Some(started_at) = mcp_started_at {
+                let base = if call.name.starts_with(crate::mcp::manager::PREFIX) {
+                    tools.mcp_provenance(&call.name)
+                } else {
+                    tools.mcp_call_provenance(&call.id)
+                }
+                .or(mcp_fallback_target)
+                .unwrap_or_default();
+                notify(Progress::McpDetail(McpDetail {
+                    label: build_mcp_label(&base, result.is_error(), started_at.elapsed()),
+                    params: format_mcp_params(&call.arguments),
+                    output: format_mcp_output(result.content()),
+                }))?;
             }
             notify(Progress::Finished {
                 error,
@@ -1873,14 +2006,18 @@ mod mcp_tests {
     ) -> Arc<Mutex<Vec<crate::mcp::manager::SeenInvoke>>> {
         let invoked = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let desc = descriptor(ALIAS, "docs", "search", "MCP server `docs`, tool `search`.");
         let catalog = Catalog {
             generation,
-            tools: vec![descriptor(
-                ALIAS,
-                "docs",
-                "search",
-                "MCP server `docs`, tool `search`.",
-            )],
+            tools: vec![desc.clone()],
+            direct_tools: vec![desc],
+            direct_overflow: 0,
+            menu: vec![crate::mcp::toolbox::MenuServer {
+                name: "docs".into(),
+                status: None,
+                tools: vec!["search".into()],
+            }],
+            has_enabled_servers: true,
         };
         tools.mcp = Some(crate::mcp::manager::stub(
             Some(catalog),
@@ -2110,6 +2247,135 @@ mod mcp_tests {
         assert_eq!(
             tools.revision().load(std::sync::atomic::Ordering::SeqCst),
             0
+        );
+    }
+
+    #[test]
+    fn mcp_detail_emits_pretty_json_plain_text_errors_and_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_one = |outcome: Outcome, call_id: &str, name: &str, raw_args: &str| {
+            let mut tools = Tools::new(dir.path()).unwrap();
+            attach(&mut tools, 5, outcome);
+            let mut calls = Calls::default();
+            assert!(calls.chat_delta(&json!({"tool_calls":[{
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": raw_args}
+            }]})));
+            let mut body = json!({"messages":[]});
+            let mut events = Vec::new();
+            calls
+                .run(Api::ChatCompletions, &tools, &mut body, "", false, |ev| {
+                    events.push(ev);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(events.len(), 3, "{events:?}");
+            assert!(matches!(events[0], Progress::Started { .. }));
+            assert!(matches!(events[2], Progress::Finished { .. }));
+            match events.remove(1) {
+                Progress::McpDetail(detail) => detail,
+                other => panic!("expected McpDetail, got {other:?}"),
+            }
+        };
+
+        // Direct MCP alias with JSON params and JSON output.
+        let direct = run_one(
+            Outcome::Completed {
+                text: r#"{"hits":[1,2]}"#.into(),
+                is_error: false,
+            },
+            "c1",
+            ALIAS,
+            r#"{"q":"rust","limit":2}"#,
+        );
+        let label = direct.label.as_deref().unwrap();
+        assert!(label.starts_with("docs/search · "), "{label}");
+        assert!(!label.contains("failed"), "{label}");
+        assert!(label.ends_with(" ms") || label.ends_with('s'), "{label}");
+        assert_eq!(
+            direct.params,
+            serde_json::to_string_pretty(&json!({"q":"rust","limit":2})).unwrap()
+        );
+        assert_eq!(
+            direct.output,
+            serde_json::to_string_pretty(&json!({"hits":[1,2]})).unwrap()
+        );
+
+        // Plain-text error output includes `failed` in label and preserves text.
+        let errored = run_one(
+            Outcome::Completed {
+                text: "upstream timeout\nline 2".into(),
+                is_error: true,
+            },
+            "c2",
+            ALIAS,
+            r#"{"q":"x"}"#,
+        );
+        let err_label = errored.label.as_deref().unwrap();
+        assert!(
+            err_label.starts_with("docs/search · failed · "),
+            "{err_label}"
+        );
+        assert_eq!(errored.output, "upstream timeout\nline 2");
+
+        // `toolbox` `run` resolves bare tool name to `server/tool` provenance.
+        let ran = run_one(
+            Outcome::Completed {
+                text: "ok".into(),
+                is_error: false,
+            },
+            "c3",
+            "toolbox",
+            r#"{"run":"search","arguments":{"q":"hi"}}"#,
+        );
+        let run_label = ran.label.as_deref().unwrap();
+        assert!(run_label.starts_with("docs/search · "), "{run_label}");
+        assert_eq!(ran.output, "ok");
+
+        // `toolbox` `search` keeps the formatted target label and pretty-prints JSON output.
+        let searched = run_one(
+            Outcome::Denied {
+                message: "unused".into(),
+            },
+            "c4",
+            "toolbox",
+            r#"{"search":"docs"}"#,
+        );
+        let search_label = searched.label.as_deref().unwrap();
+        assert!(
+            search_label.starts_with("search \"docs\" · "),
+            "{search_label}"
+        );
+        let parsed: Value = serde_json::from_str(&searched.output).unwrap();
+        assert_eq!(parsed["total"], 1);
+        assert!(searched.output.contains('\n'));
+    }
+
+    #[test]
+    fn mcp_detail_truncates_utf8_safely_at_64_kib_and_formats_durations() {
+        // Multi-byte raw input over 64 KiB.
+        let raw_big = "é".repeat(40_000);
+        let truncated_params = format_mcp_params(&format!("  {raw_big}  "));
+        assert!(truncated_params.len() <= MAX_MCP_DETAIL_BYTES);
+        assert!(truncated_params.ends_with(MCP_TRUNCATION_MARKER));
+
+        // Compact JSON <= 64 KiB whose pretty-printed representation exceeds 64 KiB.
+        let compact = json!({"items": vec!["é"; 10_000]}).to_string();
+        assert!(compact.len() <= MAX_MCP_DETAIL_BYTES);
+        let truncated_pretty = format_mcp_output(&compact);
+        assert!(truncated_pretty.len() <= MAX_MCP_DETAIL_BYTES);
+        assert!(truncated_pretty.ends_with(MCP_TRUNCATION_MARKER));
+
+        // Invalid JSON params fall back to trimmed raw text.
+        assert_eq!(format_mcp_params("  {not-json  "), "{not-json");
+        assert_eq!(
+            format_duration(std::time::Duration::from_millis(42)),
+            "42 ms"
+        );
+        assert_eq!(
+            format_duration(std::time::Duration::from_millis(1500)),
+            "1.5s"
         );
     }
 }

@@ -279,7 +279,7 @@ impl Session {
                 "--image" => paths.push(args.next().context("--image requires a file path")?),
                 "--help" | "-h" => {
                     println!(
-                        "nexi [--resume [ID]] [--model provider/model] [--image FILE]...\nnexi resume [ID]\nnexi mcp list|show|add|auth|enable|disable|remove|test|--help\nResume the latest session in this directory or specify a unique ID prefix.\nManage MCP tool servers in $XDG_CONFIG_HOME/nexi-agent/mcp.toml (default: ~/.config/nexi-agent/mcp.toml).\nModels can read files anywhere with your permissions, change workspace files, and run unrestricted shell commands automatically.\nConfig: $XDG_CONFIG_HOME/nexi-agent/config.toml (default: ~/.config/nexi-agent/config.toml)"
+                        "nexi [--resume [ID]] [--model provider/model] [--image FILE]...\nnexi resume [ID]\nnexi mcp list|show|add|auth|login|logout|credentials|enable|disable|remove|test|--help\nResume the latest session in this directory or specify a unique ID prefix.\nManage MCP tool servers in $XDG_CONFIG_HOME/nexi-agent/mcp.toml (default: ~/.config/nexi-agent/mcp.toml).\nModels can read files anywhere with your permissions, change workspace files, and run unrestricted shell commands automatically.\nConfig: $XDG_CONFIG_HOME/nexi-agent/config.toml (default: ~/.config/nexi-agent/config.toml)"
                     );
                     std::process::exit(0);
                 }

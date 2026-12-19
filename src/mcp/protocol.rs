@@ -21,7 +21,7 @@ mod tools;
 #[cfg(test)]
 mod tests;
 
-pub use alias::{is_valid_alias, tool_alias};
+pub use alias::{is_valid_alias, readable_alias, servers_overlap, tool_alias};
 pub use jsonrpc::{
     RequestId, RpcError, RpcMessage, RpcNotification, RpcPayload, RpcRequest, RpcResponse,
     encode_notification, encode_request, is_recognized_modern_error, parse_message_str,
@@ -52,13 +52,13 @@ pub const MAX_OPERATION_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum JSON nesting depth for peer and outbound payloads.
 pub const MAX_JSON_DEPTH: usize = 32;
 /// Maximum pages followed during one `tools/list` enumeration.
-pub const MAX_PAGES: usize = 16;
+pub const MAX_PAGES: usize = 64;
 /// Maximum tools discovered from one server, before filtering.
-pub const MAX_DISCOVERED_TOOLS: usize = 256;
-/// Maximum MCP tools advertised to the provider from one server.
-pub const MAX_ADVERTISED_TOOLS: usize = 64;
-/// Maximum serialized size of all advertised MCP descriptors (256 KiB).
-pub const MAX_DESCRIPTOR_BYTES: usize = 256 * 1024;
+pub const MAX_DISCOVERED_TOOLS: usize = 2048;
+/// Maximum MCP tools retained in the catalog from one server.
+pub const MAX_ADVERTISED_TOOLS: usize = 2048;
+/// Maximum serialized size of a single tool descriptor (64 KiB).
+pub const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
 /// Maximum serialized size of tool arguments (64 KiB).
 pub const MAX_ARGUMENTS_BYTES: usize = 64 * 1024;
 /// Maximum text returned from a single tool call (64 KiB).

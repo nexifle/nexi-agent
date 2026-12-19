@@ -8,12 +8,13 @@
 use super::crypto::{constant_time_eq, error_code, header_safe};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 const CALLBACK_PATH: &str = "/callback";
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
-const MAX_QUERY_BYTES: usize = 4096;
-const MAX_PARAMS: usize = 32;
+const MAX_QUERY_BYTES: usize = 8192;
+const MAX_PARAMS: usize = 64;
 const MAX_VALUE_BYTES: usize = 8192;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -30,11 +31,24 @@ impl Pending {
     }
 }
 
-/// Bind an ephemeral IPv4 loopback port for the redirect URI.
-pub(crate) fn bind() -> Result<Pending, String> {
-    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .map_err(|_| "could not bind the loopback sign-in callback listener".to_string())?;
-    let port = listener
+/// Bind an IPv4 loopback listener for the redirect URI on `port` (or an
+/// OS-assigned ephemeral port when `None`). Rust's standard `TcpListener::bind`
+/// sets `SO_REUSEADDR` prior to `bind` on Unix without requiring an active
+/// Tokio runtime.
+pub(crate) fn bind_port(port: Option<u16>) -> Result<Pending, String> {
+    let requested = port.unwrap_or(0);
+    let listener =
+        TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, requested))).map_err(|_| {
+            match port {
+                Some(port) => {
+                    format!(
+                        "could not bind the loopback sign-in callback listener on 127.0.0.1:{port}"
+                    )
+                }
+                None => "could not bind the loopback sign-in callback listener".to_string(),
+            }
+        })?;
+    let bound_port = listener
         .local_addr()
         .map_err(|_| "could not read the loopback callback address".to_string())?
         .port();
@@ -43,11 +57,20 @@ pub(crate) fn bind() -> Result<Pending, String> {
         .map_err(|_| "could not configure the loopback callback listener".to_string())?;
     Ok(Pending {
         listener,
-        redirect_uri: format!("http://127.0.0.1:{port}{CALLBACK_PATH}"),
+        redirect_uri: format!("http://127.0.0.1:{bound_port}{CALLBACK_PATH}"),
     })
 }
 
+/// Bind an ephemeral IPv4 loopback port for the redirect URI.
+#[cfg(test)]
+pub(crate) fn bind() -> Result<Pending, String> {
+    bind_port(None)
+}
+
 /// Wait for the authorization response and return the authorization code.
+///
+/// Polls `manual` (when provided) alongside the loopback listener so operators
+/// in headless or SSH sessions can paste the redirected callback URL directly.
 ///
 /// `issuer` is the validated authorization server issuer. RFC 9207 `iss`
 /// handling: when the authorization server advertises
@@ -59,6 +82,7 @@ pub(crate) fn wait(
     issuer: &str,
     iss_parameter_supported: bool,
     deadline: Instant,
+    manual: Option<&Receiver<String>>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     let Pending { listener, .. } = pending;
@@ -68,6 +92,14 @@ pub(crate) fn wait(
         }
         if Instant::now() >= deadline {
             return Err("login timed out".into());
+        }
+        if let Some(receiver) = manual
+            && let Ok(pasted) = receiver.try_recv()
+        {
+            let trimmed = pasted.trim();
+            if !trimmed.is_empty() {
+                return validate_manual_url(trimmed, state, issuer, iss_parameter_supported);
+            }
         }
         let stream = match listener.accept() {
             Ok((stream, _peer)) => stream,
@@ -85,11 +117,143 @@ pub(crate) fn wait(
     }
 }
 
+fn validate_manual_url(
+    raw: &str,
+    state: &str,
+    issuer: &str,
+    iss_parameter_supported: bool,
+) -> Result<String, String> {
+    let without_fragment = raw.split_once('#').map_or(raw, |(before, _)| before);
+    let Some((_, query)) = without_fragment.split_once('?') else {
+        return Err("callback omitted the authorization response".into());
+    };
+    validate_query(query, state, issuer, iss_parameter_supported).map_err(|error| error.message)
+}
+
 enum Handled {
-    /// Not our callback (wrong path or method); keep waiting.
+    /// Not our callback (wrong path/method, or missing/mismatched state); keep waiting.
     Continue,
     Code(String),
     Failed(String),
+}
+
+struct QueryError {
+    status: u16,
+    html: bool,
+    page_text: &'static str,
+    message: String,
+    stray: bool,
+}
+
+impl QueryError {
+    fn bad_request(page_text: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            html: false,
+            page_text,
+            message: message.into(),
+            stray: false,
+        }
+    }
+
+    fn stray(page_text: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            html: false,
+            page_text,
+            message: message.into(),
+            stray: true,
+        }
+    }
+}
+
+fn validate_query(
+    query: &str,
+    state: &str,
+    issuer: &str,
+    iss_parameter_supported: bool,
+) -> Result<String, QueryError> {
+    if query.len() > MAX_QUERY_BYTES {
+        return Err(QueryError::bad_request(
+            "Sign-in response was too large.",
+            "callback response was too large",
+        ));
+    }
+    let params = parse_query(query).map_err(|()| {
+        QueryError::bad_request(
+            "Sign-in response was malformed.",
+            "callback response was malformed",
+        )
+    })?;
+    let mut state_value: Option<&str> = None;
+    let mut code: Option<&str> = None;
+    let mut issuer_value: Option<&str> = None;
+    let mut error: Option<&str> = None;
+    for (key, value) in &params {
+        let slot = match key.as_str() {
+            "state" => &mut state_value,
+            "code" => &mut code,
+            "iss" => &mut issuer_value,
+            "error" => &mut error,
+            _ => continue,
+        };
+        if slot.is_some() {
+            return Err(QueryError::bad_request(
+                "Sign-in response was ambiguous.",
+                "callback repeated a parameter",
+            ));
+        }
+        *slot = Some(value.as_str());
+    }
+    let Some(returned_state) = state_value else {
+        return Err(QueryError::stray(
+            "Sign-in response was incomplete.",
+            "callback omitted the state parameter",
+        ));
+    };
+    if !constant_time_eq(returned_state.as_bytes(), state.as_bytes()) {
+        return Err(QueryError::stray(
+            "Sign-in response did not match this request.",
+            "callback state mismatch",
+        ));
+    }
+    match (iss_parameter_supported, issuer_value) {
+        (true, None) => {
+            return Err(QueryError::bad_request(
+                "Sign-in response was incomplete.",
+                "callback omitted the issuer parameter",
+            ));
+        }
+        (_, Some(returned)) if returned != issuer => {
+            return Err(QueryError::bad_request(
+                "Sign-in response came from an unexpected issuer.",
+                "callback issuer mismatch",
+            ));
+        }
+        _ => {}
+    }
+    if let Some(error_value) = error {
+        return Err(QueryError {
+            status: 200,
+            html: true,
+            page_text: "Authorization was not completed.",
+            message: format!("authorization failed: {}", error_code(error_value)),
+            stray: false,
+        });
+    }
+    let Some(code_value) = code else {
+        return Err(QueryError::bad_request(
+            "Sign-in response was incomplete.",
+            "callback omitted the authorization code",
+        ));
+    };
+    if !header_safe(code_value, MAX_VALUE_BYTES) {
+        return Err(QueryError::bad_request(
+            "Sign-in response was malformed.",
+            "callback contained an unusable authorization code",
+        ));
+    }
+    Ok(code_value.to_owned())
 }
 
 fn handle(
@@ -101,15 +265,11 @@ fn handle(
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let Some(request) = read_request(&mut stream) else {
+    let Some(request_line) = read_request_line(&mut stream) else {
         respond(&mut stream, 400, "Sign-in request could not be read.");
         return Handled::Continue;
     };
-    let mut parts = request
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .split_whitespace();
+    let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
     if method != "GET" {
@@ -126,86 +286,35 @@ fn handle(
     }
     let Some(query) = query else {
         respond(&mut stream, 400, "Sign-in response was incomplete.");
-        return Handled::Failed("callback omitted the authorization response".into());
+        return Handled::Continue;
     };
-    if query.len() > MAX_QUERY_BYTES {
-        respond(&mut stream, 400, "Sign-in response was too large.");
-        return Handled::Failed("callback response was too large".into());
-    }
-    let params = match parse_query(query) {
-        Ok(params) => params,
-        Err(()) => {
-            respond(&mut stream, 400, "Sign-in response was malformed.");
-            return Handled::Failed("callback response was malformed".into());
-        }
-    };
-    let mut state_value: Option<&str> = None;
-    let mut code: Option<&str> = None;
-    let mut issuer_value: Option<&str> = None;
-    let mut error: Option<&str> = None;
-    for (key, value) in &params {
-        let slot = match key.as_str() {
-            "state" => &mut state_value,
-            "code" => &mut code,
-            "iss" => &mut issuer_value,
-            "error" => &mut error,
-            _ => continue,
-        };
-        if slot.is_some() {
-            respond(&mut stream, 400, "Sign-in response was ambiguous.");
-            return Handled::Failed("callback repeated a parameter".into());
-        }
-        *slot = Some(value.as_str());
-    }
-    let Some(returned_state) = state_value else {
-        respond(&mut stream, 400, "Sign-in response was incomplete.");
-        return Handled::Failed("callback omitted the state parameter".into());
-    };
-    if !constant_time_eq(returned_state.as_bytes(), state.as_bytes()) {
-        respond(
-            &mut stream,
-            400,
-            "Sign-in response did not match this request.",
-        );
-        return Handled::Failed("callback state mismatch".into());
-    }
-    let returned_issuer = issuer_value;
-    match (iss_parameter_supported, returned_issuer) {
-        (true, None) => {
-            respond(&mut stream, 400, "Sign-in response was incomplete.");
-            return Handled::Failed("callback omitted the issuer parameter".into());
-        }
-        (_, Some(returned)) if returned != issuer => {
-            respond(
+    match validate_query(query, state, issuer, iss_parameter_supported) {
+        Ok(code_value) => {
+            respond_page(
                 &mut stream,
-                400,
-                "Sign-in response came from an unexpected issuer.",
+                200,
+                "Callback received. You can close this tab and return to Nexi Agent.",
             );
-            return Handled::Failed("callback issuer mismatch".into());
+            Handled::Code(code_value)
         }
-        _ => {}
+        Err(error) => {
+            if error.html {
+                respond_page(&mut stream, error.status, error.page_text);
+            } else {
+                respond(&mut stream, error.status, error.page_text);
+            }
+            if error.stray {
+                Handled::Continue
+            } else {
+                Handled::Failed(error.message)
+            }
+        }
     }
-    if let Some(error_value) = error {
-        respond_page(&mut stream, 200, "Authorization was not completed.");
-        return Handled::Failed(format!("authorization failed: {}", error_code(error_value)));
-    }
-    let Some(code_value) = code else {
-        respond(&mut stream, 400, "Sign-in response was incomplete.");
-        return Handled::Failed("callback omitted the authorization code".into());
-    };
-    if !header_safe(code_value, MAX_VALUE_BYTES) {
-        respond(&mut stream, 400, "Sign-in response was malformed.");
-        return Handled::Failed("callback contained an unusable authorization code".into());
-    }
-    respond_page(
-        &mut stream,
-        200,
-        "Sign-in complete. You can close this window.",
-    );
-    Handled::Code(code_value.to_owned())
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<String> {
+/// Read the HTTP request head and decode only the request line as UTF-8 so
+/// unrelated non-UTF-8 headers (such as loopback cookies) are tolerated.
+fn read_request_line(stream: &mut TcpStream) -> Option<String> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -221,7 +330,13 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
             break;
         }
     }
-    String::from_utf8(buffer).ok()
+    let line_end = buffer
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .unwrap_or(buffer.len());
+    std::str::from_utf8(&buffer[..line_end])
+        .ok()
+        .map(str::to_owned)
 }
 
 fn parse_query(query: &str) -> Result<Vec<(String, String)>, ()> {

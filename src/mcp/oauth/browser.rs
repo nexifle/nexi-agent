@@ -17,6 +17,8 @@ const OPENERS: &[&str] = &[
     "/usr/bin/xdg-open",
     "/usr/local/bin/xdg-open",
     "/bin/xdg-open",
+    "/run/current-system/sw/bin/xdg-open",
+    "/usr/bin/wslview",
 ];
 
 /// True when the URL is plausible for browser display: ASCII, no whitespace or
@@ -54,6 +56,43 @@ fn candidates() -> impl Iterator<Item = &'static str> {
         .iter()
         .copied()
         .filter(|candidate| Path::new(candidate).is_absolute())
+}
+
+/// True when launching the system browser should be attempted in this session.
+///
+/// Skips opening when `requested` is false, `NEXI_NO_OPEN_BROWSER` is `1` or
+/// `true`, `SSH_CONNECTION`/`SSH_TTY` is set, or (on Linux) neither `DISPLAY`
+/// nor `WAYLAND_DISPLAY` is set.
+pub(crate) fn should_open(requested: bool) -> bool {
+    should_open_with(requested, |name| std::env::var(name).ok())
+}
+
+fn env_present(value: Option<String>) -> bool {
+    value.is_some_and(|text| !text.trim().is_empty())
+}
+
+fn env_truthy(value: Option<String>) -> bool {
+    value.is_some_and(|text| {
+        let trimmed = text.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
+fn should_open_with(requested: bool, env: impl Fn(&str) -> Option<String>) -> bool {
+    if !requested {
+        return false;
+    }
+    if env_truthy(env("NEXI_NO_OPEN_BROWSER")) {
+        return false;
+    }
+    if env_present(env("SSH_CONNECTION")) || env_present(env("SSH_TTY")) {
+        return false;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    if !env_present(env("DISPLAY")) && !env_present(env("WAYLAND_DISPLAY")) {
+        return false;
+    }
+    true
 }
 
 /// Ask the desktop opener from a trusted absolute path to open `url`.
@@ -119,9 +158,48 @@ mod tests {
             assert!(
                 candidate.starts_with("/usr/bin/")
                     || candidate.starts_with("/usr/local/bin/")
-                    || candidate.starts_with("/bin/"),
+                    || candidate.starts_with("/bin/")
+                    || candidate.starts_with("/run/current-system/sw/bin/"),
                 "{candidate}"
             );
+        }
+    }
+
+    #[test]
+    fn should_open_respects_flag_and_headless_environment() {
+        let desktop = |name: &str| match name {
+            "DISPLAY" => Some(":0".to_owned()),
+            _ => None,
+        };
+        assert!(should_open_with(true, desktop));
+        assert!(!should_open_with(false, desktop));
+        assert!(!should_open_with(true, |name| match name {
+            "DISPLAY" => Some(":0".to_owned()),
+            "NEXI_NO_OPEN_BROWSER" => Some("1".to_owned()),
+            _ => None,
+        }));
+        assert!(!should_open_with(true, |name| match name {
+            "DISPLAY" => Some(":0".to_owned()),
+            "NEXI_NO_OPEN_BROWSER" => Some("true".to_owned()),
+            _ => None,
+        }));
+        assert!(!should_open_with(true, |name| match name {
+            "DISPLAY" => Some(":0".to_owned()),
+            "SSH_CONNECTION" => Some("1 2 3 4".to_owned()),
+            _ => None,
+        }));
+        assert!(!should_open_with(true, |name| match name {
+            "DISPLAY" => Some(":0".to_owned()),
+            "SSH_TTY" => Some("/dev/pts/0".to_owned()),
+            _ => None,
+        }));
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            assert!(!should_open_with(true, |_| None));
+            assert!(should_open_with(true, |name| match name {
+                "WAYLAND_DISPLAY" => Some("wayland-0".to_owned()),
+                _ => None,
+            }));
         }
     }
 }

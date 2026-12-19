@@ -467,19 +467,6 @@ mod tests {
         }
     }
 
-    fn approval_view(now: std::time::Instant) -> crate::chat::mcp::ApprovalView {
-        crate::chat::mcp::ApprovalView {
-            id: 7,
-            server: "docs".into(),
-            tool: "search".into(),
-            alias: "mcp__docs__abc".into(),
-            destination: "https://docs.example.org/mcp".into(),
-            generation: 3,
-            arguments: "{\"q\":\"x\"}".into(),
-            deadline: now + std::time::Duration::from_secs(30),
-        }
-    }
-
     #[test]
     fn mcp_deep_links_open_the_panel_locally_and_consume_the_command() {
         use crate::chat::mcp::tests::FakeMcp;
@@ -632,7 +619,7 @@ mod tests {
         let mut draft = McpDraft::new("docs");
         draft.clear_for(Transport::Http);
         draft.url = "https://docs.example.org/mcp".to_owned();
-        draft.auth = DraftAuth::Stored;
+        draft.auth = DraftAuth::stored();
         let backend = FakeMcp::new()
             .with_server("docs", Transport::Http, ServerState::Untrusted)
             .with_draft(draft)
@@ -684,59 +671,5 @@ mod tests {
         assert!(!chat.has_composer_panel());
         assert!(chat.messages.last().unwrap().1.contains("not available"));
         assert!(chat.submission.is_none());
-    }
-
-    #[test]
-    fn approval_view_waits_for_focus_and_never_decides_twice() {
-        use crate::chat::mcp::tests::FakeMcp;
-        let backend = FakeMcp::new();
-        backend.set_approval(Some(approval_view(std::time::Instant::now())));
-        let mut chat = Chat::default();
-        chat.attach_mcp_backend(backend.clone());
-        assert!(chat.mcp_busy());
-        assert!(chat.tick());
-        assert_eq!(
-            chat.composer_panel
-                .as_ref()
-                .and_then(ComposerPanel::approval_id),
-            Some(7)
-        );
-        assert!(!chat.tick());
-        // Revoked or expired elsewhere: the stale view closes, no second decision.
-        backend.set_approval(None);
-        assert!(chat.tick());
-        assert!(!chat.has_composer_panel());
-        assert!(!chat.mcp_busy());
-        assert!(backend.state.lock().unwrap().decisions.is_empty());
-    }
-
-    #[test]
-    fn approval_does_not_steal_focus_from_another_panel() {
-        use crate::chat::mcp::tests::FakeMcp;
-        let backend = FakeMcp::new();
-        let mut chat = Chat {
-            config_path: "/tmp/mcp-test-config.toml".into(),
-            ..Default::default()
-        };
-        chat.attach_mcp_backend(backend.clone());
-        chat.input(b"/config\r");
-        assert!(matches!(
-            chat.composer_panel,
-            Some(ComposerPanel::Config(_))
-        ));
-        backend.set_approval(Some(approval_view(std::time::Instant::now())));
-        chat.tick();
-        assert!(matches!(
-            chat.composer_panel,
-            Some(ComposerPanel::Config(_))
-        ));
-        chat.composer_panel = None;
-        assert!(chat.tick());
-        assert_eq!(
-            chat.composer_panel
-                .as_ref()
-                .and_then(ComposerPanel::approval_id),
-            Some(7)
-        );
     }
 }

@@ -11,3 +11,4 @@ pub(crate) mod oauth;
 pub(crate) mod protocol;
 pub(crate) mod stdio;
 pub(crate) mod store;
+pub(crate) mod toolbox;

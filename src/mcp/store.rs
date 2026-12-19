@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::net::Ipv6Addr;
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path};
 use toml_edit::{
     Array, Document, DocumentMut, InlineTable, Item, Key, Table, TableLike, TomlError, Value,
 };
@@ -123,10 +124,52 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Inclusive cap on header/env-header combined entries per HTTP server.
+pub(crate) const MAX_HTTP_HEADERS: usize = 32;
+/// Inclusive cap on a credential file path string.
+const MAX_CREDENTIALS_PATH_BYTES: usize = 4096;
+/// Inclusive cap on OAuth scopes per server.
+const MAX_OAUTH_SCOPES: usize = 64;
+const MAX_OAUTH_SCOPE_BYTES: usize = 256;
+const MAX_HEADER_NAME_BYTES: usize = 128;
+const MAX_HEADER_PREFIX_BYTES: usize = 64;
+const MIN_LOGIN_TIMEOUT_SECS: u64 = 30;
+const MAX_LOGIN_TIMEOUT_SECS: u64 = 600;
+
+/// Where stored MCP credentials (tokens, OAuth sessions, `@stored` secrets) live.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CredentialsStore {
+    #[default]
+    Auto,
+    Keyring,
+    File,
+}
+
+impl CredentialsStore {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Keyring => "keyring",
+            Self::File => "file",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(Self::Auto),
+            "keyring" => Some(Self::Keyring),
+            "file" => Some(Self::File),
+            _ => None,
+        }
+    }
+}
+
 /// Complete validated configuration document (servers sorted by name).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Config {
     pub version: u32,
+    pub credentials_store: CredentialsStore,
+    pub credentials_path: Option<String>,
     pub servers: BTreeMap<String, Server>,
 }
 
@@ -135,6 +178,9 @@ pub(crate) struct Config {
 pub(crate) struct Server {
     pub transport: Transport,
     pub enabled: bool,
+    /// When true, advertise this server's tools directly in the model's tool
+    /// list (subject to the shared direct-schema budget).
+    pub always_loaded: bool,
     pub protocol: Protocol,
     pub startup_timeout_ms: u64,
     pub call_timeout_ms: u64,
@@ -148,6 +194,7 @@ impl Server {
         Self {
             transport,
             enabled,
+            always_loaded: false,
             protocol: Protocol::Auto,
             startup_timeout_ms: DEFAULT_STARTUP_TIMEOUT_MS,
             call_timeout_ms: DEFAULT_CALL_TIMEOUT_MS,
@@ -166,17 +213,21 @@ impl Server {
                 command: command.into(),
                 args,
                 env,
+                cwd: None,
             }),
             enabled,
         )
     }
 
+    #[cfg(test)]
     pub fn new_http(url: impl Into<String>, endpoint: Endpoint, auth: Auth, enabled: bool) -> Self {
         Self::with_enabled(
             Transport::Http(Http {
                 url: url.into(),
                 endpoint,
                 auth,
+                headers: BTreeMap::new(),
+                header_env: BTreeMap::new(),
             }),
             enabled,
         )
@@ -205,7 +256,17 @@ impl Server {
 
     pub fn auth_kind(&self) -> &'static str {
         match &self.transport {
-            Transport::Stdio(_) => "none",
+            Transport::Stdio(stdio) => {
+                if stdio
+                    .env
+                    .values()
+                    .any(|source| is_stored_env_source(source))
+                {
+                    "stored"
+                } else {
+                    "none"
+                }
+            }
             Transport::Http(http) => http.auth.kind(),
         }
     }
@@ -218,38 +279,107 @@ pub(crate) enum Transport {
     Http(Http),
 }
 
-/// stdio server: literal argv and explicit child environment bindings.
+/// stdio server: literal argv, explicit child environment bindings and optional
+/// working directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stdio {
     pub command: String,
     pub args: Vec<String>,
     /// Child variable name -> parent environment variable name (never a value).
     pub env: BTreeMap<String, String>,
+    /// Optional working directory (absolute or `~/...`). When `None`, Nexi
+    /// uses its current working directory (falling back to the user's home).
+    pub cwd: Option<String>,
 }
 
-/// Streamable HTTP server: validated destination and credential reference.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Streamable HTTP server: validated destination, credential reference and
+/// optional extra request headers.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Http {
     /// Exact validated original URL (no userinfo, query or fragment).
     pub url: String,
     pub endpoint: Endpoint,
     pub auth: Auth,
+    /// Extra headers whose values are literal strings or `"@stored"`.
+    pub headers: BTreeMap<String, String>,
+    /// Extra headers resolved from parent environment variables (`Header -> ENV`).
+    pub header_env: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for Http {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct RedactedHeaders<'a>(&'a BTreeMap<String, String>);
+        impl fmt::Debug for RedactedHeaders<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let mut map = f.debug_map();
+                for (name, value) in self.0 {
+                    if is_stored_env_source(value) {
+                        map.entry(name, &STORED_ENV_SOURCE);
+                    } else {
+                        map.entry(name, &"<redacted>");
+                    }
+                }
+                map.finish()
+            }
+        }
+        f.debug_struct("Http")
+            .field("url", &self.url)
+            .field("endpoint", &self.endpoint)
+            .field("auth", &self.auth)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("header_env", &self.header_env)
+            .finish()
+    }
 }
 
 impl Http {
     /// Build from an operator-supplied URL and auth reference, validating both.
+    #[cfg(test)]
     pub fn new(url: impl Into<String>, auth: Auth) -> Result<Self, Error> {
+        Self::with_headers(url, auth, BTreeMap::new(), BTreeMap::new())
+    }
+
+    /// Build from an operator-supplied URL, auth reference and extra headers,
+    /// validating every field and cross-field constraint.
+    pub fn with_headers(
+        url: impl Into<String>,
+        auth: Auth,
+        headers: BTreeMap<String, String>,
+        header_env: BTreeMap<String, String>,
+    ) -> Result<Self, Error> {
         let url = url.into();
         let endpoint = Endpoint::parse(&url)?;
         auth.validate()?;
-        if endpoint.scheme == Scheme::Http && !matches!(auth, Auth::None) {
-            return Err(Error::usage("url", "plain HTTP requires anonymous access"));
+        if endpoint.scheme == Scheme::Http && !endpoint.loopback && !matches!(auth, Auth::None) {
+            return Err(Error::usage(
+                "url",
+                "plain HTTP with authentication is allowed only on loopback",
+            ));
         }
+        validate_http_headers(&auth, &headers, &header_env)?;
         Ok(Self {
             url,
             endpoint,
             auth,
+            headers,
+            header_env,
         })
+    }
+
+    /// True when any header in `headers` uses the `"@stored"` marker.
+    pub fn has_stored_headers(&self) -> bool {
+        self.headers
+            .values()
+            .any(|value| is_stored_env_source(value))
+    }
+
+    /// Configured header names whose value is `"@stored"`, sorted by name.
+    pub fn stored_header_names(&self) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(_, value)| is_stored_env_source(value))
+            .map(|(name, _)| name.as_str())
+            .collect()
     }
 }
 
@@ -288,13 +418,23 @@ pub(crate) enum Auth {
     None,
     BearerEnv {
         source: String,
+        header: Option<String>,
+        prefix: Option<String>,
     },
-    /// Bearer token held in the OS credential store, never in configuration.
-    Stored,
-    /// OAuth login whose tokens live in the OS credential store. `client_id`
-    /// is an optional pre-registered public client identifier.
+    /// Token held in the credential store, never in configuration.
+    Stored {
+        header: Option<String>,
+        prefix: Option<String>,
+    },
+    /// OAuth login whose tokens live in the credential store. `client_id` is an
+    /// optional pre-registered client identifier; `client_secret_env` names a
+    /// parent environment variable holding its secret (never the secret itself).
     OAuth {
         client_id: Option<String>,
+        client_secret_env: Option<String>,
+        scopes: Vec<String>,
+        callback_port: Option<u16>,
+        login_timeout_secs: Option<u64>,
     },
 }
 
@@ -303,7 +443,7 @@ impl Auth {
         match self {
             Self::None => "none",
             Self::BearerEnv { .. } => "bearer_env",
-            Self::Stored => "stored",
+            Self::Stored { .. } => "stored",
             Self::OAuth { .. } => "oauth",
         }
     }
@@ -311,60 +451,224 @@ impl Auth {
     /// Parent environment variable reference; only `bearer_env` has one.
     pub fn source(&self) -> Option<&str> {
         match self {
-            Self::None | Self::Stored | Self::OAuth { .. } => None,
-            Self::BearerEnv { source } => Some(source),
+            Self::None | Self::Stored { .. } | Self::OAuth { .. } => None,
+            Self::BearerEnv { source, .. } => Some(source),
         }
     }
 
-    /// Pre-registered public OAuth client identifier, when configured.
+    /// Pre-registered OAuth client identifier, when configured.
     pub fn client_id(&self) -> Option<&str> {
         match self {
-            Self::OAuth { client_id } => client_id.as_deref(),
+            Self::OAuth { client_id, .. } => client_id.as_deref(),
             _ => None,
         }
     }
 
-    /// Build a bearer reference, validating the parent environment variable name.
-    pub fn new_bearer_env(source: &str) -> Result<Self, Error> {
-        validate_env_name(source).map_err(|_| Error::usage("auth", ENV_NAME_MESSAGE))?;
-        Ok(Self::BearerEnv {
-            source: source.to_owned(),
-        })
+    /// Parent environment variable holding the OAuth client secret, when set.
+    pub fn client_secret_env(&self) -> Option<&str> {
+        match self {
+            Self::OAuth {
+                client_secret_env, ..
+            } => client_secret_env.as_deref(),
+            _ => None,
+        }
     }
 
-    /// Authentication backed by the OS credential store.
+    /// Configured OAuth scopes (empty means use server defaults).
+    pub fn scopes(&self) -> &[String] {
+        match self {
+            Self::OAuth { scopes, .. } => scopes.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Optional fixed loopback callback port for OAuth login.
+    pub fn callback_port(&self) -> Option<u16> {
+        match self {
+            Self::OAuth { callback_port, .. } => *callback_port,
+            _ => None,
+        }
+    }
+
+    /// Optional OAuth login timeout in seconds.
+    pub fn login_timeout_secs(&self) -> Option<u64> {
+        match self {
+            Self::OAuth {
+                login_timeout_secs, ..
+            } => *login_timeout_secs,
+            _ => None,
+        }
+    }
+
+    /// Effective request header name carrying the credential, if any.
+    pub fn header_name(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::BearerEnv { header, .. } | Self::Stored { header, .. } => {
+                Some(header.as_deref().unwrap_or("Authorization"))
+            }
+            Self::OAuth { .. } => Some("Authorization"),
+        }
+    }
+
+    /// Effective prefix prepended before the credential value.
+    pub fn header_prefix(&self) -> &str {
+        match self {
+            Self::None => "",
+            Self::BearerEnv { header, prefix, .. } | Self::Stored { header, prefix } => {
+                if let Some(prefix) = prefix {
+                    prefix.as_str()
+                } else if header
+                    .as_deref()
+                    .is_none_or(|name| name.eq_ignore_ascii_case("authorization"))
+                {
+                    "Bearer "
+                } else {
+                    ""
+                }
+            }
+            Self::OAuth { .. } => "Bearer ",
+        }
+    }
+
+    /// Effective `(header_name, header_prefix)` pair when authentication is set.
+    pub fn effective_header(&self) -> Option<(&str, &str)> {
+        self.header_name().map(|name| (name, self.header_prefix()))
+    }
+
+    /// Build a bearer reference, validating the parent environment variable name.
+    #[cfg(test)]
+    pub fn new_bearer_env(source: &str) -> Result<Self, Error> {
+        Self::new_bearer_env_with(source, None, None)
+    }
+
+    /// Build an environment-backed header credential with optional custom header
+    /// name and value prefix.
+    pub fn new_bearer_env_with(
+        source: &str,
+        header: Option<&str>,
+        prefix: Option<&str>,
+    ) -> Result<Self, Error> {
+        let auth = Self::BearerEnv {
+            source: source.to_owned(),
+            header: header.map(str::to_owned),
+            prefix: prefix.map(str::to_owned),
+        };
+        auth.validate()?;
+        Ok(auth)
+    }
+
+    /// Authentication backed by the credential store (default `Authorization: Bearer `).
+    #[cfg(test)]
     pub fn new_stored() -> Self {
-        Self::Stored
+        Self::Stored {
+            header: None,
+            prefix: None,
+        }
+    }
+
+    /// Build a stored header credential with optional custom header name and prefix.
+    pub fn new_stored_with(header: Option<&str>, prefix: Option<&str>) -> Result<Self, Error> {
+        let auth = Self::Stored {
+            header: header.map(str::to_owned),
+            prefix: prefix.map(str::to_owned),
+        };
+        auth.validate()?;
+        Ok(auth)
     }
 
     /// OAuth authentication with an optional pre-registered public client ID.
+    #[cfg(test)]
     pub fn new_oauth(client_id: Option<&str>) -> Result<Self, Error> {
-        match client_id {
-            Some(id) => {
-                validate_client_id(id).map_err(|message| Error::usage("auth", message))?;
-                Ok(Self::OAuth {
-                    client_id: Some(id.to_owned()),
-                })
-            }
-            None => Ok(Self::OAuth { client_id: None }),
-        }
+        Self::new_oauth_with(client_id, None, Vec::new(), None, None)
+    }
+
+    /// OAuth authentication with optional client ID, client-secret env var,
+    /// scopes, fixed loopback callback port and login timeout.
+    pub fn new_oauth_with(
+        client_id: Option<&str>,
+        client_secret_env: Option<&str>,
+        scopes: Vec<String>,
+        callback_port: Option<u16>,
+        login_timeout_secs: Option<u64>,
+    ) -> Result<Self, Error> {
+        let auth = Self::OAuth {
+            client_id: client_id.map(str::to_owned),
+            client_secret_env: client_secret_env.map(str::to_owned),
+            scopes,
+            callback_port,
+            login_timeout_secs,
+        };
+        auth.validate()?;
+        Ok(auth)
     }
 
     /// Re-check the auth reference itself (never touches a credential value).
     pub fn validate(&self) -> Result<(), Error> {
         match self {
-            Self::BearerEnv { source } => {
-                validate_env_name(source).map_err(|_| Error::usage("auth", ENV_NAME_MESSAGE))
+            Self::None => Ok(()),
+            Self::BearerEnv {
+                source,
+                header,
+                prefix,
+            } => {
+                validate_env_name(source).map_err(|_| Error::usage("auth", ENV_NAME_MESSAGE))?;
+                if let Some(header) = header {
+                    validate_header_name(header)
+                        .map_err(|message| Error::usage("auth", message))?;
+                }
+                if let Some(prefix) = prefix {
+                    validate_header_prefix(prefix)
+                        .map_err(|message| Error::usage("auth", message))?;
+                }
+                Ok(())
+            }
+            Self::Stored { header, prefix } => {
+                if let Some(header) = header {
+                    validate_header_name(header)
+                        .map_err(|message| Error::usage("auth", message))?;
+                }
+                if let Some(prefix) = prefix {
+                    validate_header_prefix(prefix)
+                        .map_err(|message| Error::usage("auth", message))?;
+                }
+                Ok(())
             }
             Self::OAuth {
-                client_id: Some(client_id),
-            } => validate_client_id(client_id).map_err(|message| Error::usage("auth", message)),
-            _ => Ok(()),
+                client_id,
+                client_secret_env,
+                scopes,
+                callback_port,
+                login_timeout_secs,
+            } => {
+                if let Some(client_id) = client_id {
+                    validate_client_id(client_id)
+                        .map_err(|message| Error::usage("auth", message))?;
+                }
+                if let Some(secret_env) = client_secret_env {
+                    if client_id.is_none() {
+                        return Err(Error::usage("auth", "client_secret_env requires client_id"));
+                    }
+                    validate_env_name(secret_env)
+                        .map_err(|_| Error::usage("auth", ENV_NAME_MESSAGE))?;
+                }
+                validate_oauth_scopes(scopes).map_err(|message| Error::usage("auth", message))?;
+                if let Some(port) = callback_port {
+                    validate_callback_port(*port)
+                        .map_err(|message| Error::usage("auth", message))?;
+                }
+                if let Some(secs) = login_timeout_secs {
+                    validate_login_timeout_secs(*secs)
+                        .map_err(|message| Error::usage("auth", message))?;
+                }
+                Ok(())
+            }
         }
     }
 }
 
-const ENV_NAME_MESSAGE: &str = "environment variable name must match [A-Za-z_][A-Za-z0-9_]*";
+const ENV_NAME_MESSAGE: &str =
+    "environment variable name must match [A-Za-z_][A-Za-z0-9_]* (at most 128 bytes)";
 
 const OAUTH_CLIENT_ID_MESSAGE: &str =
     "client_id must be 1 to 512 printable ASCII characters without spaces";
@@ -387,6 +691,209 @@ fn validate_client_id(client_id: &str) -> Result<(), &'static str> {
     } else {
         Err(OAUTH_CLIENT_ID_MESSAGE)
     }
+}
+
+/// Validate a custom `credentials_path` value (absolute or `~/...`, no control
+/// characters, bounded, not a trailing slash).
+pub(crate) fn validate_credentials_path(path: &str) -> Result<(), Error> {
+    let err = |message: &'static str| Error::usage("credentials_path", message);
+    if path.is_empty() || path.len() > MAX_CREDENTIALS_PATH_BYTES {
+        return Err(err("credentials_path must be 1 to 4096 bytes"));
+    }
+    if path.chars().any(char::is_control) {
+        return Err(err("credentials_path must not contain control characters"));
+    }
+    let rooted = path.starts_with('/') || (path.starts_with("~/") && path.len() > 2);
+    if !rooted {
+        return Err(err(
+            "credentials_path must be an absolute path or start with ~/",
+        ));
+    }
+    if path.ends_with('/') {
+        return Err(err("credentials_path must name a file, not a directory"));
+    }
+    Ok(())
+}
+
+fn is_http_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_reserved_header_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "accept"
+            | "content-type"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "keep-alive"
+            | "proxy-connection"
+    ) || lower.starts_with("mcp-")
+        || lower.starts_with("mcp-param-")
+}
+
+/// Validate an HTTP header name (1..=128 ASCII tchar, excluding reserved and
+/// `mcp-*` / `mcp-param-*` headers).
+pub(crate) fn validate_header_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.len() > MAX_HEADER_NAME_BYTES || !name.bytes().all(is_http_tchar) {
+        return Err("header name must be 1 to 128 valid HTTP token characters");
+    }
+    let lower = name.to_ascii_lowercase();
+    if is_reserved_header_name(&lower) {
+        return Err("header name is reserved and cannot be configured");
+    }
+    Ok(())
+}
+
+/// Validate an optional auth header prefix (0..=64 printable ASCII bytes).
+pub(crate) fn validate_header_prefix(prefix: &str) -> Result<(), &'static str> {
+    if prefix.len() <= MAX_HEADER_PREFIX_BYTES
+        && prefix.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err("header prefix must be at most 64 printable ASCII characters")
+    }
+}
+
+/// Validate an HTTP header value (non-blank, <=8192 bytes, only `0x09` and
+/// `0x20..=0x7e`).
+pub(crate) fn validate_header_value(value: &str) -> Result<(), &'static str> {
+    if value.trim().is_empty() {
+        return Err("header value must not be empty or blank");
+    }
+    if value.len() > MAX_SECRET_BYTES {
+        return Err("header value must be at most 8192 bytes");
+    }
+    if !header_bytes_usable(value.as_bytes()) {
+        return Err("header value must contain only printable ASCII or tab characters");
+    }
+    Ok(())
+}
+
+/// True when `value` is a valid non-blank HTTP header value.
+pub(crate) fn header_value_usable(value: &str) -> bool {
+    validate_header_value(value).is_ok()
+}
+
+fn header_bytes_usable(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_SECRET_BYTES
+        && bytes
+            .iter()
+            .all(|byte| *byte == 0x09 || (0x20..=0x7e).contains(byte))
+}
+
+fn client_secret_bytes_usable(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_SECRET_BYTES
+        && !bytes.iter().all(u8::is_ascii_whitespace)
+        && bytes.iter().all(|byte| (0x20..=0x7e).contains(byte))
+}
+
+/// Validate OAuth scopes (<=64 entries, 1..=256 bytes of `0x21..=0x7e`, no dupes).
+pub(crate) fn validate_oauth_scopes(scopes: &[String]) -> Result<(), &'static str> {
+    if scopes.len() > MAX_OAUTH_SCOPES {
+        return Err("at most 64 OAuth scopes are supported");
+    }
+    let mut seen = BTreeSet::new();
+    for scope in scopes {
+        let valid = !scope.is_empty()
+            && scope.len() <= MAX_OAUTH_SCOPE_BYTES
+            && scope.bytes().all(|byte| (0x21..=0x7e).contains(&byte));
+        if !valid {
+            return Err("OAuth scopes must be 1 to 256 printable ASCII characters without spaces");
+        }
+        if !seen.insert(scope.as_str()) {
+            return Err("duplicate OAuth scope");
+        }
+    }
+    Ok(())
+}
+
+/// Validate an OAuth loopback callback port (`1..=65535`).
+pub(crate) fn validate_callback_port(port: u16) -> Result<(), &'static str> {
+    if port == 0 {
+        Err("callback_port must be between 1 and 65535")
+    } else {
+        Ok(())
+    }
+}
+
+/// Validate an OAuth login timeout in seconds (`30..=600`).
+pub(crate) fn validate_login_timeout_secs(secs: u64) -> Result<(), &'static str> {
+    if (MIN_LOGIN_TIMEOUT_SECS..=MAX_LOGIN_TIMEOUT_SECS).contains(&secs) {
+        Ok(())
+    } else {
+        Err("login_timeout_secs must be between 30 and 600")
+    }
+}
+
+fn validate_http_headers(
+    auth: &Auth,
+    headers: &BTreeMap<String, String>,
+    header_env: &BTreeMap<String, String>,
+) -> Result<(), Error> {
+    if headers.len().saturating_add(header_env.len()) > MAX_HTTP_HEADERS {
+        return Err(Error::usage(
+            "headers",
+            "at most 32 combined headers and header_env entries are supported",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let auth_lower = auth.header_name().map(str::to_ascii_lowercase);
+    if let Some(ref lower) = auth_lower {
+        seen.insert(lower.clone());
+    }
+    for (name, value) in headers {
+        validate_header_name(name).map_err(|message| Error::usage("headers", message))?;
+        let lower = name.to_ascii_lowercase();
+        if !seen.insert(lower.clone()) {
+            let message = if auth_lower.as_deref() == Some(lower.as_str()) {
+                "header conflicts with the configured auth header"
+            } else {
+                "duplicate header name (case-insensitive)"
+            };
+            return Err(Error::usage("headers", message));
+        }
+        if !is_stored_env_source(value) {
+            validate_header_value(value).map_err(|message| Error::usage("headers", message))?;
+        }
+    }
+    for (name, source) in header_env {
+        validate_header_name(name).map_err(|message| Error::usage("header_env", message))?;
+        let lower = name.to_ascii_lowercase();
+        if !seen.insert(lower.clone()) {
+            let message = if auth_lower.as_deref() == Some(lower.as_str()) {
+                "header conflicts with the configured auth header"
+            } else {
+                "duplicate header name across headers and header_env (case-insensitive)"
+            };
+            return Err(Error::usage("header_env", message));
+        }
+        validate_env_name(source).map_err(|_| Error::usage("header_env", ENV_NAME_MESSAGE))?;
+    }
+    Ok(())
 }
 
 /// Field names that would embed a credential value in TOML.
@@ -786,15 +1293,66 @@ fn validate_timeout(field: &str, value: u64) -> Result<(), Error> {
     }
 }
 
+/// Validate a stdio `cwd` value (absolute or `~/...`, bounded, no control
+/// characters, no `..` components, no trailing `/` except `"/"`).
+pub(crate) fn validate_cwd(raw: &str) -> Result<(), Error> {
+    let err = |message: &'static str| Error::usage("cwd", message);
+    if raw.is_empty() || raw.len() > MAX_CREDENTIALS_PATH_BYTES {
+        return Err(err("cwd must be 1 to 4096 bytes"));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(err("cwd must not contain control characters"));
+    }
+    let home_relative = raw
+        .strip_prefix("~/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
+    if !raw.starts_with('/') && !home_relative {
+        return Err(err("cwd must be an absolute path or start with ~/"));
+    }
+    if raw != "/" && raw.ends_with('/') {
+        return Err(err("cwd must not end with '/'"));
+    }
+    if Path::new(raw)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(err("cwd must not contain '..'"));
+    }
+    Ok(())
+}
+
 fn validate_command(command: &str) -> Result<(), Error> {
     if command.is_empty() {
         return Err(Error::usage("command", "program must not be empty"));
     }
-    if command.contains('/') && !command.starts_with('/') {
+    if command == "~" {
+        return Err(Error::usage("command", "program '~' must be a ~/... path"));
+    }
+    if command.chars().any(char::is_control) {
         return Err(Error::usage(
             "command",
-            "relative program paths containing '/' are not allowed",
+            "program must not contain control characters",
         ));
+    }
+    if command.contains('/') {
+        let home_relative = command
+            .strip_prefix("~/")
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
+        if !command.starts_with('/') && !home_relative {
+            return Err(Error::usage(
+                "command",
+                "relative program paths containing '/' are not allowed",
+            ));
+        }
+        if command.ends_with('/') {
+            return Err(Error::usage("command", "program must not end with '/'"));
+        }
+    }
+    if Path::new(command)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(Error::usage("command", "program must not contain '..'"));
     }
     Ok(())
 }
@@ -807,6 +1365,9 @@ impl Server {
                 validate_command(&stdio.command)?;
                 if stdio.args.iter().any(|arg| arg.contains('\0')) {
                     return Err(Error::usage("args", "arguments must not contain NUL bytes"));
+                }
+                if let Some(cwd) = &stdio.cwd {
+                    validate_cwd(cwd)?;
                 }
                 for (child, source) in &stdio.env {
                     validate_env_name(child)?;
@@ -827,9 +1388,16 @@ impl Server {
                     return Err(Error::usage("url", "endpoint does not match the URL"));
                 }
                 http.auth.validate()?;
-                if endpoint.scheme == Scheme::Http && !matches!(http.auth, Auth::None) {
-                    return Err(Error::usage("url", "plain HTTP requires anonymous access"));
+                if endpoint.scheme == Scheme::Http
+                    && !endpoint.loopback
+                    && !matches!(http.auth, Auth::None)
+                {
+                    return Err(Error::usage(
+                        "url",
+                        "plain HTTP with authentication is allowed only on loopback",
+                    ));
                 }
+                validate_http_headers(&http.auth, &http.headers, &http.header_env)?;
             }
         }
         validate_timeout("startup_timeout_ms", self.startup_timeout_ms)?;
@@ -905,12 +1473,29 @@ impl fmt::Display for CredentialError {
 
 impl std::error::Error for CredentialError {}
 
-const MAX_SECRET_BYTES: usize = 8192;
+pub(crate) const MAX_SECRET_BYTES: usize = 8192;
 
 fn bearer_value_usable(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_SECRET_BYTES
         && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+fn auth_bytes_usable(bytes: &[u8], prefix: &str) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_SECRET_BYTES {
+        return false;
+    }
+    if prefix == "Bearer " {
+        bytes.iter().all(|b| (0x21..=0x7e).contains(b))
+    } else {
+        !bytes.iter().all(u8::is_ascii_whitespace) && header_bytes_usable(bytes)
+    }
+}
+
+/// True when `value` is a usable credential for `prefix` (strict printable
+/// ASCII without spaces for `"Bearer "`, printable ASCII/tab otherwise).
+pub(crate) fn auth_value_usable(value: &str, prefix: &str) -> bool {
+    auth_bytes_usable(value.as_bytes(), prefix)
 }
 
 impl Auth {
@@ -924,13 +1509,14 @@ impl Auth {
             Self::None => Ok(None),
             // Stored and OAuth credentials resolve through the credential layer,
             // never from the environment and never as anonymous access.
-            Self::Stored => Err(CredentialError::Unavailable {
+            Self::Stored { .. } => Err(CredentialError::Unavailable {
                 reference: "credential store".to_owned(),
             }),
             Self::OAuth { .. } => Err(CredentialError::Unavailable {
                 reference: "oauth credential store".to_owned(),
             }),
-            Self::BearerEnv { source } => {
+            Self::BearerEnv { source, .. } => {
+                let prefix = self.header_prefix();
                 let Some(value) = lookup(source) else {
                     return Err(CredentialError::Missing {
                         reference: source.clone(),
@@ -941,7 +1527,12 @@ impl Auth {
                         reference: source.clone(),
                     });
                 }
-                if !bearer_value_usable(&value) {
+                let usable = if prefix == "Bearer " {
+                    bearer_value_usable(&value)
+                } else {
+                    header_value_usable(&value)
+                };
+                if !usable {
                     return Err(CredentialError::Invalid {
                         reference: source.clone(),
                     });
@@ -1042,27 +1633,77 @@ pub(crate) fn health(server: &Server, lookup: &dyn Fn(&str) -> Option<OsString>)
         match &http.auth {
             // Stored and OAuth credentials resolve at use; idle health never
             // reads a keyring or credential store.
-            Auth::Stored | Auth::OAuth { .. } | Auth::None => {}
-            Auth::BearerEnv { source } => {
-                return match lookup(source) {
-                    None => Health::MissingCredential {
+            Auth::Stored { .. } | Auth::None => {}
+            Auth::OAuth {
+                client_secret_env: None,
+                ..
+            } => {}
+            Auth::OAuth {
+                client_secret_env: Some(source),
+                ..
+            } => match lookup(source) {
+                None => {
+                    return Health::MissingCredential {
                         reference: source.clone(),
-                    },
-                    Some(value) => {
-                        let bytes = value.as_os_str().as_bytes();
-                        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-                            Health::MissingCredential {
-                                reference: source.clone(),
-                            }
-                        } else if !bytes.iter().all(|b| (0x21..=0x7e).contains(b)) {
-                            Health::InvalidCredential {
-                                reference: source.clone(),
-                            }
-                        } else {
-                            Health::Configured
-                        }
+                    };
+                }
+                Some(value) => {
+                    let bytes = value.as_os_str().as_bytes();
+                    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                        return Health::MissingCredential {
+                            reference: source.clone(),
+                        };
                     }
-                };
+                    if !client_secret_bytes_usable(bytes) {
+                        return Health::InvalidCredential {
+                            reference: source.clone(),
+                        };
+                    }
+                }
+            },
+            Auth::BearerEnv { source, .. } => match lookup(source) {
+                None => {
+                    return Health::MissingCredential {
+                        reference: source.clone(),
+                    };
+                }
+                Some(value) => {
+                    let bytes = value.as_os_str().as_bytes();
+                    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                        return Health::MissingCredential {
+                            reference: source.clone(),
+                        };
+                    }
+                    if !auth_bytes_usable(bytes, http.auth.header_prefix()) {
+                        return Health::InvalidCredential {
+                            reference: source.clone(),
+                        };
+                    }
+                }
+            },
+        }
+        for (header, source) in &http.header_env {
+            match lookup(source) {
+                None => {
+                    return Health::MissingEnvironment {
+                        child: header.clone(),
+                        reference: source.clone(),
+                    };
+                }
+                Some(value) => {
+                    let bytes = value.as_os_str().as_bytes();
+                    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                        return Health::BlankEnvironment {
+                            child: header.clone(),
+                            reference: source.clone(),
+                        };
+                    }
+                    if !header_bytes_usable(bytes) {
+                        return Health::InvalidCredential {
+                            reference: source.clone(),
+                        };
+                    }
+                }
             }
         }
     }
@@ -1087,6 +1728,11 @@ pub(crate) fn health(server: &Server, lookup: &dyn Fn(&str) -> Option<OsString>)
                             reference: source.clone(),
                         };
                     }
+                    if bytes.len() > MAX_SECRET_BYTES || bytes.contains(&0) {
+                        return Health::InvalidCredential {
+                            reference: source.clone(),
+                        };
+                    }
                 }
             }
         }
@@ -1094,14 +1740,18 @@ pub(crate) fn health(server: &Server, lookup: &dyn Fn(&str) -> Option<OsString>)
     Health::Configured
 }
 
-const SERVER_FIELDS: [&str; 11] = [
+const SERVER_FIELDS: [&str; 15] = [
     "transport",
     "command",
     "args",
     "env",
+    "cwd",
     "url",
     "auth",
+    "headers",
+    "header_env",
     "enabled",
+    "always_loaded",
     "protocol",
     "startup_timeout_ms",
     "call_timeout_ms",
@@ -1153,6 +1803,8 @@ impl Config {
     pub(crate) fn empty() -> Self {
         Self {
             version: VERSION,
+            credentials_store: CredentialsStore::Auto,
+            credentials_path: None,
             servers: BTreeMap::new(),
         }
     }
@@ -1181,7 +1833,10 @@ impl Config {
             return Ok(Self::empty());
         }
         for (key, item) in root.iter() {
-            if key != "version" && key != "servers" {
+            if !matches!(
+                key,
+                "version" | "servers" | "credentials_store" | "credentials_path"
+            ) {
                 let line = item_line(text, root.key(key), item);
                 return Err(Error::invalid(
                     format!("line {line}"),
@@ -1197,6 +1852,31 @@ impl Config {
         if version != VERSION as i64 {
             return Err(Error::invalid("version", "unsupported version; expected 1"));
         }
+        let credentials_store = match root.get("credentials_store") {
+            Some(item) => {
+                let value = item
+                    .as_str()
+                    .ok_or_else(|| Error::invalid("credentials_store", "expected string"))?;
+                CredentialsStore::parse(value).ok_or_else(|| {
+                    Error::invalid(
+                        "credentials_store",
+                        "credentials_store must be \"auto\", \"keyring\" or \"file\"",
+                    )
+                })?
+            }
+            None => CredentialsStore::Auto,
+        };
+        let credentials_path = match root.get("credentials_path") {
+            Some(item) => {
+                let value = item
+                    .as_str()
+                    .ok_or_else(|| Error::invalid("credentials_path", "expected string"))?;
+                validate_credentials_path(value)
+                    .map_err(|error| Error::invalid("credentials_path", usage_message(error)))?;
+                Some(value.to_owned())
+            }
+            None => None,
+        };
         let mut servers = BTreeMap::new();
         if let Some(item) = root.get("servers") {
             let table = item
@@ -1216,6 +1896,8 @@ impl Config {
         }
         let config = Self {
             version: VERSION,
+            credentials_store,
+            credentials_path,
             servers,
         };
         config.validate()?;
@@ -1226,6 +1908,10 @@ impl Config {
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if self.version != VERSION {
             return Err(Error::invalid("version", "unsupported version; expected 1"));
+        }
+        if let Some(path) = &self.credentials_path {
+            validate_credentials_path(path)
+                .map_err(|error| Error::invalid("credentials_path", usage_message(error)))?;
         }
         if self.servers.len() > MAX_SERVERS {
             return Err(Error::Limit {
@@ -1285,6 +1971,9 @@ fn parse_server(text: &str, name: &str, item: &Item) -> Result<Server, Error> {
     if let Some(item) = table.get("enabled") {
         server.enabled = parse_bool(&path, "enabled", item)?;
     }
+    if let Some(item) = table.get("always_loaded") {
+        server.always_loaded = parse_bool(&path, "always_loaded", item)?;
+    }
     if let Some(item) = table.get("protocol") {
         let text = item
             .as_str()
@@ -1309,7 +1998,7 @@ fn parse_server(text: &str, name: &str, item: &Item) -> Result<Server, Error> {
 }
 
 fn parse_stdio(path: &str, table: &dyn TableLike) -> Result<Server, Error> {
-    for forbidden in ["url", "auth"] {
+    for forbidden in ["url", "auth", "headers", "header_env"] {
         if table.get(forbidden).is_some() {
             return Err(invalid_at(
                 path,
@@ -1334,11 +2023,23 @@ fn parse_stdio(path: &str, table: &dyn TableLike) -> Result<Server, Error> {
         Some(item) => parse_env_table(path, item)?,
         None => BTreeMap::new(),
     };
-    Ok(Server::new_stdio(command, args, env, true))
+    let cwd = match table.get("cwd") {
+        Some(item) => Some(
+            item.as_str()
+                .ok_or_else(|| invalid_at(path, "cwd", "expected string"))?
+                .to_owned(),
+        ),
+        None => None,
+    };
+    let mut server = Server::new_stdio(command, args, env, true);
+    if let Transport::Stdio(stdio) = &mut server.transport {
+        stdio.cwd = cwd;
+    }
+    Ok(server)
 }
 
 fn parse_http(path: &str, table: &dyn TableLike) -> Result<Server, Error> {
-    for forbidden in ["command", "args", "env"] {
+    for forbidden in ["command", "args", "env", "cwd"] {
         if table.get(forbidden).is_some() {
             return Err(invalid_at(
                 path,
@@ -1358,7 +2059,87 @@ fn parse_http(path: &str, table: &dyn TableLike) -> Result<Server, Error> {
         Some(item) => parse_auth(path, item)?,
         None => Auth::None,
     };
-    Ok(Server::new_http(url, endpoint, auth, true))
+    let headers = match table.get("headers") {
+        Some(item) => parse_headers_table(path, item)?,
+        None => BTreeMap::new(),
+    };
+    let header_env = match table.get("header_env") {
+        Some(item) => parse_header_env_table(path, item)?,
+        None => BTreeMap::new(),
+    };
+    validate_http_headers(&auth, &headers, &header_env).map_err(|error| {
+        let field = error.field().unwrap_or("headers").to_owned();
+        invalid_at(path, &field, &usage_message(error))
+    })?;
+    Ok(Server::with_enabled(
+        Transport::Http(Http {
+            url: url.to_owned(),
+            endpoint,
+            auth,
+            headers,
+            header_env,
+        }),
+        true,
+    ))
+}
+
+fn parse_headers_table(server_path: &str, item: &Item) -> Result<BTreeMap<String, String>, Error> {
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_at(server_path, "headers", "expected table"))?;
+    let mut headers = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for (name, value) in table.iter() {
+        validate_header_name(name)
+            .map_err(|message| invalid_at(server_path, "headers", message))?;
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(invalid_at(
+                server_path,
+                "headers",
+                "duplicate header name (case-insensitive)",
+            ));
+        }
+        let header_path = format!("{server_path}.headers.{name}");
+        let text = value
+            .as_str()
+            .ok_or_else(|| Error::invalid(header_path.clone(), "expected string"))?;
+        if !is_stored_env_source(text) {
+            validate_header_value(text).map_err(|message| Error::invalid(header_path, message))?;
+        }
+        headers.insert(name.to_owned(), text.to_owned());
+    }
+    Ok(headers)
+}
+
+fn parse_header_env_table(
+    server_path: &str,
+    item: &Item,
+) -> Result<BTreeMap<String, String>, Error> {
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_at(server_path, "header_env", "expected table"))?;
+    let mut header_env = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for (name, value) in table.iter() {
+        validate_header_name(name)
+            .map_err(|message| invalid_at(server_path, "header_env", message))?;
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(invalid_at(
+                server_path,
+                "header_env",
+                "duplicate header name (case-insensitive)",
+            ));
+        }
+        let header_path = format!("{server_path}.header_env.{name}");
+        let source = value
+            .as_str()
+            .ok_or_else(|| Error::invalid(header_path.clone(), "expected string"))?;
+        if validate_env_name(source).is_err() {
+            return Err(Error::invalid(header_path, ENV_NAME_MESSAGE));
+        }
+        header_env.insert(name.to_owned(), source.to_owned());
+    }
+    Ok(header_env)
 }
 
 fn parse_env_table(server_path: &str, item: &Item) -> Result<BTreeMap<String, String>, Error> {
@@ -1394,7 +2175,18 @@ fn parse_auth(server_path: &str, item: &Item) -> Result<Auth, Error> {
         .as_table_like()
         .ok_or_else(|| invalid_at(server_path, "auth", "expected table"))?;
     for (key, _) in table.iter() {
-        if key == "kind" || key == "source" || key == "client_id" {
+        if matches!(
+            key,
+            "kind"
+                | "source"
+                | "header"
+                | "prefix"
+                | "client_id"
+                | "client_secret_env"
+                | "scopes"
+                | "callback_port"
+                | "login_timeout_secs"
+        ) {
             continue;
         }
         if is_inline_credential_field(key) {
@@ -1416,24 +2208,75 @@ fn parse_auth(server_path: &str, item: &Item) -> Result<Auth, Error> {
             format!("auth kind {kind} does not take a {field}"),
         )
     };
+    let reject_fields = |fields: &[&str]| -> Result<(), Error> {
+        for field in fields {
+            if table.get(field).is_some() {
+                return Err(rejects(field));
+            }
+        }
+        Ok(())
+    };
+    let parse_opt_header = || -> Result<Option<String>, Error> {
+        match table.get("header") {
+            Some(item) => {
+                let text = item.as_str().ok_or_else(|| {
+                    Error::invalid(format!("{auth_path}.header"), "expected string")
+                })?;
+                validate_header_name(text)
+                    .map_err(|message| Error::invalid(format!("{auth_path}.header"), message))?;
+                Ok(Some(text.to_owned()))
+            }
+            None => Ok(None),
+        }
+    };
+    let parse_opt_prefix = || -> Result<Option<String>, Error> {
+        match table.get("prefix") {
+            Some(item) => {
+                let text = item.as_str().ok_or_else(|| {
+                    Error::invalid(format!("{auth_path}.prefix"), "expected string")
+                })?;
+                validate_header_prefix(text)
+                    .map_err(|message| Error::invalid(format!("{auth_path}.prefix"), message))?;
+                Ok(Some(text.to_owned()))
+            }
+            None => Ok(None),
+        }
+    };
     match kind {
-        "none" | "stored" => {
-            if table.get("source").is_some() {
-                return Err(rejects("source"));
-            }
-            if table.get("client_id").is_some() {
-                return Err(rejects("client_id"));
-            }
-            Ok(if kind == "none" {
-                Auth::None
-            } else {
-                Auth::Stored
-            })
+        "none" => {
+            reject_fields(&[
+                "source",
+                "header",
+                "prefix",
+                "client_id",
+                "client_secret_env",
+                "scopes",
+                "callback_port",
+                "login_timeout_secs",
+            ])?;
+            Ok(Auth::None)
+        }
+        "stored" => {
+            reject_fields(&[
+                "source",
+                "client_id",
+                "client_secret_env",
+                "scopes",
+                "callback_port",
+                "login_timeout_secs",
+            ])?;
+            let header = parse_opt_header()?;
+            let prefix = parse_opt_prefix()?;
+            Ok(Auth::Stored { header, prefix })
         }
         "bearer_env" => {
-            if table.get("client_id").is_some() {
-                return Err(rejects("client_id"));
-            }
+            reject_fields(&[
+                "client_id",
+                "client_secret_env",
+                "scopes",
+                "callback_port",
+                "login_timeout_secs",
+            ])?;
             let source = table
                 .get("source")
                 .ok_or_else(|| Error::invalid(format!("{auth_path}.source"), "source is required"))?
@@ -1445,14 +2288,16 @@ fn parse_auth(server_path: &str, item: &Item) -> Result<Auth, Error> {
                     ENV_NAME_MESSAGE,
                 ));
             }
+            let header = parse_opt_header()?;
+            let prefix = parse_opt_prefix()?;
             Ok(Auth::BearerEnv {
                 source: source.to_owned(),
+                header,
+                prefix,
             })
         }
         "oauth" => {
-            if table.get("source").is_some() {
-                return Err(rejects("source"));
-            }
+            reject_fields(&["source", "header", "prefix"])?;
             let client_id = match table.get("client_id") {
                 Some(item) => {
                     let text = item.as_str().ok_or_else(|| {
@@ -1465,7 +2310,83 @@ fn parse_auth(server_path: &str, item: &Item) -> Result<Auth, Error> {
                 }
                 None => None,
             };
-            Ok(Auth::OAuth { client_id })
+            let client_secret_env = match table.get("client_secret_env") {
+                Some(item) => {
+                    let text = item.as_str().ok_or_else(|| {
+                        Error::invalid(format!("{auth_path}.client_secret_env"), "expected string")
+                    })?;
+                    if client_id.is_none() {
+                        return Err(Error::invalid(
+                            format!("{auth_path}.client_secret_env"),
+                            "client_secret_env requires client_id",
+                        ));
+                    }
+                    if validate_env_name(text).is_err() {
+                        return Err(Error::invalid(
+                            format!("{auth_path}.client_secret_env"),
+                            ENV_NAME_MESSAGE,
+                        ));
+                    }
+                    Some(text.to_owned())
+                }
+                None => None,
+            };
+            let scopes = match table.get("scopes") {
+                Some(item) => {
+                    let list = parse_string_array(&auth_path, "scopes", item)?;
+                    validate_oauth_scopes(&list).map_err(|message| {
+                        Error::invalid(format!("{auth_path}.scopes"), message)
+                    })?;
+                    list
+                }
+                None => Vec::new(),
+            };
+            let callback_port = match table.get("callback_port") {
+                Some(item) => {
+                    let value = item.as_integer().ok_or_else(|| {
+                        Error::invalid(format!("{auth_path}.callback_port"), "expected integer")
+                    })?;
+                    let port = u16::try_from(value).map_err(|_| {
+                        Error::invalid(
+                            format!("{auth_path}.callback_port"),
+                            "callback_port must be between 1 and 65535",
+                        )
+                    })?;
+                    validate_callback_port(port).map_err(|message| {
+                        Error::invalid(format!("{auth_path}.callback_port"), message)
+                    })?;
+                    Some(port)
+                }
+                None => None,
+            };
+            let login_timeout_secs = match table.get("login_timeout_secs") {
+                Some(item) => {
+                    let value = item.as_integer().ok_or_else(|| {
+                        Error::invalid(
+                            format!("{auth_path}.login_timeout_secs"),
+                            "expected integer",
+                        )
+                    })?;
+                    let secs = u64::try_from(value).map_err(|_| {
+                        Error::invalid(
+                            format!("{auth_path}.login_timeout_secs"),
+                            "login_timeout_secs must be between 30 and 600",
+                        )
+                    })?;
+                    validate_login_timeout_secs(secs).map_err(|message| {
+                        Error::invalid(format!("{auth_path}.login_timeout_secs"), message)
+                    })?;
+                    Some(secs)
+                }
+                None => None,
+            };
+            Ok(Auth::OAuth {
+                client_id,
+                client_secret_env,
+                scopes,
+                callback_port,
+                login_timeout_secs,
+            })
         }
         _ => Err(Error::invalid(
             format!("{auth_path}.kind"),
@@ -1497,7 +2418,7 @@ fn parse_timeout(path: &str, field: &str, item: &Item) -> Result<u64, Error> {
     let value = item
         .as_integer()
         .ok_or_else(|| invalid_at(path, field, "expected integer"))?;
-    if value < 0 || value > MAX_TIMEOUT_MS as i64 {
+    if value < MIN_TIMEOUT_MS as i64 || value > MAX_TIMEOUT_MS as i64 {
         return Err(invalid_at(
             path,
             field,
@@ -1521,6 +2442,11 @@ impl Operation {
             }
             Self::Enable { name } | Self::Disable { name } | Self::Remove { name } => {
                 validate_name(name)?;
+            }
+            Self::SetCredentialsStore { path, .. } => {
+                if let Some(path) = path {
+                    validate_credentials_path(path)?;
+                }
             }
         }
         Ok(())
@@ -1559,9 +2485,17 @@ impl Operation {
                         return Err(Error::usage("auth", "auth applies only to HTTP servers"));
                     }
                 };
-                if http.endpoint.scheme == Scheme::Http && !matches!(auth, Auth::None) {
-                    return Err(Error::usage("auth", "plain HTTP requires anonymous access"));
+                if http.endpoint.scheme == Scheme::Http
+                    && !http.endpoint.loopback
+                    && !matches!(auth, Auth::None)
+                {
+                    return Err(Error::usage(
+                        "auth",
+                        "plain HTTP with authentication is allowed only on loopback",
+                    ));
                 }
+                validate_http_headers(auth, &http.headers, &http.header_env)
+                    .map_err(|error| Error::usage("auth", usage_message(error)))?;
                 http.auth = auth.clone();
             }
             Self::Enable { name } => {
@@ -1582,6 +2516,10 @@ impl Operation {
                 if next.servers.remove(name).is_none() {
                     return Err(Error::NotFound { name: name.clone() });
                 }
+            }
+            Self::SetCredentialsStore { store, path } => {
+                next.credentials_store = *store;
+                next.credentials_path = path.clone();
             }
         }
         next.validate()?;
@@ -1682,6 +2620,22 @@ fn patch_document(doc: &mut DocumentMut, op: &Operation) -> Result<(), Error> {
                 root.remove("servers");
             }
         }
+        Operation::SetCredentialsStore { store, path } => {
+            if root.get("version").is_none() {
+                root.insert("version", toml_edit::value(VERSION as i64));
+            }
+            if *store == CredentialsStore::Auto {
+                root.remove("credentials_store");
+            } else {
+                set_value(root, "credentials_store", Value::from(store.as_str()));
+            }
+            match path {
+                Some(path) => set_value(root, "credentials_path", Value::from(path.as_str())),
+                None => {
+                    root.remove("credentials_path");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1706,10 +2660,10 @@ fn string_array(items: &[String]) -> Array {
     array
 }
 
-fn env_table(env: &BTreeMap<String, String>) -> InlineTable {
+fn string_map_table(map: &BTreeMap<String, String>) -> InlineTable {
     let mut table = InlineTable::new();
-    for (child, source) in env {
-        table.insert(child.as_str(), Value::from(source.as_str()));
+    for (key, value) in map {
+        table.insert(key.as_str(), Value::from(value.as_str()));
     }
     table
 }
@@ -1720,17 +2674,54 @@ fn auth_table(auth: &Auth) -> InlineTable {
         Auth::None => {
             table.insert("kind", Value::from("none"));
         }
-        Auth::BearerEnv { source } => {
+        Auth::BearerEnv {
+            source,
+            header,
+            prefix,
+        } => {
             table.insert("kind", Value::from("bearer_env"));
             table.insert("source", Value::from(source.as_str()));
+            if let Some(header) = header {
+                table.insert("header", Value::from(header.as_str()));
+            }
+            if let Some(prefix) = prefix {
+                table.insert("prefix", Value::from(prefix.as_str()));
+            }
         }
-        Auth::Stored => {
+        Auth::Stored { header, prefix } => {
             table.insert("kind", Value::from("stored"));
+            if let Some(header) = header {
+                table.insert("header", Value::from(header.as_str()));
+            }
+            if let Some(prefix) = prefix {
+                table.insert("prefix", Value::from(prefix.as_str()));
+            }
         }
-        Auth::OAuth { client_id } => {
+        Auth::OAuth {
+            client_id,
+            client_secret_env,
+            scopes,
+            callback_port,
+            login_timeout_secs,
+        } => {
             table.insert("kind", Value::from("oauth"));
             if let Some(client_id) = client_id {
                 table.insert("client_id", Value::from(client_id.as_str()));
+            }
+            if let Some(client_secret_env) = client_secret_env {
+                table.insert("client_secret_env", Value::from(client_secret_env.as_str()));
+            }
+            if !scopes.is_empty() {
+                table.insert("scopes", Value::from(string_array(scopes)));
+            }
+            if let Some(callback_port) = callback_port {
+                table.insert("callback_port", Value::from(*callback_port as i64));
+            }
+            if let Some(login_timeout_secs) = login_timeout_secs {
+                table.insert(
+                    "login_timeout_secs",
+                    Value::from(*login_timeout_secs as i64),
+                );
             }
         }
     }
@@ -1750,21 +2741,53 @@ fn write_server(table: &mut dyn TableLike, server: &Server) {
         Transport::Stdio(stdio) => {
             table.remove("url");
             table.remove("auth");
+            table.remove("headers");
+            table.remove("header_env");
             set_value(table, "transport", Value::from("stdio"));
             set_value(table, "command", Value::from(stdio.command.as_str()));
             set_value(table, "args", Value::from(string_array(&stdio.args)));
-            set_value(table, "env", Value::from(env_table(&stdio.env)));
+            set_value(table, "env", Value::from(string_map_table(&stdio.env)));
+            match &stdio.cwd {
+                Some(cwd) => set_value(table, "cwd", Value::from(cwd.as_str())),
+                None => {
+                    table.remove("cwd");
+                }
+            }
         }
         Transport::Http(http) => {
             table.remove("command");
             table.remove("args");
             table.remove("env");
+            table.remove("cwd");
             set_value(table, "transport", Value::from("http"));
             set_value(table, "url", Value::from(http.url.as_str()));
             set_value(table, "auth", Value::from(auth_table(&http.auth)));
+            if http.headers.is_empty() {
+                table.remove("headers");
+            } else {
+                set_value(
+                    table,
+                    "headers",
+                    Value::from(string_map_table(&http.headers)),
+                );
+            }
+            if http.header_env.is_empty() {
+                table.remove("header_env");
+            } else {
+                set_value(
+                    table,
+                    "header_env",
+                    Value::from(string_map_table(&http.header_env)),
+                );
+            }
         }
     }
     set_value(table, "enabled", Value::from(server.enabled));
+    if server.always_loaded {
+        set_value(table, "always_loaded", Value::from(true));
+    } else {
+        table.remove("always_loaded");
+    }
     set_value(table, "protocol", Value::from(server.protocol.as_str()));
     set_value(
         table,
@@ -1803,6 +2826,16 @@ impl Config {
         let mut doc = DocumentMut::new();
         doc.as_table_mut()
             .insert("version", toml_edit::value(VERSION as i64));
+        if self.credentials_store != CredentialsStore::Auto {
+            doc.as_table_mut().insert(
+                "credentials_store",
+                toml_edit::value(self.credentials_store.as_str()),
+            );
+        }
+        if let Some(path) = &self.credentials_path {
+            doc.as_table_mut()
+                .insert("credentials_path", toml_edit::value(path.as_str()));
+        }
         if !self.servers.is_empty() {
             let mut servers = Table::new();
             servers.set_implicit(true);
@@ -1852,6 +2885,8 @@ mod tests {
         servers.insert(name.to_owned(), server);
         Config {
             version: VERSION,
+            credentials_store: CredentialsStore::Auto,
+            credentials_path: None,
             servers,
         }
     }
@@ -2041,15 +3076,19 @@ mod tests {
 
         let plain = Http::new("http://127.0.0.1:8080/mcp", Auth::None).unwrap();
         assert!(plain.endpoint.loopback);
-        let error = Http::new(
+        let loopback_auth = Http::new(
             "http://127.0.0.1:8080/mcp",
-            Auth::BearerEnv {
-                source: "TOKEN".into(),
-            },
+            Auth::new_bearer_env("TOKEN").unwrap(),
+        )
+        .unwrap();
+        assert!(loopback_auth.endpoint.loopback);
+        let error = Http::new(
+            "http://docs.example.org/mcp",
+            Auth::new_bearer_env("TOKEN").unwrap(),
         )
         .unwrap_err();
         assert_eq!(error.field(), Some("url"));
-        assert!(error.to_string().contains("HTTP"));
+        assert!(error.to_string().contains("loopback"));
     }
 
     #[test]
@@ -2153,11 +3192,10 @@ mod tests {
     fn credentials_resolve_without_leaking_values() {
         assert_eq!(Auth::None.resolve(|_| None).unwrap(), None);
 
-        let missing = Auth::BearerEnv {
-            source: "DOCS_TOKEN".into(),
-        }
-        .resolve(|_| None)
-        .unwrap_err();
+        let missing = Auth::new_bearer_env("DOCS_TOKEN")
+            .unwrap()
+            .resolve(|_| None)
+            .unwrap_err();
         assert_eq!(
             missing,
             CredentialError::Missing {
@@ -2166,29 +3204,26 @@ mod tests {
         );
         assert_eq!(missing.to_string(), "missing credential (DOCS_TOKEN)");
 
-        let blank = Auth::BearerEnv {
-            source: "DOCS_TOKEN".into(),
-        }
-        .resolve(|_| Some(" \t ".into()))
-        .unwrap_err();
+        let blank = Auth::new_bearer_env("DOCS_TOKEN")
+            .unwrap()
+            .resolve(|_| Some(" \t ".into()))
+            .unwrap_err();
         assert!(matches!(blank, CredentialError::Blank { .. }));
 
         for value in ["has space", "line\nbreak", "nul\0byte", "caf\u{e9}"] {
-            let invalid = Auth::BearerEnv {
-                source: "DOCS_TOKEN".into(),
-            }
-            .resolve(|_| Some(value.to_owned()))
-            .unwrap_err();
+            let invalid = Auth::new_bearer_env("DOCS_TOKEN")
+                .unwrap()
+                .resolve(|_| Some(value.to_owned()))
+                .unwrap_err();
             assert!(matches!(invalid, CredentialError::Invalid { .. }));
             assert!(!invalid.to_string().contains(value));
         }
 
-        let secret = Auth::BearerEnv {
-            source: "DOCS_TOKEN".into(),
-        }
-        .resolve(|name| (name == "DOCS_TOKEN").then(|| "secret-value".to_owned()))
-        .unwrap()
-        .unwrap();
+        let secret = Auth::new_bearer_env("DOCS_TOKEN")
+            .unwrap()
+            .resolve(|name| (name == "DOCS_TOKEN").then(|| "secret-value".to_owned()))
+            .unwrap()
+            .unwrap();
         assert_eq!(secret.expose(), "secret-value");
         assert_eq!(secret.to_string(), "<redacted>");
         assert_eq!(format!("{secret:?}"), "<redacted>");
@@ -2220,6 +3255,7 @@ mod tests {
                 command: "/bin/x".into(),
                 args: Vec::new(),
                 env: BTreeMap::new(),
+                cwd: None,
             }),
             false,
         );
@@ -2489,9 +3525,9 @@ allow_tools = ["search"]
                 "loopback",
             ),
             (
-                "version = 1\n[servers.local]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9/m\"\nauth = { kind = \"bearer_env\", source = \"TOKEN\" }\n",
+                "version = 1\n[servers.local]\ntransport = \"http\"\nurl = \"http://docs.example.org/m\"\nauth = { kind = \"bearer_env\", source = \"TOKEN\" }\n",
                 "servers.local.url",
-                "HTTP",
+                "loopback",
             ),
             (
                 "version = 1\n[servers.local]\ntransport = \"http\"\nurl = \"https://a.example/m\"\nauth = { kind = \"mtls\" }\n",
@@ -2762,6 +3798,8 @@ allow_tools = ["search"]
             name: "ok".into(),
             auth: Auth::BearerEnv {
                 source: "1BAD".into(),
+                header: None,
+                prefix: None,
             },
         }
         .validate()
@@ -2833,9 +3871,7 @@ allow_tools = ["search"]
             Some(text.as_bytes()),
             &Operation::SetAuth {
                 name: "alpha".into(),
-                auth: Auth::BearerEnv {
-                    source: "TOKEN".into(),
-                },
+                auth: Auth::new_bearer_env("TOKEN").unwrap(),
             },
         )
         .unwrap();
@@ -2957,7 +3993,7 @@ allow_tools = ["search"]
         let server = stored.get("a").unwrap();
         assert_eq!(server.auth_kind(), "stored");
         let auth = &server.http().unwrap().auth;
-        assert_eq!(auth, &Auth::Stored);
+        assert_eq!(auth, &Auth::new_stored());
         assert_eq!(auth.client_id(), None);
         assert_eq!(auth.source(), None);
         assert!(auth.validate().is_ok());
@@ -2967,7 +4003,7 @@ allow_tools = ["search"]
         )
         .unwrap();
         let auth = &dynamic.get("a").unwrap().http().unwrap().auth;
-        assert_eq!(auth, &Auth::OAuth { client_id: None });
+        assert_eq!(auth, &Auth::new_oauth(None).unwrap());
         assert_eq!(auth.kind(), "oauth");
         assert_eq!(auth.client_id(), None);
         assert_eq!(auth.source(), None);
@@ -2977,23 +4013,34 @@ allow_tools = ["search"]
         )
         .unwrap();
         let auth = &public.get("a").unwrap().http().unwrap().auth;
-        assert_eq!(
-            auth,
-            &Auth::OAuth {
-                client_id: Some("nexi-public".into())
-            }
-        );
+        assert_eq!(auth, &Auth::new_oauth(Some("nexi-public")).unwrap());
         assert_eq!(auth.client_id(), Some("nexi-public"));
 
-        assert_eq!(Auth::new_stored(), Auth::Stored);
+        assert_eq!(
+            Auth::new_stored(),
+            Auth::Stored {
+                header: None,
+                prefix: None
+            }
+        );
         assert_eq!(
             Auth::new_oauth(None).unwrap(),
-            Auth::OAuth { client_id: None }
+            Auth::OAuth {
+                client_id: None,
+                client_secret_env: None,
+                scopes: Vec::new(),
+                callback_port: None,
+                login_timeout_secs: None,
+            }
         );
         assert_eq!(
             Auth::new_oauth(Some("client-1")).unwrap(),
             Auth::OAuth {
-                client_id: Some("client-1".into())
+                client_id: Some("client-1".into()),
+                client_secret_env: None,
+                scopes: Vec::new(),
+                callback_port: None,
+                login_timeout_secs: None,
             }
         );
         assert!(Auth::new_oauth(Some(&"a".repeat(512))).is_ok());
@@ -3107,25 +4154,29 @@ allow_tools = ["search"]
             );
         }
 
-        // Stored and OAuth require HTTPS; plain loopback HTTP stays anonymous.
+        // Stored and OAuth are allowed on explicit loopback HTTP, rejected on non-loopback HTTP.
         for kind in ["stored", "oauth"] {
             let text = format!(
                 "version = 1\n[servers.a]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9/m\"\nauth = {{ kind = \"{kind}\" }}\n"
             );
-            let error = Config::parse(&text).unwrap_err();
+            assert!(Config::parse(&text).is_ok(), "{kind} on loopback");
+            let remote = format!(
+                "version = 1\n[servers.a]\ntransport = \"http\"\nurl = \"http://a.example/m\"\nauth = {{ kind = \"{kind}\" }}\n"
+            );
+            let error = Config::parse(&remote).unwrap_err();
             assert_eq!(error.field(), Some("servers.a.url"));
-            assert!(error.to_string().contains("HTTP"));
+            assert!(error.to_string().contains("loopback"));
         }
         for auth in [
-            Auth::Stored,
-            Auth::OAuth { client_id: None },
-            Auth::OAuth {
-                client_id: Some("public-client".into()),
-            },
+            Auth::new_stored(),
+            Auth::new_oauth(None).unwrap(),
+            Auth::new_oauth(Some("public-client")).unwrap(),
         ] {
-            let error = Http::new("http://127.0.0.1:9/m", auth.clone()).unwrap_err();
+            assert!(Http::new("http://127.0.0.1:9/m", auth.clone()).is_ok());
+            assert!(Http::new("http://[::1]:9/m", auth.clone()).is_ok());
+            let error = Http::new("http://a.example/m", auth.clone()).unwrap_err();
             assert_eq!(error.field(), Some("url"));
-            assert!(error.to_string().contains("HTTP"));
+            assert!(error.to_string().contains("loopback"));
             assert!(Http::new("https://a.example/m", auth.clone()).is_ok());
 
             // Constructors/operations re-validate the reference.
@@ -3144,6 +4195,10 @@ allow_tools = ["search"]
         }
         let invalid = Auth::OAuth {
             client_id: Some("has space".into()),
+            client_secret_env: None,
+            scopes: Vec::new(),
+            callback_port: None,
+            login_timeout_secs: None,
         };
         assert_eq!(invalid.validate().unwrap_err().field(), Some("auth"));
         let op = Operation::SetAuth {
@@ -3159,7 +4214,9 @@ allow_tools = ["search"]
 
     #[test]
     fn stored_and_oauth_resolve_fail_closed_and_health_is_pure() {
-        let error = Auth::Stored.resolve(|_| Some("token".into())).unwrap_err();
+        let error = Auth::new_stored()
+            .resolve(|_| Some("token".into()))
+            .unwrap_err();
         assert_eq!(
             error,
             CredentialError::Unavailable {
@@ -3170,7 +4227,8 @@ allow_tools = ["search"]
             error.to_string(),
             "credential unavailable (credential store)"
         );
-        let error = Auth::OAuth { client_id: None }
+        let error = Auth::new_oauth(None)
+            .unwrap()
             .resolve(|_| Some("token".into()))
             .unwrap_err();
         assert!(matches!(error, CredentialError::Unavailable { .. }));
@@ -3178,11 +4236,9 @@ allow_tools = ["search"]
 
         let url = "https://docs.example.org/mcp";
         for auth in [
-            Auth::Stored,
-            Auth::OAuth { client_id: None },
-            Auth::OAuth {
-                client_id: Some("public-client".into()),
-            },
+            Auth::new_stored(),
+            Auth::new_oauth(None).unwrap(),
+            Auth::new_oauth(Some("public-client")).unwrap(),
         ] {
             let server = Server::new_http(url, Endpoint::parse(url).unwrap(), auth, true);
             // No environment lookup, no keyring and no other I/O at idle.
@@ -3224,6 +4280,7 @@ allow_tools = ["search"]
         let text = "version = 1\n[servers.local]\ntransport = \"stdio\"\ncommand = \"/opt/bin/mcp\"\nenv = { APP_KEY = \"@stored\", OTHER = \"SOURCE\" }\n";
         let config = Config::parse(text).unwrap();
         let server = config.get("local").unwrap();
+        assert_eq!(server.auth_kind(), "stored");
         let stdio = server.stdio().unwrap();
         assert_eq!(stdio.env["APP_KEY"], "@stored");
         assert_eq!(stdio.env["OTHER"], "SOURCE");
@@ -3289,15 +4346,13 @@ allow_tools = ["search"]
         let mut text = baseline.to_owned();
         let steps: &[(Auth, &str, &[&str], &[&str])] = &[
             (
-                Auth::OAuth {
-                    client_id: Some("public-client".into()),
-                },
+                Auth::new_oauth(Some("public-client")).unwrap(),
                 "oauth",
                 &["kind = \"oauth\"", "client_id = \"public-client\""],
                 &["bearer_env", "source ="],
             ),
             (
-                Auth::Stored,
+                Auth::new_stored(),
                 "stored",
                 &["kind = \"stored\""],
                 &["oauth", "client_id", "source ="],
@@ -3309,15 +4364,13 @@ allow_tools = ["search"]
                 &["stored", "client_id", "source ="],
             ),
             (
-                Auth::OAuth { client_id: None },
+                Auth::new_oauth(None).unwrap(),
                 "oauth",
                 &["kind = \"oauth\""],
                 &["client_id", "source =", "stored"],
             ),
             (
-                Auth::BearerEnv {
-                    source: "TOKEN".into(),
-                },
+                Auth::new_bearer_env("TOKEN").unwrap(),
                 "bearer_env",
                 &["kind = \"bearer_env\"", "source = \"TOKEN\""],
                 &["client_id", "oauth", "stored"],
@@ -3343,21 +4396,525 @@ allow_tools = ["search"]
             assert_eq!(Config::parse(&text).unwrap(), config);
         }
 
-        // SetAuth refuses stored/oauth on plain loopback HTTP.
+        // SetAuth accepts stored/oauth on plain loopback HTTP.
         let plain =
             "version = 1\n[servers.local]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9/m\"\n";
-        for auth in [Auth::Stored, Auth::OAuth { client_id: None }] {
-            let error = apply_operation(
+        for auth in [Auth::new_stored(), Auth::new_oauth(None).unwrap()] {
+            let (bytes, config) = apply_operation(
                 Some(plain.as_bytes()),
                 &Operation::SetAuth {
                     name: "local".into(),
-                    auth,
+                    auth: auth.clone(),
                 },
             )
-            .unwrap_err();
-            assert!(error.is_usage(), "{error:?}");
-            assert_eq!(error.field(), Some("auth"));
-            assert!(error.to_string().contains("HTTP"));
+            .expect("loopback auth allowed");
+            assert_eq!(config.get("local").unwrap().auth_kind(), auth.kind());
+            assert_eq!(Config::from_bytes(&bytes).unwrap(), config);
+        }
+    }
+
+    #[test]
+    fn credentials_store_and_path_parse_validate_and_patch() {
+        assert_eq!(CredentialsStore::default(), CredentialsStore::Auto);
+        for (text, expected) in [
+            ("auto", CredentialsStore::Auto),
+            ("keyring", CredentialsStore::Keyring),
+            ("file", CredentialsStore::File),
+        ] {
+            assert_eq!(CredentialsStore::parse(text), Some(expected));
+            assert_eq!(expected.as_str(), text);
+        }
+        assert_eq!(CredentialsStore::parse("env"), None);
+
+        let parsed = Config::parse(
+            "version = 1\ncredentials_store = \"file\"\ncredentials_path = \"~/.nexi-agent/creds.json\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.credentials_store, CredentialsStore::File);
+        assert_eq!(
+            parsed.credentials_path.as_deref(),
+            Some("~/.nexi-agent/creds.json")
+        );
+        let bytes = parsed.to_bytes().unwrap();
+        assert_eq!(Config::from_bytes(&bytes).unwrap(), parsed);
+
+        let baseline = "# header\nversion = 1\n\n[servers.a]\ntransport = \"http\"\nurl = \"https://a.example/m\"\n";
+        let (bytes, cfg) = apply_operation(
+            Some(baseline.as_bytes()),
+            &Operation::SetCredentialsStore {
+                store: CredentialsStore::File,
+                path: Some("/var/lib/nexi/creds.json".into()),
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.contains("# header"), "{text}");
+        assert!(text.contains("credentials_store = \"file\""), "{text}");
+        assert!(
+            text.contains("credentials_path = \"/var/lib/nexi/creds.json\""),
+            "{text}"
+        );
+        assert_eq!(cfg.credentials_store, CredentialsStore::File);
+
+        let (bytes, cfg) = apply_operation(
+            Some(&bytes),
+            &Operation::SetCredentialsStore {
+                store: CredentialsStore::Auto,
+                path: None,
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("credentials_store"), "{text}");
+        assert!(!text.contains("credentials_path"), "{text}");
+        assert_eq!(cfg.credentials_store, CredentialsStore::Auto);
+        assert_eq!(cfg.credentials_path, None);
+
+        for bad in [
+            "version = 1\ncredentials_store = \"bogus\"\n",
+            "version = 1\ncredentials_store = 1\n",
+            "version = 1\ncredentials_path = \"\"\n",
+            "version = 1\ncredentials_path = \"relative/creds.json\"\n",
+            "version = 1\ncredentials_path = \"~\"\n",
+            "version = 1\ncredentials_path = \"~/\"\n",
+            "version = 1\ncredentials_path = \"/tmp/dir/\"\n",
+            "version = 1\ncredentials_path = \"/tmp/a\\nb\"\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn custom_auth_header_prefix_and_extra_headers_validate_and_round_trip() {
+        let bearer_default = Auth::new_bearer_env("API_KEY").unwrap();
+        assert_eq!(
+            bearer_default.effective_header(),
+            Some(("Authorization", "Bearer "))
+        );
+        let bearer_auth_explicit =
+            Auth::new_bearer_env_with("API_KEY", Some("authorization"), None).unwrap();
+        assert_eq!(
+            bearer_auth_explicit.effective_header(),
+            Some(("authorization", "Bearer "))
+        );
+        let custom_key = Auth::new_bearer_env_with("API_KEY", Some("X-API-Key"), None).unwrap();
+        assert_eq!(custom_key.effective_header(), Some(("X-API-Key", "")));
+        let custom_prefix = Auth::new_stored_with(Some("X-API-Key"), Some("ApiKey ")).unwrap();
+        assert_eq!(
+            custom_prefix.effective_header(),
+            Some(("X-API-Key", "ApiKey "))
+        );
+        assert_eq!(Auth::None.effective_header(), None);
+
+        // Custom non-Bearer header allows spaces; Bearer rejects them.
+        assert!(
+            custom_key
+                .resolve(|_| Some("key with space".into()))
+                .is_ok()
+        );
+        assert!(
+            bearer_default
+                .resolve(|_| Some("has space".into()))
+                .is_err()
+        );
+
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Tenant".to_owned(), "acme-secret-val".to_owned());
+        headers.insert("X-Saved".to_owned(), "@stored".to_owned());
+        let mut header_env = BTreeMap::new();
+        header_env.insert("X-Trace".to_owned(), "TRACE_KEY".to_owned());
+        let http = Http::with_headers(
+            "https://docs.example.org/mcp",
+            custom_prefix.clone(),
+            headers,
+            header_env,
+        )
+        .unwrap();
+        assert!(http.has_stored_headers());
+        assert_eq!(http.stored_header_names(), vec!["X-Saved"]);
+        let debug = format!("{http:?}");
+        assert!(
+            !debug.contains("acme-secret-val"),
+            "leaked literal: {debug}"
+        );
+        assert!(debug.contains("@stored"), "{debug}");
+
+        let server = Server::with_enabled(Transport::Http(http), true);
+        let cfg = config_with("docs", server.clone());
+        let bytes = cfg.to_bytes().unwrap();
+        assert_eq!(Config::from_bytes(&bytes).unwrap(), cfg);
+
+        // Reserved and mcp-* headers are rejected.
+        for bad in [
+            "Host",
+            "content-length",
+            "Transfer-Encoding",
+            "Connection",
+            "Accept",
+            "Content-Type",
+            "TE",
+            "Trailer",
+            "Upgrade",
+            "Keep-Alive",
+            "Proxy-Connection",
+            "Mcp-Session-Id",
+            "mcp-param-foo",
+            "Bad Name",
+            "",
+        ] {
+            let mut h = BTreeMap::new();
+            h.insert(bad.to_owned(), "val".to_owned());
+            assert!(
+                Http::with_headers("https://a.example/m", Auth::None, h, BTreeMap::new()).is_err(),
+                "{bad}"
+            );
+        }
+
+        // Case-insensitive duplicates across headers, header_env, and auth header.
+        let dup_toml = "version = 1\n[servers.a]\ntransport = \"http\"\nurl = \"https://a.example/m\"\nheaders = { X-Foo = \"1\", x-foo = \"2\" }\n";
+        assert!(Config::parse(dup_toml).is_err());
+        let cross_toml = "version = 1\n[servers.a]\ntransport = \"http\"\nurl = \"https://a.example/m\"\nheaders = { X-Foo = \"1\" }\nheader_env = { x-foo = \"FOO\" }\n";
+        assert!(Config::parse(cross_toml).is_err());
+        let auth_conflict = "version = 1\n[servers.a]\ntransport = \"http\"\nurl = \"https://a.example/m\"\nauth = { kind = \"stored\", header = \"X-API-Key\" }\nheaders = { x-api-key = \"1\" }\n";
+        assert!(Config::parse(auth_conflict).is_err());
+        let default_auth_conflict = "version = 1\n[servers.a]\ntransport = \"http\"\nurl = \"https://a.example/m\"\nauth = { kind = \"oauth\" }\nheader_env = { authorization = \"TOK\" }\n";
+        assert!(Config::parse(default_auth_conflict).is_err());
+
+        // SetAuth rejects conflicting header on existing server.
+        let base = Config::parse(
+            "version = 1\n[servers.a]\ntransport = \"http\"\nurl = \"https://a.example/m\"\nheaders = { X-Key = \"1\" }\n",
+        )
+        .unwrap();
+        assert!(
+            Operation::SetAuth {
+                name: "a".into(),
+                auth: Auth::new_stored_with(Some("x-key"), None).unwrap(),
+            }
+            .apply(&base)
+            .is_err()
+        );
+
+        // Combined 32-header cap.
+        let mut h = BTreeMap::new();
+        for i in 0..33 {
+            h.insert(format!("X-H-{i}"), "v".to_owned());
+        }
+        assert!(Http::with_headers("https://a.example/m", Auth::None, h, BTreeMap::new()).is_err());
+
+        // Stdio rejects headers/header_env.
+        assert!(
+            Config::parse(
+                "version = 1\n[servers.a]\ntransport = \"stdio\"\ncommand = \"/bin/x\"\nheaders = { X-A = \"1\" }\n"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "version = 1\n[servers.a]\ntransport = \"stdio\"\ncommand = \"/bin/x\"\nheader_env = { X-A = \"A\" }\n"
+            )
+            .is_err()
+        );
+
+        // Health enforces MAX_SECRET_BYTES and checks header_env + client_secret_env.
+        let huge = OsString::from("a".repeat(MAX_SECRET_BYTES + 1));
+        assert_eq!(
+            health(&http_server(), &|_| Some(huge.clone())),
+            Health::InvalidCredential {
+                reference: "DOCS_TOKEN".into()
+            }
+        );
+        assert_eq!(
+            health(&server, &|_| None),
+            Health::MissingEnvironment {
+                child: "X-Trace".into(),
+                reference: "TRACE_KEY".into()
+            }
+        );
+        assert_eq!(
+            health(&server, &|k| (k == "TRACE_KEY")
+                .then(|| OsString::from("ok"))),
+            Health::Configured
+        );
+        let oauth_conf = Server::new_http(
+            "https://a.example/m",
+            Endpoint::parse("https://a.example/m").unwrap(),
+            Auth::new_oauth_with(
+                Some("cid"),
+                Some("CLIENT_SEC"),
+                vec!["read".into()],
+                Some(8765),
+                Some(120),
+            )
+            .unwrap(),
+            true,
+        );
+        assert_eq!(
+            health(&oauth_conf, &|_| None),
+            Health::MissingCredential {
+                reference: "CLIENT_SEC".into()
+            }
+        );
+        assert_eq!(
+            health(&oauth_conf, &|k| (k == "CLIENT_SEC")
+                .then(|| OsString::from("sec"))),
+            Health::Configured
+        );
+    }
+
+    #[test]
+    fn oauth_options_validate_and_round_trip() {
+        let toml = "version = 1\n[servers.a]\ntransport = \"http\"\nurl = \"https://a.example/m\"\nauth = { kind = \"oauth\", client_id = \"cid\", client_secret_env = \"CSEC\", scopes = [\"read\", \"write\"], callback_port = 9999, login_timeout_secs = 90 }\n";
+        let cfg = Config::parse(toml).unwrap();
+        let auth = &cfg.get("a").unwrap().http().unwrap().auth;
+        assert_eq!(auth.client_secret_env(), Some("CSEC"));
+        assert_eq!(auth.scopes(), &["read", "write"]);
+        assert_eq!(auth.callback_port(), Some(9999));
+        assert_eq!(auth.login_timeout_secs(), Some(90));
+        let bytes = cfg.to_bytes().unwrap();
+        assert_eq!(Config::from_bytes(&bytes).unwrap(), cfg);
+
+        for bad in [
+            "{ kind = \"oauth\", client_secret_env = \"CSEC\" }",
+            "{ kind = \"oauth\", client_id = \"cid\", client_secret_env = \"1BAD\" }",
+            "{ kind = \"oauth\", scopes = [\"a\", \"a\"] }",
+            "{ kind = \"oauth\", scopes = [\"has space\"] }",
+            "{ kind = \"oauth\", callback_port = 0 }",
+            "{ kind = \"oauth\", callback_port = 70000 }",
+            "{ kind = \"oauth\", login_timeout_secs = 29 }",
+            "{ kind = \"oauth\", login_timeout_secs = 601 }",
+            "{ kind = \"oauth\", header = \"X-A\" }",
+        ] {
+            let doc = format!(
+                "version = 1\n[servers.a]\ntransport = \"http\"\nurl = \"https://a.example/m\"\nauth = {bad}\n"
+            );
+            assert!(Config::parse(&doc).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn stdio_command_validation_allows_home_relative_and_rejects_unsafe_paths() {
+        for good in [
+            "fff-mcp",
+            "foo..bar",
+            "/opt/bin/docs-mcp",
+            "~/fff-mcp",
+            "~/bin/fff-mcp",
+            "~/.local/bin/uvx",
+        ] {
+            let server = Server::new_stdio(good, Vec::new(), BTreeMap::new(), true);
+            assert!(server.validate().is_ok(), "expected valid command: {good}");
+        }
+
+        let toml = "version = 1\n[servers.a]\ntransport = \"stdio\"\ncommand = \"~/bin/fff-mcp\"\n[servers.b]\ntransport = \"stdio\"\ncommand = \"fff-mcp\"\n";
+        let cfg = Config::parse(toml).unwrap();
+        assert_eq!(
+            cfg.get("a").unwrap().stdio().unwrap().command,
+            "~/bin/fff-mcp"
+        );
+        assert_eq!(cfg.get("b").unwrap().stdio().unwrap().command, "fff-mcp");
+        let bytes = cfg.to_bytes().unwrap();
+        assert_eq!(Config::from_bytes(&bytes).unwrap(), cfg);
+
+        for bad in [
+            "",
+            "rel/x",
+            "./x",
+            "./",
+            "../x",
+            "../",
+            "..",
+            "/usr/bin/../bin/sh",
+            "~/..",
+            "~/../x",
+            "~/bin/../x",
+            "~",
+            "~/",
+            "~//etc/passwd",
+            "~user/bin/x",
+            "/",
+            "/usr/bin/",
+            "~/bin/",
+            "foo\0bar",
+            "/bin/foo\nbar",
+            "~/bin/foo\x1bb",
+        ] {
+            let server = Server::new_stdio(bad, Vec::new(), BTreeMap::new(), true);
+            let Err(error) = server.validate() else {
+                panic!("expected invalid command: {bad:?}");
+            };
+            assert_eq!(error.field(), Some("command"), "{bad:?}");
+        }
+
+        for bad_toml in [
+            "\"./x\"",
+            "\"../x\"",
+            "\"..\"",
+            "\"/a/../b\"",
+            "\"~/../b\"",
+            "\"~/\"",
+            "\"~//x\"",
+            "\"/a\\nb\"",
+        ] {
+            let doc =
+                format!("version = 1\n[servers.a]\ntransport = \"stdio\"\ncommand = {bad_toml}\n");
+            assert!(Config::parse(&doc).is_err(), "{bad_toml}");
+        }
+    }
+
+    #[test]
+    fn stdio_cwd_validates_round_trips_and_rejects_http_and_bad_paths() {
+        for good in ["/", "/opt/repo", "~/projects", "~/projects/my-app"] {
+            let doc = format!(
+                "version = 1\n[servers.a]\ntransport = \"stdio\"\ncommand = \"fff-mcp\"\ncwd = \"{good}\"\n"
+            );
+            let cfg = Config::parse(&doc).unwrap();
+            assert_eq!(
+                cfg.get("a").unwrap().stdio().unwrap().cwd.as_deref(),
+                Some(good)
+            );
+            let bytes = cfg.to_bytes().unwrap();
+            let text = String::from_utf8(bytes.clone()).unwrap();
+            assert!(text.contains(&format!("cwd = \"{good}\"")), "{text}");
+            assert_eq!(Config::from_bytes(&bytes).unwrap(), cfg);
+        }
+
+        // Omitting `cwd` stays None and is not emitted on serialization.
+        let bare = Config::parse(
+            "version = 1\n[servers.a]\ntransport = \"stdio\"\ncommand = \"fff-mcp\"\n",
+        )
+        .unwrap();
+        assert_eq!(bare.get("a").unwrap().stdio().unwrap().cwd, None);
+        let bare_text = String::from_utf8(bare.to_bytes().unwrap()).unwrap();
+        assert!(!bare_text.contains("cwd"), "{bare_text}");
+
+        // Clearing `cwd` or switching to HTTP drops the key.
+        let with_cwd = "version = 1\n[servers.a]\ntransport = \"stdio\"\ncommand = \"fff-mcp\"\ncwd = \"/opt/repo\"\n";
+        let (cleared_bytes, cleared_cfg) = apply_operation(
+            Some(with_cwd.as_bytes()),
+            &Operation::Replace {
+                name: "a".into(),
+                server: Server::new_stdio("fff-mcp", Vec::new(), BTreeMap::new(), true),
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared_cfg.get("a").unwrap().stdio().unwrap().cwd, None);
+        assert!(!String::from_utf8(cleared_bytes).unwrap().contains("cwd"));
+
+        let (http_bytes, _) = apply_operation(
+            Some(with_cwd.as_bytes()),
+            &Operation::Replace {
+                name: "a".into(),
+                server: http_server(),
+            },
+        )
+        .unwrap();
+        assert!(!String::from_utf8(http_bytes).unwrap().contains("cwd"));
+
+        // HTTP entries and non-string values reject `cwd`.
+        assert!(
+            Config::parse("version = 1\n[servers.a]\ntransport = \"http\"\nurl = \"https://a.example/m\"\ncwd = \"/tmp\"\n")
+                .is_err()
+        );
+        assert!(
+            Config::parse("version = 1\n[servers.a]\ntransport = \"stdio\"\ncommand = \"fff-mcp\"\ncwd = 123\n")
+                .is_err()
+        );
+
+        let too_long = format!("/{}", "a".repeat(MAX_CREDENTIALS_PATH_BYTES));
+        for bad in [
+            "",
+            too_long.as_str(),
+            "~",
+            "~/",
+            "~//x",
+            "~user/x",
+            "rel/x",
+            "./x",
+            "../x",
+            ".",
+            "..",
+            "//",
+            "/tmp/",
+            "~/a/",
+            "/tmp/../etc",
+            "~/../etc",
+            "~/a/../b",
+            "/tmp/a\0b",
+            "/tmp/a\nb",
+            "/tmp/a\x1bb",
+        ] {
+            let Err(error) = validate_cwd(bad) else {
+                panic!("expected invalid cwd: {bad:?}");
+            };
+            assert_eq!(error.field(), Some("cwd"), "{bad:?}");
+            let mut server = Server::new_stdio("fff-mcp", Vec::new(), BTreeMap::new(), true);
+            if let Transport::Stdio(stdio) = &mut server.transport {
+                stdio.cwd = Some(bad.to_owned());
+            }
+            assert_eq!(
+                server.validate().unwrap_err().field(),
+                Some("cwd"),
+                "{bad:?}"
+            );
+        }
+
+        for bad_toml in [
+            "\"\"",
+            "\"~\"",
+            "\"~/\"",
+            "\"rel/x\"",
+            "\"/tmp/\"",
+            "\"/tmp/../etc\"",
+        ] {
+            let doc = format!(
+                "version = 1\n[servers.a]\ntransport = \"stdio\"\ncommand = \"fff-mcp\"\ncwd = {bad_toml}\n"
+            );
+            assert!(Config::parse(&doc).is_err(), "{bad_toml}");
+        }
+    }
+
+    #[test]
+    fn always_loaded_defaults_false_round_trips_and_rejects_non_bool() {
+        assert!(!stdio_server().always_loaded);
+        assert!(!http_server().always_loaded);
+
+        let doc = "version = 1\n\
+            [servers.a]\ntransport = \"stdio\"\ncommand = \"tool-a\"\n\
+            [servers.b]\ntransport = \"stdio\"\ncommand = \"tool-b\"\nalways_loaded = false\n\
+            [servers.c]\ntransport = \"http\"\nurl = \"https://c.example/mcp\"\nalways_loaded = true\n";
+        let cfg = Config::parse(doc).unwrap();
+        assert!(!cfg.get("a").unwrap().always_loaded);
+        assert!(!cfg.get("b").unwrap().always_loaded);
+        assert!(cfg.get("c").unwrap().always_loaded);
+
+        let bytes = cfg.to_bytes().unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert_eq!(text.matches("always_loaded = true").count(), 1, "{text}");
+        assert!(!text.contains("always_loaded = false"), "{text}");
+        assert_eq!(Config::from_bytes(&bytes).unwrap(), cfg);
+
+        let mut reset = http_server();
+        reset.always_loaded = false;
+        let (updated_bytes, updated_cfg) = apply_operation(
+            Some(&bytes),
+            &Operation::Replace {
+                name: "c".into(),
+                server: reset,
+            },
+        )
+        .unwrap();
+        assert!(!updated_cfg.get("c").unwrap().always_loaded);
+        assert!(
+            !String::from_utf8(updated_bytes)
+                .unwrap()
+                .contains("always_loaded")
+        );
+
+        for bad in ["\"true\"", "1", "[]"] {
+            let invalid = format!(
+                "version = 1\n[servers.a]\ntransport = \"stdio\"\ncommand = \"tool\"\nalways_loaded = {bad}\n"
+            );
+            assert!(Config::parse(&invalid).is_err(), "{bad}");
         }
     }
 }

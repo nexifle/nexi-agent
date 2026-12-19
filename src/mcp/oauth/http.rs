@@ -31,11 +31,21 @@ impl Response {
     }
 
     /// First header value with a case-insensitive name match.
+    #[allow(dead_code)]
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+
+    /// All header values with a case-insensitive name match, in wire order.
+    pub fn headers(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
     }
 }
 
@@ -49,13 +59,13 @@ fn map_error(error: &McpError) -> String {
         McpError::Cancelled => "operation cancelled".into(),
         McpError::Timeout => "request timed out".into(),
         McpError::Tls(_) => "TLS handshake with the OAuth server failed".into(),
-        McpError::Refused(_) => {
-            "OAuth request was refused (redirect, proxy or non-public address)".into()
-        }
+        McpError::Refused(detail) => format!("OAuth request was refused: {detail}"),
         McpError::Budget(_) => "OAuth server response was too large".into(),
-        McpError::Config(_) => "OAuth endpoint URL is not allowed".into(),
-        McpError::Transport(_) | McpError::Unavailable(_) | McpError::UnknownOutcome(_) => {
-            "could not connect to the OAuth server".into()
+        McpError::Config(detail) => format!("OAuth endpoint URL is not allowed: {detail}"),
+        McpError::Transport(detail)
+        | McpError::Unavailable(detail)
+        | McpError::UnknownOutcome(detail) => {
+            format!("could not connect to the OAuth server: {detail}")
         }
         _ => "OAuth HTTP request failed".into(),
     }
@@ -88,10 +98,11 @@ pub(crate) fn get(url: &Url, deadline: Instant, cancel: &AtomicBool) -> Result<R
         .map_err(|error| map_error(&error))
 }
 
-/// POST `application/x-www-form-urlencoded`.
-pub(crate) fn post_form(
+/// POST `application/x-www-form-urlencoded` with optional extra safe headers.
+pub(crate) fn post_form_with_headers(
     url: &Url,
     form: &[(&str, &str)],
+    headers: HeaderMap,
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<Response, String> {
@@ -101,7 +112,40 @@ pub(crate) fn post_form(
         .blocking_post(
             "application/x-www-form-urlencoded",
             body,
-            HeaderMap::new(),
+            headers,
+            deadline,
+            MAX_BODY_BYTES,
+            cancel,
+        )
+        .map(convert)
+        .map_err(|error| map_error(&error))
+}
+
+/// POST `application/x-www-form-urlencoded`.
+#[allow(dead_code)]
+pub(crate) fn post_form(
+    url: &Url,
+    form: &[(&str, &str)],
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<Response, String> {
+    post_form_with_headers(url, form, HeaderMap::new(), deadline, cancel)
+}
+
+/// POST `application/json` with optional extra safe headers.
+pub(crate) fn post_json_with_headers(
+    url: &Url,
+    body: &str,
+    headers: HeaderMap,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<Response, String> {
+    let client = guarded(url)?;
+    client
+        .blocking_post(
+            "application/json",
+            body.as_bytes().to_vec(),
+            headers,
             deadline,
             MAX_BODY_BYTES,
             cancel,
@@ -117,18 +161,15 @@ pub(crate) fn post_json(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<Response, String> {
-    let client = guarded(url)?;
-    client
-        .blocking_post(
-            "application/json",
-            body.as_bytes().to_vec(),
-            HeaderMap::new(),
-            deadline,
-            MAX_BODY_BYTES,
-            cancel,
-        )
-        .map(convert)
-        .map_err(|error| map_error(&error))
+    post_json_with_headers(url, body, HeaderMap::new(), deadline, cancel)
+}
+
+/// `application/x-www-form-urlencoded` encoding of a single component
+/// (RFC 6749 §2.3.1 / appendix B).
+pub(crate) fn form_encode_component(text: &str) -> String {
+    let mut out = String::new();
+    percent_encode(text, &mut out);
+    out
 }
 
 /// `application/x-www-form-urlencoded` serialization (RFC 6749 appendix B).

@@ -51,14 +51,20 @@ impl std::fmt::Debug for Registration {
 pub(crate) fn register(
     registration_endpoint: &Url,
     redirect_uri: &str,
+    include_refresh: bool,
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<Registration, String> {
+    let grant_types: Vec<&str> = if include_refresh {
+        vec!["authorization_code", "refresh_token"]
+    } else {
+        vec!["authorization_code"]
+    };
     let request = json!({
         "application_type": "native",
         "client_name": CLIENT_NAME,
         "redirect_uris": [redirect_uri],
-        "grant_types": ["authorization_code", "refresh_token"],
+        "grant_types": grant_types,
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
     });
@@ -68,7 +74,7 @@ pub(crate) fn register(
         |error| match error.as_str() {
             "operation cancelled" => "login cancelled".to_string(),
             "request timed out" => "client registration timed out".to_string(),
-            _ => "client registration request failed".to_string(),
+            other => format!("client registration request failed: {other}"),
         },
     )?;
     if !response.is_success() {
@@ -101,19 +107,23 @@ fn parse_registration(
     if !usable_client_id(client_id) {
         return Err("client registration returned an unusable client identifier".into());
     }
-    if let Some(uris) = object.get("redirect_uris") {
-        let list = uris
-            .as_array()
-            .ok_or_else(|| "client registration returned invalid redirect URIs".to_string())?;
-        let matched = list
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|candidate| candidate == redirect_uri);
-        if !matched {
-            return Err("client registration did not retain the loopback redirect URI".into());
+    match object.get("redirect_uris") {
+        None | Some(Value::Null) => {
+            // Some RFC 7591 servers omit `redirect_uris` when echoing back a
+            // newly registered native client; accept it cleanly.
         }
-    } else {
-        return Err("client registration did not confirm the loopback redirect URI".into());
+        Some(uris) => {
+            let list = uris
+                .as_array()
+                .ok_or_else(|| "client registration returned invalid redirect URIs".to_string())?;
+            let matched = list
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|candidate| redirect_uri_matches(candidate, redirect_uri));
+            if !matched {
+                return Err("client registration did not retain the loopback redirect URI".into());
+            }
+        }
     }
     // Public client: never request or use a client secret. If the server
     // issued one anyway it is not stored or sent.
@@ -126,6 +136,28 @@ fn parse_registration(
         registration_endpoint: Some(registration_endpoint.to_string()),
         client_secret: None,
     })
+}
+
+/// True when `candidate` matches the requested loopback redirect URI either
+/// verbatim or after RFC 8252 §7.3 loopback port normalization on
+/// `http://127.0.0.1[:port|*]/callback`.
+fn redirect_uri_matches(candidate: &str, expected: &str) -> bool {
+    if candidate == expected {
+        return true;
+    }
+    let Some(expected_rest) = expected.strip_prefix("http://127.0.0.1:") else {
+        return false;
+    };
+    if !expected_rest.ends_with("/callback") {
+        return false;
+    }
+    if candidate == "http://127.0.0.1/callback" || candidate == "http://127.0.0.1:*/callback" {
+        return true;
+    }
+    candidate
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix("/callback"))
+        .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok())
 }
 
 /// Best-effort OAuth `error` code extraction from a small JSON body.
@@ -182,12 +214,29 @@ mod tests {
         assert!(!debug.contains("rat-1"));
         assert!(!debug.contains("s3cret"));
 
-        let wrong_redirect =
-            br#"{"client_id":"abc","redirect_uris":["http://127.0.0.1:9999/callback"]}"#;
-        assert!(parse_registration(wrong_redirect, redirect, &endpoint()).is_err());
+        let wrong_path = br#"{"client_id":"abc","redirect_uris":["http://127.0.0.1:1234/other"]}"#;
+        assert!(parse_registration(wrong_path, redirect, &endpoint()).is_err());
+
+        let wrong_host =
+            br#"{"client_id":"abc","redirect_uris":["https://evil.example/callback"]}"#;
+        assert!(parse_registration(wrong_host, redirect, &endpoint()).is_err());
+
+        // RFC 8252 §7.3 loopback port-normalized and omitted redirect_uris are accepted.
+        for normalized in [
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:0/callback",
+            "http://127.0.0.1:*/callback",
+            "http://127.0.0.1:9999/callback",
+        ] {
+            let body = json!({"client_id": "abc", "redirect_uris": [normalized]}).to_string();
+            assert!(
+                parse_registration(body.as_bytes(), redirect, &endpoint()).is_ok(),
+                "{normalized}"
+            );
+        }
 
         let missing_redirect = br#"{"client_id":"abc"}"#;
-        assert!(parse_registration(missing_redirect, redirect, &endpoint()).is_err());
+        assert!(parse_registration(missing_redirect, redirect, &endpoint()).is_ok());
 
         let missing_client = br#"{"redirect_uris":["http://127.0.0.1:1234/callback"]}"#;
         assert!(parse_registration(missing_client, redirect, &endpoint()).is_err());

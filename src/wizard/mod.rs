@@ -22,7 +22,7 @@ mod provider;
 
 pub use components::Key;
 pub(crate) use components::fit;
-pub use mcp::{ApprovalPanel, McpPanel};
+pub use mcp::McpPanel;
 // The `/models` parser and the "fill only unset fields" merge are pure, so the
 // acceptance tests drive them without a terminal. They stay crate visible: the
 // CLI is the only consumer.
@@ -733,7 +733,6 @@ pub enum ComposerPanel {
     Provider(Box<Wizard>),
     Config(Box<ConfigPanel>),
     Mcp(Box<McpPanel>),
-    Approval(Box<ApprovalPanel>),
 }
 
 impl ComposerPanel {
@@ -750,21 +749,16 @@ impl ComposerPanel {
         Self::Mcp(Box::new(panel))
     }
 
-    /// Single-use MCP tool approval view.
-    pub fn approval(panel: ApprovalPanel) -> Self {
-        Self::Approval(Box::new(panel))
-    }
-
     pub(crate) fn set_context(&mut self, context: SettingContext) {
         match self {
-            Self::Provider(_) | Self::Mcp(_) | Self::Approval(_) => {}
+            Self::Provider(_) | Self::Mcp(_) => {}
             Self::Config(panel) => panel.set_context(context),
         }
     }
 
     pub(crate) fn set_query(&mut self, query: &str) {
         match self {
-            Self::Provider(_) | Self::Mcp(_) | Self::Approval(_) => {}
+            Self::Provider(_) | Self::Mcp(_) => {}
             Self::Config(panel) => panel.set_query(query),
         }
     }
@@ -774,7 +768,6 @@ impl ComposerPanel {
             Self::Provider(wizard) => wizard.set_backspace_is_bs(value),
             Self::Config(panel) => panel.set_backspace_is_bs(value),
             Self::Mcp(panel) => panel.set_backspace_is_bs(value),
-            Self::Approval(panel) => panel.set_backspace_is_bs(value),
         }
     }
 
@@ -783,7 +776,6 @@ impl ComposerPanel {
             Self::Provider(wizard) => wizard.set_rows(rows),
             Self::Config(panel) => panel.set_rows(rows),
             Self::Mcp(panel) => panel.set_rows(rows),
-            Self::Approval(panel) => panel.set_rows(rows),
         }
     }
 
@@ -792,7 +784,6 @@ impl ComposerPanel {
             Self::Provider(wizard) => wizard.set_max_height(max_height),
             Self::Config(panel) => panel.set_max_height(max_height),
             Self::Mcp(panel) => panel.set_max_height(max_height),
-            Self::Approval(panel) => panel.set_max_height(max_height),
         }
     }
 
@@ -801,7 +792,6 @@ impl ComposerPanel {
             Self::Provider(wizard) => wizard.set_bounds(top, height, scroll),
             Self::Config(panel) => panel.set_bounds(top, height, scroll, width),
             Self::Mcp(panel) => panel.set_bounds(top, height, scroll, width),
-            Self::Approval(panel) => panel.set_bounds(top, height, scroll, width),
         }
     }
 
@@ -810,7 +800,6 @@ impl ComposerPanel {
             Self::Provider(wizard) => wizard.desired_height_at(width),
             Self::Config(panel) => panel.desired_height_at(width),
             Self::Mcp(panel) => panel.desired_height_at(width),
-            Self::Approval(panel) => panel.desired_height_at(width),
         }
     }
 
@@ -824,7 +813,6 @@ impl ComposerPanel {
             },
             Self::Config(panel) => panel.scrollbar(width),
             Self::Mcp(panel) => panel.scrollbar(width, height),
-            Self::Approval(panel) => panel.scrollbar(width, height),
         }
     }
 
@@ -833,7 +821,6 @@ impl ComposerPanel {
             Self::Provider(wizard) => wizard.lines(width),
             Self::Config(panel) => panel.lines(width),
             Self::Mcp(panel) => panel.lines(width),
-            Self::Approval(panel) => panel.lines(width),
         }
     }
 
@@ -849,7 +836,6 @@ impl ComposerPanel {
             }
             Self::Config(panel) => panel.input_bytes(bytes),
             Self::Mcp(panel) => panel.input_bytes(bytes),
-            Self::Approval(panel) => panel.input_bytes(bytes),
         }
     }
 
@@ -858,7 +844,6 @@ impl ComposerPanel {
             Self::Provider(wizard) => wizard.escape_pending(),
             Self::Config(panel) => panel.escape_pending(),
             Self::Mcp(panel) => panel.escape_pending(),
-            Self::Approval(panel) => panel.escape_pending(),
         }
     }
 
@@ -875,7 +860,6 @@ impl ComposerPanel {
             }
             Self::Config(panel) => panel.expire_escape(),
             Self::Mcp(panel) => panel.expire_escape(),
-            Self::Approval(panel) => panel.expire_escape(),
         }
     }
 
@@ -884,7 +868,6 @@ impl ComposerPanel {
             Self::Provider(wizard) => wizard.poll(),
             Self::Config(_) => false,
             Self::Mcp(panel) => panel.poll(),
-            Self::Approval(panel) => panel.poll(),
         }
     }
 
@@ -893,14 +876,13 @@ impl ComposerPanel {
             Self::Provider(wizard) => wizard.busy(),
             Self::Config(_) => false,
             Self::Mcp(panel) => panel.busy(),
-            Self::Approval(panel) => panel.busy(),
         }
     }
 
     /// Setting that asked for the shared model or effort selector.
     pub(crate) fn take_pick_request(&mut self) -> Option<crate::config::SettingId> {
         match self {
-            Self::Provider(_) | Self::Mcp(_) | Self::Approval(_) => None,
+            Self::Provider(_) | Self::Mcp(_) => None,
             Self::Config(panel) => panel.take_pick_request(),
         }
     }
@@ -919,7 +901,7 @@ impl ComposerPanel {
                 affects_client: true,
             }),
             Self::Config(panel) => panel.take_saved(),
-            Self::Mcp(_) | Self::Approval(_) => None,
+            Self::Mcp(_) => None,
         }
     }
 
@@ -928,39 +910,14 @@ impl ComposerPanel {
     pub(crate) fn take_mcp_change(&mut self) -> bool {
         match self {
             Self::Mcp(panel) => panel.take_mcp_change(),
-            Self::Provider(_) | Self::Config(_) | Self::Approval(_) => false,
+            Self::Provider(_) | Self::Config(_) => false,
         }
     }
 
-    /// An open management or approval view interrupts without touching the
-    /// draft or attachments the user was composing.
+    /// An open management view interrupts without touching the draft or
+    /// attachments the user was composing.
     pub(crate) fn preserves_draft(&self) -> bool {
-        matches!(self, Self::Mcp(_) | Self::Approval(_))
-    }
-
-    /// Pending approval id shown by an open approval view.
-    pub(crate) fn approval_id(&self) -> Option<u64> {
-        match self {
-            Self::Approval(panel) => Some(panel.id()),
-            _ => None,
-        }
-    }
-
-    /// Re-read the pending approval for the open view; true on a redraw.
-    pub(crate) fn refresh_approval(&mut self) -> bool {
-        match self {
-            Self::Approval(panel) => panel.refresh(),
-            _ => false,
-        }
-    }
-
-    /// True when the open approval view is no longer pending (expired,
-    /// revoked or decided elsewhere) and must close without deciding again.
-    pub(crate) fn approval_gone(&mut self) -> bool {
-        match self {
-            Self::Approval(panel) => panel.gone(),
-            _ => false,
-        }
+        matches!(self, Self::Mcp(_))
     }
 
     pub(crate) fn restores_draft(&self) -> bool {
@@ -968,7 +925,6 @@ impl ComposerPanel {
             Self::Provider(_) => true,
             Self::Config(_) => false,
             Self::Mcp(_) => true,
-            Self::Approval(_) => false,
         }
     }
 
@@ -976,7 +932,7 @@ impl ComposerPanel {
         match self {
             Self::Provider(_) => false,
             Self::Config(_) => true,
-            Self::Mcp(_) | Self::Approval(_) => false,
+            Self::Mcp(_) => false,
         }
     }
 }

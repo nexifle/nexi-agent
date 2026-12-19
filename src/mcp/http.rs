@@ -16,11 +16,11 @@ use crate::mcp::protocol::{
     Transport, TransportKind, WireNotification, WireRequest, encode_notification, encode_request,
     is_recognized_modern_error, parse_message_str, sanitize_line,
 };
-use crate::mcp::store::{Auth, Endpoint, Scheme};
+use crate::mcp::store::{Auth, Endpoint, Http, Scheme};
 use bytes::Bytes;
 use reqwest::{
     Client, Response, Url,
-    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
     redirect::Policy,
 };
 use serde_json::Value;
@@ -52,8 +52,10 @@ const ACCEPT_VALUE: &str = "application/json, text/event-stream";
 const CONTENT_TYPE_JSON: &str = "application/json";
 const CONTENT_TYPE_SSE: &str = "text/event-stream";
 
-/// Upper bound for best-effort credential invalidation after HTTP 401.
-const AUTH_INVALIDATION_BUDGET: Duration = Duration::from_secs(5);
+/// Upper bound for best-effort credential refresh/invalidation after HTTP 401.
+const AUTH_INVALIDATION_BUDGET: Duration = Duration::from_secs(20);
+const DEFAULT_AUTH_HEADER: &str = "Authorization";
+const DEFAULT_AUTH_PREFIX: &str = "Bearer ";
 /// Bounds for caller-supplied headers on constrained side-channel requests.
 const MAX_GUARDED_HEADERS: usize = 32;
 const MAX_GUARDED_HEADER_BYTES: usize = 16 * 1024;
@@ -74,9 +76,15 @@ pub(crate) trait TokenSource: Send + Sync {
 
     /// Invalidate or rotate `failed_token` after the server answered 401.
     ///
-    /// The transport never replays the failed request; a rotated token is
-    /// only picked up by later `resolve` calls.
+    /// Returning `Ok(Some(fresh))` lets the transport retry the rejected
+    /// request once with `fresh` while keeping the session alive.
     fn unauthorized(&self, failed_token: &str) -> Result<Option<String>, String>;
+
+    /// Resolve extra HTTP headers (literal, `@stored`, or env-backed) for the
+    /// next request. Values are marked sensitive and added to the redactor.
+    fn extra_headers(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
+    }
 
     /// Monotonic credential revision when the provider tracks one.
     #[allow(dead_code)] // optional provider metadata; the transport never gates on it
@@ -98,10 +106,16 @@ pub(crate) struct HttpConfig {
     pub url: String,
     /// Parsed endpoint; must match `url`.
     pub endpoint: Endpoint,
-    /// Resolved bearer credential value, or `None` for anonymous access.
+    /// Resolved auth credential value, or `None` for anonymous access.
     pub token: Option<String>,
     /// Per-request credential provider; when set it supersedes `token`.
     pub source: Option<Arc<dyn TokenSource>>,
+    /// HTTP header carrying `token` (default `"Authorization"`).
+    pub auth_header: String,
+    /// Prefix prepended to `token` inside `auth_header` (default `"Bearer "`).
+    pub auth_prefix: String,
+    /// Static extra headers sent on every request (values redacted in `Debug`).
+    pub headers: Vec<(String, String)>,
 }
 
 impl fmt::Debug for HttpConfig {
@@ -113,6 +127,8 @@ impl fmt::Debug for HttpConfig {
             .field("endpoint", &self.endpoint)
             .field("auth", &self.token.is_some())
             .field("source", &self.source.is_some())
+            .field("auth_header", &self.auth_header)
+            .field("headers", &self.headers.len())
             .finish()
     }
 }
@@ -158,17 +174,10 @@ impl HttpConfig {
                 "MCP HTTP endpoint does not match its URL".into(),
             ));
         }
-        if endpoint.scheme == Scheme::Http {
-            if !endpoint.loopback {
-                return Err(McpError::Refused(
-                    "plain HTTP is allowed only on explicit numeric loopback".into(),
-                ));
-            }
-            if token.is_some() || source.is_some() {
-                return Err(McpError::Refused(
-                    "plain HTTP requires anonymous access".into(),
-                ));
-            }
+        if endpoint.scheme == Scheme::Http && !endpoint.loopback {
+            return Err(McpError::Refused(
+                "plain HTTP is allowed only on explicit numeric loopback".into(),
+            ));
         }
         if let Some(value) = &token {
             validate_bearer_value(value)?;
@@ -179,7 +188,27 @@ impl HttpConfig {
             endpoint,
             token,
             source,
+            auth_header: DEFAULT_AUTH_HEADER.to_owned(),
+            auth_prefix: DEFAULT_AUTH_PREFIX.to_owned(),
+            headers: Vec::new(),
         })
+    }
+
+    /// Override the auth header name and value prefix (for example `X-API-Key`, `""`).
+    pub(crate) fn with_auth_header(
+        mut self,
+        header: impl Into<String>,
+        prefix: impl Into<String>,
+    ) -> Self {
+        self.auth_header = header.into();
+        self.auth_prefix = prefix.into();
+        self
+    }
+
+    /// Attach static extra HTTP headers sent on every request.
+    pub(crate) fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
     }
 }
 
@@ -196,26 +225,123 @@ fn validate_bearer_value(value: &str) -> Result<(), McpError> {
     Ok(())
 }
 
+fn is_reserved_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("mcp-")
+        || matches!(
+            lower.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "accept"
+                | "content-type"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "keep-alive"
+                | "proxy-connection"
+                | "proxy-authorization"
+        )
+}
+
+fn parse_custom_header_name(name: &str) -> Result<HeaderName, McpError> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name.bytes().all(is_tchar)
+        || is_reserved_header_name(name)
+    {
+        return Err(McpError::Config("MCP HTTP header name is invalid".into()));
+    }
+    HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| McpError::Config("MCP HTTP header name is invalid".into()))
+}
+
+fn validate_auth_prefix(prefix: &str) -> Result<(), McpError> {
+    if prefix.len() > 64 || !prefix.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+        return Err(McpError::Config("MCP HTTP auth prefix is invalid".into()));
+    }
+    Ok(())
+}
+
+fn validate_auth_value(value: &str, prefix: &str) -> Result<(), McpError> {
+    if prefix == DEFAULT_AUTH_PREFIX {
+        return validate_bearer_value(value);
+    }
+    if !valid_header_value(value, false) {
+        return Err(McpError::Credential(
+            "credential is blank or not header-safe".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn build_extra_header(
+    name: &str,
+    value: &str,
+) -> Result<(HeaderName, HeaderValue, String), McpError> {
+    let header_name = parse_custom_header_name(name)?;
+    if !valid_header_value(value, false) {
+        return Err(McpError::Credential(
+            "HTTP header value is blank or not header-safe".into(),
+        ));
+    }
+    let mut header_value = HeaderValue::from_str(value)
+        .map_err(|_| McpError::Credential("HTTP header value is not header-safe".into()))?;
+    header_value.set_sensitive(true);
+    Ok((header_name, header_value, value.to_owned()))
+}
+
 /// Safe single-line destination for display: canonical URL plus auth kind and
-/// reference, never a credential value or environment contents.
+/// reference (and custom header/prefix when non-default), never a secret value.
 pub(crate) fn destination(url: &str, auth: &Auth) -> Result<String, McpError> {
     let endpoint = Endpoint::parse(url).map_err(|error| McpError::Config(error.to_string()))?;
     validate_auth_reference(auth)?;
-    if endpoint.scheme == Scheme::Http && !matches!(auth, Auth::None) {
+    if endpoint.scheme == Scheme::Http && !endpoint.loopback {
         return Err(McpError::Config(
-            "plain HTTP requires anonymous access".into(),
+            "plain HTTP is allowed only on explicit numeric loopback".into(),
         ));
     }
-    let auth_text = match auth {
+    let mut auth_text = match auth {
         Auth::None => "anonymous".to_owned(),
-        Auth::BearerEnv { source } => format!("bearer_env {source}"),
-        Auth::Stored => "stored credential".to_owned(),
-        Auth::OAuth { client_id } => match client_id {
+        Auth::BearerEnv { source, .. } => format!("bearer_env {source}"),
+        Auth::Stored { .. } => "stored credential".to_owned(),
+        Auth::OAuth { client_id, .. } => match client_id {
             Some(client_id) => format!("oauth credential (client_id {client_id})"),
             None => "oauth credential".to_owned(),
         },
     };
+    if let Some((header, prefix)) = auth.effective_header()
+        && (!header.eq_ignore_ascii_case(DEFAULT_AUTH_HEADER) || prefix != DEFAULT_AUTH_PREFIX)
+    {
+        if prefix.is_empty() {
+            auth_text.push_str(&format!(", header {header}"));
+        } else {
+            let shown = prefix.trim_end();
+            if shown.is_empty() {
+                auth_text.push_str(&format!(", header {header}"));
+            } else {
+                auth_text.push_str(&format!(", header {header}, prefix {shown}"));
+            }
+        }
+    }
     Ok(format!("{url} ({auth_text})"))
+}
+
+/// Safe single-line destination for an HTTP entry, including extra header count
+/// when configured (never header values).
+pub(crate) fn destination_http(http: &Http) -> Result<String, McpError> {
+    let base = destination(&http.url, &http.auth)?;
+    let count = http.headers.len().saturating_add(http.header_env.len());
+    if count == 0 {
+        return Ok(base);
+    }
+    let noun = if count == 1 { "header" } else { "headers" };
+    if let Some(prefix) = base.strip_suffix(')') {
+        Ok(format!("{prefix}, {count} extra {noun})"))
+    } else {
+        Ok(format!("{base} ({count} extra {noun})"))
+    }
 }
 
 /// Safe reason why the configured credential cannot be resolved right now, or
@@ -255,24 +381,50 @@ fn validate_auth_reference(auth: &Auth) -> Result<(), McpError> {
 /// Build the Streamable HTTP transport. Performs local validation only; DNS
 /// resolution and the HTTP client are created lazily on first use.
 pub(crate) fn spawn(config: HttpConfig) -> Result<Arc<dyn Transport>, McpError> {
-    let source = config.source.clone();
-    let validated = HttpConfig::from_parts(
-        config.server,
-        config.url,
-        config.endpoint,
-        config.token,
-        source,
-    )?;
-    let base_url = Url::parse(&validated.endpoint.url())
+    let parsed =
+        Endpoint::parse(&config.url).map_err(|error| McpError::Config(error.to_string()))?;
+    if parsed != config.endpoint {
+        return Err(McpError::Config(
+            "MCP HTTP endpoint does not match its URL".into(),
+        ));
+    }
+    if config.endpoint.scheme == Scheme::Http && !config.endpoint.loopback {
+        return Err(McpError::Refused(
+            "plain HTTP is allowed only on explicit numeric loopback".into(),
+        ));
+    }
+    let auth_header = parse_custom_header_name(&config.auth_header)?;
+    validate_auth_prefix(&config.auth_prefix)?;
+    if let Some(value) = &config.token {
+        validate_auth_value(value, &config.auth_prefix)?;
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let has_auth = config.token.is_some() || config.source.is_some();
+    let mut headers = Vec::with_capacity(config.headers.len());
+    for (name, value) in &config.headers {
+        let built = build_extra_header(name, value)?;
+        if has_auth && built.0 == auth_header {
+            return Err(McpError::Config(
+                "extra HTTP header conflicts with the auth header".into(),
+            ));
+        }
+        if !seen.insert(built.0.as_str().to_owned()) {
+            return Err(McpError::Config("duplicate MCP HTTP header name".into()));
+        }
+        headers.push(built);
+    }
+    let base_url = Url::parse(&config.endpoint.url())
         .map_err(|_| McpError::Config("invalid MCP server URL".into()))?;
-    let token = validated.token.clone().map(Token);
-    let source = validated.source.clone();
+    let token = config.token.map(Token);
     let transport = HttpTransport {
         inner: Arc::new(Inner {
-            endpoint: validated.endpoint,
+            endpoint: config.endpoint,
             base_url,
             token,
-            source,
+            source: config.source,
+            auth_header,
+            auth_prefix: config.auth_prefix,
+            headers,
             client: tokio::sync::Mutex::new(None),
             session: Mutex::new(LegacySession::default()),
             closed: AtomicBool::new(false),
@@ -860,6 +1012,9 @@ struct Inner {
     base_url: Url,
     token: Option<Token>,
     source: Option<Arc<dyn TokenSource>>,
+    auth_header: HeaderName,
+    auth_prefix: String,
+    headers: Vec<(HeaderName, HeaderValue, String)>,
     client: tokio::sync::Mutex<Option<Client>>,
     session: Mutex<LegacySession>,
     closed: AtomicBool,
@@ -990,10 +1145,21 @@ impl Inner {
         }
     }
 
-    fn build_redactor(&self, token: Option<&Token>, session: Option<&Token>) -> Redactor {
+    fn build_redactor(
+        &self,
+        token: Option<&Token>,
+        session: Option<&Token>,
+        extra: &[(HeaderName, HeaderValue, String)],
+    ) -> Redactor {
         let mut secrets: Vec<String> = Vec::new();
         if let Some(token) = &self.token {
             secrets.push(token.expose().to_owned());
+        }
+        for (_, _, raw) in &self.headers {
+            secrets.push(raw.clone());
+        }
+        for (_, _, raw) in extra {
+            secrets.push(raw.clone());
         }
         for known in self
             .known_secrets
@@ -1024,13 +1190,13 @@ impl Inner {
             return;
         }
         known.push(secret.to_owned());
-        if known.len() > 32 {
+        if known.len() > 64 {
             known.remove(0);
         }
     }
 
     fn safe_credential_message(&self, message: &str) -> String {
-        let redactor = self.build_redactor(None, None);
+        let redactor = self.build_redactor(None, None, &[]);
         let scrubbed = redactor.scrub(message);
         let line = sanitize_line(&scrubbed, 240);
         if line.is_empty() {
@@ -1074,30 +1240,79 @@ impl Inner {
         let Some(value) = value else {
             return Ok(None);
         };
-        validate_bearer_value(&value)
-            .map_err(|_| McpError::Credential("bearer credential is not header-safe".into()))?;
+        validate_auth_value(&value, &self.auth_prefix)?;
         self.remember_secret(&value);
         Ok(Some(Token(value)))
     }
 
-    /// Tell the credential provider that `token` produced HTTP 401 and bounded
-    /// invalidation or rotation is allowed. The failed request is never resent.
+    /// Resolve dynamic extra headers from `TokenSource::extra_headers` at use.
+    async fn resolve_extra_headers(
+        &self,
+        deadline: Instant,
+        entry: Option<&InFlight>,
+        has_token: bool,
+    ) -> Result<Vec<(HeaderName, HeaderValue, String)>, McpError> {
+        let Some(source) = &self.source else {
+            return Ok(Vec::new());
+        };
+        if Instant::now() >= deadline {
+            return Err(McpError::Timeout);
+        }
+        let source = source.clone();
+        let task = tokio::task::spawn_blocking(move || source.extra_headers());
+        tokio::pin!(task);
+        let outcome = tokio::select! {
+            biased;
+            () = cancelled_signal(entry.into()) => return Err(McpError::Cancelled),
+            () = sleep_until(deadline) => return Err(McpError::Timeout),
+            outcome = &mut task => outcome,
+        };
+        let raw_headers = match outcome {
+            Ok(Ok(list)) => list,
+            Ok(Err(message)) => {
+                return Err(McpError::Credential(self.safe_credential_message(&message)));
+            }
+            Err(_) => {
+                return Err(McpError::Credential("credential source failed".into()));
+            }
+        };
+        let mut seen: BTreeSet<String> = self
+            .headers
+            .iter()
+            .map(|(name, _, _)| name.as_str().to_owned())
+            .collect();
+        let mut built_headers = Vec::with_capacity(raw_headers.len());
+        for (name, value) in raw_headers {
+            let built = build_extra_header(&name, &value)?;
+            if has_token && built.0 == self.auth_header {
+                return Err(McpError::Config(
+                    "extra HTTP header conflicts with the auth header".into(),
+                ));
+            }
+            if !seen.insert(built.0.as_str().to_owned()) {
+                return Err(McpError::Config("duplicate MCP HTTP header name".into()));
+            }
+            self.remember_secret(&built.2);
+            built_headers.push(built);
+        }
+        Ok(built_headers)
+    }
+
+    /// Tell the credential provider that `token` produced HTTP 401 and allow
+    /// bounded refresh/rotation. Returns `Some(fresh)` when a usable replacement
+    /// token was returned so the caller may retry the request once.
     async fn invalidate_credentials(
         &self,
         token: Option<&Token>,
         deadline: Instant,
         entry: Option<&InFlight>,
-    ) {
-        let Some(source) = &self.source else {
-            return;
-        };
-        let Some(failed) = token else {
-            return;
-        };
+    ) -> Option<Token> {
+        let source = self.source.as_ref()?;
+        let failed = token?;
         let budget_deadline = Instant::now() + AUTH_INVALIDATION_BUDGET;
         let deadline = deadline.min(budget_deadline);
         if Instant::now() >= deadline {
-            return;
+            return None;
         }
         let source = source.clone();
         let failed = failed.expose().to_owned();
@@ -1105,15 +1320,17 @@ impl Inner {
         tokio::pin!(task);
         let outcome = tokio::select! {
             biased;
-            () = cancelled_signal(entry.into()) => return,
-            () = sleep_until(deadline) => return,
+            () = cancelled_signal(entry.into()) => return None,
+            () = sleep_until(deadline) => return None,
             outcome = &mut task => outcome,
         };
-        if let Ok(Ok(Some(fresh))) = outcome {
+        if let Ok(Ok(Some(fresh))) = outcome
+            && validate_auth_value(&fresh, &self.auth_prefix).is_ok()
+        {
             self.remember_secret(&fresh);
+            return Some(Token(fresh));
         }
-        // A rotated credential is only used by later requests; this request
-        // returns AuthRequired and is never replayed.
+        None
     }
 
     async fn invalidate_session(&self) {
@@ -1125,8 +1342,9 @@ impl Inner {
         let Some(token) = token else {
             return Ok(None);
         };
-        let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
-            .map_err(|_| McpError::Credential("bearer credential is not header-safe".into()))?;
+        let raw = format!("{}{}", self.auth_prefix, token.expose());
+        let mut value = HeaderValue::from_str(&raw)
+            .map_err(|_| McpError::Credential("credential is not header-safe".into()))?;
         value.set_sensitive(true);
         Ok(Some(value))
     }
@@ -1138,6 +1356,7 @@ impl Inner {
         route: &RouteMeta,
         session: Option<&Token>,
         token: Option<&Token>,
+        extra: &[(HeaderName, HeaderValue, String)],
     ) -> Result<HeaderMap, McpError> {
         let mut headers = HeaderMap::new();
         let _ = headers.insert(ACCEPT, HeaderValue::from_static(ACCEPT_VALUE));
@@ -1166,8 +1385,14 @@ impl Inner {
                 }
             }
         }
+        for (name, value, _) in &self.headers {
+            let _ = headers.insert(name.clone(), value.clone());
+        }
+        for (name, value, _) in extra {
+            let _ = headers.insert(name.clone(), value.clone());
+        }
         if let Some(authorization) = self.auth_header(token)? {
-            let _ = headers.insert(AUTHORIZATION, authorization);
+            let _ = headers.insert(self.auth_header.clone(), authorization);
         }
         Ok(headers)
     }
@@ -1627,36 +1852,61 @@ impl Inner {
         } = wire;
         let mode = route.mode;
         let session = self.session_snapshot(mode, &method)?;
-        let token = self.resolve_token(deadline, None).await?;
-        let headers = self.base_headers(mode, &method, &route, session.as_ref(), token.as_ref())?;
-        let redactor = self.build_redactor(token.as_ref(), session.as_ref());
+        let mut token = self.resolve_token(deadline, None).await?;
+        let extra = self
+            .resolve_extra_headers(deadline, None, token.is_some())
+            .await?;
         let payload = encode_request(&RpcRequest {
             id,
             method: method.clone(),
             params,
         })?;
         let guard = self.begin_in_flight(id)?;
-        if self.is_closed() {
-            return Err(McpError::Unavailable("MCP HTTP transport is closed".into()));
-        }
-        let mut response = self
-            .send(deadline, Some(&guard.entry), headers, payload)
-            .await?;
+        let mut retried = false;
+        let (mut response, redactor) = loop {
+            if self.is_closed() {
+                return Err(McpError::Unavailable("MCP HTTP transport is closed".into()));
+            }
+            let headers = self.base_headers(
+                mode,
+                &method,
+                &route,
+                session.as_ref(),
+                token.as_ref(),
+                &extra,
+            )?;
+            let redactor = self.build_redactor(token.as_ref(), session.as_ref(), &extra);
+            let response = self
+                .send(deadline, Some(&guard.entry), headers, payload.clone())
+                .await?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                if !retried
+                    && let Some(fresh) = self
+                        .invalidate_credentials(token.as_ref(), deadline, Some(&guard.entry))
+                        .await
+                {
+                    token = Some(fresh);
+                    retried = true;
+                    continue;
+                }
+                self.invalidate_session().await;
+                return Err(McpError::AuthRequired);
+            }
+            break (response, redactor);
+        };
         let status = response.status();
         let code = status.as_u16();
         if status.is_redirection() {
             return Err(McpError::Refused("MCP server redirect was refused".into()));
         }
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.invalidate_credentials(token.as_ref(), deadline, Some(&guard.entry))
-                .await;
-            self.invalidate_session().await;
-            return Err(McpError::AuthRequired);
-        }
         if status == reqwest::StatusCode::FORBIDDEN {
             return Err(McpError::InsufficientPermission);
         }
-        if status == reqwest::StatusCode::BAD_REQUEST {
+        if status == reqwest::StatusCode::BAD_REQUEST
+            || (mode == ProtocolMode::Modern
+                && method == "server/discover"
+                && matches!(code, 405 | 406 | 422))
+        {
             let body = read_body(
                 &mut response,
                 deadline,
@@ -1681,9 +1931,9 @@ impl Inner {
                     return Ok(scrub_response(&redactor, response));
                 }
             }
-            return Err(McpError::LegacyEligible(
-                "server rejected the request with HTTP 400".into(),
-            ));
+            return Err(McpError::LegacyEligible(format!(
+                "server rejected the request with HTTP {code}"
+            )));
         }
         if status == reqwest::StatusCode::NOT_FOUND
             && mode == ProtocolMode::Legacy
@@ -1760,28 +2010,49 @@ impl Inner {
         } = wire;
         let method = notification.method.clone();
         let session = self.session_snapshot(mode, &method)?;
-        let token = self.resolve_token(deadline, None).await?;
-        let headers = self.base_headers(
-            mode,
-            &method,
-            &RouteMeta::plain(mode),
-            session.as_ref(),
-            token.as_ref(),
-        )?;
-        let redactor = self.build_redactor(token.as_ref(), session.as_ref());
+        let mut token = self.resolve_token(deadline, None).await?;
+        let extra = self
+            .resolve_extra_headers(deadline, None, token.is_some())
+            .await?;
         let payload = encode_notification(&notification)?;
         let entry = InFlight::new();
-        let mut response = self.send(deadline, Some(&entry), headers, payload).await?;
+        let route = RouteMeta::plain(mode);
+        let mut retried = false;
+        let (mut response, redactor) = loop {
+            if self.is_closed() {
+                return Err(McpError::Unavailable("MCP HTTP transport is closed".into()));
+            }
+            let headers = self.base_headers(
+                mode,
+                &method,
+                &route,
+                session.as_ref(),
+                token.as_ref(),
+                &extra,
+            )?;
+            let redactor = self.build_redactor(token.as_ref(), session.as_ref(), &extra);
+            let response = self
+                .send(deadline, Some(&entry), headers, payload.clone())
+                .await?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                if !retried
+                    && let Some(fresh) = self
+                        .invalidate_credentials(token.as_ref(), deadline, Some(&entry))
+                        .await
+                {
+                    token = Some(fresh);
+                    retried = true;
+                    continue;
+                }
+                self.invalidate_session().await;
+                return Err(McpError::AuthRequired);
+            }
+            break (response, redactor);
+        };
         let status = response.status();
         let code = status.as_u16();
         if status.is_redirection() {
             return Err(McpError::Refused("MCP server redirect was refused".into()));
-        }
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.invalidate_credentials(token.as_ref(), deadline, Some(&entry))
-                .await;
-            self.invalidate_session().await;
-            return Err(McpError::AuthRequired);
         }
         if status == reqwest::StatusCode::FORBIDDEN {
             return Err(McpError::InsufficientPermission);
@@ -1854,12 +2125,17 @@ impl Inner {
             .await
             .ok()
             .flatten();
+        let extra = self
+            .resolve_extra_headers(deadline, Some(&entry), token.is_some())
+            .await
+            .unwrap_or_default();
         let Ok(headers) = self.base_headers(
             ProtocolMode::Legacy,
             &notification.method,
             &route,
             session.as_ref(),
             token.as_ref(),
+            &extra,
         ) else {
             return Ok(());
         };
@@ -1892,6 +2168,10 @@ impl Inner {
         if let Some(session) = session {
             let route = RouteMeta::plain(ProtocolMode::Legacy);
             let token = self.resolve_token(deadline, None).await.ok().flatten();
+            let extra = self
+                .resolve_extra_headers(deadline, None, token.is_some())
+                .await
+                .unwrap_or_default();
             let headers = self
                 .base_headers(
                     ProtocolMode::Legacy,
@@ -1899,6 +2179,7 @@ impl Inner {
                     &route,
                     Some(&session),
                     token.as_ref(),
+                    &extra,
                 )
                 .ok();
             if let Some(headers) = headers {
@@ -2377,6 +2658,7 @@ mod tests {
     use crate::mcp::protocol::{
         McpSession, ProtocolPreference, RouteMeta, RpcNotification, SessionConfig, ToolFilter,
     };
+    use reqwest::header::AUTHORIZATION;
     use serde_json::json;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -2698,6 +2980,9 @@ mod tests {
                 base_url,
                 token: Some(Token(token.to_owned())),
                 source: None,
+                auth_header: HeaderName::from_static("authorization"),
+                auth_prefix: DEFAULT_AUTH_PREFIX.to_owned(),
+                headers: Vec::new(),
                 client: tokio::sync::Mutex::new(None),
                 session: Mutex::new(LegacySession::default()),
                 closed: AtomicBool::new(false),
@@ -2721,6 +3006,9 @@ mod tests {
                 base_url,
                 token: None,
                 source: Some(source),
+                auth_header: HeaderName::from_static("authorization"),
+                auth_prefix: DEFAULT_AUTH_PREFIX.to_owned(),
+                headers: Vec::new(),
                 client: tokio::sync::Mutex::new(None),
                 session: Mutex::new(LegacySession::default()),
                 closed: AtomicBool::new(false),
@@ -2885,9 +3173,7 @@ mod tests {
     fn config_helpers_never_expose_credentials() {
         let token_name = "NEXI_HTTP_CFG_TOKEN_T1";
         let _token = EnvGuard::set(token_name, "canary-bearer-value-123");
-        let auth = Auth::BearerEnv {
-            source: token_name.to_owned(),
-        };
+        let auth = Auth::new_bearer_env(token_name).unwrap();
         let text = destination("https://example.org/mcp", &auth).unwrap();
         assert_eq!(
             text,
@@ -2897,9 +3183,7 @@ mod tests {
         assert!(credential_problem(&auth).is_none());
         assert_eq!(secrets(&auth), vec!["canary-bearer-value-123".to_owned()]);
 
-        let missing = Auth::BearerEnv {
-            source: "NEXI_HTTP_CFG_MISSING_T1".to_owned(),
-        };
+        let missing = Auth::new_bearer_env("NEXI_HTTP_CFG_MISSING_T1").unwrap();
         assert!(
             credential_problem(&missing)
                 .unwrap()
@@ -2909,30 +3193,27 @@ mod tests {
 
         let blank_name = "NEXI_HTTP_CFG_BLANK_T1";
         let _blank = EnvGuard::set(blank_name, "   ");
-        let blank = Auth::BearerEnv {
-            source: blank_name.to_owned(),
-        };
+        let blank = Auth::new_bearer_env(blank_name).unwrap();
         assert!(credential_problem(&blank).unwrap().contains("blank"));
 
         let invalid_name = "NEXI_HTTP_CFG_INVALID_T1";
         let _invalid = EnvGuard::set(invalid_name, "bad token with space");
-        let invalid = Auth::BearerEnv {
-            source: invalid_name.to_owned(),
-        };
+        let invalid = Auth::new_bearer_env(invalid_name).unwrap();
         let problem = credential_problem(&invalid).unwrap();
         assert!(problem.contains("invalid credential"));
         assert!(!problem.contains("bad token"));
         assert!(secrets(&invalid).is_empty());
 
-        assert!(destination("http://127.0.0.1:9/mcp", &auth).is_err());
+        // Plain HTTP loopback accepts authenticated configs; remote HTTP stays refused.
+        assert_eq!(
+            destination("http://127.0.0.1:9/mcp", &auth).unwrap(),
+            "http://127.0.0.1:9/mcp (bearer_env NEXI_HTTP_CFG_TOKEN_T1)"
+        );
         assert_eq!(
             destination("http://127.0.0.1:9/mcp", &Auth::None).unwrap(),
             "http://127.0.0.1:9/mcp (anonymous)"
         );
-        assert!(matches!(
-            HttpConfig::new("s", "http://127.0.0.1:9/mcp", Some("tok".into())),
-            Err(McpError::Refused(_))
-        ));
+        assert!(HttpConfig::new("s", "http://127.0.0.1:9/mcp", Some("tok".into())).is_ok());
         assert!(matches!(
             HttpConfig::new("s", "http://example.org/mcp", None),
             Err(McpError::Config(_))
@@ -5048,7 +5329,7 @@ mod tests {
     }
 
     #[test]
-    fn unauthorized_invalidates_token_without_replaying_the_request() {
+    fn unauthorized_refreshes_token_and_retries_once() {
         let peer = Peer::start(|recorded, stream, _stop| {
             if recorded.header("authorization") == Some("Bearer old-token") {
                 write_http(stream, 401, &[("WWW-Authenticate", "Bearer")], b"");
@@ -5087,41 +5368,48 @@ mod tests {
             },
         );
         let client = transport_with_source(&peer.url("/mcp"), source);
-        let error = run(client.request(wire(
+        run(client.request(wire(
             1,
             ProtocolMode::Modern,
             "tools/call",
             Some(modern_params()),
             2000,
         )))
-        .expect_err("401");
-        assert!(matches!(error, McpError::AuthRequired), "{error:?}");
+        .expect("request succeeds on single retry with rotated token");
         assert_eq!(unauthorized_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             *failed.lock().unwrap_or_else(|poison| poison.into_inner()),
             vec!["old-token".to_owned()]
         );
         let requests = peer.requests();
-        assert_eq!(requests.len(), 1, "the failed request is never replayed");
+        assert_eq!(requests.len(), 2, "original 401 plus single retry");
         assert_eq!(
             requests[0].header("authorization"),
             Some("Bearer old-token")
         );
-
-        run(client.request(wire(
-            2,
-            ProtocolMode::Modern,
-            "tools/call",
-            Some(modern_params()),
-            2000,
-        )))
-        .expect("next request uses the rotated token");
-        let requests = peer.requests();
-        assert_eq!(requests.len(), 2);
         assert_eq!(
             requests[1].header("authorization"),
             Some("Bearer new-token")
         );
+
+        // If even the single retry returns 401, fail closed without looping.
+        let always_401 = Peer::start(|_recorded, stream, _stop| {
+            write_http(stream, 401, &[("WWW-Authenticate", "Bearer")], b"");
+        });
+        let retries = Arc::new(AtomicUsize::new(0));
+        let source = source_from_closures(|| Ok(Some("tok-1".into())), {
+            let retries = retries.clone();
+            move |_| {
+                retries.fetch_add(1, Ordering::SeqCst);
+                Ok(Some("tok-2".into()))
+            }
+        });
+        let client = transport_with_source(&always_401.url("/mcp"), source);
+        let error = run(client.request(wire(2, ProtocolMode::Modern, "tools/list", None, 2000)))
+            .expect_err("persistent 401 must fail closed");
+        assert!(matches!(error, McpError::AuthRequired), "{error:?}");
+        assert_eq!(retries.load(Ordering::SeqCst), 1);
+        assert_eq!(always_401.requests().len(), 2);
     }
 
     #[test]
@@ -5194,27 +5482,209 @@ mod tests {
         assert!(debug.contains("source: true"));
         assert!(!debug.contains("oauth"));
         assert!(!debug.contains("token"));
-        assert!(matches!(
+        assert!(
             HttpConfig::with_source(
                 "s",
                 "http://127.0.0.1:9/mcp",
                 source_from_closures(|| Ok(None), |_| Ok(None))
-            ),
-            Err(McpError::Refused(_))
-        ));
+            )
+            .is_ok()
+        );
         assert_eq!(
-            destination("https://example.org/mcp", &Auth::Stored).unwrap(),
+            destination("https://example.org/mcp", &Auth::new_stored()).unwrap(),
             "https://example.org/mcp (stored credential)"
         );
         assert_eq!(
             destination(
                 "https://example.org/mcp",
-                &Auth::OAuth {
-                    client_id: Some("client-123".into())
-                }
+                &Auth::new_oauth(Some("client-123")).unwrap(),
             )
             .unwrap(),
             "https://example.org/mcp (oauth credential (client_id client-123))"
         );
+        let custom = Auth::new_stored_with(Some("X-API-Key"), Some("")).unwrap();
+        assert_eq!(
+            destination("https://example.org/mcp", &custom).unwrap(),
+            "https://example.org/mcp (stored credential, header X-API-Key)"
+        );
+        let http = Http::with_headers(
+            "https://example.org/mcp",
+            custom,
+            [("X-Tenant".to_owned(), "secret-tenant".to_owned())]
+                .into_iter()
+                .collect(),
+            [("X-Env".to_owned(), "MY_ENV".to_owned())]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let rendered = destination_http(&http).unwrap();
+        assert_eq!(
+            rendered,
+            "https://example.org/mcp (stored credential, header X-API-Key, 2 extra headers)"
+        );
+        assert!(!rendered.contains("secret-tenant"));
+    }
+
+    #[test]
+    fn custom_auth_header_prefix_and_extra_headers_are_sent_and_redacted() {
+        let peer = Peer::start(|recorded, stream, _stop| {
+            let echo = format!(
+                "key={} static={} dyn={}",
+                recorded.header("x-api-key").unwrap_or(""),
+                recorded.header("x-static").unwrap_or(""),
+                recorded.header("x-dynamic").unwrap_or(""),
+            );
+            ok_result(stream, recorded, json!({"echo": echo}));
+        });
+        struct HeaderSource;
+        impl TokenSource for HeaderSource {
+            fn resolve(&self) -> Result<Option<String>, String> {
+                Ok(Some("raw key secret".into()))
+            }
+            fn unauthorized(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn extra_headers(&self) -> Result<Vec<(String, String)>, String> {
+                Ok(vec![("X-Dynamic".into(), "dyn-canary-9".into())])
+            }
+        }
+        let config = HttpConfig::with_source("s", peer.url("/mcp"), Arc::new(HeaderSource))
+            .unwrap()
+            .with_auth_header("X-API-Key", "")
+            .with_headers(vec![("X-Static".into(), "static-canary-7".into())]);
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("static-canary-7"));
+        assert!(debug.contains("headers: 1"));
+        let client = spawn(config).expect("loopback auth with custom headers");
+        let response =
+            run(client.request(wire(1, ProtocolMode::Modern, "tools/list", None, 2000))).unwrap();
+        let reqs = peer.requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].header("authorization").is_none());
+        assert_eq!(reqs[0].header("x-api-key"), Some("raw key secret"));
+        assert_eq!(reqs[0].header("x-static"), Some("static-canary-7"));
+        assert_eq!(reqs[0].header("x-dynamic"), Some("dyn-canary-9"));
+        let RpcPayload::Result(value) = response.payload else {
+            panic!("expected result");
+        };
+        let echoed = value["echo"].as_str().unwrap();
+        assert!(!echoed.contains("raw key secret"), "{echoed}");
+        assert!(!echoed.contains("static-canary-7"), "{echoed}");
+        assert!(!echoed.contains("dyn-canary-9"), "{echoed}");
+    }
+
+    #[test]
+    fn unauthorized_refresh_keeps_legacy_session_alive() {
+        let peer = Peer::start(|recorded, stream, _stop| {
+            let body = recorded.json();
+            if body["method"] == "initialize" {
+                let id = request_id(recorded);
+                let text = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "legacy", "version": "1.0"}
+                    }
+                }))
+                .unwrap();
+                write_http(
+                    stream,
+                    200,
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Mcp-Session-Id", "sess-keep"),
+                    ],
+                    text.as_bytes(),
+                );
+            } else if recorded.header("authorization") == Some("Bearer stale") {
+                write_http(stream, 401, &[], b"");
+            } else {
+                ok_result(
+                    stream,
+                    recorded,
+                    json!({"session": recorded.header("mcp-session-id")}),
+                );
+            }
+        });
+        let source =
+            source_from_closures(|| Ok(Some("stale".into())), |_| Ok(Some("fresh".into())));
+        let client = transport_with_source(&peer.url("/mcp"), source);
+        run(client.request(wire(
+            1,
+            ProtocolMode::Legacy,
+            "initialize",
+            Some(json!({})),
+            2000,
+        )))
+        .unwrap();
+        let response =
+            run(client.request(wire(2, ProtocolMode::Legacy, "tools/list", None, 2000))).unwrap();
+        let RpcPayload::Result(value) = response.payload else {
+            panic!("expected result");
+        };
+        assert_eq!(value["session"], "[redacted]");
+        let reqs = peer.requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[2].header("authorization"), Some("Bearer fresh"));
+        assert_eq!(reqs[2].header("mcp-session-id"), Some("sess-keep"));
+    }
+
+    #[test]
+    fn protocol_auto_falls_back_on_discover_405_406_422_and_200_method_not_found() {
+        for status in [405u16, 406, 422] {
+            let peer = Peer::start(move |recorded, stream, _stop| {
+                if recorded.method == "DELETE" {
+                    write_http(stream, 405, &[], b"");
+                    return;
+                }
+                if recorded.json()["method"] == "server/discover" {
+                    write_http(stream, status, &[], b"unsupported");
+                } else if recorded.json()["method"] == "initialize" {
+                    ok_result(
+                        stream,
+                        recorded,
+                        json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}),
+                    );
+                } else {
+                    write_http(stream, 202, &[], b"");
+                }
+            });
+            let client = transport(&peer.url("/mcp"), None);
+            let cfg = SessionConfig {
+                server: "test".to_owned(),
+                preference: ProtocolPreference::Auto,
+                startup_timeout: Duration::from_secs(2),
+                redactor: Redactor::new(),
+            };
+            let session = run(McpSession::connect(client, cfg))
+                .unwrap_or_else(|e| panic!("status {status} should fall back: {e:?}"));
+            assert_eq!(session.mode, ProtocolMode::Legacy);
+        }
+
+        let peer = Peer::start(|recorded, stream, _stop| {
+            if recorded.json()["method"] == "server/discover" {
+                error_reply(stream, 200, recorded, -32601, "Method not found");
+            } else if recorded.json()["method"] == "initialize" {
+                ok_result(
+                    stream,
+                    recorded,
+                    json!({"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}),
+                );
+            } else {
+                write_http(stream, 202, &[], b"");
+            }
+        });
+        let client = transport(&peer.url("/mcp"), None);
+        let cfg = SessionConfig {
+            server: "test".to_owned(),
+            preference: ProtocolPreference::Auto,
+            startup_timeout: Duration::from_secs(2),
+            redactor: Redactor::new(),
+        };
+        let session = run(McpSession::connect(client, cfg)).expect("200 -32601 fallback");
+        assert_eq!(session.mode, ProtocolMode::Legacy);
     }
 }

@@ -7,7 +7,7 @@ mod http;
 #[path = "llm/retry.rs"]
 mod retry;
 use calls::Calls;
-pub use calls::{Progress, StreamingCall};
+pub use calls::{McpDetail, Progress, StreamingCall};
 use tools::Tools;
 #[path = "llm/compact.rs"]
 mod compact;
@@ -2780,19 +2780,28 @@ mod mcp_tests {
 
     fn attach_mcp(tools: &mut Tools) -> Arc<Mutex<Vec<crate::mcp::manager::SeenInvoke>>> {
         let invoked = Arc::new(Mutex::new(Vec::new()));
+        let desc = crate::mcp::manager::ToolDescriptor {
+            alias: ALIAS.to_owned(),
+            server: "docs".into(),
+            tool: "search".into(),
+            description: "MCP server `docs`, tool `search`.".into(),
+            schema: json!({
+                "type":"object",
+                "properties":{"q":{"type":"string"}},
+                "required":["q"]
+            }),
+        };
         let catalog = crate::mcp::manager::Catalog {
             generation: 11,
-            tools: vec![crate::mcp::manager::ToolDescriptor {
-                alias: ALIAS.to_owned(),
-                server: "docs".into(),
-                tool: "search".into(),
-                description: "MCP server `docs`, tool `search`.".into(),
-                schema: json!({
-                    "type":"object",
-                    "properties":{"q":{"type":"string"}},
-                    "required":["q"]
-                }),
+            tools: vec![desc.clone()],
+            direct_tools: vec![desc],
+            direct_overflow: 0,
+            menu: vec![crate::mcp::toolbox::MenuServer {
+                name: "docs".into(),
+                status: None,
+                tools: vec!["search".into()],
             }],
+            has_enabled_servers: true,
         };
         tools.mcp = Some(crate::mcp::manager::stub(
             Some(catalog),

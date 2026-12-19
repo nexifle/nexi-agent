@@ -100,7 +100,8 @@ impl Observation {
         let command = args["command"].as_str().unwrap_or_default();
         // An MCP alias is an opaque provider-safe name. Only the frozen turn
         // map resolves it back to the reviewed server and tool.
-        let mcp = name.starts_with(crate::mcp::manager::PREFIX);
+        let mcp =
+            name.starts_with(crate::mcp::manager::PREFIX) || name == crate::mcp::manager::TOOLBOX;
         let kind = if mcp {
             "mcp"
         } else {
@@ -115,7 +116,21 @@ impl Observation {
                 _ => "unknown",
             }
         };
-        let entity = if mcp {
+        let entity = if name == crate::mcp::manager::TOOLBOX {
+            tools
+                .mcp_call_provenance(call_id)
+                .or_else(|| {
+                    args["run"]
+                        .as_str()
+                        .map(|tool| format!("toolbox/run/{}", clean_entity(tool)))
+                })
+                .or_else(|| {
+                    args["open"]
+                        .as_str()
+                        .map(|tool| format!("toolbox/open/{}", clean_entity(tool)))
+                })
+                .unwrap_or_else(|| "toolbox/search".to_owned())
+        } else if mcp {
             tools
                 .mcp_provenance(name)
                 .unwrap_or_else(|| clean_entity(name))
@@ -3417,15 +3432,20 @@ mod mcp_tests {
     #[test]
     fn a_frozen_alias_records_server_and_tool_identity() {
         let (_, mut tools, _dir) = fixture();
+        let desc = crate::mcp::manager::ToolDescriptor {
+            alias: ALIAS.to_owned(),
+            server: "docs".into(),
+            tool: "search".into(),
+            description: "MCP server `docs`, tool `search`.".into(),
+            schema: json!({"type":"object"}),
+        };
         let catalog = crate::mcp::manager::Catalog {
             generation: 5,
-            tools: vec![crate::mcp::manager::ToolDescriptor {
-                alias: ALIAS.to_owned(),
-                server: "docs".into(),
-                tool: "search".into(),
-                description: "MCP server `docs`, tool `search`.".into(),
-                schema: json!({"type":"object"}),
-            }],
+            tools: vec![desc.clone()],
+            direct_tools: vec![desc],
+            direct_overflow: 0,
+            menu: Vec::new(),
+            has_enabled_servers: true,
         };
         tools.mcp = Some(crate::mcp::manager::stub(
             Some(catalog),

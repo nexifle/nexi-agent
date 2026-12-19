@@ -247,7 +247,7 @@ fn parse_negotiated(result: &Value, mode: ProtocolMode) -> Result<ProtocolMode, 
                         "initialize result is missing protocolVersion".into(),
                     )
                 })?;
-            if version != LEGACY_VERSION {
+            if !matches!(version, LEGACY_VERSION | "2025-06-18" | "2025-03-26") {
                 return Err(McpError::UnsupportedVersion(
                     "server negotiated an unsupported protocol version".into(),
                 ));
@@ -366,7 +366,7 @@ async fn modern_probe(
         }) => {
             if is_recognized_modern_error(&error) {
                 ProbeOutcome::ModernError(modern_error_to_mcp(error))
-            } else if transport.kind() == TransportKind::Stdio {
+            } else if transport.kind() == TransportKind::Stdio || error.code == -32601 {
                 ProbeOutcome::FallbackEligible
             } else {
                 ProbeOutcome::ModernError(McpError::Rpc(error))
@@ -586,10 +586,16 @@ impl McpSession {
                                 "server advertises more than {MAX_ADVERTISED_TOOLS} eligible tools; use allow_tools to filter tools"
                             )));
                         }
-                        descriptor_bytes = descriptor_bytes.saturating_add(tool.descriptor_bytes());
-                        if descriptor_bytes > MAX_DESCRIPTOR_BYTES {
+                        let item_bytes = tool.descriptor_bytes();
+                        if item_bytes > MAX_DESCRIPTOR_BYTES {
+                            return Err(McpError::Budget(format!(
+                                "tool descriptor exceeds the {MAX_DESCRIPTOR_BYTES} byte limit"
+                            )));
+                        }
+                        descriptor_bytes = descriptor_bytes.saturating_add(item_bytes);
+                        if descriptor_bytes > 16 * 1024 * 1024 {
                             return Err(McpError::Budget(
-                                "eligible tool descriptors exceed the 256 KiB budget; use allow_tools to filter tools".into(),
+                                "eligible tool descriptors exceed the 16 MiB server budget; use allow_tools to filter tools".into(),
                             ));
                         }
                         tools.push(tool);
@@ -783,5 +789,98 @@ impl McpSession {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let _ = self.transport.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::protocol::RpcPayload;
+    use std::collections::VecDeque;
+
+    struct QueueTransport {
+        kind: TransportKind,
+        replies: Mutex<VecDeque<Result<RpcResponse, McpError>>>,
+        methods: Mutex<Vec<String>>,
+    }
+
+    impl Transport for QueueTransport {
+        fn kind(&self) -> TransportKind {
+            self.kind
+        }
+
+        fn request(
+            &self,
+            request: WireRequest,
+        ) -> crate::mcp::protocol::BoxFuture<'_, Result<RpcResponse, McpError>> {
+            self.methods.lock().unwrap().push(request.method);
+            let next = self.replies.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { next })
+        }
+
+        fn notify(
+            &self,
+            _: WireNotification,
+        ) -> crate::mcp::protocol::BoxFuture<'_, Result<(), McpError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn cancel(
+            &self,
+            _: RequestId,
+            _: ProtocolMode,
+            _: Option<String>,
+        ) -> crate::mcp::protocol::BoxFuture<'_, Result<(), McpError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close(&self) -> crate::mcp::protocol::BoxFuture<'_, Result<(), McpError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn drain_notifications(&self) -> Vec<RpcNotification> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_http_falls_back_on_method_not_found_and_accepts_older_legacy_versions() {
+        for version in ["2025-11-25", "2025-06-18", "2025-03-26"] {
+            let transport = Arc::new(QueueTransport {
+                kind: TransportKind::Http,
+                replies: Mutex::new(VecDeque::from([
+                    Ok(RpcResponse {
+                        id: 1,
+                        payload: RpcPayload::Error(RpcError {
+                            code: -32601,
+                            message: "Method not found".into(),
+                            data: None,
+                        }),
+                    }),
+                    Ok(RpcResponse {
+                        id: 2,
+                        payload: RpcPayload::Result(json!({
+                            "protocolVersion": version,
+                            "capabilities": {"tools": {}},
+                        })),
+                    }),
+                ])),
+                methods: Mutex::new(Vec::new()),
+            });
+            let cfg = SessionConfig {
+                server: "s".into(),
+                preference: ProtocolPreference::Auto,
+                startup_timeout: Duration::from_secs(2),
+                redactor: Redactor::new(),
+            };
+            let session = McpSession::connect(transport.clone(), cfg)
+                .await
+                .unwrap_or_else(|e| panic!("version {version} failed: {e:?}"));
+            assert_eq!(session.mode, ProtocolMode::Legacy);
+            assert_eq!(
+                *transport.methods.lock().unwrap(),
+                vec!["server/discover", "initialize"]
+            );
+        }
     }
 }

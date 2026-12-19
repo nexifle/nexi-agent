@@ -204,6 +204,62 @@ fn validate_schema(
     Ok(headers)
 }
 
+struct SchemaType<'a> {
+    primary: &'a str,
+    nullable: bool,
+}
+
+fn is_non_null_type(name: &str) -> bool {
+    matches!(
+        name,
+        "object" | "array" | "string" | "integer" | "number" | "boolean"
+    )
+}
+
+fn parse_schema_type(map: &serde_json::Map<String, Value>) -> Result<SchemaType<'_>, String> {
+    match map.get("type") {
+        Some(Value::String(name)) => {
+            if is_non_null_type(name) {
+                Ok(SchemaType {
+                    primary: name.as_str(),
+                    nullable: false,
+                })
+            } else if name == "null" {
+                Ok(SchemaType {
+                    primary: "null",
+                    nullable: true,
+                })
+            } else {
+                Err("schema uses an unsupported type".into())
+            }
+        }
+        Some(Value::Array(items)) => {
+            let [first, second] = items.as_slice() else {
+                return Err("schema type array must contain one type and \"null\"".into());
+            };
+            let (Some(a), Some(b)) = (first.as_str(), second.as_str()) else {
+                return Err("schema type array entries must be strings".into());
+            };
+            let primary = match (a, b) {
+                ("null", other) | (other, "null") if is_non_null_type(other) => other,
+                (x, y)
+                    if (is_non_null_type(x) || x == "null")
+                        && (is_non_null_type(y) || y == "null") =>
+                {
+                    return Err("schema type array must contain one type and \"null\"".into());
+                }
+                _ => return Err("schema uses an unsupported type".into()),
+            };
+            Ok(SchemaType {
+                primary,
+                nullable: true,
+            })
+        }
+        Some(_) => Err("schema type must be a single string or nullable type pair".into()),
+        None => Err("schema is missing type".into()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_node(
     map: &serde_json::Map<String, Value>,
@@ -247,17 +303,9 @@ fn validate_node(
         }
     }
 
-    let type_name = match map.get("type") {
-        Some(Value::String(name)) => match name.as_str() {
-            "object" | "array" | "string" | "integer" | "number" | "boolean" | "null" => {
-                name.as_str()
-            }
-            _ => return Err("schema uses an unsupported type".into()),
-        },
-        Some(_) => return Err("schema type must be a single string".into()),
-        None => return Err("schema is missing type".into()),
-    };
-    if is_root && require_object_root && type_name != "object" {
+    let schema_type = parse_schema_type(map)?;
+    let type_name = schema_type.primary;
+    if is_root && require_object_root && (type_name != "object" || schema_type.nullable) {
         return Err("inputSchema must be an object schema".into());
     }
 
@@ -508,10 +556,8 @@ fn validate_value(schema: &Value, value: &Value, depth: usize) -> Result<(), Str
     let map = schema
         .as_object()
         .ok_or_else(|| "schema must be an object".to_string())?;
-    let type_name = map
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "schema is missing type".to_string())?;
+    let schema_type = parse_schema_type(map)?;
+    let type_name = schema_type.primary;
 
     if let Some(enum_values) = map.get("enum").and_then(Value::as_array)
         && !enum_values.iter().any(|candidate| candidate == value)
@@ -522,6 +568,9 @@ fn validate_value(schema: &Value, value: &Value, depth: usize) -> Result<(), Str
         && constant != value
     {
         return Err("value does not match the required constant".into());
+    }
+    if value.is_null() && schema_type.nullable {
+        return Ok(());
     }
 
     match type_name {
