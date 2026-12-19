@@ -127,11 +127,11 @@ Nexi automatically selects context before each request. User prompts and their i
 
 ### Agent tools
 
-Run `nexi` in the project directory with a model that supports function calls. Every model session automatically offers three [rust-agent-tool](https://crates.io/crates/rust-agent-tool) file tools, five command tools, two context tools and six team tools, including after a model switch. This works with Chat Completions and Responses, including streaming. The model decides when to call a tool. Trusted MCP servers add their own tools to the same list ([MCP tool servers](#mcp-tool-servers)); the counts above describe the built-in tools only.
+Run `nexi` in the project directory with a model that supports function calls. Every model session automatically offers three [rust-agent-tool](https://crates.io/crates/rust-agent-tool) file tools, five command tools, one stored-result pager, two context tools and six team tools, including after a model switch. This works with Chat Completions and Responses, including streaming. The model decides when to call a tool. Trusted MCP servers add their own tools to the same list ([MCP tool servers](#mcp-tool-servers)); the counts above describe the built-in tools only.
 
 | Tool | Behavior |
 | --- | --- |
-| `read` | Read a file up to 32 MiB and return a revision for editable text. |
+| `read` | Read a file up to 32 MiB and return a revision for editable text. Output and image budgets are configurable; see below. |
 | `write` | Create parent directories and create or replace a whole file. |
 | `edit` | Apply a batch of line operations against a revision from `read`. Read again after a conflict. |
 | `exec` | Run a command with `/bin/sh` in the foreground or background. |
@@ -139,6 +139,7 @@ Run `nexi` in the project directory with a model that supports function calls. E
 | `command_output` | Read output by `command_id`. Optional `offset` and `limit` are in bytes. With `tail: true`, skip `offset` bytes from the end. With `query`, list the lines that contain that literal text, each with the byte offset of its line, up to `max_matches` (default 50, maximum 200); a line longer than 64 KiB is matched on its first 64 KiB and shown from its first 400 bytes. |
 | `wait_command` | Wait for `command_id`. The optional `timeout_ms` limits the wait, not the underlying command. |
 | `stop_command` | Force-stop the process group for `command_id`. |
+| `read_result` | Page or search a stored tool result by `handle`. `offset` and `limit` are in bytes and pages stay on UTF-8 boundaries; `query` lists the lines that contain that literal text instead, each with the byte offset of its line, up to `max_matches` (default 50, maximum 200). The first line of every result is a JSON metadata object. |
 | `context_recall` | Retrieve an original event or a page of it by reference or indexed entity. |
 | `context_record` | Record, replace or retire an agent decision or task status with explicit evidence dependencies. |
 | `spawn_agent` | Start a child subagent with a short lowercase name, a task, and optional `model` and `effort` overrides (only when explicitly instructed by the user). |
@@ -149,6 +150,12 @@ Run `nexi` in the project directory with a model that supports function calls. E
 | `stop_agent` | Force-stop a direct child subagent by its canonical path (`to`) and recursively stop all of its non-terminal descendants. |
 
 **Built-in and admitted MCP tool calls run automatically and results go to the provider.** Neither built-in tools nor admitted MCP tool calls prompt for per-call approval (see [MCP tool servers](#mcp-tool-servers)). Use trusted projects, servers and providers. Nexi sends the absolute launch directory in the initial context of each conversation. Relative paths start in this directory. `read` can access any regular file readable by the current user, including files outside the workspace, through absolute paths, `..`, symlinks and hard links. This includes sensitive files such as credentials. Only editable workspace files receive an edit revision. `write`, `edit` and `exec` working directories remain restricted to the workspace. Writes and edits reject symlinks, parent components and multiply linked files. Nexi coordinates its writes with a directory lock. External programs that ignore the lock can still race a replacement.
+
+One `read` call returns at most 2000 lines, 2000 bytes per line, 48 KiB of numbered text and 5 MiB of one image by default. Four global keys in `config.toml` change those budgets for every agent in the session: `read_max_lines` (1–100000), `read_max_line_bytes` (1–1048576), `read_max_output_bytes` (320–1048576) and `read_max_image_bytes` (1–20971520); values outside the range are rejected. A requested `limit` above `read_max_lines` is clamped, and the footer reports the applied cap. A line longer than `read_max_line_bytes` ends with `[line truncated]`. When the output budget fills, the call stops early and the footer names the next `offset`.
+
+A `read` image reaches the model only when its header verifies: it must be a PNG, JPEG, GIF or WebP file of at most 8000 pixels per side and at most 5 MiB once base64 encoded. `read_max_image_bytes` still caps the raw bytes read. Images whose dimensions cannot be verified, GIF files with more than one frame, APNG and animated WebP are not attached. A refusal is still a normal `read` result, not an error: the model gets the reason and a suggested next step as text and no image is sent. These rules apply to `read` results only; images you attach with `--image` are unaffected.
+
+Every tool result the model receives is capped centrally: 64 KiB by default, or `tool_result_limit_bytes` (4096–262144) in `config.toml`. The cap covers every tool except `exec`, `list_commands`, `command_output`, `stop_command`, `wait_command` and `read_result`, which keep their own cap and paging. A larger result is stored in full under `<session_dir>/tool-results/` as a private file (`0600` in a `0700` directory, unencrypted like the other session files), and the model receives the first and the last bytes around a marker that states the exact omitted byte count plus a footer naming the handle. `read_result` pages the stored text by bytes with `offset`, `limit` and `next_offset` (null on the last page), or searches it line by line with `query`; a query lists one line per match as the byte offset of the line start followed by the shown line. Without an active session directory only the bounded preview is returned and no handle is offered. The context journal and `context_recall` record the preview and handle, not the stored text.
 
 **Shell commands run with your account privileges.** The initial working directory must be inside the project, but commands can access files outside it and use the network. Use an isolated environment for untrusted work.
 

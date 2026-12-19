@@ -4,6 +4,10 @@ mod calls;
 mod context;
 #[path = "llm/http.rs"]
 mod http;
+#[path = "llm/images.rs"]
+mod images;
+#[path = "llm/results.rs"]
+pub(crate) mod results;
 #[path = "llm/retry.rs"]
 mod retry;
 use calls::Calls;
@@ -1868,6 +1872,7 @@ mod tests {
                 "command_output",
                 "stop_command",
                 "wait_command",
+                "read_result",
                 "context_recall",
                 "context_record"
             ]

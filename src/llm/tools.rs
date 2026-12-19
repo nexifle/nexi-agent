@@ -92,6 +92,54 @@ pub(crate) struct SteerQueue {
     pub(crate) pending: Vec<Steer>,
 }
 
+/// Budgets for the `read` tool, taken from `config.toml`'s global read keys.
+///
+/// The defaults are the values of `ReadConfig::new` in `rust-agent-tool`, so a
+/// crate default change carries over to both this struct and `config.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadLimits {
+    pub(crate) max_lines: u32,
+    pub(crate) max_line_bytes: u32,
+    pub(crate) max_output_bytes: u32,
+    pub(crate) max_image_bytes: u32,
+}
+
+impl Default for ReadLimits {
+    fn default() -> Self {
+        let config = ReadConfig::new();
+        Self {
+            max_lines: config.max_lines(),
+            max_line_bytes: config.max_line_bytes(),
+            max_output_bytes: config.max_output_bytes() as u32,
+            max_image_bytes: config.max_image_bytes() as u32,
+        }
+    }
+}
+
+impl From<&crate::config::Config> for ReadLimits {
+    fn from(config: &crate::config::Config) -> Self {
+        Self {
+            max_lines: config.read_max_lines,
+            max_line_bytes: config.read_max_line_bytes,
+            max_output_bytes: config.read_max_output_bytes,
+            max_image_bytes: config.read_max_image_bytes,
+        }
+    }
+}
+
+impl ReadLimits {
+    /// Builds the crate configuration. Configuration validation rejects every
+    /// value outside the crate's floors and ceilings, so this reports a bad
+    /// budget instead of clamping it.
+    pub(crate) fn config(&self) -> Result<ReadConfig, ToolError> {
+        ReadConfig::new()
+            .with_max_lines(self.max_lines)?
+            .with_max_line_bytes(self.max_line_bytes)?
+            .with_max_output_bytes(self.max_output_bytes as usize)?
+            .with_max_image_bytes(u64::from(self.max_image_bytes))
+    }
+}
+
 pub struct Tools {
     pub(crate) root: PathBuf,
     pub(crate) member: Option<crate::team::Member>,
@@ -112,6 +160,12 @@ pub struct Tools {
     mcp_turn: std::cell::RefCell<McpTurn>,
     /// Monotonic provider request counter for MCP call tracking.
     request: std::sync::atomic::AtomicU64,
+    /// Configured `read` budgets; every read path uses these.
+    pub(crate) read_limits: ReadLimits,
+    /// Central cap for model-facing results, shared by one session's agents.
+    pub(crate) results: super::results::ResultStore,
+    /// Schema of `read_result`, advertised beside the other tools.
+    result_spec: ToolSpec,
 }
 
 impl Tools {
@@ -119,10 +173,9 @@ impl Tools {
         let root = root.canonicalize()?;
         let host = Workspace(root.clone());
         let session = EditSession::new(EditConfig::default())?;
+        let read_limits = ReadLimits::default();
         let tools = vec![
-            ReadTool::new(host.clone(), ReadConfig::new())?
-                .with_session(session.clone())
-                .boxed(),
+            Self::read_tool(&root, &session, &read_limits)?,
             WriteTool::new(WriteConfig::new(), host.clone()).boxed(),
             EditTool::new(host, session.clone())?.boxed(),
         ];
@@ -131,6 +184,7 @@ impl Tools {
             tools,
             session,
             command_specs: shell::specs()?,
+            result_spec: super::results::spec()?,
             commands: Default::default(),
             cancel: Default::default(),
             steers: Default::default(),
@@ -141,7 +195,37 @@ impl Tools {
             mcp_turn: Default::default(),
             request: Default::default(),
             member: None,
+            read_limits,
+            results: Default::default(),
         })
+    }
+
+    /// The boxed `read` tool advertises the spec and answers calls that cannot
+    /// use the direct snapshot path in `finish_read`, so both paths must share
+    /// the same budgets.
+    fn read_tool(
+        root: &Path,
+        session: &EditSession,
+        limits: &ReadLimits,
+    ) -> anyhow::Result<Box<dyn Tool>> {
+        Ok(ReadTool::new(Workspace(root.to_owned()), limits.config()?)?
+            .with_session(session.clone())
+            .boxed())
+    }
+
+    /// Applies configured `read` budgets to both read construction paths.
+    pub(crate) fn set_read_limits(&mut self, limits: ReadLimits) -> anyhow::Result<()> {
+        let read = Self::read_tool(&self.root, &self.session, &limits)?;
+        match self
+            .tools
+            .iter_mut()
+            .find(|tool| tool.spec().name() == "read")
+        {
+            Some(slot) => *slot = read,
+            None => self.tools.push(read),
+        }
+        self.read_limits = limits;
+        Ok(())
     }
 
     // Only shared instructions belong in the system message or tool schemas.
@@ -238,6 +322,25 @@ impl Tools {
             .iter()
             .map(|tool| tool.spec())
             .chain(&self.command_specs)
+            .chain(std::iter::once(&self.result_spec))
+    }
+
+    /// Applies the central result cap unless the tool bounds its own result.
+    /// `exec` and the command tools keep their own cap and paging, and
+    /// `read_result` pages a stored result itself.
+    pub(crate) fn cap_result(&self, name: &str, call_id: &str, output: ToolOutput) -> ToolOutput {
+        if matches!(
+            name,
+            "exec"
+                | "list_commands"
+                | "command_output"
+                | "stop_command"
+                | "wait_command"
+                | "read_result"
+        ) {
+            return output;
+        }
+        self.results.cap(name, call_id, output)
     }
 
     pub(super) fn revision(&self) -> &std::sync::atomic::AtomicU64 {
@@ -374,8 +477,12 @@ impl Tools {
         input: serde_json::Value,
         source: PreparedRead,
     ) -> ToolOutput {
+        let config = match self.read_limits.config() {
+            Ok(config) => config,
+            Err(error) => return ToolOutput::error_text(error.to_string()),
+        };
         let readonly = source.readonly;
-        ReadTool::new(source, ReadConfig::new())
+        let output = ReadTool::new(source, config)
             .and_then(|tool| {
                 let tool = if readonly {
                     tool
@@ -384,7 +491,8 @@ impl Tools {
                 };
                 futures_executor::block_on(tool.call(&CallContext::with_call_id(id), input))
             })
-            .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()))
+            .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()));
+        check_read_images(output)
     }
 
     pub(super) fn execute(&self, id: &str, name: &str, args: &str, position: usize) -> Executed {
@@ -408,6 +516,14 @@ impl Tools {
                 output: result
                     .map(ToolOutput::text)
                     .unwrap_or_else(|e| ToolOutput::error_text(e.to_string())),
+                exit: None,
+                mail: None,
+                attempted: false,
+            };
+        }
+        if name == "read_result" {
+            return Executed {
+                output: self.results.read(&input),
                 exit: None,
                 mail: None,
                 attempted: false,
@@ -482,9 +598,15 @@ impl Tools {
                 attempted: false,
             };
         };
+        let output = futures_executor::block_on(tool.call(&CallContext::with_call_id(id), input))
+            .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()));
+        // Only `read` returns images, so only its output needs the attach check.
         Executed {
-            output: futures_executor::block_on(tool.call(&CallContext::with_call_id(id), input))
-                .unwrap_or_else(|e| ToolOutput::error_text(e.to_string())),
+            output: if name == "read" {
+                check_read_images(output)
+            } else {
+                output
+            },
             exit: None,
             mail: None,
             attempted: false,
@@ -619,6 +741,24 @@ impl Tools {
     }
 }
 
+/// Replaces a `read` result that carries an image the model must not receive.
+///
+/// A refusal is still a successful read: the model gets the reason and the next
+/// step as text and no image bytes leave the workspace. `ToolOutput` cannot
+/// drop one image, so any refusal turns the whole result into text. The `read`
+/// tool returns at most one image per call, so nothing else is lost.
+fn check_read_images(output: ToolOutput) -> ToolOutput {
+    let refused: Vec<String> = output
+        .images()
+        .iter()
+        .filter_map(|image| super::images::refusal(image.media_type(), image.bytes()))
+        .collect();
+    if refused.is_empty() {
+        return output;
+    }
+    ToolOutput::text(refused.join("\n"))
+}
+
 fn executed_from_outcome(outcome: Outcome) -> Executed {
     let output = match &outcome {
         Outcome::Completed {
@@ -710,9 +850,10 @@ struct Provenance {
 
 // Names the model already has from other sources. An MCP alias never replaces
 // one of them.
-const RESERVED: [&str; 9] = [
+const RESERVED: [&str; 10] = [
     "context_recall",
     "context_record",
+    "read_result",
     "spawn_agent",
     "list_agents",
     "send_message",
@@ -1156,6 +1297,217 @@ models = ["m"]
             assert!(out.content().contains("project"), "{}", out.content());
             assert!(!out.content().contains("Revision: "));
         }
+    }
+
+    #[test]
+    fn read_limits_build_a_crate_config_at_every_boundary() {
+        let limits = ReadLimits::default();
+        let config = limits.config().expect("default limits");
+        assert_eq!(config.max_lines(), 2_000);
+        assert_eq!(config.max_line_bytes(), 2_000);
+        assert_eq!(config.max_output_bytes(), 48 * 1_024);
+        assert_eq!(config.max_image_bytes(), 5 * 1_024 * 1_024);
+        // Every boundary the configuration accepts must build a crate config.
+        for max_lines in [1, 100_000] {
+            for max_line_bytes in [1, 1_048_576] {
+                for max_output_bytes in [320, 1_048_576] {
+                    for max_image_bytes in [1, 20_971_520] {
+                        let limits = ReadLimits {
+                            max_lines,
+                            max_line_bytes,
+                            max_output_bytes,
+                            max_image_bytes,
+                        };
+                        let config = limits
+                            .config()
+                            .unwrap_or_else(|error| panic!("{limits:?}: {error}"));
+                        assert_eq!(config.max_lines(), max_lines);
+                        assert_eq!(config.max_line_bytes(), max_line_bytes);
+                        assert_eq!(config.max_output_bytes(), max_output_bytes as usize);
+                        assert_eq!(config.max_image_bytes(), u64::from(max_image_bytes));
+                    }
+                }
+            }
+        }
+        // A hand-built value outside the range is an error, not a panic.
+        assert!(
+            ReadLimits {
+                max_lines: 0,
+                ..ReadLimits::default()
+            }
+            .config()
+            .is_err()
+        );
+        assert!(
+            ReadLimits {
+                max_output_bytes: 319,
+                ..ReadLimits::default()
+            }
+            .config()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn read_limits_change_line_output_and_footers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut tools = Tools::new(&root).unwrap();
+        fs::write(root.join("five.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+
+        // Defaults still return the whole small file.
+        let full = tools.call("1", "read", r#"{"path":"five.txt"}"#);
+        assert!(!full.is_error(), "{}", full.content());
+        assert!(
+            full.content().contains("Showing lines 1-5 of 5."),
+            "{}",
+            full.content()
+        );
+
+        // The configured line maximum stops the window and points at the next
+        // offset.
+        let limits: crate::config::Config = toml::from_str("read_max_lines = 3").unwrap();
+        tools.set_read_limits(ReadLimits::from(&limits)).unwrap();
+        let capped = tools.call("2", "read", r#"{"path":"five.txt"}"#);
+        assert!(!capped.is_error(), "{}", capped.content());
+        assert_eq!(
+            capped.content().lines().last().unwrap(),
+            "Showing lines 1-3. More lines exist. Continue with offset=4."
+        );
+        assert!(!capped.content().contains("four"));
+
+        // A per-line cap cuts the line and says so.
+        let limits: crate::config::Config = toml::from_str("read_max_line_bytes = 8").unwrap();
+        tools.set_read_limits(ReadLimits::from(&limits)).unwrap();
+        fs::write(
+            root.join("wide.txt"),
+            format!("{}\nshort\n", "x".repeat(64)),
+        )
+        .unwrap();
+        let cut = tools.call("3", "read", r#"{"path":"wide.txt"}"#);
+        assert!(!cut.is_error(), "{}", cut.content());
+        assert!(
+            cut.content().contains("[line truncated]"),
+            "{}",
+            cut.content()
+        );
+        assert!(!cut.content().contains(&"x".repeat(9)), "{}", cut.content());
+
+        // A small output budget stops early and keeps the continuation footer.
+        let limits: crate::config::Config = toml::from_str("read_max_output_bytes = 320").unwrap();
+        tools.set_read_limits(ReadLimits::from(&limits)).unwrap();
+        let many: String = (1..=200).map(|n| format!("line {n}\n")).collect();
+        fs::write(root.join("many.txt"), many).unwrap();
+        let short = tools.call("4", "read", r#"{"path":"many.txt"}"#);
+        assert!(!short.is_error(), "{}", short.content());
+        let body = short.content();
+        assert!(body.contains("Showing lines 1-"), "{body}");
+        assert!(
+            body.contains("More lines exist. Continue with offset="),
+            "{body}"
+        );
+        assert!(!body.contains("line 200"), "{body}");
+        assert!(body.len() <= 320, "{} bytes: {body}", body.len());
+    }
+
+    /// Encodes a solid RGBA PNG with the `png` crate, as a real image file.
+    fn encode_png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder.write_header().unwrap();
+            let pixels = vec![0_u8; usize::try_from(width * height * 4).unwrap()];
+            writer.write_image_data(&pixels).unwrap();
+            writer.finish().unwrap();
+        }
+        bytes
+    }
+
+    /// Builds a GIF whose blocks describe two frames.
+    fn animated_gif() -> Vec<u8> {
+        let mut out = Vec::from(b"GIF89a".as_slice());
+        out.extend_from_slice(&2_u16.to_le_bytes());
+        out.extend_from_slice(&2_u16.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0]);
+        for _ in 0..2 {
+            // Image descriptor, then one LZW data sub-block.
+            out.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 0x02, 0x51, 0x4C, 0]);
+        }
+        out.push(0x3B);
+        out
+    }
+
+    #[test]
+    fn read_attaches_only_checked_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let tools = Tools::new(&root).unwrap();
+        let read = |path: &str| tools.call("1", "read", &json!({"path": path}).to_string());
+
+        // A small real PNG is attached with the crate notice and its bytes.
+        let small = encode_png(8, 8);
+        fs::write(root.join("small.png"), &small).unwrap();
+        let output = read("small.png");
+        assert!(!output.is_error(), "{}", output.content());
+        assert_eq!(output.images().len(), 1, "{}", output.content());
+        assert_eq!(output.images()[0].media_type(), "image/png");
+        assert_eq!(output.images()[0].bytes(), small.as_slice());
+        assert!(
+            output.content().starts_with("Image image/png,"),
+            "{}",
+            output.content()
+        );
+
+        // A PNG wider than 8000 pixels stays a text-only result.
+        fs::write(root.join("wide.png"), encode_png(8001, 1)).unwrap();
+        let output = read("wide.png");
+        assert!(output.images().is_empty(), "{}", output.content());
+        assert!(!output.is_error(), "{}", output.content());
+        assert!(
+            output.content().contains("not attached"),
+            "{}",
+            output.content()
+        );
+        assert!(
+            output.content().contains("8000 pixel per side"),
+            "{}",
+            output.content()
+        );
+
+        // An animated GIF keeps its advice in the text instead of an image.
+        let animated = animated_gif();
+        fs::write(root.join("anim.gif"), &animated).unwrap();
+        let output = read("anim.gif");
+        assert!(output.images().is_empty(), "{}", output.content());
+        assert!(!output.is_error(), "{}", output.content());
+        assert!(
+            output.content().starts_with("Image image/gif,"),
+            "{}",
+            output.content()
+        );
+        assert!(
+            output
+                .content()
+                .contains("not attached: the image is animated. Save a still frame as PNG"),
+            "{}",
+            output.content()
+        );
+
+        // Magic bytes alone cannot verify dimensions.
+        fs::write(root.join("magic.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let output = read("magic.png");
+        assert!(output.images().is_empty(), "{}", output.content());
+        assert!(!output.is_error(), "{}", output.content());
+        assert!(
+            output
+                .content()
+                .contains("not attached: its dimensions could not be verified. Save a PNG copy"),
+            "{}",
+            output.content()
+        );
     }
 
     #[test]

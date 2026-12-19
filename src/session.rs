@@ -3,7 +3,10 @@ use crate::config::Provider;
 use crate::usage::{Estimate, Reply, Usage};
 use crate::{
     config::Config,
-    llm::{Image, Llm, Message, tools::Tools},
+    llm::{
+        Image, Llm, Message,
+        tools::{ReadLimits, Tools},
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -351,8 +354,14 @@ impl Session {
             ));
         }
         let mut tools = Tools::new(&env::current_dir()?)?;
+        // Read budgets are global: apply them before the worker starts.
+        tools.set_read_limits(ReadLimits::from(&config))?;
         let team = crate::team::Team::new(client.clone(), tools.root.clone());
         tools.commands = team.background().clone();
+        tools.results = team.results().clone();
+        tools
+            .results
+            .set_limit(config.tool_result_limit_bytes as usize);
         // The registry is shared by every agent of this session, so children
         // and restored agents read the same result cap.
         tools
@@ -874,6 +883,7 @@ mod tests {
                         "command_output",
                         "stop_command",
                         "wait_command",
+                        "read_result",
                         "context_recall",
                         "context_record",
                         "spawn_agent",

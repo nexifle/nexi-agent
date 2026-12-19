@@ -1,6 +1,7 @@
 use crate::chat::clean;
 use crate::llm::Api;
 use anyhow::{Context, Result, bail, ensure};
+use rust_agent_tool::{ReadCeilings, ReadConfig};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -952,6 +953,116 @@ fn validate_command_output_limit_bytes(value: u32) -> Result<()> {
     Ok(())
 }
 
+/// Default byte cap for one model-facing tool result. Four times the command
+/// reader's default, because file reads fill their own larger budget.
+fn default_tool_result_limit_bytes() -> u32 {
+    crate::llm::results::DEFAULT_LIMIT as u32
+}
+
+fn is_default_tool_result_limit_bytes(value: &u32) -> bool {
+    *value == default_tool_result_limit_bytes()
+}
+
+/// The cap shares the command log reader's range so stored pages stay bounded
+/// the same way, and a preview can always carry both ends plus its marker.
+fn validate_tool_result_limit_bytes(value: u32) -> Result<()> {
+    let (min, max) = (
+        crate::commands::log::MIN_OUTPUT_LIMIT as u32,
+        crate::commands::log::MAX_OUTPUT_LIMIT as u32,
+    );
+    ensure!(
+        (min..=max).contains(&value),
+        "tool_result_limit_bytes must be between {min} and {max}"
+    );
+    Ok(())
+}
+
+/// Floors the read tool enforces on its own budgets. Its ceilings come from
+/// `ReadCeilings`, so the configuration accepts exactly the crate's range.
+const MIN_READ_MAX_LINES: u32 = 1;
+const MIN_READ_MAX_LINE_BYTES: u32 = 1;
+const MIN_READ_MAX_OUTPUT_BYTES: u32 = 320;
+const MIN_READ_MAX_IMAGE_BYTES: u32 = 1;
+
+/// The four read budgets default to `ReadConfig::new`, so an unconfigured
+/// session keeps the crate's behavior.
+fn default_read_max_lines() -> u32 {
+    ReadConfig::new().max_lines()
+}
+
+fn is_default_read_max_lines(value: &u32) -> bool {
+    *value == default_read_max_lines()
+}
+
+fn validate_read_max_lines(value: u32) -> Result<()> {
+    let (min, max) = (MIN_READ_MAX_LINES, ReadCeilings::default().max_lines);
+    ensure!(
+        (min..=max).contains(&value),
+        "read_max_lines must be between {min} and {max}"
+    );
+    Ok(())
+}
+
+fn default_read_max_line_bytes() -> u32 {
+    ReadConfig::new().max_line_bytes()
+}
+
+fn is_default_read_max_line_bytes(value: &u32) -> bool {
+    *value == default_read_max_line_bytes()
+}
+
+fn validate_read_max_line_bytes(value: u32) -> Result<()> {
+    let (min, max) = (
+        MIN_READ_MAX_LINE_BYTES,
+        ReadCeilings::default().max_line_bytes,
+    );
+    ensure!(
+        (min..=max).contains(&value),
+        "read_max_line_bytes must be between {min} and {max}"
+    );
+    Ok(())
+}
+
+fn default_read_max_output_bytes() -> u32 {
+    ReadConfig::new().max_output_bytes() as u32
+}
+
+fn is_default_read_max_output_bytes(value: &u32) -> bool {
+    *value == default_read_max_output_bytes()
+}
+
+fn validate_read_max_output_bytes(value: u32) -> Result<()> {
+    let (min, max) = (
+        MIN_READ_MAX_OUTPUT_BYTES,
+        ReadCeilings::default().max_output_bytes as u32,
+    );
+    ensure!(
+        (min..=max).contains(&value),
+        "read_max_output_bytes must be between {min} and {max}"
+    );
+    Ok(())
+}
+
+fn default_read_max_image_bytes() -> u32 {
+    ReadConfig::new().max_image_bytes() as u32
+}
+
+fn is_default_read_max_image_bytes(value: &u32) -> bool {
+    *value == default_read_max_image_bytes()
+}
+
+fn validate_read_max_image_bytes(value: u32) -> Result<()> {
+    let (min, max) = (
+        MIN_READ_MAX_IMAGE_BYTES,
+        ReadCeilings::default().max_image_bytes as u32,
+    );
+    ensure!(
+        (min..=max).contains(&value),
+        "read_max_image_bytes must be between {min} and {max}"
+    );
+    Ok(())
+}
+
 fn default_scroll_lines() -> u8 {
     DEFAULT_SCROLL_LINES
 }
@@ -1020,6 +1131,39 @@ pub struct Config {
         skip_serializing_if = "is_default_command_output_limit_bytes"
     )]
     pub command_output_limit_bytes: u32,
+    /// Byte cap for one model-facing tool result before the full text is
+    /// stored in the session and previewed. Global only; `exec` and the command
+    /// tools keep their own cap.
+    #[serde(
+        default = "default_tool_result_limit_bytes",
+        skip_serializing_if = "is_default_tool_result_limit_bytes"
+    )]
+    pub tool_result_limit_bytes: u32,
+    /// Budgets for one `read` call. Global only: every agent of a session reads
+    /// with the same limits. Defaults mirror the crate's `ReadConfig::new`.
+    #[serde(
+        default = "default_read_max_lines",
+        skip_serializing_if = "is_default_read_max_lines"
+    )]
+    pub read_max_lines: u32,
+    /// Maximum bytes kept from one line before `[line truncated]` is added.
+    #[serde(
+        default = "default_read_max_line_bytes",
+        skip_serializing_if = "is_default_read_max_line_bytes"
+    )]
+    pub read_max_line_bytes: u32,
+    /// Maximum bytes of numbered text one `read` call returns.
+    #[serde(
+        default = "default_read_max_output_bytes",
+        skip_serializing_if = "is_default_read_max_output_bytes"
+    )]
+    pub read_max_output_bytes: u32,
+    /// Maximum bytes of one image a `read` call returns.
+    #[serde(
+        default = "default_read_max_image_bytes",
+        skip_serializing_if = "is_default_read_max_image_bytes"
+    )]
+    pub read_max_image_bytes: u32,
     #[serde(
         default = "default_request_timeout_secs",
         skip_serializing_if = "is_default_request_timeout_secs"
@@ -1060,6 +1204,11 @@ impl Default for Config {
             scroll_lines: DEFAULT_SCROLL_LINES,
             paste_collapse_lines: DEFAULT_PASTE_COLLAPSE_LINES,
             command_output_limit_bytes: default_command_output_limit_bytes(),
+            tool_result_limit_bytes: default_tool_result_limit_bytes(),
+            read_max_lines: default_read_max_lines(),
+            read_max_line_bytes: default_read_max_line_bytes(),
+            read_max_output_bytes: default_read_max_output_bytes(),
+            read_max_image_bytes: default_read_max_image_bytes(),
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
             max_retries: DEFAULT_MAX_RETRIES,
             effort_overrides: BTreeMap::new(),
@@ -1085,6 +1234,11 @@ impl PartialEq for Config {
             && self.scroll_lines == other.scroll_lines
             && self.paste_collapse_lines == other.paste_collapse_lines
             && self.command_output_limit_bytes == other.command_output_limit_bytes
+            && self.tool_result_limit_bytes == other.tool_result_limit_bytes
+            && self.read_max_lines == other.read_max_lines
+            && self.read_max_line_bytes == other.read_max_line_bytes
+            && self.read_max_output_bytes == other.read_max_output_bytes
+            && self.read_max_image_bytes == other.read_max_image_bytes
             && self.request_timeout_secs == other.request_timeout_secs
             && self.max_retries == other.max_retries
             && self.effort_overrides == other.effort_overrides
@@ -2424,6 +2578,11 @@ impl Config {
     #[allow(dead_code, reason = "validates a config before the wizard writes it")]
     pub fn validate(&self) -> Result<()> {
         validate_command_output_limit_bytes(self.command_output_limit_bytes)?;
+        validate_tool_result_limit_bytes(self.tool_result_limit_bytes)?;
+        validate_read_max_lines(self.read_max_lines)?;
+        validate_read_max_line_bytes(self.read_max_line_bytes)?;
+        validate_read_max_output_bytes(self.read_max_output_bytes)?;
+        validate_read_max_image_bytes(self.read_max_image_bytes)?;
         for spec in SETTINGS {
             self.setting_value(spec.id).validate()?;
         }
@@ -3434,6 +3593,16 @@ struct RawConfig {
     paste_collapse_lines: u32,
     #[serde(default = "default_command_output_limit_bytes")]
     command_output_limit_bytes: u32,
+    #[serde(default = "default_tool_result_limit_bytes")]
+    tool_result_limit_bytes: u32,
+    #[serde(default = "default_read_max_lines")]
+    read_max_lines: u32,
+    #[serde(default = "default_read_max_line_bytes")]
+    read_max_line_bytes: u32,
+    #[serde(default = "default_read_max_output_bytes")]
+    read_max_output_bytes: u32,
+    #[serde(default = "default_read_max_image_bytes")]
+    read_max_image_bytes: u32,
     #[serde(default = "default_request_timeout_secs")]
     request_timeout_secs: u64,
     #[serde(default = "default_max_retries")]
@@ -3631,6 +3800,11 @@ impl TryFrom<RawConfig> for Config {
             .map_err(|e| e.to_string())?;
         validate_command_output_limit_bytes(raw.command_output_limit_bytes)
             .map_err(|e| e.to_string())?;
+        validate_tool_result_limit_bytes(raw.tool_result_limit_bytes).map_err(|e| e.to_string())?;
+        validate_read_max_lines(raw.read_max_lines).map_err(|e| e.to_string())?;
+        validate_read_max_line_bytes(raw.read_max_line_bytes).map_err(|e| e.to_string())?;
+        validate_read_max_output_bytes(raw.read_max_output_bytes).map_err(|e| e.to_string())?;
+        validate_read_max_image_bytes(raw.read_max_image_bytes).map_err(|e| e.to_string())?;
         validate_setting_value(SettingId::ScrollLines.spec(), u64::from(raw.scroll_lines))
             .map_err(|e| e.to_string())?;
         validate_setting_value(
@@ -3752,6 +3926,11 @@ impl TryFrom<RawConfig> for Config {
             scroll_lines: raw.scroll_lines,
             paste_collapse_lines: raw.paste_collapse_lines,
             command_output_limit_bytes: raw.command_output_limit_bytes,
+            tool_result_limit_bytes: raw.tool_result_limit_bytes,
+            read_max_lines: raw.read_max_lines,
+            read_max_line_bytes: raw.read_max_line_bytes,
+            read_max_output_bytes: raw.read_max_output_bytes,
+            read_max_image_bytes: raw.read_max_image_bytes,
             request_timeout_secs: raw.request_timeout_secs,
             max_retries: raw.max_retries,
             effort_overrides,
@@ -8849,6 +9028,90 @@ models = [\"m1\"]
         for value in [MIN_OUTPUT_LIMIT as u32, MAX_OUTPUT_LIMIT as u32] {
             toml::from_str::<Config>(&format!("command_output_limit_bytes = {value}")).unwrap();
         }
+    }
+
+    #[test]
+    fn read_budget_keys_default_validate_and_omit_defaults() {
+        let default = Config::default();
+        assert_eq!(default.read_max_lines, 2_000);
+        assert_eq!(default.read_max_line_bytes, 2_000);
+        assert_eq!(default.read_max_output_bytes, 48 * 1024);
+        assert_eq!(default.read_max_image_bytes, 5 * 1024 * 1024);
+        // A configuration equal to the defaults writes none of the keys.
+        let text = toml_text(&default);
+        for key in [
+            "read_max_lines",
+            "read_max_line_bytes",
+            "read_max_output_bytes",
+            "read_max_image_bytes",
+        ] {
+            assert!(!text.contains(key), "{key} in {text}");
+        }
+
+        let parsed: Config = toml::from_str(
+            "read_max_lines = 4000\n\
+             read_max_line_bytes = 4096\n\
+             read_max_output_bytes = 65536\n\
+             read_max_image_bytes = 1048576",
+        )
+        .unwrap();
+        assert_eq!(parsed.read_max_lines, 4_000);
+        assert_eq!(parsed.read_max_line_bytes, 4_096);
+        assert_eq!(parsed.read_max_output_bytes, 65_536);
+        assert_eq!(parsed.read_max_image_bytes, 1_048_576);
+        parsed.validate().unwrap();
+        // Equality covers every new field.
+        assert_ne!(parsed, default);
+
+        // Out-of-range values are errors, never a silent clamp.
+        for (key, bad, good) in [
+            ("read_max_lines", 0u32, 1u32),
+            ("read_max_lines", 100_001, 100_000),
+            ("read_max_line_bytes", 0, 1),
+            ("read_max_line_bytes", 1_048_577, 1_048_576),
+            ("read_max_output_bytes", 319, 320),
+            ("read_max_output_bytes", 1_048_577, 1_048_576),
+            ("read_max_image_bytes", 0, 1),
+            ("read_max_image_bytes", 20_971_521, 20_971_520),
+        ] {
+            assert!(
+                toml::from_str::<Config>(&format!("{key} = {bad}")).is_err(),
+                "{key} = {bad}"
+            );
+            toml::from_str::<Config>(&format!("{key} = {good}"))
+                .unwrap()
+                .validate()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn tool_result_limit_bytes_defaults_validates_and_omits_the_default() {
+        let default = Config::default();
+        assert_eq!(default.tool_result_limit_bytes, 65_536);
+        // The default is not written back to disk.
+        assert!(!toml_text(&default).contains("tool_result_limit_bytes"));
+        let parsed: Config = toml::from_str("tool_result_limit_bytes = 131072").unwrap();
+        assert_eq!(parsed.tool_result_limit_bytes, 131_072);
+        parsed.validate().unwrap();
+        // Values outside the shared reader range are errors, never a clamp.
+        for value in [0u32, 4095, 262_145] {
+            assert!(
+                toml::from_str::<Config>(&format!("tool_result_limit_bytes = {value}")).is_err(),
+                "{value}"
+            );
+        }
+        for value in [4096u32, 262_144] {
+            toml::from_str::<Config>(&format!("tool_result_limit_bytes = {value}"))
+                .unwrap()
+                .validate()
+                .unwrap();
+        }
+        // Equality covers the new field.
+        assert_ne!(parsed, default);
+        let mut same = default.clone();
+        same.tool_result_limit_bytes = 131_072;
+        assert_eq!(parsed, same);
     }
 
     #[test]

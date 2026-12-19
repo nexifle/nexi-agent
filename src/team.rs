@@ -2,7 +2,10 @@
 //! Never hold it while calling a provider or executing a workspace tool.
 use crate::{
     config::{Config, Effort, RegisteredModel, SubagentDefaults},
-    llm::{Llm, Message, Progress, tools::Tools},
+    llm::{
+        Llm, Message, Progress,
+        tools::{ReadLimits, Tools},
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -536,6 +539,15 @@ impl State {
         self.client.effort.clone()
     }
 
+    /// Read tool budgets from the loaded configuration. A session that has no
+    /// configuration yet keeps the crate defaults instead of panicking.
+    fn read_limits(&self) -> ReadLimits {
+        self.config
+            .as_deref()
+            .map(ReadLimits::from)
+            .unwrap_or_default()
+    }
+
     fn has_sibling(&self, parent: usize, name: &str) -> bool {
         self.agents
             .iter()
@@ -601,6 +613,7 @@ impl State {
 
 struct Shared {
     background: crate::commands::Registry,
+    results: crate::llm::results::ResultStore,
     state: Mutex<State>,
     changed: Condvar,
     revision: std::sync::atomic::AtomicU64,
@@ -620,6 +633,7 @@ impl Team {
     pub fn new(client: Llm, root: PathBuf) -> Self {
         Self(Arc::new(Shared {
             background: Default::default(),
+            results: Default::default(),
             root,
             changed: Condvar::new(),
             revision: Default::default(),
@@ -640,6 +654,10 @@ impl Team {
         }))
     }
     pub fn attach(&self, directory: &crate::storage::SessionDir, tools: &mut Tools) -> Result<()> {
+        // Every agent of this session spills large tool results to the same
+        // store, so children inherit the handle namespace and the cap.
+        self.0.results.attach(directory)?;
+        tools.results = self.0.results.clone();
         let path = directory.path().join("agents.json");
         let mut s = self.0.state.lock().unwrap();
         let snapshot = directory.path().join("workspace-guide.json");
@@ -715,6 +733,8 @@ impl Team {
                 continue;
             }
             let mut tools = Tools::new(&self.0.root)?;
+            tools.set_read_limits(s.read_limits())?;
+            tools.results = self.0.results.clone();
             restore(id, &mut tools)?;
             s.agents[id].cancel = tools.cancel.clone();
             let member = Member {
@@ -822,6 +842,10 @@ impl Team {
     }
     pub(crate) fn background(&self) -> &crate::commands::Registry {
         &self.0.background
+    }
+
+    pub(crate) fn results(&self) -> &crate::llm::results::ResultStore {
+        &self.0.results
     }
 
     // Use the same mailbox transition as team messages: delivery racing with a
@@ -1051,6 +1075,8 @@ impl Team {
         );
         let id = s.agents.len();
         let mut tools = Tools::new(&self.0.root)?;
+        tools.set_read_limits(s.read_limits())?;
+        tools.results = self.0.results.clone();
         if let Some(dir) = &s.directory {
             tools
                 .context
@@ -2104,7 +2130,7 @@ mod tests {
                 .unwrap()
                 .expect("provider request");
             let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-            assert_eq!(body["tools"].as_array().unwrap().len(), 16);
+            assert_eq!(body["tools"].as_array().unwrap().len(), 17);
             assert!(
                 body[if self.chat { "messages" } else { "input" }]
                     .to_string()
@@ -2141,6 +2167,47 @@ mod tests {
         fn wait(&self) -> String {
             wait_mail(&self.team)
         }
+    }
+
+    #[test]
+    fn subagents_read_with_the_configured_limits() {
+        let f = Fixture::configured(true, json!({}));
+        // Without a stored configuration a worker keeps the crate defaults.
+        assert_eq!(
+            f.team.0.state.lock().unwrap().read_limits(),
+            ReadLimits::default()
+        );
+        std::fs::write(
+            f._dir.path().join("five.txt"),
+            "one\ntwo\nthree\nfour\nfive\n",
+        )
+        .unwrap();
+        let config: Config = toml::from_str::<Config>(&format!(
+            "default_model = \"p/m\"\nread_max_lines = 3\n\
+             [providers.p]\napi = \"chat-completions\"\n\
+             base_url = \"http://{}/v1\"\nmodels = [\"m\"]\n",
+            f.server.server_addr()
+        ))
+        .unwrap()
+        .with_efforts();
+        let client = Llm::with_config(&config.providers["p"], "m", &config).unwrap();
+        f.team
+            .configure_runtime(Arc::new(config), "p/m".into(), client);
+        assert_eq!(f.team.0.state.lock().unwrap().read_limits().max_lines, 3);
+
+        let id = f
+            .team
+            .spawn(0, "reader", "Read five lines", None, None)
+            .unwrap();
+        f.calls(
+            f.receive("Read five lines"),
+            &[("read", json!({"path": "five.txt"}))],
+        );
+        let req = f.receive("Showing lines 1-3. More lines exist. Continue with offset=4.");
+        f.answer(req, "Three lines are enough");
+        assert!(f.wait().contains("Three lines are enough"));
+        wait_until_idle(&f.team, &[id]);
+        f.team.close();
     }
 
     fn wait_mail(team: &Team) -> String {

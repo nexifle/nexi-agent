@@ -236,6 +236,7 @@ fn target_spec(name: &str) -> TargetSpec {
         "command_output" | "stop_command" | "wait_command" => TargetSpec::Field("command_id"),
         "context_recall" => TargetSpec::Field("ref"),
         "context_record" => TargetSpec::Field("entity"),
+        "read_result" => TargetSpec::Field("handle"),
         "spawn_agent" => TargetSpec::Field("name"),
         "send_message" | "stop_agent" => TargetSpec::Field("to"),
         "list_agents" | "wait_agent" => TargetSpec::Literal("team"),
@@ -798,6 +799,9 @@ impl Calls {
                 None => tools.execute(&call.id, &call.name, &call.arguments, index),
             };
             let (result, exit, mail) = (executed.output, executed.exit, executed.mail);
+            // One central cap bounds every model-facing result before the
+            // observation, progress events and the tool message use it.
+            let result = tools.cap_result(&call.name, &call.id, result);
             let mut observation = context::Observation::capture(
                 tools,
                 &call.name,
@@ -1099,6 +1103,79 @@ mod tests {
     }
 
     #[test]
+    fn run_applies_the_central_cap_and_archives_read_result_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let session =
+            crate::storage::SessionDir::pending(dir.path(), chrono::Local::now().date_naive());
+        let tools = Tools::new(dir.path()).unwrap();
+        tools.results.attach(&session).unwrap();
+        tools.results.set_limit(4096);
+        let lines: String = (0..120)
+            .map(|i| format!("line {i:03} with enough text to pass the cap\n"))
+            .collect();
+        std::fs::write(dir.path().join("big.txt"), &lines).unwrap();
+        let raw = tools.call("raw", "read", r#"{"path":"big.txt"}"#);
+        assert!(raw.content().len() > 4096, "{}", raw.content().len());
+
+        let mut calls = Calls::default();
+        calls.finished_item(&json!({"type":"function_call","call_id":"r1",
+            "name":"read","arguments":r#"{"path":"big.txt"}"#}));
+        calls.finished_item(&json!({"type":"function_call","call_id":"e1",
+            "name":"exec","arguments":r#"{"command":"printf '%05000d' 0"}"#}));
+        let mut body = json!({"input":[]});
+        let (observations, _) = calls
+            .run(Api::Responses, &tools, &mut body, "", false, |_| Ok(()))
+            .unwrap();
+        assert_eq!(observations.len(), 2);
+        let observed = serde_json::to_value(&observations[0]).unwrap();
+        assert_eq!(observed["kind"], "read");
+        // The read result reaches the provider capped, with a stored handle.
+        let output = body["input"][2]["output"].as_str().unwrap();
+        assert!(output.len() <= 4096, "{}", output.len());
+        assert!(output.contains("... [tool result truncated for read: omitted "));
+        assert!(output.contains("bytes; cap is 4096]"));
+        let handle = output
+            .rsplit_once("saved as handle \"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(handle, _)| handle.to_owned())
+            .expect("handle footer");
+        let stored = session.path().join("tool-results").join(&handle);
+        assert_eq!(std::fs::read_to_string(stored).unwrap(), raw.content());
+        // exec keeps its own cap and paging, so the central cap skips it.
+        let exec = body["input"][3]["output"].as_str().unwrap();
+        assert!(exec.len() > 4096, "{}", exec.len());
+        assert!(!exec.contains("Full result saved"));
+
+        // A read_result call pages the stored result inside the same loop and
+        // archives as an unknown tool without breaking the journal.
+        let mut offset = 0;
+        let mut joined = String::new();
+        loop {
+            let mut calls = Calls::default();
+            calls.finished_item(&json!({"type":"function_call","call_id":"p1",
+                "name":"read_result",
+                "arguments":json!({"handle":handle,"offset":offset,"limit":1000}).to_string()}));
+            let mut body = json!({"input":[]});
+            let (observations, _) = calls
+                .run(Api::Responses, &tools, &mut body, "", false, |_| Ok(()))
+                .unwrap();
+            let observed = serde_json::to_value(&observations[0]).unwrap();
+            assert_eq!(observed["kind"], "unknown");
+            assert_eq!(observed["entity"], "read_result");
+            let page = body["input"][1]["output"].as_str().unwrap();
+            let (header, text) = page.split_once('\n').unwrap();
+            let info: Value = serde_json::from_str(header).unwrap();
+            assert_eq!(info["handle"], handle.as_str());
+            joined.push_str(text);
+            match info["next_offset"].as_u64() {
+                Some(next) => offset = next as usize,
+                None => break,
+            }
+        }
+        assert_eq!(joined, raw.content());
+    }
+
+    #[test]
     fn writes_separate_read_batches_and_parallel_revisions_support_edits() {
         let dir = tempfile::tempdir().unwrap();
         let tools = Tools::new(dir.path()).unwrap();
@@ -1275,7 +1352,7 @@ mod tests {
                         .unwrap()
                         .unwrap();
                     let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-                    assert_eq!(body["tools"].as_array().unwrap().len(), 10);
+                    assert_eq!(body["tools"].as_array().unwrap().len(), 11);
                     let prompt = if chat {
                         &body["messages"][1]["content"]
                     } else {
