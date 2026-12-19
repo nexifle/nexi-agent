@@ -867,11 +867,6 @@ mod secret_tool {
     /// Check whether a trusted `secret-tool` binary can reach an unlocked
     /// Secret Service over `DBUS_SESSION_BUS_ADDRESS`.
     pub(super) fn probe() -> Result<(), String> {
-        let has_bus =
-            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
-        if !has_bus {
-            return Err(store_unavailable("DBUS_SESSION_BUS_ADDRESS is not set"));
-        }
         let tool = resolve_tool()?;
         let mut output = run_with_timeout(
             &tool,
@@ -1008,6 +1003,13 @@ mod secret_tool {
     }
 
     fn resolve_tool() -> Result<PathBuf, String> {
+        // Apply the same bus requirement to direct operations and probes.
+        // Otherwise GLib can discover a desktop bus through XDG_RUNTIME_DIR.
+        let has_bus =
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
+        if !has_bus {
+            return Err(store_unavailable("DBUS_SESSION_BUS_ADDRESS is not set"));
+        }
         for dir in TRUSTED_DIRS {
             let candidate = Path::new(dir).join("secret-tool");
             if trusted_executable(&candidate) {

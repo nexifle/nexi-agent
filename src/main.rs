@@ -459,6 +459,10 @@ fn main() -> anyhow::Result<()> {
                 match event {
                     session::Event::Progress(progress) => {
                         let before = chat.messages.len();
+                        save |= matches!(
+                            progress,
+                            llm::Progress::AnswerReady { .. } | llm::Progress::CompactionRolledBack
+                        );
                         chat.progress(progress);
                         if chat.messages.len() != before {
                             save = true;
@@ -470,8 +474,8 @@ fn main() -> anyhow::Result<()> {
                             chat.append_delta(&text);
                         }
                     }
-                    session::Event::RequestUsage(usage, estimate) => {
-                        chat.commit_usage(usage, estimate);
+                    session::Event::RequestUsage(kind, usage, estimate) => {
+                        chat.commit_request_usage(kind, usage, estimate);
                     }
                     session::Event::Finished(reply) => {
                         chat.finish(reply);

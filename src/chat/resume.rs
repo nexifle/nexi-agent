@@ -437,6 +437,122 @@ mod tests {
     }
 
     #[test]
+    fn rolled_back_checkpoints_restore_the_previous_context_on_resume() {
+        use crate::llm::Progress;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"first task\r");
+        chat.totals.last_input = Some(60_000);
+        chat.totals.last_input_estimated = true;
+        for after in [5_000, 3_000] {
+            chat.commit_usage(
+                Usage {
+                    input: Some(70_000),
+                    ..Default::default()
+                },
+                Estimate::default(),
+            );
+            chat.progress(Progress::Compacted {
+                before: 70_000,
+                after,
+                post_turn: false,
+            });
+            chat.save_chat().unwrap();
+        }
+        chat.progress(Progress::CompactionRolledBack);
+        chat.finish(Err(anyhow::anyhow!("Request failed")));
+        chat.save_chat().unwrap();
+        let path = chat.directory.as_ref().unwrap().path().to_owned();
+        drop(chat);
+        let mut loaded = Chat::default();
+        loaded
+            .restore_chat(SessionDir::resume(path).unwrap())
+            .unwrap();
+        assert_eq!(loaded.totals.last_input, Some(60_000));
+        assert!(loaded.totals.last_input_estimated);
+        assert_eq!(loaded.totals.input, Some(140_000));
+        assert_eq!(
+            loaded
+                .messages
+                .iter()
+                .filter(|(_, text)| text == "Context compaction rolled back")
+                .count(),
+            2
+        );
+        assert!(
+            !loaded
+                .messages
+                .iter()
+                .any(|(_, text)| text.contains("compacted automatically"))
+        );
+    }
+
+    #[test]
+    fn checkpoint_estimate_survives_partial_usage_and_resume() {
+        let root = tempfile::tempdir().unwrap();
+        for post_turn in [false, true] {
+            let mut chat = new_chat(root.path());
+            chat.input(b"first task\r");
+            if post_turn {
+                chat.progress(crate::llm::Progress::AnswerReady {
+                    text: "done".into(),
+                    usage: Usage {
+                        input: Some(70_000),
+                        output: Some(10),
+                        ..Default::default()
+                    },
+                    estimate: Estimate::default(),
+                });
+            }
+            chat.progress(crate::llm::Progress::Compacted {
+                before: 70_000,
+                after: 4_000,
+                post_turn,
+            });
+            let output_only = Usage {
+                output: Some(10),
+                ..Default::default()
+            };
+            if !post_turn {
+                chat.update_usage(output_only, Estimate::default());
+                assert!(chat.displayed_totals().last_input_estimated);
+                assert_eq!(chat.displayed_totals().last_input, Some(4_000));
+            }
+            chat.finish(Ok(Reply {
+                usage: Usage {
+                    input: post_turn.then_some(70_000),
+                    ..output_only
+                },
+                estimate: Estimate::default(),
+                text: "done".into(),
+                effort: None,
+            }));
+            chat.save_chat().unwrap();
+            let path = chat.directory.as_ref().unwrap().path().to_owned();
+            drop(chat);
+            let mut loaded = Chat::default();
+            loaded
+                .restore_chat(SessionDir::resume(path).unwrap())
+                .unwrap();
+            loaded.update_usage(Usage::default(), Estimate::default());
+            assert!(loaded.displayed_totals().last_input_estimated);
+            loaded.commit_usage(output_only, Estimate::default());
+            assert_eq!(loaded.totals.last_input, Some(4_000));
+            assert!(loaded.totals.last_input_estimated);
+            loaded.commit_usage(
+                Usage {
+                    input: Some(4_500),
+                    ..output_only
+                },
+                Estimate::default(),
+            );
+            assert_eq!(loaded.totals.last_input, Some(4_500));
+            assert!(!loaded.totals.last_input_estimated);
+        }
+    }
+
+    #[test]
     fn transcript_accepts_rows_with_legacy_submission_times() {
         let root = tempfile::tempdir().unwrap();
         let mut chat = new_chat(root.path());
@@ -857,6 +973,7 @@ mod tests {
                 cache_requests: 1,
                 cache_hits: 0,
                 last_input: Some(100),
+                last_input_estimated: false,
             }
         );
         assert_eq!(chat.displayed_totals(), chat.totals);
@@ -1077,6 +1194,7 @@ mod tests {
                 cache_requests: 2,
                 cache_hits: 1,
                 last_input: Some(700),
+                last_input_estimated: false,
             }
         );
         assert_eq!(loaded.cache_target(), Some(&expected_target));
@@ -1129,6 +1247,7 @@ mod tests {
                 cached: None,
                 actual_input: None,
                 last_input: Some(700),
+                last_input_estimated: false,
                 ..Default::default()
             }
         );
@@ -1191,6 +1310,7 @@ mod tests {
                 cache_requests: 1,
                 cache_hits: 1,
                 last_input: Some(180_992),
+                last_input_estimated: false,
             }
         );
         assert_eq!(legacy.cache_target(), None);

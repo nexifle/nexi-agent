@@ -1589,9 +1589,15 @@ impl Member {
     }
     fn record_progress(&self, progress: Progress) -> Result<()> {
         self.log(match progress {
-            Progress::Compaction(message) => message.to_owned(),
+            Progress::Compacting => "Compacting context…".to_owned(),
+            Progress::Compacted { before, after, .. } => {
+                format!("Compacted context · {before} → ~{after} tokens")
+            }
+            Progress::CompactionRolledBack => "Context compaction rolled back".to_owned(),
+            Progress::CompactionFailed(error) => format!("Compaction failed · {error}"),
             Progress::Superseded => String::new(),
-            Progress::Calling(_)
+            Progress::AnswerReady { .. }
+            | Progress::Calling(_)
             | Progress::ExecOutput(_)
             | Progress::McpDetail(_)
             | Progress::Steered { .. }

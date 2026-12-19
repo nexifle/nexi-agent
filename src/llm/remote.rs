@@ -8,6 +8,7 @@ pub(super) fn summarize(
     tools: &Tools,
     mut body: Value,
     prefix: usize,
+    live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
 ) -> Result<(Vec<Value>, Reply)> {
     ensure!(
         client.api == Api::Responses,
@@ -30,7 +31,7 @@ pub(super) fn summarize(
                 .unwrap_or("Remote compaction failed")
         );
     }
-    let result = collect(BufReader::new(session.reader(response)));
+    let result = collect(BufReader::new(session.reader(response)), live);
     session.check()?;
     let (checkpoint, mut reply) = result?;
     reply.effort = reply.effort.or_else(|| client.effort.clone());
@@ -43,7 +44,10 @@ pub(super) fn summarize(
 
 // Unlike a normal turn, a successful compaction needs no text. Never execute
 // tool calls or install assistant messages emitted alongside the checkpoint.
-fn collect(mut reader: impl BufRead) -> Result<(Value, Reply)> {
+fn collect(
+    mut reader: impl BufRead,
+    live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
+) -> Result<(Value, Reply)> {
     while reader
         .fill_buf()?
         .first()
@@ -52,12 +56,18 @@ fn collect(mut reader: impl BufRead) -> Result<(Value, Reply)> {
         reader.consume(1);
     }
     let mut checkpoint = None;
-    let response: Value = if reader.fill_buf()?.first() == Some(&b'{') {
-        serde_json::from_reader(reader)?
+    let (response, usage) = if reader.fill_buf()?.first() == Some(&b'{') {
+        let response: Value = serde_json::from_reader(reader)?;
+        let usage = Usage::parse(&response["usage"]);
+        if usage != Usage::default() {
+            live("", usage, 0)?;
+        }
+        (response, usage)
     } else {
         let mut data = String::new();
         let mut event = String::new();
         let mut completed = None;
+        let mut accumulated_usage = Usage::default();
         for line in reader.lines().chain(std::iter::once(Ok(String::new()))) {
             let line = line?;
             if let Some(value) = line.strip_prefix("data:") {
@@ -70,6 +80,19 @@ fn collect(mut reader: impl BufRead) -> Result<(Value, Reply)> {
                     break;
                 }
                 let mut chunk: Value = serde_json::from_str(&data)?;
+                let usage = Usage::parse(
+                    chunk["response"]
+                        .get("usage")
+                        .filter(|v| !v.is_null())
+                        .unwrap_or(&chunk["usage"]),
+                );
+                if usage != Usage::default() {
+                    let previous_usage = accumulated_usage;
+                    accumulated_usage.merge(usage);
+                    if accumulated_usage != previous_usage {
+                        live("", accumulated_usage, 0)?;
+                    }
+                }
                 match chunk["type"].as_str().unwrap_or(&event) {
                     "response.output_item.done" if chunk["item"]["type"] == "compaction" => {
                         ensure!(checkpoint.is_none(), "Expected exactly one compaction item");
@@ -97,7 +120,10 @@ fn collect(mut reader: impl BufRead) -> Result<(Value, Reply)> {
                 event.clear();
             }
         }
-        completed.context("Compaction stream ended before response.completed")?
+        (
+            completed.context("Compaction stream ended before response.completed")?,
+            accumulated_usage,
+        )
     };
     if let Some(message) = response["error"]["message"].as_str() {
         bail!("{message}");
@@ -142,7 +168,7 @@ fn collect(mut reader: impl BufRead) -> Result<(Value, Reply)> {
         Reply {
             text: String::new(),
             estimate: Default::default(),
-            usage: Usage::parse(&response["usage"]),
+            usage,
             effort: response["reasoning"]["effort"].as_str().map(str::to_owned),
         },
     ))
@@ -221,12 +247,66 @@ mod tests {
     fn refuses_duplicate_or_unfinished_checkpoints() {
         let item = json!({"type":"compaction","encrypted_content":"checkpoint"});
         let repeated = json!({"output":[item, item]}).to_string();
-        assert!(collect(repeated.as_bytes()).is_err());
+        let mut live = |_: &str, _: Usage, _: u64| Ok(());
+        assert!(collect(repeated.as_bytes(), &mut live).is_err());
         let stream =
             format!("data: {{\"type\":\"response.output_item.done\",\"item\":{item}}}\n\n");
-        assert!(collect(stream.as_bytes()).is_err());
+        assert!(collect(stream.as_bytes(), &mut live).is_err());
         let json = json!({"output":[item]}).to_string();
-        assert_eq!(collect(json.as_bytes()).unwrap().0, item);
+        assert_eq!(collect(json.as_bytes(), &mut live).unwrap().0, item);
+    }
+
+    #[test]
+    fn reports_usage_before_rejecting_a_json_checkpoint() {
+        let response = json!({
+            "output": [{"type": "compaction", "encrypted_content": ""}],
+            "usage": {"input_tokens": 100, "output_tokens": 23}
+        })
+        .to_string();
+        let mut updates = Vec::new();
+        let result = collect(response.as_bytes(), &mut |_, usage, _| {
+            updates.push(usage);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            updates,
+            [Usage {
+                input: Some(100),
+                output: Some(23),
+                total: Some(123),
+                cached: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn merges_usage_snapshots_when_completion_omits_usage() {
+        let stream = concat!(
+            "data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":50}}}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"checkpoint\"},\"usage\":{\"output_tokens\":23}}\n\n",
+            "data: {\"usage\":{\"output_tokens\":23}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{}}\n\n"
+        );
+        let mut updates = Vec::new();
+        let (_, reply) = collect(stream.as_bytes(), &mut |_, usage, _| {
+            updates.push(usage);
+            Ok(())
+        })
+        .unwrap();
+
+        let input_usage = Usage {
+            input: Some(100),
+            cached: Some(50),
+            ..Default::default()
+        };
+        let complete_usage = Usage {
+            output: Some(23),
+            total: Some(123),
+            ..input_usage
+        };
+        assert_eq!(updates, [input_usage, complete_usage]);
+        assert_eq!(reply.usage, complete_usage);
     }
 
     #[test]
@@ -265,12 +345,21 @@ mod tests {
             assert_eq!(actual, expected);
             request.respond(tiny_http::Response::from_string(concat!(
                 "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n\n",
-                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"new\"}}\n\n",
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"new\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":5}}\n\n",
                 "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"total_tokens\":123}}}\n\n"
             ))).unwrap();
         });
-        let (items, reply) = summarize(&client, &tools, body, 1).unwrap();
+        let mut live = Vec::new();
+        let (items, reply) = summarize(&client, &tools, body, 1, &mut |text, usage, output| {
+            live.push((text.to_owned(), usage, output));
+            Ok(())
+        })
+        .unwrap();
         worker.join().unwrap();
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[0].0, "");
+        assert_eq!(live[0].1.output, Some(5));
+        assert_eq!(live[1].1.output, Some(23));
         assert_eq!(
             items,
             vec![
@@ -280,6 +369,7 @@ mod tests {
             ]
         );
         assert_eq!(reply.usage.total, Some(123));
+        assert_eq!(reply.usage.output, Some(23));
         assert!(reply.text.is_empty());
     }
 }

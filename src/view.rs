@@ -271,7 +271,7 @@ pub(crate) fn usage_details(chat: &Chat) -> String {
         write!(
             text,
             "\nContext       {}% ({} / {})",
-            decimal(ratio * 100.0),
+            marked(decimal(ratio * 100.0), totals.last_input_estimated),
             totals.last_input.unwrap(),
             chat.context_window.unwrap()
         )
@@ -312,7 +312,12 @@ fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: 
     let width = cols - 2 * margin;
     let totals = chat.displayed_totals();
     let ratio = context_ratio(chat);
-    let percent = ratio.map(|ratio| format!("{}%", decimal(ratio * 100.0)));
+    let percent = ratio.map(|ratio| {
+        marked(
+            format!("{}%", decimal(ratio * 100.0)),
+            totals.last_input_estimated,
+        )
+    });
     // Context window of the active model, appended to the `ctx` reading.
     let window = chat
         .context_window
@@ -646,7 +651,7 @@ struct History {
 }
 
 fn has_padding(role: char) -> bool {
-    matches!(role, '›' | '●' | '!' | '◆')
+    matches!(role, '›' | '●' | '!' | '◆' | '·')
 }
 
 impl History {
@@ -872,7 +877,9 @@ impl History {
         }
         let rows = if !chat.pending_calls.is_empty() {
             self.pending_activity.rows.len()
-        } else if chat.is_waiting_row() {
+        } else if chat.is_waiting_row() || chat.compacting {
+            // Compaction reports its own status even while a finished answer is
+            // still the streaming row.
             1
         } else {
             return (0, 0);
@@ -881,9 +888,15 @@ impl History {
         (sep, rows)
     }
 
+    /// A padded block ends with a blank row. The virtual tail keeps the same
+    /// trailing blank so it never touches the composer or a popup below it.
+    fn virtual_tail_gap(&self, rows: usize) -> usize {
+        usize::from(self.padded && rows > 0)
+    }
+
     fn total_rows(&self, chat: &Chat) -> usize {
         let (sep, tail) = self.virtual_tail_count(chat);
-        self.indexed + self.extra.len() + sep + tail
+        self.indexed + self.extra.len() + sep + tail + self.virtual_tail_gap(tail)
     }
 
     fn virtual_row(&self, chat: &Chat, i: usize) -> Option<VirtualRow> {
@@ -895,7 +908,7 @@ impl History {
         }
         let row = rel - sep;
         if row >= rows {
-            return None;
+            return (row < rows + self.virtual_tail_gap(rows)).then_some(VirtualRow::Separator);
         }
         if !chat.pending_calls.is_empty() {
             Some(VirtualRow::Pending(row))
@@ -1046,7 +1059,7 @@ impl History {
         if chat.activities.contains_key(&id) {
             return self.padded && start == 0;
         }
-        if !self.padded || !matches!(mark, '●' | '!') {
+        if !self.padded || !matches!(mark, '●' | '!' | '·') {
             return false;
         }
         let text = self
@@ -1180,9 +1193,16 @@ fn linked_text<'a>(
 fn draw_waiting_row(
     frame: &mut String,
     retry: Option<&str>,
+    compacting: bool,
     width: usize,
     shimmer: shimmer::ShimmerFrame,
 ) {
+    if compacting {
+        write_gutter(frame, ACCENT, spinner_glyph(shimmer));
+        shimmer::write_shimmer(frame, prefix("Compacting context…", width), shimmer);
+        frame.push_str(RESET);
+        return;
+    }
     if let Some(message) = retry {
         write_gutter(frame, ACCENT, "◦");
         write!(frame, "{MUTED}{}{RESET}", prefix(message, width)).unwrap();
@@ -1221,7 +1241,8 @@ struct Viewport {
     height: usize,
     gutter: usize,
     waiting: bool,
-    retry_epoch: usize,
+    compacting: bool,
+    transcript_epoch: usize,
     stream: Option<(usize, usize, usize)>,
     feedback: Option<(usize, bool)>,
     shimmer_tick: u64,
@@ -1236,7 +1257,8 @@ impl Viewport {
             && other.gutter == self.gutter
             && other.total == self.total
             && other.waiting == self.waiting
-            && other.retry_epoch == self.retry_epoch
+            && other.compacting == self.compacting
+            && other.transcript_epoch == self.transcript_epoch
             && other.stream == self.stream
             && other.feedback == self.feedback
     }
@@ -1276,7 +1298,7 @@ impl Viewport {
                     VirtualRow::Separator => continue,
                     VirtualRow::Waiting if chat.retry.is_none() && (animate || pending_changed) => {
                         write!(frame, "\x1b[{};{left}H{BASE}", row + 1).unwrap();
-                        draw_waiting_row(frame, None, history.width, shimmer);
+                        draw_waiting_row(frame, None, chat.compacting, history.width, shimmer);
                     }
                     VirtualRow::Pending(pending_row) => {
                         let layout = &history.pending_activity;
@@ -1435,7 +1457,13 @@ impl Viewport {
                     match virtual_row {
                         VirtualRow::Separator => {}
                         VirtualRow::Waiting => {
-                            draw_waiting_row(frame, chat.retry.as_deref(), history.width, shimmer);
+                            draw_waiting_row(
+                                frame,
+                                chat.retry.as_deref(),
+                                chat.compacting,
+                                history.width,
+                                shimmer,
+                            );
                         }
                         VirtualRow::Pending(pending_row) => {
                             let pending = pending_buf
@@ -2235,8 +2263,8 @@ impl Renderer {
         } else {
             chat_cols - TEXT_COL
         };
-        // A replacement stream may reuse the same message ID and byte length.
-        if self.viewport.retry_epoch != chat.retry_epoch && self.history.stream.is_some() {
+        // Replaced messages can invalidate cached row offsets even without a stream.
+        if self.viewport.transcript_epoch != chat.transcript_epoch {
             self.history = History {
                 surface: self.history.surface.take(),
                 inspector: std::mem::take(&mut self.history.inspector),
@@ -2268,7 +2296,8 @@ impl Renderer {
             height: visible,
             gutter: chat_gutter,
             waiting: chat.waiting,
-            retry_epoch: chat.retry_epoch,
+            compacting: chat.compacting,
+            transcript_epoch: chat.transcript_epoch,
             stream: self.history.stream,
             feedback: self.feedback,
             shimmer_tick: self.shimmer_tick,
@@ -4240,6 +4269,30 @@ mod tests {
     }
 
     #[test]
+    fn rollback_rewraps_a_previously_rendered_checkpoint_notice() {
+        use crate::llm::Progress;
+        let mut chat = Chat::default();
+        chat.status = Some("test".into());
+        chat.input(b"inspect\r");
+        let mut renderer = Renderer::default();
+        chat.progress(Progress::Compacted {
+            before: 100_000,
+            after: 5_605,
+            post_turn: false,
+        });
+        assert!(
+            renderer
+                .render(&mut chat, (80, 24))
+                .contains("compacted automatically")
+        );
+        chat.progress(Progress::CompactionRolledBack);
+        chat.finish(Err(anyhow::anyhow!("Request failed")));
+        let frame = renderer.render(&mut chat, (80, 24));
+        assert!(frame.contains("Context compaction rolled back"));
+        assert!(!frame.contains("compacted automatically"));
+    }
+
+    #[test]
     fn retry_replaces_partial_stream_and_shows_last_error() {
         use crate::llm::Progress::Retrying;
         let mut chat = Chat::default();
@@ -5939,6 +5992,7 @@ mod tests {
             draw_waiting_row(
                 &mut row,
                 None,
+                false,
                 40,
                 ShimmerFrame {
                     tick: tick as u64,
@@ -5958,12 +6012,14 @@ mod tests {
         draw_waiting_row(
             &mut r0,
             Some("Retry 1/3"),
+            false,
             40,
             ShimmerFrame { tick: 0, style },
         );
         draw_waiting_row(
             &mut r3,
             Some("Retry 1/3"),
+            false,
             40,
             ShimmerFrame { tick: 3, style },
         );
@@ -5975,6 +6031,7 @@ mod tests {
         draw_waiting_row(
             &mut plain,
             None,
+            false,
             40,
             ShimmerFrame {
                 tick: 0,
@@ -6019,6 +6076,159 @@ mod tests {
         let _ = renderer.render(&mut chat, size);
         renderer.set_shimmer_tick(3);
         assert_eq!(renderer.render(&mut chat, size), "");
+    }
+
+    #[test]
+    fn compacting_context_marks_the_estimate_and_replaces_the_retry_row() {
+        use crate::llm::Progress;
+        use crate::usage::{Estimate, Reply, Usage};
+        use shimmer::{ColorLevel, ShimmerFrame, ShimmerStyle};
+
+        let style = ShimmerStyle {
+            level: ColorLevel::TrueColor,
+            light: false,
+            accent: Some([240, 198, 116]),
+        };
+        // A pending retry never hides the compaction that is running, and the
+        // row shimmers with the spinner like Thinking….
+        let compacting = |tick| {
+            let mut row = String::new();
+            draw_waiting_row(
+                &mut row,
+                Some("Retry 1/3"),
+                true,
+                40,
+                ShimmerFrame { tick, style },
+            );
+            row
+        };
+        let row0 = compacting(0);
+        assert!(
+            row0.starts_with(&format!(" {ACCENT}{}{BASE} ", shimmer::SPINNER[0])),
+            "{row0:?}"
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&row0),
+            format!(" {} Compacting context…", shimmer::SPINNER[0])
+        );
+        // Same spinner frame, different shimmer phase: the label itself moves.
+        assert_ne!(compacting(1), compacting(11));
+
+        let usage = Usage {
+            input: Some(120_000),
+            output: Some(500),
+            total: Some(120_500),
+            cached: None,
+        };
+        let mut chat = Chat::default();
+        chat.status = Some("(Test) flash".into());
+        chat.context_window = Some(200_000);
+        chat.progress(Progress::AnswerReady {
+            text: "answered".into(),
+            usage,
+            estimate: Estimate::default(),
+        });
+        assert!(
+            usage_details(&chat).contains("\nContext       60% (120000 / 200000)"),
+            "{}",
+            usage_details(&chat)
+        );
+
+        // Compaction replaces the active context after the answer, so the
+        // footer and the usage panel show the estimate until the next request.
+        chat.progress(Progress::Compacted {
+            before: 120_000,
+            after: 24_000,
+            post_turn: true,
+        });
+        chat.finish(Ok(Reply {
+            estimate: Estimate::default(),
+            text: "answered".into(),
+            usage,
+            effort: None,
+        }));
+        assert!(
+            usage_details(&chat).contains("\nContext       ~12% (24000 / 200000)"),
+            "{}",
+            usage_details(&chat)
+        );
+        let mut frame = String::new();
+        footer(&mut frame, &chat, 100, 24);
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(
+            plain.contains("ctx") && plain.contains("~12% / 200K"),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn waiting_row_ends_with_a_blank_row_so_it_never_touches_a_popup() {
+        use crate::llm::Progress;
+
+        let mut chat = Chat::default();
+        chat.status = Some("(Test) flash".into());
+        chat.waiting = true;
+        chat.messages.push(('›', "first prompt".into()));
+        chat.messages.push(('●', "answered".into()));
+        chat.progress(Progress::Compacting);
+        let mut renderer = Renderer::default();
+        let size = (100, 24);
+        let _ = renderer.render(&mut chat, size);
+        let tail = |r: &Renderer, c: &Chat| -> Vec<char> {
+            let seq: Vec<char> = (0..r.viewport.total)
+                .map(|row| r.history.line(c, row).0)
+                .collect();
+            seq[seq.len() - 2..].to_vec()
+        };
+        assert_eq!(tail(&renderer, &chat), ['…', ' ']);
+
+        // The command menu shrinks the transcript above the popup; the waiting
+        // row keeps its trailing blank row so the text never touches the menu.
+        chat.input(b"/");
+        let _ = renderer.render(&mut chat, size);
+        assert_eq!(tail(&renderer, &chat), ['…', ' ']);
+        assert!(renderer.viewport.height < 22);
+    }
+
+    #[test]
+    fn compacted_notice_keeps_a_blank_row_from_the_bubble_and_the_answer() {
+        use crate::llm::Progress;
+
+        let mut chat = Chat::default();
+        chat.status = Some("(Test) flash".into());
+        chat.messages.push(('›', "first prompt".into()));
+        chat.messages.push(('●', "first answer".into()));
+        chat.messages.push(('›', "second prompt".into()));
+        chat.progress(Progress::Compacted {
+            before: 65_000,
+            after: 5_611,
+            post_turn: false,
+        });
+        chat.messages.push(('●', "second answer".into()));
+        let mut renderer = Renderer::default();
+        let _ = renderer.render(&mut chat, (100, 30));
+        let lines: Vec<(char, &str)> = (0..renderer.viewport.total)
+            .map(|row| renderer.history.line(&chat, row))
+            .collect();
+        let notice = lines
+            .iter()
+            .position(|(_, text)| text.starts_with("Context compacted automatically"))
+            .expect("compacted notice row");
+        let prompt = lines
+            .iter()
+            .position(|(_, text)| *text == "second prompt")
+            .expect("user bubble row");
+        let answer = lines
+            .iter()
+            .position(|(_, text)| *text == "second answer")
+            .expect("answer row");
+        assert_eq!(lines[notice].0, '·');
+        // The user's tinted bottom padding plus the notice's own leading pad
+        // leave a base-background blank row between the bubble and the notice.
+        assert!(notice >= prompt + 3, "{:?}", &lines[prompt..=notice]);
+        assert!(lines[notice - 1] == (' ', "") && lines[notice - 2] == (' ', ""));
+        assert_eq!(answer, notice + 2);
+        assert_eq!(lines[notice + 1], (' ', ""));
     }
 
     #[test]
@@ -6365,7 +6575,7 @@ mod tests {
                 .map(|row| r.history.line(c, row).0)
                 .collect()
         };
-        assert_eq!(single_marks(&renderer, &chat), " ›  ◆ …");
+        assert_eq!(single_marks(&renderer, &chat), " ›  ◆ … ");
 
         // Single completed action + 1 pending expands cleanly from 1 row to 3 (header + 2 rows).
         chat.progress(Progress::Calling(vec![call(0, "exec", "cargo check", 32)]));
@@ -6592,7 +6802,7 @@ mod tests {
             // Superseded after Calling drops the trimmed tail cleanly with no panic or stray rows.
             streaming.progress(Progress::Superseded);
             let _ = sr.render(&mut streaming, size);
-            assert_eq!(marks(&sr, &streaming), " ›  …");
+            assert_eq!(marks(&sr, &streaming), " ›  … ");
         }
 
         // Whitespace-only streaming "\n\n" after a user bubble leaves no stray ● or double gap.
@@ -6604,11 +6814,11 @@ mod tests {
         let _ = ur.render(&mut after_user, size);
         after_user.progress(Progress::Calling(vec![sample_call()]));
         let _ = ur.render(&mut after_user, size);
-        assert_eq!(marks(&ur, &after_user), " ›  ◆");
+        assert_eq!(marks(&ur, &after_user), " ›  ◆ ");
         assert_eq!(after_user.messages.len(), 1);
         after_user.progress(Progress::Retrying("retry".into()));
         let _ = ur.render(&mut after_user, size);
-        assert_eq!(marks(&ur, &after_user), " ›  …");
+        assert_eq!(marks(&ur, &after_user), " ›  … ");
 
         // Whitespace-only streaming "\n\n" after a prior activity rewinds to restore its
         // trailing sentinel and merges pending calls directly into it.
