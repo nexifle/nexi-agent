@@ -2268,11 +2268,11 @@ mod tests {
         for chat in [true, false] {
             for child in [true, false] {
                 // Keep the window tight enough to archive the 35 KB read while leaving
-                // room for the 900-byte context_recall page without triggering a second
-                // 75% auto-compaction.
+                // room for the 900-byte context_recall page and the tool schemas
+                // without triggering a second 75% auto-compaction.
                 let f = Fixture::configured(
                     chat,
-                    json!({"context_window":7000,"default_output_tokens":1000}),
+                    json!({"context_window":8000,"default_output_tokens":1000}),
                 );
                 let key = if chat { "messages" } else { "input" };
                 let task = "Keep the public API unchanged";

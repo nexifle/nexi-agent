@@ -5,7 +5,7 @@ pub(crate) mod log;
 
 use crate::storage::{SessionDir, atomic_write};
 use anyhow::{Context, Result, ensure};
-use log::{CommandLog, LogPage, LogRead};
+use log::{CommandLog, InlineRead, LogPage, LogRead, LogSearch};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_setfl},
@@ -21,7 +21,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -173,11 +173,24 @@ impl State {
     }
 }
 
-#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     revision: AtomicU64,
+    // One cap for every agent of the session, children included: they all
+    // share this registry.
+    limit: AtomicUsize,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            revision: AtomicU64::new(0),
+            limit: AtomicUsize::new(log::READ_LIMIT),
+        }
+    }
 }
 
 impl Shared {
@@ -228,6 +241,24 @@ impl Drop for Lease {
 pub struct Registry(Arc<Lease>);
 
 impl Registry {
+    /// Byte cap for one model-facing command result.
+    pub fn output_limit(&self) -> usize {
+        self.0
+            .shared
+            .limit
+            .load(Ordering::Relaxed)
+            .clamp(log::MIN_OUTPUT_LIMIT, log::MAX_OUTPUT_LIMIT)
+    }
+
+    /// Sets the cap for one model-facing command result. Every agent of this
+    /// session reads the same registry, so children inherit it.
+    pub fn set_output_limit(&self, bytes: usize) {
+        self.0.shared.limit.store(
+            bytes.clamp(log::MIN_OUTPUT_LIMIT, log::MAX_OUTPUT_LIMIT),
+            Ordering::Relaxed,
+        );
+    }
+
     pub fn attach(&self, directory: &SessionDir) -> Result<()> {
         let mut state = self.0.shared.state.lock().unwrap();
         if state
@@ -516,6 +547,23 @@ impl Registry {
         visible: usize,
     ) -> Result<LogPage> {
         Ok(self.with_log(owner, id, |log| log.page(top, visible))?.1)
+    }
+
+    /// Renders the oldest and the newest bytes of a command's output in one
+    /// result. `budget` bounds the joined head and tail, not the metadata.
+    pub fn inline(&self, owner: &str, id: &str, budget: usize) -> Result<(Info, InlineRead)> {
+        self.with_log(owner, id, |log| log.inline(budget))
+    }
+
+    /// Finds the lines of a command's retained output that contain `query`.
+    pub fn search(
+        &self,
+        owner: &str,
+        id: &str,
+        query: &str,
+        max_matches: usize,
+    ) -> Result<(Info, LogSearch)> {
+        self.with_log(owner, id, |log| log.search(query, max_matches))
     }
 }
 

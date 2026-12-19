@@ -930,6 +930,28 @@ fn validate_setting_value(spec: &SettingSpec, value: u64) -> Result<()> {
     }
 }
 
+fn default_command_output_limit_bytes() -> u32 {
+    crate::commands::log::READ_LIMIT as u32
+}
+
+fn is_default_command_output_limit_bytes(value: &u32) -> bool {
+    *value == default_command_output_limit_bytes()
+}
+
+/// The cap is the log reader's own range: below it a result cannot carry both
+/// ends and its metadata, above it one page would be too large for a model.
+fn validate_command_output_limit_bytes(value: u32) -> Result<()> {
+    let (min, max) = (
+        crate::commands::log::MIN_OUTPUT_LIMIT as u32,
+        crate::commands::log::MAX_OUTPUT_LIMIT as u32,
+    );
+    ensure!(
+        (min..=max).contains(&value),
+        "command_output_limit_bytes must be between {min} and {max}"
+    );
+    Ok(())
+}
+
 fn default_scroll_lines() -> u8 {
     DEFAULT_SCROLL_LINES
 }
@@ -991,6 +1013,13 @@ pub struct Config {
         skip_serializing_if = "is_default_paste_collapse_lines"
     )]
     pub paste_collapse_lines: u32,
+    /// Byte cap for one model-facing command result: the `exec` result and one
+    /// `command_output` page. Global only.
+    #[serde(
+        default = "default_command_output_limit_bytes",
+        skip_serializing_if = "is_default_command_output_limit_bytes"
+    )]
+    pub command_output_limit_bytes: u32,
     #[serde(
         default = "default_request_timeout_secs",
         skip_serializing_if = "is_default_request_timeout_secs"
@@ -1030,6 +1059,7 @@ impl Default for Config {
             model_post_turn_compact_threshold_percent: 0,
             scroll_lines: DEFAULT_SCROLL_LINES,
             paste_collapse_lines: DEFAULT_PASTE_COLLAPSE_LINES,
+            command_output_limit_bytes: default_command_output_limit_bytes(),
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
             max_retries: DEFAULT_MAX_RETRIES,
             effort_overrides: BTreeMap::new(),
@@ -1054,6 +1084,7 @@ impl PartialEq for Config {
                 == other.model_post_turn_compact_threshold_percent
             && self.scroll_lines == other.scroll_lines
             && self.paste_collapse_lines == other.paste_collapse_lines
+            && self.command_output_limit_bytes == other.command_output_limit_bytes
             && self.request_timeout_secs == other.request_timeout_secs
             && self.max_retries == other.max_retries
             && self.effort_overrides == other.effort_overrides
@@ -2392,6 +2423,7 @@ impl Config {
     /// verbatim in its status line. Validation itself never writes to disk.
     #[allow(dead_code, reason = "validates a config before the wizard writes it")]
     pub fn validate(&self) -> Result<()> {
+        validate_command_output_limit_bytes(self.command_output_limit_bytes)?;
         for spec in SETTINGS {
             self.setting_value(spec.id).validate()?;
         }
@@ -3400,6 +3432,8 @@ struct RawConfig {
     scroll_lines: u8,
     #[serde(default = "default_paste_collapse_lines")]
     paste_collapse_lines: u32,
+    #[serde(default = "default_command_output_limit_bytes")]
+    command_output_limit_bytes: u32,
     #[serde(default = "default_request_timeout_secs")]
     request_timeout_secs: u64,
     #[serde(default = "default_max_retries")]
@@ -3595,6 +3629,8 @@ impl TryFrom<RawConfig> for Config {
     fn try_from(raw: RawConfig) -> std::result::Result<Self, Self::Error> {
         validate_post_turn_threshold(raw.model_post_turn_compact_threshold_percent)
             .map_err(|e| e.to_string())?;
+        validate_command_output_limit_bytes(raw.command_output_limit_bytes)
+            .map_err(|e| e.to_string())?;
         validate_setting_value(SettingId::ScrollLines.spec(), u64::from(raw.scroll_lines))
             .map_err(|e| e.to_string())?;
         validate_setting_value(
@@ -3715,6 +3751,7 @@ impl TryFrom<RawConfig> for Config {
                 .model_post_turn_compact_threshold_percent,
             scroll_lines: raw.scroll_lines,
             paste_collapse_lines: raw.paste_collapse_lines,
+            command_output_limit_bytes: raw.command_output_limit_bytes,
             request_timeout_secs: raw.request_timeout_secs,
             max_retries: raw.max_retries,
             effort_overrides,
@@ -8785,6 +8822,33 @@ models = [\"m1\"]
         fs::write(&path, broken).unwrap();
         assert!(Config::save_setting(&path, SettingPatch::ScrollLines(4)).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+    }
+
+    #[test]
+    fn command_output_limit_bytes_clamps_to_the_readers_range() {
+        use crate::commands::log::{MAX_OUTPUT_LIMIT, MIN_OUTPUT_LIMIT, READ_LIMIT};
+        let default = Config::default();
+        assert_eq!(default.command_output_limit_bytes as usize, READ_LIMIT);
+        // The default is not written back to disk.
+        assert_eq!(default.command_output_limit_bytes, READ_LIMIT as u32);
+        let parsed: Config = toml::from_str("command_output_limit_bytes = 131072").unwrap();
+        assert_eq!(parsed.command_output_limit_bytes, 131_072);
+        parsed.validate().unwrap();
+        // A silent cap would hide output, so values outside the range are errors.
+        for value in [
+            0u32,
+            1,
+            MIN_OUTPUT_LIMIT as u32 - 1,
+            MAX_OUTPUT_LIMIT as u32 + 1,
+        ] {
+            assert!(
+                toml::from_str::<Config>(&format!("command_output_limit_bytes = {value}")).is_err(),
+                "{value}"
+            );
+        }
+        for value in [MIN_OUTPUT_LIMIT as u32, MAX_OUTPUT_LIMIT as u32] {
+            toml::from_str::<Config>(&format!("command_output_limit_bytes = {value}")).unwrap();
+        }
     }
 
     #[test]

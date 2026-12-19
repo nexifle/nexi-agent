@@ -2,12 +2,19 @@
 use super::{Tools, Workspace};
 use crate::commands::{
     Info, Status,
-    log::{LogRead, READ_LIMIT},
+    log::{InlineRead, LogRead, LogSearch, MAX_OUTPUT_LIMIT, MAX_SEARCH_MATCHES, READ_LIMIT},
 };
 use anyhow::{Context, Result, ensure};
 use rust_agent_tool::{ToolError, ToolOutput, ToolSpec};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+
+/// Matching lines returned when a search does not ask for more.
+const DEFAULT_MATCHES: usize = 50;
+/// Smallest output budget a rendered result may shrink to. A control byte
+/// expands four-fold when escaped, so this keeps even worst-case escaping
+/// inside the smallest configured cap.
+const MIN_BODY: usize = 512;
 
 pub(super) fn specs() -> Result<[ToolSpec; 5], ToolError> {
     let id = json!({"type":"string", "minLength":1, "description":"The command_id returned by exec or list_commands."});
@@ -37,13 +44,15 @@ pub(super) fn specs() -> Result<[ToolSpec; 5], ToolError> {
         )?,
         ToolSpec::new(
             "command_output",
-            "Read captured output without waiting. Byte offsets are relative to retained logs; use next_offset to continue a forward read.",
+            "Read captured output without waiting. Byte offsets are relative to retained logs; use next_offset to continue a forward read. With query, list the lines that contain it, oldest first, each with the byte offset of its line.",
             object(
                 json!({
                     "command_id":id,
                     "offset":{"type":"integer","minimum":0,"default":0,"description":"Bytes to skip from the start, or from the end with tail=true."},
-                    "limit":{"type":"integer","minimum":1,"maximum":READ_LIMIT,"default":READ_LIMIT,"description":"Maximum bytes to return."},
-                    "tail":{"type":"boolean","default":false,"description":"Read the latest bytes instead of the earliest."}
+                    "limit":{"type":"integer","minimum":1,"maximum":MAX_OUTPUT_LIMIT,"default":READ_LIMIT,"description":"Maximum bytes to return, up to the configured result limit."},
+                    "tail":{"type":"boolean","default":false,"description":"Read the latest bytes instead of the earliest."},
+                    "query":{"type":"string","minLength":1,"description":"Literal text to find instead of a page; takes no offset, limit or tail."},
+                    "max_matches":{"type":"integer","minimum":1,"maximum":MAX_SEARCH_MATCHES,"default":DEFAULT_MATCHES,"description":"Most matching lines to return with query. A longer line is matched on its first 64 KiB and shown from its first 400 bytes."}
                 }),
                 &["command_id"],
             ),
@@ -90,26 +99,138 @@ fn metadata(info: &Info) -> Value {
     data
 }
 
-fn with_output(info: &Info, page: LogRead) -> String {
+/// Makes captured bytes safe to place in model context: control bytes become
+/// visible escapes, so a terminal escape sequence cannot act through the
+/// model's text. Newlines and tabs stay as they are. Reports whether anything
+/// changed, so the result can say the text is not literal output.
+fn model_safe(text: &str) -> (String, bool) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let escapes =
+        |c: char| matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}') && c != '\n' && c != '\t';
+    if !text.chars().any(escapes) {
+        return (text.to_owned(), false);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if escapes(c) {
+            let code = c as usize;
+            out.push_str("\\x");
+            out.push(HEX[(code >> 4) & 0xf] as char);
+            out.push(HEX[code & 0xf] as char);
+        } else {
+            out.push(c);
+        }
+    }
+    (out, true)
+}
+
+fn rotation_notice(discarded: u64) -> String {
+    if discarded == 0 {
+        return String::new();
+    }
+    format!("\n[Log rotated: the first {discarded} bytes are no longer available.]")
+}
+
+fn truncation_notice(info: &Info, paths: &[std::path::PathBuf]) -> String {
+    let paths: Vec<_> = paths.iter().map(|p| p.to_string_lossy()).collect();
+    format!(
+        "\n[Output truncated. Use command_output with command_id={} or read the retained logs (oldest first): {}]",
+        info.id,
+        json!(paths)
+    )
+}
+
+/// One page of a command log, with the offsets that page it and whether the
+/// text was escaped.
+fn with_page(info: &Info, page: &LogRead, output: &str, escaped: bool) -> String {
     let mut data = metadata(info);
     data["offset"] = json!(page.offset);
     data["next_offset"] = json!(page.next_offset);
     data["total"] = json!(page.total);
     data["truncated"] = json!(page.truncated);
+    data["retained_from"] = json!(page.discarded);
+    data["complete"] = json!(!page.truncated && page.discarded == 0);
+    if escaped {
+        data["escaped"] = json!(true);
+    }
     if page.discarded != 0 {
         data["discarded_bytes"] = json!(page.discarded);
     }
-    let mut result = format!("{data}\n{}", page.output);
+    let mut result = format!("{data}\n{output}");
     if page.truncated {
-        let paths: Vec<_> = page.paths.iter().map(|p| p.to_string_lossy()).collect();
-        if page.discarded != 0 {
-            result.push_str(&format!(
-                "\n[Log rotated: the first {} bytes are no longer available.]",
-                page.discarded
-            ));
-        }
-        result.push_str(&format!("\n[Output truncated. Use command_output with command_id={} or read the retained logs (oldest first): {}]", info.id, json!(paths)));
+        result.push_str(&truncation_notice(info, &page.paths));
     }
+    result.push_str(&rotation_notice(page.discarded));
+    result
+}
+
+/// One model-facing result for a command: the oldest bytes, the offsets of the
+/// gap, then the newest bytes.
+fn with_inline(info: &Info, view: &InlineRead, head: &str, tail: &str, escaped: bool) -> String {
+    let mut data = metadata(info);
+    data["offset"] = json!(0);
+    data["next_offset"] = json!(view.head_end);
+    data["total"] = json!(view.total);
+    data["truncated"] = json!(view.truncated);
+    data["retained_from"] = json!(view.discarded);
+    data["complete"] = json!(!view.truncated && view.discarded == 0);
+    if escaped {
+        data["escaped"] = json!(true);
+    }
+    if view.omitted() != 0 {
+        data["tail_offset"] = json!(view.tail_start);
+        data["omitted_bytes"] = json!(view.omitted());
+    }
+    if view.discarded != 0 {
+        data["discarded_bytes"] = json!(view.discarded);
+    }
+    let mut result = format!("{data}\n{head}");
+    if view.omitted() != 0 {
+        result.push_str(&format!(
+            "\n[... {} bytes omitted; command_output with command_id={} and offset={} reads them, tail=true the newest bytes ...]\n{tail}",
+            view.omitted(),
+            info.id,
+            view.head_end
+        ));
+    } else if !tail.is_empty() {
+        result.push('\n');
+        result.push_str(tail);
+    }
+    if view.truncated {
+        result.push_str(&truncation_notice(info, &view.paths));
+    }
+    result.push_str(&rotation_notice(view.discarded));
+    result
+}
+
+/// Lines a search found, each after the byte offset of its line start.
+fn with_search(info: &Info, found: &LogSearch, query: &str) -> String {
+    let mut data = metadata(info);
+    data["query"] = json!(query);
+    data["matches"] = json!(found.matches.len());
+    data["more_matches"] = json!(found.more);
+    data["total"] = json!(found.total);
+    data["retained_from"] = json!(found.discarded);
+    if found.discarded != 0 {
+        data["discarded_bytes"] = json!(found.discarded);
+    }
+    let mut result = data.to_string();
+    for line in &found.matches {
+        let (text, _) = model_safe(&line.line);
+        result.push_str(&format!("\n{}\t{text}", line.offset));
+    }
+    if found.more {
+        result.push_str(&format!(
+            "\n[{} matches shown; more exist. Raise max_matches (up to {MAX_SEARCH_MATCHES}) or page from an offset.]",
+            found.matches.len()
+        ));
+    }
+    let paths: Vec<_> = found.paths.iter().map(|p| p.to_string_lossy()).collect();
+    result.push_str(&format!(
+        "\n[Retained log files, oldest first: {}]",
+        json!(paths)
+    ));
+    result.push_str(&rotation_notice(found.discarded));
     result
 }
 
@@ -171,19 +292,49 @@ impl Tools {
                 return Ok((ToolOutput::text(json!(entries).to_string()), None));
             }
             "command_output" => {
-                let limit = arg(input, "limit")?.unwrap_or(READ_LIMIT);
-                ensure!(
-                    (1..=READ_LIMIT).contains(&limit),
-                    "limit must be between 1 and {READ_LIMIT}"
-                );
-                let (info, page) = self.commands.read(
-                    &owner,
-                    id()?,
-                    arg(input, "offset")?.unwrap_or(0),
-                    limit,
-                    arg(input, "tail")?.unwrap_or(false),
-                )?;
-                return Ok((ToolOutput::text(with_output(&info, page)), None));
+                let query = arg::<String>(input, "query")?;
+                if let Some(query) = &query {
+                    ensure!(!query.trim().is_empty(), "Expected a non-empty query");
+                    ensure!(
+                        input.get("offset").is_none()
+                            && input.get("limit").is_none()
+                            && input.get("tail").is_none(),
+                        "query cannot be combined with offset, limit or tail"
+                    );
+                } else {
+                    ensure!(
+                        input.get("max_matches").is_none(),
+                        "max_matches needs a query"
+                    );
+                }
+                let text = match query.as_deref().map(str::trim) {
+                    Some(query) => {
+                        let max_matches = arg(input, "max_matches")?.unwrap_or(DEFAULT_MATCHES);
+                        ensure!(
+                            (1..=MAX_SEARCH_MATCHES).contains(&max_matches),
+                            "max_matches must be between 1 and {MAX_SEARCH_MATCHES}"
+                        );
+                        let (info, found) =
+                            self.commands.search(&owner, id()?, query, max_matches)?;
+                        with_search(&info, &found, query)
+                    }
+                    None => {
+                        let cap = self.commands.output_limit();
+                        let limit = arg(input, "limit")?.unwrap_or(cap);
+                        ensure!(
+                            (1..=cap).contains(&limit),
+                            "limit must be between 1 and {cap}"
+                        );
+                        self.page_text(
+                            &owner,
+                            id()?,
+                            arg(input, "offset")?.unwrap_or(0),
+                            limit,
+                            arg(input, "tail")?.unwrap_or(false),
+                        )?
+                    }
+                };
+                return Ok((ToolOutput::text(text), None));
             }
             "stop_command" => {
                 let info = self.commands.stop(&owner, id()?)?;
@@ -196,13 +347,17 @@ impl Tools {
             _ => unreachable!("unknown command spec"),
         };
         // Preserve the outcome even if the log became unavailable after launch.
-        let text = match self.commands.read(&owner, &info.id, 0, READ_LIMIT, false) {
-            Ok((_, page)) => with_output(&info, page),
-            Err(error) => format!(
-                "{}\n{}\n[Could not read command log: {error}]",
-                metadata(&info),
-                &info.preview[..info.preview.floor_char_boundary(READ_LIMIT)]
-            ),
+        let limit = self.commands.output_limit();
+        let text = match self.inline_text(&owner, &info, limit) {
+            Ok(text) => text,
+            Err(error) => {
+                let (preview, _) =
+                    model_safe(&info.preview[..info.preview.floor_char_boundary(limit)]);
+                format!(
+                    "{}\n{preview}\n[Could not read command log: {error}]",
+                    metadata(&info),
+                )
+            }
         };
         let output = if matches!(info.status, Status::Running | Status::Completed) {
             ToolOutput::text(text)
@@ -210,6 +365,48 @@ impl Tools {
             ToolOutput::error_text(text)
         };
         Ok((output, info.exit_code))
+    }
+
+    /// Renders a command's output within `limit` bytes: metadata, the oldest
+    /// bytes, the offsets of the gap, the newest bytes and the notices. The log
+    /// budget shrinks by whatever the fixed text costs, which converges in a
+    /// couple of passes because the metadata and markers barely change.
+    fn inline_text(&self, owner: &str, info: &Info, limit: usize) -> Result<String> {
+        let mut budget = limit;
+        loop {
+            let (_, view) = self.commands.inline(owner, &info.id, budget)?;
+            let (head, head_escaped) = model_safe(&view.head);
+            let (tail, tail_escaped) = model_safe(&view.tail);
+            let text = with_inline(info, &view, &head, &tail, head_escaped || tail_escaped);
+            let over = text.len().saturating_sub(limit);
+            if over == 0 || budget <= MIN_BODY {
+                return Ok(text);
+            }
+            budget = budget.saturating_sub(over).max(MIN_BODY);
+        }
+    }
+
+    /// Reads one page and escapes it. A page of control bytes grows when it is
+    /// escaped, so the next read asks for fewer bytes until the page fits the
+    /// limit the caller asked for.
+    fn page_text(
+        &self,
+        owner: &str,
+        id: &str,
+        offset: usize,
+        limit: usize,
+        tail: bool,
+    ) -> Result<String> {
+        let mut read = limit;
+        loop {
+            let (info, page) = self.commands.read(owner, id, offset, read, tail)?;
+            let (output, escaped) = model_safe(&page.output);
+            let over = output.len().saturating_sub(limit);
+            if over == 0 || read <= 1 {
+                return Ok(with_page(&info, &page, &output, escaped));
+            }
+            read = read.saturating_sub(over).max(1);
+        }
     }
 }
 
@@ -275,11 +472,34 @@ mod tests {
         assert_eq!(info["timeout_ms"], 30_000);
         assert_eq!(info["background"], false);
         assert_eq!(info["truncated"], true);
-        assert_eq!(info["next_offset"], READ_LIMIT);
+        assert_eq!(info["total"], 40003);
+        assert_eq!(info["complete"], false);
+        assert_eq!(info["retained_from"], 0);
+
+        // The result stays within the limit the tool advertises, header and
+        // notices included, and both ends of the output are in it.
+        assert!(
+            output.content().len() <= READ_LIMIT,
+            "{}",
+            output.content().len()
+        );
         let body = output.content().split_once('\n').unwrap().1;
-        assert_eq!(body.lines().next().unwrap().len(), READ_LIMIT);
-        assert!(body.contains("Output truncated"));
-        assert!(body.contains("read"));
+        let omitted = info["omitted_bytes"].as_u64().unwrap() as usize;
+        let tail_offset = info["tail_offset"].as_u64().unwrap() as usize;
+        let next_offset = info["next_offset"].as_u64().unwrap() as usize;
+        assert!(omitted > 0);
+        assert_eq!(next_offset + omitted, tail_offset);
+        assert!(body.contains("bytes omitted"));
+        // The newest bytes arrive before the notices that end the result.
+        assert!(
+            body.split("[Output truncated")
+                .next()
+                .unwrap()
+                .trim_end()
+                .ends_with("end")
+        );
+        assert!(output.content().contains("Output truncated"));
+        assert!(output.content().contains("read"));
         let (_, page) = tools
             .commands
             .read(
@@ -290,16 +510,160 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert!(body.contains(&page.paths[0].to_string_lossy().to_string()));
+        assert!(
+            output
+                .content()
+                .contains(&page.paths[0].to_string_lossy().to_string())
+        );
+
+        // Every offset the result names pages the output exactly.
         let page = |args: Value| tools.call("2", "command_output", &args.to_string());
         let id = &info["command_id"];
         let last = page(json!({"command_id":id, "tail":true, "limit":3}));
         assert_eq!(header(&last)["offset"], 40000);
         assert_eq!(last.content().lines().nth(1), Some("end"));
-        let next = page(json!({"command_id":id, "offset":info["next_offset"]}));
+        let gap = page(json!({"command_id":id, "offset":next_offset, "limit":omitted}));
+        assert_eq!(header(&gap)["next_offset"], tail_offset);
+        assert!(gap.content().lines().nth(1).unwrap().starts_with('0'));
+        let next = page(json!({"command_id":id, "offset":next_offset}));
         assert_eq!(header(&next)["next_offset"], 40003);
         assert!(next.content().lines().nth(1).unwrap().ends_with("end"));
         assert!(page(json!({"command_id":id,"limit":0})).is_error());
+    }
+
+    #[test]
+    fn control_bytes_are_escaped_for_the_model_and_the_log_keeps_them() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = Tools::new(root.path()).unwrap();
+        let result = tools.call(
+            "1",
+            "exec",
+            r#"{"command":"printf 'a\\033[31mred\\033[0m\\r\\nb\\n'"}"#,
+        );
+        assert!(!result.is_error(), "{}", result.content());
+        let info = header(&result);
+        assert_eq!(info["escaped"], true);
+        let body = result.content().split_once('\n').unwrap().1;
+        assert!(body.contains("\\x1b[31mred"), "{body}");
+        assert!(body.contains("\\x0d"), "{body}");
+        assert_eq!(info["truncated"], false);
+        assert_eq!(info["complete"], true);
+        // The retained log keeps the bytes the command wrote.
+        let (_, page) = tools
+            .commands
+            .read(
+                crate::team::ROOT_NAME,
+                info["command_id"].as_str().unwrap(),
+                0,
+                READ_LIMIT,
+                false,
+            )
+            .unwrap();
+        assert!(page.output.contains('\u{1b}'));
+        // Text without control bytes is returned verbatim and says so.
+        let plain = tools.call("2", "exec", r#"{"command":"printf 'plain\n'"}"#);
+        assert!(header(&plain).get("escaped").is_none());
+        assert!(plain.content().ends_with("plain\n"), "{}", plain.content());
+    }
+
+    #[test]
+    fn search_lists_matching_lines_with_offsets_and_pages_from_them() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = Tools::new(root.path()).unwrap();
+        let result = tools.call(
+            "1",
+            "exec",
+            r#"{"command":"printf 'ok\nerror: one\nok\nerror: two\n'"}"#,
+        );
+        let id = header(&result)["command_id"].as_str().unwrap().to_owned();
+        let found = tools.call(
+            "2",
+            "command_output",
+            &json!({"command_id":id, "query":"error:"}).to_string(),
+        );
+        assert!(!found.is_error(), "{}", found.content());
+        let info = header(&found);
+        assert_eq!(info["matches"], 2);
+        assert_eq!(info["more_matches"], false);
+        assert_eq!(info["query"], "error:");
+        let body = found.content().split_once('\n').unwrap().1;
+        let lines: Vec<_> = body.lines().collect();
+        assert_eq!(lines[0], "3\terror: one");
+        assert_eq!(lines[1], "17\terror: two");
+        // The offset a match reports pages straight to that line.
+        let page = tools.call(
+            "3",
+            "command_output",
+            &json!({"command_id":id, "offset":3, "limit":10}).to_string(),
+        );
+        let body = page.content().split_once('\n').unwrap().1;
+        assert_eq!(body.lines().next(), Some("error: one"));
+        // One match at a time reports that more exist.
+        let first = tools.call(
+            "4",
+            "command_output",
+            &json!({"command_id":id, "query":"error:", "max_matches":1}).to_string(),
+        );
+        assert_eq!(header(&first)["matches"], 1);
+        assert_eq!(header(&first)["more_matches"], true);
+        assert!(first.content().contains("more exist"));
+        // Paging and searching are separate shapes of one call.
+        for args in [
+            json!({"command_id":id, "query":"error:", "offset":0}),
+            json!({"command_id":id, "query":"error:", "limit":10}),
+            json!({"command_id":id, "query":"error:", "tail":true}),
+            json!({"command_id":id, "query":"  "}),
+            json!({"command_id":id, "max_matches":2}),
+            json!({"command_id":id, "query":"error:", "max_matches":0}),
+        ] {
+            assert!(
+                tools
+                    .call("5", "command_output", &args.to_string())
+                    .is_error(),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_configured_limit_bounds_every_result_the_registry_serves() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = Tools::new(root.path()).unwrap();
+        let limit = 4096;
+        tools.commands.set_output_limit(limit);
+        assert_eq!(tools.commands.output_limit(), limit);
+        // A cap below the reader's floor is raised to it, not obeyed.
+        tools.commands.set_output_limit(1);
+        assert_eq!(tools.commands.output_limit(), 4096);
+        tools.commands.set_output_limit(limit);
+
+        let result = tools.call(
+            "1",
+            "exec",
+            r#"{"command":"printf 'head\n'; printf '%050000d' 0; printf 'tail-marker\n'"}"#,
+        );
+        assert!(
+            result.content().len() <= limit,
+            "{}",
+            result.content().len()
+        );
+        let info = header(&result);
+        assert_eq!(info["truncated"], true);
+        assert!(result.content().contains("tail-marker"));
+        let id = info["command_id"].as_str().unwrap();
+        let page = tools.call(
+            "2",
+            "command_output",
+            &json!({"command_id":id, "limit":limit + 1}).to_string(),
+        );
+        assert!(page.is_error(), "{}", page.content());
+        let page = tools.call("3", "command_output", &json!({"command_id":id}).to_string());
+        assert!(!page.is_error(), "{}", page.content());
+        assert!(
+            page.content().len() <= limit + 512,
+            "{}",
+            page.content().len()
+        );
     }
 
     #[test]

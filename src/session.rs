@@ -353,6 +353,11 @@ impl Session {
         let mut tools = Tools::new(&env::current_dir()?)?;
         let team = crate::team::Team::new(client.clone(), tools.root.clone());
         tools.commands = team.background().clone();
+        // The registry is shared by every agent of this session, so children
+        // and restored agents read the same result cap.
+        tools
+            .commands
+            .set_output_limit(config.command_output_limit_bytes as usize);
         if let Some(directory) = directory {
             tools.commands.attach(directory)?;
         }

@@ -175,6 +175,7 @@ impl Tools {
             "Use exec with background=true for long-running work. A running command is not a successful result. ",
             "If the user moves a command to the background, keep its command_id; do not restart it. ",
             "Use list_commands to find IDs, command_output to inspect logs, wait_command to get the result, and stop_command only to end work no longer needed. ",
+            "A long result carries the first and newest bytes; the gap is paged by offset, and command_output query finds lines without paging. ",
             "You can manage your own commands and those of your descendants. ",
             "Completion notifies you even when idle. Respect user stops; do not restart stopped commands without permission.",
         ));

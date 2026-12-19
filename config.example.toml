@@ -17,6 +17,10 @@ default_model = "openai/gpt-4.1-mini"
 # Collapse pasted text exceeding this many lines (0 disables line-count collapse; default 30).
 # paste_collapse_lines = 30
 
+# Byte cap for one command result the model receives (`exec` and one
+# `command_output` page; minimum 4096, maximum 262144; default 32768).
+# command_output_limit_bytes = 32768
+
 # Default request tuning (global only; overridden by per-model `advanced.*`).
 # HTTP request timeout in seconds (minimum 1; default 120).
 # request_timeout_secs = 120
