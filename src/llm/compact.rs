@@ -124,14 +124,17 @@ impl Llm {
                 },
             );
             match remote {
-                Ok(result) => Ok(result),
+                Ok((items, reply)) => {
+                    usage(reply.usage, reply.estimated_output())?;
+                    Ok(items)
+                }
                 Err(remote_error) if !tools.cancelled() => {
                     // Local live updates replace the remote request's snapshot.
                     if remote_usage != Usage::default() {
                         usage(remote_usage, 0)?;
                     }
                     let users = tools.context.borrow().user_texts()?;
-                    local::summarize(self, tools, snapshot, target.mode, users, live)
+                    local::summarize(self, tools, snapshot, target.mode, users, usage, live)
                         .map_err(|local_error| {
                             anyhow::anyhow!(
                                 "Remote compaction unavailable ({remote_error:#}); local compaction failed: {local_error:#}"
@@ -142,12 +145,11 @@ impl Llm {
             }
         } else {
             let users = tools.context.borrow().user_texts()?;
-            local::summarize(self, tools, snapshot, target.mode, users, live)
+            local::summarize(self, tools, snapshot, target.mode, users, usage, live)
         };
         // A failure is reported by the caller: a required compaction adds the
         // context and fails the turn, an optional one keeps the finished answer.
-        let (items, reply) = result?;
-        usage(reply.usage, reply.estimated_output())?;
+        let items = result?;
         ensure!(!tools.cancelled(), "Stopped by user");
         let after = remaining(&self.api, target, &items);
         tools.context.borrow_mut().ingest(
@@ -405,7 +407,7 @@ mod tests {
                     &tools,
                     |_, _, _| Ok(()),
                     |_| Ok(()),
-                    |_, _| Ok(()),
+                    |_, _, _| Ok(()),
                 )
                 .unwrap();
             assert_eq!(first.text, "first answer");
@@ -426,7 +428,8 @@ mod tests {
                         Ok(())
                     },
                     |_| Ok(()),
-                    |usage, _| {
+                    |kind, usage, _| {
+                        assert_eq!(kind, RequestKind::Compaction);
                         seen_committed.lock().unwrap().push(usage);
                         Ok(())
                     },
@@ -589,5 +592,73 @@ mod tests {
         );
         assert!(events[2..].iter().any(|(kind, _, _)| *kind == "live"));
         assert_eq!(events.last(), Some(&("commit", local_usage, 0)));
+    }
+
+    #[test]
+    fn commits_local_usage_when_compaction_returns_tool_calls() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api":"chat-completions", "models":["test"],
+            "base_url":format!("http://{}/v1", server.server_addr())
+        }))
+        .unwrap();
+        let worker = std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let tools = Tools::new(dir.path()).unwrap();
+            let client = Llm::new(&provider, "test").unwrap();
+            let base = json!({"model":"test","messages":[]});
+            let mut committed = Vec::new();
+            let mut progress = Vec::new();
+            let error = client
+                .auto_compact(
+                    &tools,
+                    &Rewrite {
+                        base: &base,
+                        prefix: 0,
+                        mode: Tristate::Disabled,
+                        post_turn: false,
+                    },
+                    &mut |event| {
+                        progress.push(event);
+                        Ok(())
+                    },
+                    &mut |usage, output| {
+                        committed.push((usage, output));
+                        Ok(())
+                    },
+                    &mut |_, _, _| Ok(()),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "The compaction request returned tool calls"
+            );
+            assert!(matches!(progress.as_slice(), [Progress::Compacting]));
+            assert_eq!(
+                committed,
+                [(
+                    Usage {
+                        input: Some(120),
+                        output: Some(9),
+                        total: Some(129),
+                        cached: None,
+                    },
+                    0
+                )]
+            );
+        });
+        let response = json!({
+            "choices":[{"message":{"tool_calls":[{
+                "id":"call-1","type":"function","function":{"name":"shell","arguments":"{}"}
+            }]}}],
+            "usage":{"prompt_tokens":120,"completion_tokens":9,"total_tokens":129}
+        });
+        server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap()
+            .respond(Response::from_string(response.to_string()))
+            .unwrap();
+        worker.join().unwrap();
     }
 }

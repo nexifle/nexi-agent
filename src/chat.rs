@@ -16,7 +16,7 @@ mod slash;
 pub(crate) mod workspace;
 use crate::config::Config;
 use crate::storage::{Paste, SessionDir};
-use crate::usage::{Estimate, Reply, SessionUsage, Usage};
+use crate::usage::{Estimate, Reply, RequestKind, SessionUsage, Usage};
 use crate::wizard::{ComposerPanel, PanelOutcome, PanelSave};
 use std::path::{Path, PathBuf};
 use std::{
@@ -663,6 +663,9 @@ pub struct Chat {
     pub context_window: Option<u64>,
     /// An automatic compaction is in progress.
     pub compacting: bool,
+    // Failed turns restore the original window, but keep billed tokens.
+    context_before_turn: Option<(Option<u64>, bool)>,
+    checkpoint_notices: Vec<usize>,
     /// Already counted and rendered before optional maintenance started.
     completed_answer: Option<(Usage, Estimate)>,
     pub workdir: String,
@@ -678,7 +681,7 @@ pub struct Chat {
     next_steer_id: u64,
     pub cancel_steer_requested: usize,
     pub retry: Option<String>,
-    pub retry_epoch: usize,
+    pub transcript_epoch: usize,
     pub streaming: Option<usize>,
     pub submission: Option<Prompt>,
     pub directory: Option<SessionDir>,
@@ -1123,18 +1126,31 @@ impl Chat {
         self.usage = usage;
         self.estimate = estimate;
         self.in_flight = SessionUsage::from_request(usage, estimate);
+        if self.compacting {
+            self.in_flight.last_input = None;
+        }
     }
 
     pub fn commit_usage(&mut self, usage: Usage, estimate: Estimate) {
+        self.commit_request_usage(RequestKind::Conversation, usage, estimate);
+    }
+
+    pub fn commit_request_usage(&mut self, kind: RequestKind, usage: Usage, estimate: Estimate) {
         self.usage = usage;
         self.estimate = estimate;
         self.in_flight = SessionUsage::default();
         let mut request = SessionUsage::from_request(usage, estimate);
-        if self.compacting || self.completed_answer.is_some() {
+        if kind == RequestKind::Compaction {
             // Only a successful checkpoint replaces the active context.
             request.last_input = None;
         }
+        self.remember_context();
         self.totals.add(request);
+    }
+
+    fn remember_context(&mut self) {
+        self.context_before_turn
+            .get_or_insert((self.totals.last_input, self.totals.last_input_estimated));
     }
 
     pub fn reset_cache(&mut self) {
@@ -1201,7 +1217,26 @@ impl Chat {
                 self.compacting = true;
                 self.estimate.elapsed = std::time::Duration::ZERO;
             }
-            Progress::Compacted { before, after, .. } => {
+            Progress::CompactionRolledBack => {
+                self.transcript_epoch += 1;
+                if let Some((input, estimated)) = self.context_before_turn.take() {
+                    self.totals.last_input = input;
+                    self.totals.last_input_estimated = estimated;
+                }
+                for id in self.checkpoint_notices.drain(..) {
+                    self.journal.changed(id);
+                    self.messages[id] = ('·', "Context compaction rolled back".into());
+                }
+            }
+            Progress::Compacted {
+                before,
+                after,
+                post_turn,
+            } => {
+                if !post_turn {
+                    self.remember_context();
+                    self.checkpoint_notices.push(self.messages.len());
+                }
                 self.compacting = false;
                 self.totals.last_input = Some(after);
                 self.totals.last_input_estimated = true;
@@ -1261,7 +1296,7 @@ impl Chat {
                     self.messages.pop();
                 }
                 self.in_flight = SessionUsage::default();
-                self.retry_epoch += 1;
+                self.transcript_epoch += 1;
                 if let Progress::Retrying(message) = event {
                     self.retry = Some(clean(&message).replace('\n', " "));
                 }
@@ -1478,6 +1513,8 @@ impl Chat {
                 }
             }
         }
+        self.context_before_turn = None;
+        self.checkpoint_notices.clear();
     }
     fn left(&self) -> usize {
         let pos = self.draft[..self.cursor]
@@ -2812,8 +2849,9 @@ mod tests {
             ..Default::default()
         };
         chat.update_usage(summary, Estimate::default());
+        assert_eq!(chat.displayed_totals().last_input, Some(120_000));
         assert_eq!(chat.displayed_totals().total(), Some(122_600));
-        chat.commit_usage(summary, Estimate::default());
+        chat.commit_request_usage(RequestKind::Compaction, summary, Estimate::default());
         assert_eq!(chat.displayed_totals().total(), Some(122_600));
 
         chat.progress(Progress::Compacted {

@@ -1593,6 +1593,7 @@ impl Member {
             Progress::Compacted { before, after, .. } => {
                 format!("Compacted context · {before} → ~{after} tokens")
             }
+            Progress::CompactionRolledBack => "Context compaction rolled back".to_owned(),
             Progress::CompactionFailed(error) => format!("Compaction failed · {error}"),
             Progress::Superseded => String::new(),
             Progress::AnswerReady { .. }

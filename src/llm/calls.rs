@@ -48,6 +48,8 @@ pub enum Progress {
         after: u64,
         post_turn: bool,
     },
+    /// A failed turn restored the context from before its required checkpoints.
+    CompactionRolledBack,
     /// Optional post-turn compaction failed; the finished answer is kept.
     CompactionFailed(String),
     Commentary(String),

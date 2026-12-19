@@ -33,7 +33,7 @@ pub(super) const EMPTY_REPLY: &str = "The provider returned no text";
 const EMPTY_REPLY_NUDGE: &str = "The last response was empty: it carried no answer text and no tool call. Pick up where you left off - either run the next tool call you need, or send the user your reply.";
 /// Nudges allowed per turn before the empty reply fails it.
 const EMPTY_REPLY_NUDGES: u8 = 2;
-use crate::usage::{Reply, Usage};
+use crate::usage::{Reply, RequestKind, Usage};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{
@@ -537,39 +537,62 @@ impl Llm {
             tools,
             |text, usage, _| emit(text, usage),
             progress,
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
         )
     }
 
     /// Like [`Self::turn`], also reporting each completed intermediate request's
-    /// `(usage, estimated_output_tokens)` before tool execution, mail supersession, or
-    /// mid-turn steering. The final request is returned via `Ok(Reply)`.
+    /// kind, usage, and estimated output tokens. The final conversation request
+    /// is returned via `Ok(Reply)`.
     pub(crate) fn turn_with_usage(
         &self,
         incoming: &[Message],
         tools: &Tools,
         mut emit: impl FnMut(&str, Usage, u64) -> Result<()>,
         mut progress: impl FnMut(Progress) -> Result<()>,
-        mut on_intermediate: impl FnMut(Usage, u64) -> Result<()>,
+        mut on_intermediate: impl FnMut(RequestKind, Usage, u64) -> Result<()>,
     ) -> Result<Reply> {
-        let start = tools.context.borrow().len();
-        let window = tools.context.borrow().window;
+        let mut start = tools.context.borrow().len();
+        let mut window = tools.context.borrow().window;
+        let mut pending_checkpoint = false;
         let result = self.run_turn(
             incoming,
             tools,
             &mut emit,
-            &mut progress,
+            |event| {
+                match event {
+                    Progress::AnswerReady { .. } => {
+                        // The UI may save and close the session during maintenance.
+                        // Only the checkpoint remains to be appended after this.
+                        let mut context = tools.context.borrow_mut();
+                        context.persist(start)?;
+                        start = context.len();
+                        window = context.window;
+                        pending_checkpoint = false;
+                    }
+                    Progress::Compacted {
+                        post_turn: false, ..
+                    } => pending_checkpoint = true,
+                    _ => {}
+                }
+                progress(event)
+            },
             &mut on_intermediate,
         );
         // A late call must not resolve against a finished turn's catalog.
         tools.clear_mcp();
         // An interruption keeps the original request, delivered steers, and
         // complete tool pairs. Partial model output is never ingested.
-        if result.is_err() && !tools.cancelled() {
+        let rollback = result.is_err() && !tools.cancelled();
+        if rollback {
             tools.context.borrow_mut().abort(start)?;
             tools.context.borrow_mut().window = window;
         }
-        tools.context.borrow_mut().persist(start)?;
+        let persisted = tools.context.borrow_mut().persist(start);
+        if rollback && pending_checkpoint {
+            progress(Progress::CompactionRolledBack)?;
+        }
+        persisted?;
         result
     }
 
@@ -579,7 +602,7 @@ impl Llm {
         tools: &Tools,
         mut emit: impl FnMut(&str, Usage, u64) -> Result<()>,
         mut progress: impl FnMut(Progress) -> Result<()>,
-        mut on_intermediate: impl FnMut(Usage, u64) -> Result<()>,
+        mut on_intermediate: impl FnMut(RequestKind, Usage, u64) -> Result<()>,
     ) -> Result<Reply> {
         let mode = self
             .settings
@@ -650,7 +673,7 @@ impl Llm {
         let compact = |body: &Value,
                        post_turn: bool,
                        progress: &mut dyn FnMut(Progress) -> Result<()>,
-                       usage: &mut dyn FnMut(Usage, u64) -> Result<()>,
+                       usage: &mut dyn FnMut(RequestKind, Usage, u64) -> Result<()>,
                        live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>| {
             let target = compact::Rewrite {
                 base: body,
@@ -658,7 +681,13 @@ impl Llm {
                 mode,
                 post_turn,
             };
-            self.auto_compact(tools, &target, progress, usage, live)
+            self.auto_compact(
+                tools,
+                &target,
+                progress,
+                &mut |reported, output| usage(RequestKind::Compaction, reported, output),
+                live,
+            )
         };
         if self.policy.due(tools.context.borrow().window, false) {
             compact(&body, false, &mut progress, &mut on_intermediate, &mut emit).map_err(
@@ -824,7 +853,11 @@ impl Llm {
             tools.context.borrow_mut().window.observe(&reply, estimate);
             let pending = calls.pending();
             if pending {
-                on_intermediate(reply.usage, reply.estimated_output())?;
+                on_intermediate(
+                    RequestKind::Conversation,
+                    reply.usage,
+                    reply.estimated_output(),
+                )?;
                 let mut round = json!({key: []});
                 let (observations, mut steered) = calls.run(
                     self.api,
@@ -874,7 +907,11 @@ impl Llm {
                 }
             }
             if let Some(mail) = mail {
-                on_intermediate(reply.usage, reply.estimated_output())?;
+                on_intermediate(
+                    RequestKind::Conversation,
+                    reply.usage,
+                    reply.estimated_output(),
+                )?;
                 progress(Progress::Superseded)?;
                 mail_event(mail, &mut progress)?;
                 steered.extend(tools.take_steers());
@@ -889,7 +926,11 @@ impl Llm {
                 }
                 if !steered.is_empty() {
                     ensure!(!tools.cancelled(), "Stopped by user");
-                    on_intermediate(reply.usage, reply.estimated_output())?;
+                    on_intermediate(
+                        RequestKind::Conversation,
+                        reply.usage,
+                        reply.estimated_output(),
+                    )?;
                     deliver_steers(steered, Some(&reply), false, &mut progress)?;
                 } else {
                     ensure!(!tools.cancelled(), "Stopped by user");
@@ -1360,6 +1401,149 @@ mod tests {
             assert!(error.contains(&format!("reason {expected}")), "{error}");
             assert_eq!(error.contains("after 1 retry"), expected == 2);
         }
+    }
+
+    #[test]
+    fn answer_ready_has_already_committed_the_turn() {
+        for cancel_compaction in [true, false] {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let mut provider = bare_provider();
+            provider.base_url = format!("http://{}/v1", server.server_addr());
+            let config: Config =
+                toml::from_str("model_post_turn_compact_threshold_percent = 50").unwrap();
+            let worker = std::thread::spawn(move || {
+                let dir = tempfile::tempdir().unwrap();
+                let journal = dir.path().join("journal");
+                let mut tools = Tools::new(dir.path()).unwrap();
+                tools.context.get_mut().attach(&journal).unwrap();
+                let client = Llm::new(&provider, "test")
+                    .unwrap()
+                    .with_compaction(&config);
+                let mut answer_ready = false;
+                let answer = client
+                    .turn(
+                        &[Message::User {
+                            text: "first task".into(),
+                            images: vec![],
+                        }],
+                        &tools,
+                        |_, _| Ok(()),
+                        |event| {
+                            if let Progress::AnswerReady { .. } = event {
+                                answer_ready = true;
+                                let mut restored = Tools::new(dir.path())?;
+                                restored.context.get_mut().attach(&journal)?;
+                                assert_eq!(restored.context.get_mut().len(), 2);
+                                let mut body = client.request(&restored)?;
+                                restored
+                                    .context
+                                    .borrow_mut()
+                                    .project(&client, &restored, &mut body)?;
+                                assert_eq!(body["messages"][2]["content"], "first answer");
+                                if cancel_compaction {
+                                    tools
+                                        .cancel
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert!(answer_ready);
+                assert_eq!(answer.text, "first answer");
+                let mut restored = Tools::new(dir.path()).unwrap();
+                restored.context.get_mut().attach(&journal).unwrap();
+                assert_eq!(
+                    restored.context.get_mut().len(),
+                    if cancel_compaction { 2 } else { 3 }
+                );
+            });
+            let respond = |text, total| {
+                server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap()
+                    .respond(Response::from_string(
+                        json!({
+                            "choices": [{"message": {"content": text}}],
+                            "usage": {"total_tokens": total}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+            };
+            respond("first answer", 70_000);
+            if !cancel_compaction {
+                respond("private summary", 1_000);
+            }
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_turn_reports_that_required_compaction_was_rolled_back() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = bare_provider();
+        provider.base_url = format!("http://{}/v1", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let tools = Tools::new(dir.path()).unwrap();
+            tools.context.borrow_mut().window.observe(
+                &Reply {
+                    estimate: Default::default(),
+                    text: String::new(),
+                    usage: Usage {
+                        total: Some(128_000),
+                        ..Default::default()
+                    },
+                    effort: None,
+                },
+                0,
+            );
+            let mut events = Vec::new();
+            let client = Llm::new(&provider, "test").unwrap();
+            let error = client
+                .turn(
+                    &[],
+                    &tools,
+                    |_, _| Ok(()),
+                    |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                )
+                .err()
+                .expect("the turn fails");
+            assert!(error.to_string().contains("Request was rejected"));
+            assert!(client.policy.due(tools.context.borrow().window, false));
+            assert!(events.iter().any(|event| matches!(
+                event,
+                Progress::Compacted {
+                    post_turn: false,
+                    ..
+                }
+            )));
+            assert!(matches!(
+                events.last(),
+                Some(Progress::CompactionRolledBack)
+            ));
+        });
+        for response in [
+            Response::from_string(
+                json!({"choices":[{"message":{"content":"private summary"}}]}).to_string(),
+            ),
+            Response::from_string(json!({"error":{"message":"Request was rejected"}}).to_string())
+                .with_status_code(400),
+        ] {
+            server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap()
+                .respond(response)
+                .unwrap();
+        }
+        worker.join().unwrap();
     }
 
     #[test]

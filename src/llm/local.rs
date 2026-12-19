@@ -21,8 +21,9 @@ pub(super) fn summarize(
     mut body: Value,
     mode: Tristate,
     users: Vec<String>,
+    usage: &mut dyn FnMut(Usage, u64) -> Result<()>,
     live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
-) -> Result<(Vec<Value>, Reply)> {
+) -> Result<Vec<Value>> {
     let api = client.api;
     let key = api.input_key();
     // Keep the same tool schemas as the original prefix (they may contain
@@ -50,6 +51,7 @@ pub(super) fn summarize(
             &tools.cancel,
         ) {
             Ok(reply) => {
+                usage(reply.usage, reply.estimated_output())?;
                 ensure!(
                     !calls.pending(),
                     "The compaction request returned tool calls"
@@ -79,8 +81,12 @@ pub(super) fn summarize(
             }
         }
     };
-    let items = replacement(api, users, &reply.text, USER_MESSAGE_MAX_TOKENS);
-    Ok((items, reply))
+    Ok(replacement(
+        api,
+        users,
+        &reply.text,
+        USER_MESSAGE_MAX_TOKENS,
+    ))
 }
 
 // Trim only the request copy. Keep the system instructions and final compaction

@@ -1,6 +1,6 @@
 use crate::chat::{CacheTarget, Prompt};
 use crate::config::Provider;
-use crate::usage::{Estimate, Reply, Usage};
+use crate::usage::{Estimate, Reply, RequestKind, Usage};
 use crate::{
     config::Config,
     llm::{
@@ -43,7 +43,7 @@ struct Live {
 pub enum Event {
     Progress(crate::llm::Progress),
     Delta(String, Usage, Estimate),
-    RequestUsage(Usage, Estimate),
+    RequestUsage(RequestKind, Usage, Estimate),
     Finished(Result<Reply>),
 }
 
@@ -551,7 +551,7 @@ impl Session {
                         publish(Event::Progress(progress))
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
-                    |usage, output| {
+                    |kind, usage, output| {
                         prompt_tokens.set(None);
                         let estimate = Estimate::fallback(
                             usage,
@@ -562,7 +562,7 @@ impl Session {
                         first.set(None);
                         last_output.set(0);
                         elapsed.set(std::time::Duration::ZERO);
-                        publish(Event::RequestUsage(usage, estimate))
+                        publish(Event::RequestUsage(kind, usage, estimate))
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
                 );
@@ -764,10 +764,11 @@ impl Session {
                 // Forward usage and transcript updates already committed before Esc.
                 Ok((
                     id,
-                    event @ (Event::RequestUsage(_, _)
+                    event @ (Event::RequestUsage(..)
                     | Event::Progress(
                         crate::llm::Progress::AnswerReady { .. }
                         | crate::llm::Progress::Compacted { .. }
+                        | crate::llm::Progress::CompactionRolledBack
                         | crate::llm::Progress::Steered { .. },
                     )),
                 )) if self.stopping.get() && id + 1 == generation => {
@@ -952,7 +953,11 @@ mod tests {
         for event in [
             Event::Progress(Progress::Compacting),
             Event::Delta(String::new(), Usage::default(), Estimate::default()),
-            Event::RequestUsage(Usage::default(), Estimate::default()),
+            Event::RequestUsage(
+                RequestKind::Compaction,
+                Usage::default(),
+                Estimate::default(),
+            ),
             Event::Progress(Progress::Compacted {
                 before: 70_000,
                 after: 4_000,
@@ -981,6 +986,52 @@ mod tests {
             Some(Event::Finished(Err(error))) if error.to_string() == "Stopped by user"
         ));
         assert!(session.poll().unwrap().is_none());
+    }
+
+    #[test]
+    fn stopping_required_compaction_keeps_previous_context_and_counts_summary_usage() {
+        use crate::llm::Progress;
+
+        let mut session = Session::from_parts(config("acme/m1", &["m1"]), None).unwrap();
+        let (events, replies) = mpsc::channel();
+        session.replies = replies;
+        let mut chat = crate::chat::Chat::default();
+        chat.commit_usage(
+            Usage {
+                input: Some(69_990),
+                output: Some(10),
+                ..Default::default()
+            },
+            Estimate::default(),
+        );
+        let summary = Usage {
+            input: Some(60_000),
+            output: Some(500),
+            ..Default::default()
+        };
+        // Esc can retire the generation after summary usage is queued and
+        // before the checkpoint is installed or the TUI reads Compacting.
+        for event in [
+            Event::Progress(Progress::Compacting),
+            Event::RequestUsage(RequestKind::Compaction, summary, Estimate::default()),
+            Event::Finished(Err(anyhow::anyhow!("Interrupted request"))),
+        ] {
+            events.send((0, event)).unwrap();
+        }
+        session.stop();
+
+        while let Some(event) = session.poll().unwrap() {
+            match event {
+                Event::RequestUsage(kind, usage, estimate) => {
+                    chat.commit_request_usage(kind, usage, estimate);
+                }
+                Event::Finished(result) => chat.finish(result),
+                _ => panic!("unexpected event after stop"),
+            }
+        }
+        assert_eq!(chat.messages, [('!', "Stopped by user".into())]);
+        assert_eq!(chat.totals.total(), Some(130_500));
+        assert_eq!(chat.totals.last_input, Some(69_990));
     }
 
     #[test]
@@ -1664,9 +1715,10 @@ data: [DONE]
                     chat.finish(Ok(result.unwrap()));
                     break;
                 }
-                Event::RequestUsage(usage, estimate) => {
+                Event::RequestUsage(kind, usage, estimate) => {
+                    assert_eq!(kind, RequestKind::Conversation);
                     saw_request_usage += 1;
-                    chat.commit_usage(usage, estimate);
+                    chat.commit_request_usage(kind, usage, estimate);
                     // Committed totals reflect request 1 once with no in-flight double-count.
                     assert_eq!(chat.totals.input, Some(5980));
                     assert_eq!(chat.totals.output, Some(20));
@@ -1725,7 +1777,9 @@ data: [DONE]
                                 chat.append_delta(&text);
                             }
                         }
-                        Event::RequestUsage(usage, estimate) => chat.commit_usage(usage, estimate),
+                        Event::RequestUsage(kind, usage, estimate) => {
+                            chat.commit_request_usage(kind, usage, estimate);
+                        }
                         Event::Finished(result) => {
                             let ok = result.is_ok();
                             chat.finish(result);

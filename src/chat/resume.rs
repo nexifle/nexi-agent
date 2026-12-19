@@ -437,6 +437,58 @@ mod tests {
     }
 
     #[test]
+    fn rolled_back_checkpoints_restore_the_previous_context_on_resume() {
+        use crate::llm::Progress;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"first task\r");
+        chat.totals.last_input = Some(60_000);
+        chat.totals.last_input_estimated = true;
+        for after in [5_000, 3_000] {
+            chat.commit_usage(
+                Usage {
+                    input: Some(70_000),
+                    ..Default::default()
+                },
+                Estimate::default(),
+            );
+            chat.progress(Progress::Compacted {
+                before: 70_000,
+                after,
+                post_turn: false,
+            });
+            chat.save_chat().unwrap();
+        }
+        chat.progress(Progress::CompactionRolledBack);
+        chat.finish(Err(anyhow::anyhow!("Request failed")));
+        chat.save_chat().unwrap();
+        let path = chat.directory.as_ref().unwrap().path().to_owned();
+        drop(chat);
+        let mut loaded = Chat::default();
+        loaded
+            .restore_chat(SessionDir::resume(path).unwrap())
+            .unwrap();
+        assert_eq!(loaded.totals.last_input, Some(60_000));
+        assert!(loaded.totals.last_input_estimated);
+        assert_eq!(loaded.totals.input, Some(140_000));
+        assert_eq!(
+            loaded
+                .messages
+                .iter()
+                .filter(|(_, text)| text == "Context compaction rolled back")
+                .count(),
+            2
+        );
+        assert!(
+            !loaded
+                .messages
+                .iter()
+                .any(|(_, text)| text.contains("compacted automatically"))
+        );
+    }
+
+    #[test]
     fn checkpoint_estimate_survives_partial_usage_and_resume() {
         let root = tempfile::tempdir().unwrap();
         for post_turn in [false, true] {

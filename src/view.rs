@@ -1242,7 +1242,7 @@ struct Viewport {
     gutter: usize,
     waiting: bool,
     compacting: bool,
-    retry_epoch: usize,
+    transcript_epoch: usize,
     stream: Option<(usize, usize, usize)>,
     feedback: Option<(usize, bool)>,
     shimmer_tick: u64,
@@ -1258,7 +1258,7 @@ impl Viewport {
             && other.total == self.total
             && other.waiting == self.waiting
             && other.compacting == self.compacting
-            && other.retry_epoch == self.retry_epoch
+            && other.transcript_epoch == self.transcript_epoch
             && other.stream == self.stream
             && other.feedback == self.feedback
     }
@@ -2263,8 +2263,8 @@ impl Renderer {
         } else {
             chat_cols - TEXT_COL
         };
-        // A replacement stream may reuse the same message ID and byte length.
-        if self.viewport.retry_epoch != chat.retry_epoch && self.history.stream.is_some() {
+        // Replaced messages can invalidate cached row offsets even without a stream.
+        if self.viewport.transcript_epoch != chat.transcript_epoch {
             self.history = History {
                 surface: self.history.surface.take(),
                 inspector: std::mem::take(&mut self.history.inspector),
@@ -2297,7 +2297,7 @@ impl Renderer {
             gutter: chat_gutter,
             waiting: chat.waiting,
             compacting: chat.compacting,
-            retry_epoch: chat.retry_epoch,
+            transcript_epoch: chat.transcript_epoch,
             stream: self.history.stream,
             feedback: self.feedback,
             shimmer_tick: self.shimmer_tick,
@@ -4263,6 +4263,30 @@ mod tests {
         chat.input(b"new\r");
         r.render(&mut chat, (10, 5));
         assert_eq!(r.history.top, None);
+    }
+
+    #[test]
+    fn rollback_rewraps_a_previously_rendered_checkpoint_notice() {
+        use crate::llm::Progress;
+        let mut chat = Chat::default();
+        chat.status = Some("test".into());
+        chat.input(b"inspect\r");
+        let mut renderer = Renderer::default();
+        chat.progress(Progress::Compacted {
+            before: 100_000,
+            after: 5_605,
+            post_turn: false,
+        });
+        assert!(
+            renderer
+                .render(&mut chat, (80, 24))
+                .contains("compacted automatically")
+        );
+        chat.progress(Progress::CompactionRolledBack);
+        chat.finish(Err(anyhow::anyhow!("Request failed")));
+        let frame = renderer.render(&mut chat, (80, 24));
+        assert!(frame.contains("Context compaction rolled back"));
+        assert!(!frame.contains("compacted automatically"));
     }
 
     #[test]
