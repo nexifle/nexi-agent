@@ -1,0 +1,13 @@
+[package]
+name = "nexi_file_index"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Workspace file index, fuzzy ranking and @-mention completion for Nexi Agent, ported from fx"
+publish = false
+
+[lib]
+name = "nexi_file_index"
+path = "src/lib.rs"
+
+[dependencies]

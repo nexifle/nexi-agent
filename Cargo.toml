@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "crates/file_index"]
+default-members = [".", "crates/file_index"]
+resolver = "3"
+
 [package]
 name = "nexi"
 version = "0.1.0"
