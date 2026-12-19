@@ -31,7 +31,19 @@ pub struct McpDetail {
 /// Progress is local to the transcript. Keep command output out of team logs.
 #[derive(Debug, PartialEq)]
 pub enum Progress {
-    Compaction(&'static str),
+    /// Automatic compaction started: the active history is being summarized.
+    Compacting,
+    /// Automatic compaction replaced the active history. `before` and `after`
+    /// count the active request on each side of the boundary; `after` is an
+    /// estimate until the next request reports its usage. `post_turn` marks the
+    /// optional compaction that follows a completed answer.
+    Compacted {
+        before: u64,
+        after: u64,
+        post_turn: bool,
+    },
+    /// Optional post-turn compaction failed; the finished answer is kept.
+    CompactionFailed(String),
     Commentary(String),
     Steered {
         reply: Option<String>,

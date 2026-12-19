@@ -271,7 +271,7 @@ pub(crate) fn usage_details(chat: &Chat) -> String {
         write!(
             text,
             "\nContext       {}% ({} / {})",
-            decimal(ratio * 100.0),
+            marked(decimal(ratio * 100.0), chat.context_estimated),
             totals.last_input.unwrap(),
             chat.context_window.unwrap()
         )
@@ -312,7 +312,12 @@ fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: 
     let width = cols - 2 * margin;
     let totals = chat.displayed_totals();
     let ratio = context_ratio(chat);
-    let percent = ratio.map(|ratio| format!("{}%", decimal(ratio * 100.0)));
+    let percent = ratio.map(|ratio| {
+        marked(
+            format!("{}%", decimal(ratio * 100.0)),
+            chat.context_estimated,
+        )
+    });
     // Context window of the active model, appended to the `ctx` reading.
     let window = chat
         .context_window
@@ -872,7 +877,9 @@ impl History {
         }
         let rows = if !chat.pending_calls.is_empty() {
             self.pending_activity.rows.len()
-        } else if chat.is_waiting_row() {
+        } else if chat.is_waiting_row() || chat.compacting {
+            // Compaction reports its own status even while a finished answer is
+            // still the streaming row.
             1
         } else {
             return (0, 0);
@@ -1180,10 +1187,16 @@ fn linked_text<'a>(
 fn draw_waiting_row(
     frame: &mut String,
     retry: Option<&str>,
+    compacting: bool,
     width: usize,
     shimmer: shimmer::ShimmerFrame,
 ) {
-    if let Some(message) = retry {
+    let text = if compacting {
+        Some("Compacting context…")
+    } else {
+        retry
+    };
+    if let Some(message) = text {
         write_gutter(frame, ACCENT, "◦");
         write!(frame, "{MUTED}{}{RESET}", prefix(message, width)).unwrap();
         return;
@@ -1221,6 +1234,7 @@ struct Viewport {
     height: usize,
     gutter: usize,
     waiting: bool,
+    compacting: bool,
     retry_epoch: usize,
     stream: Option<(usize, usize, usize)>,
     feedback: Option<(usize, bool)>,
@@ -1236,6 +1250,7 @@ impl Viewport {
             && other.gutter == self.gutter
             && other.total == self.total
             && other.waiting == self.waiting
+            && other.compacting == self.compacting
             && other.retry_epoch == self.retry_epoch
             && other.stream == self.stream
             && other.feedback == self.feedback
@@ -1276,7 +1291,7 @@ impl Viewport {
                     VirtualRow::Separator => continue,
                     VirtualRow::Waiting if chat.retry.is_none() && (animate || pending_changed) => {
                         write!(frame, "\x1b[{};{left}H{BASE}", row + 1).unwrap();
-                        draw_waiting_row(frame, None, history.width, shimmer);
+                        draw_waiting_row(frame, None, chat.compacting, history.width, shimmer);
                     }
                     VirtualRow::Pending(pending_row) => {
                         let layout = &history.pending_activity;
@@ -1435,7 +1450,13 @@ impl Viewport {
                     match virtual_row {
                         VirtualRow::Separator => {}
                         VirtualRow::Waiting => {
-                            draw_waiting_row(frame, chat.retry.as_deref(), history.width, shimmer);
+                            draw_waiting_row(
+                                frame,
+                                chat.retry.as_deref(),
+                                chat.compacting,
+                                history.width,
+                                shimmer,
+                            );
                         }
                         VirtualRow::Pending(pending_row) => {
                             let pending = pending_buf
@@ -2268,6 +2289,7 @@ impl Renderer {
             height: visible,
             gutter: chat_gutter,
             waiting: chat.waiting,
+            compacting: chat.compacting,
             retry_epoch: chat.retry_epoch,
             stream: self.history.stream,
             feedback: self.feedback,
@@ -5936,6 +5958,7 @@ mod tests {
             draw_waiting_row(
                 &mut row,
                 None,
+                false,
                 40,
                 ShimmerFrame {
                     tick: tick as u64,
@@ -5955,12 +5978,14 @@ mod tests {
         draw_waiting_row(
             &mut r0,
             Some("Retry 1/3"),
+            false,
             40,
             ShimmerFrame { tick: 0, style },
         );
         draw_waiting_row(
             &mut r3,
             Some("Retry 1/3"),
+            false,
             40,
             ShimmerFrame { tick: 3, style },
         );
@@ -5972,6 +5997,7 @@ mod tests {
         draw_waiting_row(
             &mut plain,
             None,
+            false,
             40,
             ShimmerFrame {
                 tick: 0,
@@ -6016,6 +6042,74 @@ mod tests {
         let _ = renderer.render(&mut chat, size);
         renderer.set_shimmer_tick(3);
         assert_eq!(renderer.render(&mut chat, size), "");
+    }
+
+    #[test]
+    fn compacting_context_marks_the_estimate_and_replaces_the_retry_row() {
+        use crate::llm::Progress;
+        use crate::usage::{Estimate, Reply, Usage};
+        use shimmer::{ColorLevel, ShimmerFrame, ShimmerStyle};
+
+        let style = ShimmerStyle {
+            level: ColorLevel::TrueColor,
+            light: false,
+            accent: Some([240, 198, 116]),
+        };
+        // A pending retry never hides the compaction that is running.
+        let mut row = String::new();
+        draw_waiting_row(
+            &mut row,
+            Some("Retry 1/3"),
+            true,
+            40,
+            ShimmerFrame { tick: 0, style },
+        );
+        assert_eq!(
+            row,
+            format!(" {ACCENT}◦{BASE} {MUTED}Compacting context…{RESET}")
+        );
+
+        let usage = Usage {
+            input: Some(120_000),
+            output: Some(500),
+            total: Some(120_500),
+            cached: None,
+        };
+        let mut chat = Chat::default();
+        chat.status = Some("(Test) flash".into());
+        chat.context_window = Some(200_000);
+        chat.commit_usage(usage, Estimate::default());
+        assert!(
+            usage_details(&chat).contains("\nContext       60% (120000 / 200000)"),
+            "{}",
+            usage_details(&chat)
+        );
+
+        // Compaction replaces the active context after the answer, so the
+        // footer and the usage panel show the estimate until the next request.
+        chat.progress(Progress::Compacted {
+            before: 120_000,
+            after: 24_000,
+            post_turn: true,
+        });
+        chat.finish(Ok(Reply {
+            estimate: Estimate::default(),
+            text: "answered".into(),
+            usage,
+            effort: None,
+        }));
+        assert!(
+            usage_details(&chat).contains("\nContext       ~12% (24000 / 200000)"),
+            "{}",
+            usage_details(&chat)
+        );
+        let mut frame = String::new();
+        footer(&mut frame, &chat, 100, 24);
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(
+            plain.contains("ctx") && plain.contains("~12% / 200K"),
+            "{plain}"
+        );
     }
 
     #[test]

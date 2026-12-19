@@ -661,6 +661,13 @@ pub struct Chat {
     pub status: Option<String>,
     pub effort: Option<String>,
     pub context_window: Option<u64>,
+    /// An automatic compaction is in progress.
+    pub compacting: bool,
+    /// Estimated size of the context restored by a compaction in this turn, kept
+    /// until a later request reports actual usage.
+    compacted: Option<u64>,
+    /// The `ctx` reading is an estimate rather than the latest request's usage.
+    pub context_estimated: bool,
     pub workdir: String,
     pub usage: Usage,
     pub estimate: Estimate,
@@ -1098,7 +1105,10 @@ impl Chat {
     }
 
     pub fn has_animated_indicator(&self) -> bool {
-        self.has_running_tool() || self.is_thinking() || !self.pending_calls.is_empty()
+        self.has_running_tool()
+            || self.is_thinking()
+            || self.compacting
+            || !self.pending_calls.is_empty()
     }
 
     fn clear_pending_calls(&mut self) {
@@ -1116,6 +1126,8 @@ impl Chat {
         self.usage = usage;
         self.estimate = estimate;
         self.in_flight = SessionUsage::from_request(usage, estimate);
+        self.compacted = None;
+        self.context_estimated = false;
     }
 
     pub fn commit_usage(&mut self, usage: Usage, estimate: Estimate) {
@@ -1123,6 +1135,17 @@ impl Chat {
         self.estimate = estimate;
         self.totals.add(SessionUsage::from_request(usage, estimate));
         self.in_flight = SessionUsage::default();
+        self.compacted = None;
+        self.context_estimated = false;
+    }
+
+    /// A post-turn compaction replaces the context after the final request, so
+    /// that reply's usage still describes the context that was dropped.
+    fn restore_compacted_context(&mut self, compacted: Option<u64>) {
+        if let Some(after) = compacted {
+            self.totals.last_input = Some(after);
+            self.context_estimated = true;
+        }
     }
 
     pub fn reset_cache(&mut self) {
@@ -1159,7 +1182,27 @@ impl Chat {
             self.journal.changed(id);
         }
         match event {
-            Progress::Compaction(message) => self.retry = Some(message.to_owned()),
+            Progress::Compacting => self.compacting = true,
+            Progress::Compacted { before, after, .. } => {
+                self.compacting = false;
+                self.compacted = Some(after);
+                self.messages.push((
+                    '·',
+                    format!(
+                        "Context compacted automatically · {} → ~{} tokens",
+                        crate::config::format_context(before),
+                        crate::config::format_context(after)
+                    ),
+                ));
+            }
+            Progress::CompactionFailed(error) => {
+                self.compacting = false;
+                self.messages.push((
+                    '!',
+                    clean(&format!("Automatic context compaction failed: {error}")),
+                ));
+                self.scroll.push(Scroll::Bottom);
+            }
             Progress::Calling(calls) => {
                 // Trim trailing blank lines emitted before tool_calls (e.g.
                 // "I'll inspect...\n\n") so the streaming text keeps the same
@@ -1370,6 +1413,7 @@ impl Chat {
         // Cancellation can skip a tool's Finished event.
         self.finish_action(Some("Interrupted"), None, None);
         self.retry = None;
+        self.compacting = false;
         self.streaming.take()
     }
 
@@ -1380,7 +1424,9 @@ impl Chat {
         let partial = self.detach_turn();
         match result {
             Ok(reply) => {
+                let compacted = self.compacted.take();
                 self.commit_usage(reply.usage, reply.estimate);
+                self.restore_compacted_context(compacted);
                 self.effort = self
                     .active_effort_override()
                     .map(|level| level.as_str().to_owned())
@@ -1405,6 +1451,8 @@ impl Chat {
             }
             Err(error) => {
                 self.in_flight = SessionUsage::default();
+                let compacted = self.compacted.take();
+                self.restore_compacted_context(compacted);
                 self.messages.push(('!', clean(&error.to_string())));
                 // Return any undelivered steering messages to the composer in order.
                 while let Some(steer) = self.steers.pop() {
@@ -2705,6 +2753,97 @@ mod tests {
         assert_eq!(chat.totals.cached, Some(1_000));
         assert_eq!(chat.totals.actual_input, Some(2_000));
         assert_eq!(chat.displayed_totals(), chat.totals);
+    }
+
+    #[test]
+    fn automatic_compaction_marks_the_context_estimate_until_the_next_request() {
+        use crate::llm::Progress;
+        let mut chat = Chat {
+            status: Some("test".into()),
+            context_window: Some(200_000),
+            ..Default::default()
+        };
+        let usage = Usage {
+            input: Some(120_000),
+            output: Some(500),
+            total: Some(120_500),
+            cached: None,
+        };
+        chat.update_usage(usage, Estimate::default());
+        chat.progress(Progress::Compacting);
+        assert!(chat.compacting);
+        assert!(chat.has_animated_indicator());
+
+        // A post-turn compaction runs while the finished answer is streaming.
+        chat.append_delta("partial answer");
+        chat.progress(Progress::Compacted {
+            before: 120_000,
+            after: 24_000,
+            post_turn: true,
+        });
+        assert!(!chat.compacting);
+        assert_eq!(
+            chat.messages.last().unwrap(),
+            &(
+                '·',
+                "Context compacted automatically · 120K → ~24K tokens".to_owned()
+            )
+        );
+
+        // The reply's usage describes the context that was dropped, so the turn
+        // ends with the restored estimate instead.
+        chat.finish(Ok(Reply {
+            estimate: Estimate::default(),
+            text: "answered".into(),
+            usage,
+            effort: None,
+        }));
+        assert_eq!(chat.totals.last_input, Some(24_000));
+        assert!(chat.context_estimated);
+        assert_eq!(chat.messages[0], ('●', "answered".into()));
+
+        // The next request reports real usage, replacing the estimate.
+        chat.update_usage(
+            Usage {
+                input: Some(24_300),
+                ..usage
+            },
+            Estimate::default(),
+        );
+        assert!(!chat.context_estimated);
+        assert_eq!(chat.displayed_totals().last_input, Some(24_300));
+    }
+
+    #[test]
+    fn failed_post_turn_compaction_keeps_the_answer_in_the_transcript() {
+        use crate::llm::Progress;
+        let mut chat = Chat::default();
+        chat.append_delta("final answer");
+        chat.progress(Progress::Compacting);
+        chat.progress(Progress::Compacting);
+        chat.progress(Progress::CompactionFailed("mock failure".into()));
+        assert!(!chat.compacting);
+        assert_eq!(
+            chat.messages[1],
+            (
+                '!',
+                "Automatic context compaction failed: mock failure".to_owned()
+            )
+        );
+        chat.finish(Ok(Reply {
+            estimate: Estimate::default(),
+            text: "final answer".into(),
+            usage: Usage {
+                input: Some(1_000),
+                output: Some(20),
+                total: Some(1_020),
+                cached: None,
+            },
+            effort: None,
+        }));
+        assert_eq!(chat.messages[0], ('●', "final answer".into()));
+        assert!(!chat.context_estimated);
+        assert_eq!(chat.totals.last_input, Some(1_000));
     }
 
     #[test]

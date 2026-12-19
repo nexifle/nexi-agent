@@ -648,12 +648,20 @@ impl Llm {
             .context("Expected a message list")?
             .len();
         let compact = |body: &Value,
+                       post_turn: bool,
                        progress: &mut dyn FnMut(Progress) -> Result<()>,
                        usage: &mut dyn FnMut(Usage, u64) -> Result<()>| {
-            self.auto_compact(tools, body, prefix, mode, progress, usage)
+            let target = compact::Rewrite {
+                base: body,
+                prefix,
+                mode,
+                post_turn,
+            };
+            self.auto_compact(tools, &target, progress, usage)
         };
         if self.policy.due(tools.context.borrow().window, false) {
-            compact(&body, &mut progress, &mut on_intermediate)?;
+            compact(&body, false, &mut progress, &mut on_intermediate)
+                .context("Automatic context compaction failed")?;
         }
         let archive = |items: Vec<Value>, observations: &[context::Observation]| {
             tools.context.borrow_mut().ingest(
@@ -744,7 +752,8 @@ impl Llm {
             tools.reconcile_mcp();
             body[key].as_array_mut().unwrap().truncate(prefix);
             if continuation && self.policy.due(tools.context.borrow().window, false) {
-                compact(&body, &mut progress, &mut on_intermediate)?;
+                compact(&body, false, &mut progress, &mut on_intermediate)
+                    .context("Automatic context compaction failed")?;
             }
             continuation = true;
             let initial_steers = tools.take_steers();
@@ -888,7 +897,12 @@ impl Llm {
                     if self.policy.due(tools.context.borrow().window, true) {
                         body[key].as_array_mut().unwrap().truncate(prefix);
                         // Optional maintenance must not discard the completed answer.
-                        let _ = compact(&body, &mut progress, &mut on_intermediate);
+                        if let Err(error) =
+                            compact(&body, true, &mut progress, &mut on_intermediate)
+                            && !tools.cancelled()
+                        {
+                            progress(Progress::CompactionFailed(format!("{error:#}")))?;
+                        }
                         tools.context.borrow_mut().estimate = Some(estimate);
                     }
                     return Ok(reply);
