@@ -854,7 +854,9 @@ mod tests {
     }
 
     /// One-shot HTTP mock: answers with a minimal Chat Completions body and
-    /// records the URL it received.
+    /// records the URL it received. The user's own `mcp.toml` decides whether
+    /// MCP servers add `toolbox` and `mcp__*` tools after the built-in
+    /// catalog, so only the built-in prefix is pinned here.
     fn mock_server() -> (String, std::sync::mpsc::Receiver<String>) {
         let server = tiny_http::Server::http("127.0.0.1:0").expect("mock server binds");
         let address = server
@@ -872,8 +874,13 @@ mod tests {
                     .iter()
                     .map(|item| item["function"]["name"].as_str().unwrap())
                     .collect();
+                let builtin: Vec<_> = names
+                    .iter()
+                    .take_while(|name| **name != "toolbox" && !name.starts_with("mcp__"))
+                    .copied()
+                    .collect();
                 assert_eq!(
-                    names,
+                    builtin,
                     [
                         "read",
                         "write",
@@ -893,6 +900,13 @@ mod tests {
                         "list_models",
                         "stop_agent",
                     ]
+                );
+                let extra = &names[builtin.len()..];
+                assert!(
+                    extra
+                        .iter()
+                        .all(|name| *name == "toolbox" || name.starts_with("mcp__")),
+                    "only MCP tools may follow the built-in catalog: {extra:?}"
                 );
                 let _ = seen.send(request.url().to_owned());
                 let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
