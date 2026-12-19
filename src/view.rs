@@ -651,7 +651,7 @@ struct History {
 }
 
 fn has_padding(role: char) -> bool {
-    matches!(role, '›' | '●' | '!' | '◆')
+    matches!(role, '›' | '●' | '!' | '◆' | '·')
 }
 
 impl History {
@@ -888,9 +888,15 @@ impl History {
         (sep, rows)
     }
 
+    /// A padded block ends with a blank row. The virtual tail keeps the same
+    /// trailing blank so it never touches the composer or a popup below it.
+    fn virtual_tail_gap(&self, rows: usize) -> usize {
+        usize::from(self.padded && rows > 0)
+    }
+
     fn total_rows(&self, chat: &Chat) -> usize {
         let (sep, tail) = self.virtual_tail_count(chat);
-        self.indexed + self.extra.len() + sep + tail
+        self.indexed + self.extra.len() + sep + tail + self.virtual_tail_gap(tail)
     }
 
     fn virtual_row(&self, chat: &Chat, i: usize) -> Option<VirtualRow> {
@@ -902,7 +908,7 @@ impl History {
         }
         let row = rel - sep;
         if row >= rows {
-            return None;
+            return (row < rows + self.virtual_tail_gap(rows)).then_some(VirtualRow::Separator);
         }
         if !chat.pending_calls.is_empty() {
             Some(VirtualRow::Pending(row))
@@ -1053,7 +1059,7 @@ impl History {
         if chat.activities.contains_key(&id) {
             return self.padded && start == 0;
         }
-        if !self.padded || !matches!(mark, '●' | '!') {
+        if !self.padded || !matches!(mark, '●' | '!' | '·') {
             return false;
         }
         let text = self
@@ -1191,12 +1197,13 @@ fn draw_waiting_row(
     width: usize,
     shimmer: shimmer::ShimmerFrame,
 ) {
-    let text = if compacting {
-        Some("Compacting context…")
-    } else {
-        retry
-    };
-    if let Some(message) = text {
+    if compacting {
+        write_gutter(frame, ACCENT, spinner_glyph(shimmer));
+        shimmer::write_shimmer(frame, prefix("Compacting context…", width), shimmer);
+        frame.push_str(RESET);
+        return;
+    }
+    if let Some(message) = retry {
         write_gutter(frame, ACCENT, "◦");
         write!(frame, "{MUTED}{}{RESET}", prefix(message, width)).unwrap();
         return;
@@ -6055,19 +6062,30 @@ mod tests {
             light: false,
             accent: Some([240, 198, 116]),
         };
-        // A pending retry never hides the compaction that is running.
-        let mut row = String::new();
-        draw_waiting_row(
-            &mut row,
-            Some("Retry 1/3"),
-            true,
-            40,
-            ShimmerFrame { tick: 0, style },
+        // A pending retry never hides the compaction that is running, and the
+        // row shimmers with the spinner like Thinking….
+        let compacting = |tick| {
+            let mut row = String::new();
+            draw_waiting_row(
+                &mut row,
+                Some("Retry 1/3"),
+                true,
+                40,
+                ShimmerFrame { tick, style },
+            );
+            row
+        };
+        let row0 = compacting(0);
+        assert!(
+            row0.starts_with(&format!(" {ACCENT}{}{BASE} ", shimmer::SPINNER[0])),
+            "{row0:?}"
         );
         assert_eq!(
-            row,
-            format!(" {ACCENT}◦{BASE} {MUTED}Compacting context…{RESET}")
+            crate::team::strip_ansi(&row0),
+            format!(" {} Compacting context…", shimmer::SPINNER[0])
         );
+        // Same spinner frame, different shimmer phase: the label itself moves.
+        assert_ne!(compacting(1), compacting(11));
 
         let usage = Usage {
             input: Some(120_000),
@@ -6110,6 +6128,76 @@ mod tests {
             plain.contains("ctx") && plain.contains("~12% / 200K"),
             "{plain}"
         );
+    }
+
+    #[test]
+    fn waiting_row_ends_with_a_blank_row_so_it_never_touches_a_popup() {
+        use crate::llm::Progress;
+
+        let mut chat = Chat::default();
+        chat.status = Some("(Test) flash".into());
+        chat.waiting = true;
+        chat.messages.push(('›', "first prompt".into()));
+        chat.messages.push(('●', "answered".into()));
+        chat.progress(Progress::Compacting);
+        let mut renderer = Renderer::default();
+        let size = (100, 24);
+        let _ = renderer.render(&mut chat, size);
+        let tail = |r: &Renderer, c: &Chat| -> Vec<char> {
+            let seq: Vec<char> = (0..r.viewport.total)
+                .map(|row| r.history.line(c, row).0)
+                .collect();
+            seq[seq.len() - 2..].to_vec()
+        };
+        assert_eq!(tail(&renderer, &chat), ['…', ' ']);
+
+        // The command menu shrinks the transcript above the popup; the waiting
+        // row keeps its trailing blank row so the text never touches the menu.
+        chat.input(b"/");
+        let _ = renderer.render(&mut chat, size);
+        assert_eq!(tail(&renderer, &chat), ['…', ' ']);
+        assert!(renderer.viewport.height < 22);
+    }
+
+    #[test]
+    fn compacted_notice_keeps_a_blank_row_from_the_bubble_and_the_answer() {
+        use crate::llm::Progress;
+
+        let mut chat = Chat::default();
+        chat.status = Some("(Test) flash".into());
+        chat.messages.push(('›', "first prompt".into()));
+        chat.messages.push(('●', "first answer".into()));
+        chat.messages.push(('›', "second prompt".into()));
+        chat.progress(Progress::Compacted {
+            before: 65_000,
+            after: 5_611,
+            post_turn: false,
+        });
+        chat.messages.push(('●', "second answer".into()));
+        let mut renderer = Renderer::default();
+        let _ = renderer.render(&mut chat, (100, 30));
+        let lines: Vec<(char, &str)> = (0..renderer.viewport.total)
+            .map(|row| renderer.history.line(&chat, row))
+            .collect();
+        let notice = lines
+            .iter()
+            .position(|(_, text)| text.starts_with("Context compacted automatically"))
+            .expect("compacted notice row");
+        let prompt = lines
+            .iter()
+            .position(|(_, text)| *text == "second prompt")
+            .expect("user bubble row");
+        let answer = lines
+            .iter()
+            .position(|(_, text)| *text == "second answer")
+            .expect("answer row");
+        assert_eq!(lines[notice].0, '·');
+        // The user's tinted bottom padding plus the notice's own leading pad
+        // leave a base-background blank row between the bubble and the notice.
+        assert!(notice >= prompt + 3, "{:?}", &lines[prompt..=notice]);
+        assert!(lines[notice - 1] == (' ', "") && lines[notice - 2] == (' ', ""));
+        assert_eq!(answer, notice + 2);
+        assert_eq!(lines[notice + 1], (' ', ""));
     }
 
     #[test]
@@ -6456,7 +6544,7 @@ mod tests {
                 .map(|row| r.history.line(c, row).0)
                 .collect()
         };
-        assert_eq!(single_marks(&renderer, &chat), " ›  ◆ …");
+        assert_eq!(single_marks(&renderer, &chat), " ›  ◆ … ");
 
         // Single completed action + 1 pending expands cleanly from 1 row to 3 (header + 2 rows).
         chat.progress(Progress::Calling(vec![call(0, "exec", "cargo check", 32)]));
@@ -6683,7 +6771,7 @@ mod tests {
             // Superseded after Calling drops the trimmed tail cleanly with no panic or stray rows.
             streaming.progress(Progress::Superseded);
             let _ = sr.render(&mut streaming, size);
-            assert_eq!(marks(&sr, &streaming), " ›  …");
+            assert_eq!(marks(&sr, &streaming), " ›  … ");
         }
 
         // Whitespace-only streaming "\n\n" after a user bubble leaves no stray ● or double gap.
@@ -6695,11 +6783,11 @@ mod tests {
         let _ = ur.render(&mut after_user, size);
         after_user.progress(Progress::Calling(vec![sample_call()]));
         let _ = ur.render(&mut after_user, size);
-        assert_eq!(marks(&ur, &after_user), " ›  ◆");
+        assert_eq!(marks(&ur, &after_user), " ›  ◆ ");
         assert_eq!(after_user.messages.len(), 1);
         after_user.progress(Progress::Retrying("retry".into()));
         let _ = ur.render(&mut after_user, size);
-        assert_eq!(marks(&ur, &after_user), " ›  …");
+        assert_eq!(marks(&ur, &after_user), " ›  … ");
 
         // Whitespace-only streaming "\n\n" after a prior activity rewinds to restore its
         // trailing sentinel and merges pending calls directly into it.
