@@ -11,7 +11,7 @@ const SEGMENT: usize = 10 * 1024 * 1024;
 const SEGMENTS: usize = 10;
 const PREVIEW: usize = 256 * 1024;
 /// Default byte cap for one model-facing command result.
-pub const READ_LIMIT: usize = 32 * 1024;
+pub const READ_LIMIT: usize = 16 * 1024;
 /// Smallest configured cap: below this a result cannot carry both ends and
 /// its own metadata.
 pub const MIN_OUTPUT_LIMIT: usize = 4 * 1024;

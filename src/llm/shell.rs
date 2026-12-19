@@ -522,12 +522,30 @@ mod tests {
         let last = page(json!({"command_id":id, "tail":true, "limit":3}));
         assert_eq!(header(&last)["offset"], 40000);
         assert_eq!(last.content().lines().nth(1), Some("end"));
-        let gap = page(json!({"command_id":id, "offset":next_offset, "limit":omitted}));
-        assert_eq!(header(&gap)["next_offset"], tail_offset);
-        assert!(gap.content().lines().nth(1).unwrap().starts_with('0'));
+        // The gap is paged by offset, and the pages meet the tail exactly.
+        let mut offset = next_offset;
+        let mut gap = String::new();
+        while offset < tail_offset {
+            let limit = (tail_offset - offset).min(READ_LIMIT);
+            let chunk = page(json!({"command_id":id, "offset":offset, "limit":limit}));
+            assert!(!chunk.is_error(), "{}", chunk.content());
+            let body = chunk.content().split_once('\n').unwrap().1;
+            gap.push_str(body.split("\n[Output truncated").next().unwrap());
+            offset = header(&chunk)["next_offset"].as_u64().unwrap() as usize;
+        }
+        assert_eq!(offset, tail_offset);
+        assert_eq!(gap.len(), omitted);
+        assert!(gap.bytes().all(|b| b == b'0'));
+        // One page cannot exceed the configured cap.
+        assert!(page(json!({"command_id":id, "offset":next_offset, "limit":omitted})).is_error());
+        // One default page from next_offset advances by the cap, not to the end.
         let next = page(json!({"command_id":id, "offset":next_offset}));
-        assert_eq!(header(&next)["next_offset"], 40003);
-        assert!(next.content().lines().nth(1).unwrap().ends_with("end"));
+        assert_eq!(header(&next)["next_offset"], next_offset + READ_LIMIT);
+        // The last page of the log ends with the command's last byte.
+        let total = info["total"].as_u64().unwrap() as usize;
+        let end = page(json!({"command_id":id, "offset":total - READ_LIMIT}));
+        assert_eq!(header(&end)["next_offset"], total);
+        assert!(end.content().lines().nth(1).unwrap().ends_with("end"));
         assert!(page(json!({"command_id":id,"limit":0})).is_error());
     }
 
