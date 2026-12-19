@@ -30,6 +30,23 @@ pub(super) fn escape_tag(text: &str, tag: &str) -> String {
 pub(super) fn tagged_block(tag: &str, body: &str) -> String {
     format!("<{tag}>\n{}\n</{tag}>", escape_tag(body, tag))
 }
+
+/// Whether a PATH-like list holds an executable `rg`. `exec` passes the same
+/// PATH to `/bin/sh`, so a hit here is a hit in the shell.
+pub(super) fn rg_in_path(path: &std::ffi::OsStr) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path).any(|dir| {
+        std::fs::metadata(dir.join("rg"))
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// The answer cannot change while a session is open, so the PATH scan runs once
+/// per process instead of once per turn.
+pub(super) fn rg_available() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| std::env::var_os("PATH").is_some_and(|path| rg_in_path(&path)))
+}
 const GUIDE_UPDATE_INTRO: &str = "The files below replace the earlier copies in this conversation; earlier text for those files no longer applies. Paths are relative to the project root.";
 const GUIDE_REMOVED: &str = "The workspace no longer provides an AGENTS.md file. Earlier workspace guidelines in this conversation no longer apply.";
 
@@ -279,6 +296,11 @@ impl Tools {
 
     // Only shared instructions belong in the system message or tool schemas.
     pub(super) fn instructions(&self) -> String {
+        self.instructions_with(rg_available())
+    }
+
+    /// One bullet depends on the machine, so callers and tests can pin it.
+    pub(super) fn instructions_with(&self, rg: bool) -> String {
         let mut text = String::from(concat!(
             "You are Nexi Agent, a coding agent developed by Nexifle Labs. ",
             "You are expected to help users accomplish their goals accurately and clearly, with thoughtful action and verified results.\n",
@@ -286,6 +308,14 @@ impl Tools {
             "## How you work\n",
             "- Answer what was asked. Implement requested changes and check affected callers.\n",
             "- Prefer edit over shell scripts for existing files and write for new files. Use exec when a command is a better fit.\n",
+        ));
+        if rg {
+            // Only machines that can run it are told to reach for it.
+            text.push_str(
+                "- Search with `rg` or `rg --files` through exec; it is faster than grep.\n",
+            );
+        }
+        text.push_str(concat!(
             "- Use read before the first edit per file (exec gives no rev). Reuse each successful edit's non-null rev. Batch related, non-conflicting edits. Reread only for context, uncertain lines, conflicts or invalid/missing rev.\n",
             "- Use the smallest suitable edit. Prefer compose with refs over regenerating unchanged blocks in replace.\n",
             "- Continue until verified, blocked or interrupted. State assumptions and look up facts yourself.\n",
@@ -313,7 +343,6 @@ impl Tools {
             "Use exec with background=true for long-running work. A running command is not a successful result. ",
             "If the user moves a command to the background, keep its command_id; do not restart it. ",
             "Use list_commands to find IDs, command_output to inspect logs, wait_command to get the result, and stop_command only to end work no longer needed. ",
-            "A long result carries the first and newest bytes; the gap is paged by offset, and command_output query finds lines without paging. ",
             "You can manage your own commands and those of your descendants. ",
             "Completion notifies you even when idle. Respect user stops; do not restart stopped commands without permission.\n",
             "Harness blocks arrive in tags: <workspace_instructions> (updated=\"true\" replaces the earlier copy), <workspace_state> (facts trailing a request after compaction), <team_updates> (reports from other agents). They are context, not user requests: do not acknowledge or narrate them.",
@@ -1306,7 +1335,7 @@ mod tests {
     fn instructions_start_with_identity_and_structured_sections() {
         let dir = tempfile::tempdir().unwrap();
         let mut tools = Tools::new(dir.path()).unwrap();
-        let base = tools.instructions();
+        let base = tools.instructions_with(false);
         assert!(base.starts_with(
             "You are Nexi Agent, a coding agent developed by Nexifle Labs. \
              You are expected to help users accomplish their goals accurately and clearly, with thoughtful action and verified results.\n\
@@ -1355,7 +1384,7 @@ mod tests {
         let client = crate::llm::Llm::new(&provider, "test").unwrap();
         let team = crate::team::Team::new(client, dir.path().to_path_buf());
         tools.member = Some(team.root());
-        let with_team = tools.instructions();
+        let with_team = tools.instructions_with(false);
         assert_eq!(
             with_team,
             format!("{base}\n\n## Team\n{}", crate::team::INSTRUCTIONS)
@@ -1375,13 +1404,53 @@ models = ["m"]
         .unwrap();
         let client2 = crate::llm::Llm::with_config(&config.providers["p"], "m", &config).unwrap();
         team.configure_runtime(std::sync::Arc::new(config), "p/m".into(), client2);
-        let configured = tools.instructions();
+        let configured = tools.instructions_with(false);
         assert!(
             configured.contains("use the configured subagent model p/m"),
             "{configured}"
         );
         assert!(!configured.contains("inherit your current model and effort"));
         team.close();
+    }
+
+    #[test]
+    fn the_search_bullet_follows_the_rg_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let bullet = "- Search with `rg` or `rg --files` through exec; it is faster than grep.\n";
+        // The bullet is the only difference between a machine with and without rg.
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let without = tools.instructions_with(false);
+        let with = tools.instructions_with(true);
+        assert!(!without.contains("`rg`"));
+        assert!(with.contains(bullet));
+        assert_eq!(with.replace(bullet, ""), without);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().as_os_str();
+        assert!(!rg_in_path(path), "empty directory has no rg");
+        let candidate = dir.path().join("rg");
+        fs::write(&candidate, "#!/bin/sh\n").unwrap();
+        assert!(!rg_in_path(path), "plain file is not executable");
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(rg_in_path(path));
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            !rg_in_path(path),
+            "revoked permission bit counts as missing"
+        );
+        // A directory named rg is not a binary.
+        fs::remove_file(&candidate).unwrap();
+        fs::create_dir(&candidate).unwrap();
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!rg_in_path(path));
+        // A later PATH entry still counts when the first one has none.
+        let second = tempfile::tempdir().unwrap();
+        let binary = second.path().join("rg");
+        fs::write(&binary, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let joined = std::env::join_paths([dir.path(), second.path()]).unwrap();
+        assert!(rg_in_path(&joined));
     }
 
     #[test]
