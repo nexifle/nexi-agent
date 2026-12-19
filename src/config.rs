@@ -700,6 +700,21 @@ fn format_window_size(tokens: u64) -> String {
     }
 }
 
+/// Context window size for compact labels: `1M`, `200K`, `128K`, `2,048`.
+///
+/// Whole millions and whole thousands use the short form, anything else keeps
+/// the exact number with thousands separators. Shared by the model picker and
+/// the composer context meter so both read the same size for a model.
+pub(crate) fn format_context(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{}M", tokens / 1_000_000)
+    } else if tokens >= 1_000 && tokens.is_multiple_of(1_000) {
+        format!("{}K", tokens / 1_000)
+    } else {
+        format_grouped(tokens)
+    }
+}
+
 /// Smallest active token count satisfying `active * 100 >= hard_cap * percent`,
 /// matching `llm::compact::Policy::due`.
 fn post_turn_trigger(hard_cap: u64, percent: u8) -> u64 {

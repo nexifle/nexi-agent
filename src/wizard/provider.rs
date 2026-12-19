@@ -23,7 +23,8 @@ use super::components::{
 use super::{Key, Page, Wizard, row_line, row_line_aligned};
 use crate::config::{
     Advanced, Budget, Capabilities, Compatibility, Config, Effort, EffortValue, Modality,
-    ModelSettings, Pricing, Provider, RequestFormat, Thinking, Tristate, validate_base_url,
+    ModelSettings, Pricing, Provider, RequestFormat, Thinking, Tristate, format_context,
+    validate_base_url,
 };
 use crate::llm::Api;
 use crate::view::shimmer::spinner;
@@ -931,33 +932,6 @@ pub(crate) fn parse_metadata(map: &serde_json::Map<String, Value>) -> ModelMetad
         tool_calling: (!supported.is_empty()).then(|| supported.contains(&"tools")),
         reasoning: supported.contains(&"reasoning"),
     }
-}
-
-/// Context size for a row column: `1M`, `200K`, `128K`, `2,048`.
-///
-/// Whole millions and whole thousands use the short form, anything else keeps
-/// the exact number with thousands separators.
-fn format_context(context: u64) -> String {
-    if context >= 1_000_000 {
-        format!("{}M", context / 1_000_000)
-    } else if context >= 1_000 && context.is_multiple_of(1_000) {
-        format!("{}K", context / 1_000)
-    } else {
-        thousands(context)
-    }
-}
-
-/// `2048` → `2,048`.
-fn thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
 }
 
 /// Read-only viewport of a [`MultiSelect`] (`components::MultiSelect::view`

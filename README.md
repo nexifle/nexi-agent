@@ -517,7 +517,7 @@ The composer shows the active provider and model, thinking effort, and usage bel
 
 | Indicator | Meaning |
 | --- | --- |
-| `ctx` | Most recent provider-reported input divided by configured model capacity, capped at 100%. Shows `—` when the configured model has a context window and no provider reading yet. |
+| `ctx` | Most recent provider-reported input divided by configured model capacity, capped at 100%, followed by that capacity (`ctx 41.1% / 200K`). Shows `—` when the configured model has a context window and no provider reading yet. The size uses the same short form as the model list (`1M`, `200K`, `2,048`) and follows the active model when it changes. |
 | `↑` / `↓` | Cumulative input and output tokens across all `supervisor` requests in the session (including resubmitted history and the active in-flight request) |
 | `tokens` | Cumulative `↑ + ↓` tokens for the session |
 | `tok/s` | Latest request’s average output tokens per second from the first to the latest output update. Hidden for streams shorter than 50 ms. |
@@ -525,6 +525,8 @@ The composer shows the active provider and model, thinking effort, and usage bel
 | `hit` | Share of completed requests with at least one cached input token |
 
 While streaming, `ctx` stays at the last reported input count until the provider supplies a new one. Output and local estimates never increase this percentage. Automatic compaction uses its own budget, which includes output and tool results.
+
+The model row shows the context window only while the full model label and effort still fit beside it. On narrow panes `ctx` moves to the usage row, where the window size appears only if it does not displace a token count, rate, or cache reading.
 
 Each tool follow-up, steer, or mail-superseded round starts a new request. `↑`, `↓`, and `tokens` accumulate across turns and compactions, persist across `/resume`, and reset on `/new` or `/clear`. Switching provider, endpoint, protocol, or model resets the context and cache readings while preserving session token totals.
 

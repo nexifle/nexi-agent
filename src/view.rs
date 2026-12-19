@@ -310,25 +310,43 @@ fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: 
     let width = cols - 2 * margin;
     let totals = chat.displayed_totals();
     let ratio = context_ratio(chat);
-    let context = ratio
-        .map(|ratio| format!("ctx {}%", decimal(ratio * 100.0)))
-        .or_else(|| {
-            chat.context_window
-                .filter(|&n| n > 0)
-                .map(|_| "ctx —".into())
-        });
-    let context = context.as_deref().unwrap_or("");
+    let percent = ratio.map(|ratio| format!("{}%", decimal(ratio * 100.0)));
+    // Context window of the active model, appended to the `ctx` reading.
+    let window = chat
+        .context_window
+        .filter(|&n| n > 0)
+        .map(|n| format!(" / {}", crate::config::format_context(n)))
+        .unwrap_or_default();
+    let context_value = match (&percent, window.is_empty()) {
+        (Some(percent), _) => percent.as_str(),
+        (None, false) => "—",
+        (None, true) => "",
+    };
     let wide = width >= 54;
-    let context_top = if wide || height == 1 { context } else { "" };
+    let context_top = if (wide || height == 1) && !context_value.is_empty() {
+        format!("ctx {context_value}")
+    } else {
+        String::new()
+    };
     let context_space = context_top.width() + usize::from(!context_top.is_empty()) * 2;
     let effort = effort_label(chat)
         .map(|effort| compact(&effort, width.saturating_sub(context_space + 4).min(12)));
     let effort = effort.as_deref().unwrap_or("");
     let gap = if effort.is_empty() { 0 } else { 2 };
-    let model = model_label(
-        chat.status.as_deref().unwrap_or("local"),
-        width.saturating_sub(context_space + effort.width() + gap),
-    );
+    let status = chat.status.as_deref().unwrap_or("local");
+    let model_budget = width.saturating_sub(context_space + effort.width() + gap);
+    let model = model_label(status, model_budget);
+    // The model label and effort claim the row first: the window size joins the
+    // context reading only while the full label still fits beside it.
+    let window_top = if !context_top.is_empty()
+        && status_text(status).width() + window.width() <= model_budget
+    {
+        window.as_str()
+    } else {
+        ""
+    };
+    let context_top = format!("{context_top}{window_top}");
+    let context_space = context_top.width() + usize::from(!context_top.is_empty()) * 2;
     write!(frame, "\x1b[{top};1H{BASE}\x1b[K{:margin$}", "").unwrap();
     let (provider, name) = model_parts(&model);
     if let Some(provider) = provider {
@@ -341,7 +359,7 @@ fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: 
         let room = width.saturating_sub(model.width() + effort.width() + gap + context_space);
         if room > METER_WIDTH
             && let Some(ratio) = ratio
-            && let Some(percent) = context_top.strip_prefix("ctx ")
+            && let Some(percent) = percent.as_deref()
         {
             let col = col - METER_WIDTH - 1;
             let filled = (ratio * METER_WIDTH as f64).round() as usize;
@@ -349,7 +367,7 @@ fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: 
             frame.extend(std::iter::repeat_n('█', filled));
             frame.push_str(SECONDARY);
             frame.extend(std::iter::repeat_n('░', METER_WIDTH - filled));
-            write!(frame, " {VALUE}{percent}").unwrap();
+            write!(frame, " {VALUE}{percent}{SECONDARY}{window_top}").unwrap();
         } else {
             write!(frame, "\x1b[{col}G{context_top}").unwrap();
         }
@@ -360,10 +378,55 @@ fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: 
         return;
     }
 
+    // Narrow panes move `ctx` to the count row, where the window size rides
+    // along only while every other field still fits.
+    let ctx_on_row = !wide && !context_value.is_empty();
+    let ctx_row = stats_row(
+        chat,
+        totals,
+        ctx_on_row.then_some((context_value, "")),
+        width,
+    );
+    let with_window = (ctx_on_row && !window.is_empty())
+        .then(|| stats_row(chat, totals, Some((context_value, window.as_str())), width));
+    // The window size stays only when it costs nothing else: every field of the
+    // plain row remains and the total keeps its full text.
+    let keeps_row = |full: &(Vec<Stat>, Vec<Stat>, bool)| {
+        full.0.len() == ctx_row.0.len()
+            && full.1.len() == ctx_row.1.len()
+            && full.0.last().map(|field| (&field.value, &field.suffix))
+                == ctx_row.0.last().map(|field| (&field.value, &field.suffix))
+    };
+    let (left, right, dots) = match with_window {
+        Some(full) if keeps_row(&full) => full,
+        _ => ctx_row,
+    };
+
+    write!(frame, "\x1b[{};1H{BASE}\x1b[K{:margin$}", top + 1, "").unwrap();
+    draw_stat_group(frame, &left, dots);
+    if !right.is_empty() {
+        let gap = if dots { 3 } else { 2 };
+        let right_width = right.iter().map(Stat::width).sum::<usize>() + (right.len() - 1) * gap;
+        let col = cols + 1 - margin - right_width;
+        write!(frame, "\x1b[{col}G").unwrap();
+        draw_stat_group(frame, &right, dots);
+    }
+    frame.push_str(RESET);
+}
+
+/// Second stats row: session counts on the left, live rates on the right. The
+/// `ctx` field carries its own value and optional window note so the note can
+/// be dropped without touching the rest of the row.
+fn stats_row(
+    chat: &Chat,
+    totals: crate::usage::SessionUsage,
+    ctx: Option<(&str, &str)>,
+    width: usize,
+) -> (Vec<Stat>, Vec<Stat>, bool) {
     let mut left = Vec::new();
     let mut right = Vec::new();
-    if !wide && let Some(percent) = context.strip_prefix("ctx ") {
-        right.push(Stat::new("ctx ", percent.into(), ""));
+    if let Some((value, note)) = ctx {
+        right.push(Stat::new("ctx ", value.to_owned(), note));
     }
     let mut total = totals.total().map(|n| {
         let amount = marked(tokens(n), totals.total_estimated());
@@ -374,7 +437,7 @@ fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: 
     if let Some(total) = &mut total {
         let budget = width.saturating_sub(context_width + usize::from(context_width != 0) * 2);
         if total.width() > budget {
-            total.suffix = "";
+            total.suffix.clear();
             total.value = compact(&total.value, budget);
         }
         total.value_style = STRONG;
@@ -406,35 +469,25 @@ fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: 
             push_stat(&mut right, field, &mut used, width);
         }
     }
-
     let separators = left.len().saturating_sub(1) + right.len().saturating_sub(1);
     let dots = used + separators <= width;
-    write!(frame, "\x1b[{};1H{BASE}\x1b[K{:margin$}", top + 1, "").unwrap();
-    draw_stat_group(frame, &left, dots);
-    if !right.is_empty() {
-        let gap = if dots { 3 } else { 2 };
-        let right_width = right.iter().map(Stat::width).sum::<usize>() + (right.len() - 1) * gap;
-        let col = cols + 1 - margin - right_width;
-        write!(frame, "\x1b[{col}G").unwrap();
-        draw_stat_group(frame, &right, dots);
-    }
-    frame.push_str(RESET);
+    (left, right, dots)
 }
 
 struct Stat {
     label: &'static str,
     value: String,
-    suffix: &'static str,
+    suffix: String,
     label_style: &'static str,
     value_style: &'static str,
 }
 
 impl Stat {
-    fn new(label: &'static str, value: String, suffix: &'static str) -> Self {
+    fn new(label: &'static str, value: String, suffix: impl Into<String>) -> Self {
         Self {
             label,
             value,
-            suffix,
+            suffix: suffix.into(),
             label_style: SECONDARY,
             value_style: VALUE,
         }
@@ -3324,9 +3377,12 @@ mod tests {
         assert!(populated.contains(&format!(
             "\x1b[24;1H{BASE}\x1b[K  {ACCENT}↑ {VALUE}500{SECONDARY} · {COMMAND}↓ {VALUE}20{SECONDARY} · {STRONG}520{SECONDARY} tokens"
         )));
-        assert!(populated.contains(&format!(
-            "\x1b[63Gctx {ACCENT}██{SECONDARY}░░░░░░ {VALUE}25%"
-        )));
+        assert!(
+            populated.contains(&format!(
+                "\x1b[58Gctx {ACCENT}██{SECONDARY}░░░░░░ {VALUE}25%{SECONDARY} / 2K"
+            )),
+            "{populated:?}"
+        );
         assert!(populated.contains(&format!(
             "\x1b[59G{SECONDARY}cache {VALUE}60%{SECONDARY} · {SECONDARY}hit {VALUE}100%"
         )));
@@ -3337,6 +3393,8 @@ mod tests {
         assert!(narrow.contains("Review Model"));
         assert!(narrow.contains("ctx 25%"));
         assert!(narrow.contains("520 tokens"));
+        // The pane is too narrow for the window size without dropping a count.
+        assert!(!narrow.contains("2K"), "{narrow}");
         assert!(!narrow.contains('░'));
 
         chat.input(b"/new\r");
@@ -3483,11 +3541,72 @@ mod tests {
         assert!(plain.contains("(Provider) claude-sonnet-4-profile  default"));
         assert!(plain.contains("ctx 50%"));
         assert!(!plain.contains(['█', '░']));
+        // The window size costs room the model label needs more.
+        assert!(!plain.contains("/ 200"), "{plain}");
         frame.clear();
         footer(&mut frame, &chat, 72, 24);
         let plain = crate::team::strip_ansi(&frame);
         assert!(plain.contains("(Provider) claude-sonnet-4-profile  default"));
-        assert!(plain.contains("ctx ████░░░░ 50%"));
+        assert!(plain.contains("ctx ████░░░░ 50% / 200"), "{plain}");
+    }
+
+    #[test]
+    fn context_window_size_rides_with_the_context_reading() {
+        let mut chat = Chat::default();
+        chat.status = Some("(Riksa) deepseek-v4.1-flash".into());
+        chat.context_window = Some(200_000);
+        let mut frame = String::new();
+        footer(&mut frame, &chat, 80, 24);
+        let plain = crate::team::strip_ansi(&frame);
+        // The window is shown before the provider reports any input.
+        assert!(plain.contains("ctx — / 200K"), "{plain}");
+
+        chat.commit_usage(
+            crate::usage::Usage {
+                input: Some(82_800),
+                output: Some(400),
+                total: Some(83_200),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        frame.clear();
+        footer(&mut frame, &chat, 100, 24);
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains("ctx ███░░░░░ 41.4% / 200K"), "{plain}");
+
+        // A model without a configured window has nothing to show.
+        chat.context_window = None;
+        frame.clear();
+        footer(&mut frame, &chat, 100, 24);
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(!plain.contains("ctx"), "{plain}");
+    }
+
+    #[test]
+    fn context_window_size_joins_the_narrow_ctx_stat_when_it_fits() {
+        let mut chat = Chat::default();
+        chat.context_window = Some(2_000);
+        chat.commit_usage(
+            crate::usage::Usage {
+                input: Some(500),
+                output: Some(20),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let mut frame = String::new();
+        footer(&mut frame, &chat, 50, 24);
+        let plain = crate::team::strip_ansi(&frame);
+        assert!(plain.contains("ctx 25% / 2K"), "{plain}");
+        frame.clear();
+        footer(&mut frame, &chat, 40, 24);
+        let plain = crate::team::strip_ansi(&frame);
+        // Dropping the count would cost more than the window size is worth.
+        assert!(
+            plain.contains("ctx 25%") && !plain.contains("/ 2K"),
+            "{plain}"
+        );
     }
 
     #[test]
