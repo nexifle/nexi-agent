@@ -1,3 +1,5 @@
+#[path = "storage/migrate.rs"]
+pub(crate) mod migrate;
 #[path = "storage/record.rs"]
 pub mod record;
 use anyhow::{Context, Result, ensure};
@@ -7,7 +9,10 @@ use std::{
     env,
     fs::{self, DirBuilder, OpenOptions},
     io::BufWriter,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -29,6 +34,8 @@ impl Drop for SessionLock {
 #[derive(Clone)]
 pub struct SessionDir {
     lock: std::sync::Arc<std::sync::Mutex<Option<SessionLock>>>,
+    project: PathBuf,
+    cwd: PathBuf,
     path: PathBuf,
     images: usize,
 }
@@ -43,15 +50,26 @@ impl SessionDir {
             .context("Could not determine the home directory")?
             .join(ROOT)
             .join("sessions");
-        Ok(Self::pending(&root, Local::now().date_naive()))
+        let today = Local::now().date_naive();
+        migrate::run(&root);
+        Ok(Self::pending_for(&root, &env::current_dir()?, today))
     }
 
+    #[cfg(test)]
     pub(crate) fn pending(root: &Path, today: NaiveDate) -> Self {
+        let cwd = env::current_dir().unwrap_or_default();
+        Self::pending_for(root, &cwd, today)
+    }
+
+    fn pending_for(root: &Path, cwd: &Path, today: NaiveDate) -> Self {
         cleanup(root, today);
+        let project = root.join(project_key(cwd));
         Self {
-            path: root
+            path: project
                 .join(today.to_string())
                 .join(Uuid::new_v4().to_string()),
+            project,
+            cwd: cwd.to_owned(),
             lock: Default::default(),
             images: 0,
         }
@@ -70,6 +88,7 @@ impl SessionDir {
                 .create(&self.path)
                 .with_context(|| format!("Failed to create session at {}", self.path.display()))?;
             *lock = Some(Self::acquire_lock(&self.path)?);
+            migrate::write_project_file(&self.project, &self.cwd);
         }
         Ok(&self.path)
     }
@@ -119,34 +138,108 @@ impl SessionDir {
     }
 }
 
-// Never follow date/UUID symlinks. remove_dir checks emptiness atomically,
-// so a concurrent writer cannot lose a file during startup cleanup.
+// Never follow project/date/UUID symlinks. remove_dir checks emptiness
+// atomically, so a concurrent writer cannot lose a file during startup
+// cleanup. Folders written before the per-project layout are pruned too.
 fn cleanup(root: &Path, today: NaiveDate) {
-    let Ok(days) = fs::read_dir(root) else { return };
-    for day in days.flatten() {
-        if !day.file_type().is_ok_and(|t| t.is_dir()) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let name = day.file_name();
-        let Some(date) = name.to_str().and_then(|s| s.parse::<NaiveDate>().ok()) else {
-            continue;
-        };
-        if name != date.to_string().as_str() || (today - date).num_days() < 7 {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|s| parse_day(s).is_some()) {
+            prune_day(&entry.path(), today);
+            let _ = fs::remove_dir(entry.path());
             continue;
         }
-        let Ok(entries) = fs::read_dir(day.path()) else {
+        let Ok(days) = fs::read_dir(entry.path()) else {
             continue;
         };
-        for dir in entries.flatten() {
-            let name = dir.file_name();
-            if dir.file_type().is_ok_and(|t| t.is_dir())
-                && name.len() == 36
-                && name.to_str().is_some_and(|s| Uuid::parse_str(s).is_ok())
+        for day in days.flatten() {
+            if !day.file_type().is_ok_and(|t| t.is_dir())
+                || !day
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|s| parse_day(s).is_some())
             {
-                let _ = fs::remove_dir(dir.path());
+                continue;
             }
+            prune_day(&day.path(), today);
+            let _ = fs::remove_dir(day.path());
+        }
+        // Project folders stay: they carry the working directory marker.
+    }
+}
+
+// A calendar date spelled the one way chrono writes it.
+fn parse_day(name: &str) -> Option<NaiveDate> {
+    let date = name.parse::<NaiveDate>().ok()?;
+    (date.to_string() == name).then_some(date)
+}
+
+fn prune_day(day: &Path, today: NaiveDate) {
+    let Some(date) = day.file_name().and_then(|n| n.to_str()).and_then(parse_day) else {
+        return;
+    };
+    if (today - date).num_days() < 7 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(day) else {
+        return;
+    };
+    for dir in entries.flatten() {
+        let name = dir.file_name();
+        if dir.file_type().is_ok_and(|t| t.is_dir())
+            && name.len() == 36
+            && name.to_str().is_some_and(|s| Uuid::parse_str(s).is_ok())
+        {
+            let _ = fs::remove_dir(dir.path());
         }
     }
+}
+
+/// Folder name for the project a session was started in: a readable part of
+/// the directory name plus a digest of the absolute path, so projects that
+/// share a name never share a folder. Never decode it back into a path.
+pub fn project_key(cwd: &Path) -> String {
+    let path = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let name = path
+        .file_name()
+        .map(|n| clean_component(&n.to_string_lossy()))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "project".to_owned());
+    let digest = ring::digest::digest(&ring::digest::SHA256, path.as_os_str().as_bytes());
+    let hash: String = digest
+        .as_ref()
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{name}-{hash}")
+}
+
+fn clean_component(raw: &str) -> String {
+    let mut name = String::new();
+    for ch in raw.chars().take(32) {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            name.push(ch);
+        } else if !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    name.trim_matches(&['-', '.'][..]).to_owned()
+}
+
+/// A session records the working directory it was started in. Treat paths that
+/// reach the same directory through a symlink as the same project.
+pub fn same_directory(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -227,20 +320,18 @@ impl SessionDir {
 
     pub fn list(&self) -> Result<Vec<Summary>> {
         use std::io::{BufRead, BufReader};
-        let cwd = env::current_dir()?;
         let mut list = Vec::new();
-        let days = match fs::read_dir(self.path.parent().unwrap().parent().unwrap()) {
+        let days = match fs::read_dir(&self.project) {
             Ok(days) => days,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(list),
             Err(e) => return Err(e.into()),
         };
         for day in days.flatten() {
             if !day.file_type()?.is_dir()
-                || day
+                || !day
                     .file_name()
-                    .to_string_lossy()
-                    .parse::<NaiveDate>()
-                    .is_err()
+                    .to_str()
+                    .is_some_and(|name| parse_day(name).is_some())
             {
                 continue;
             }
@@ -273,7 +364,7 @@ impl SessionDir {
                     continue;
                 };
                 if let Ok(mut info) = serde_json::from_str::<Summary>(&line)
-                    && info.cwd == cwd
+                    && same_directory(&info.cwd, &self.cwd)
                     && info.messages > 0
                 {
                     info.path = dir.path();
@@ -321,8 +412,14 @@ impl SessionDir {
             })
             .max()
             .unwrap_or_default();
+        let project = path
+            .parent()
+            .and_then(Path::parent)
+            .map_or_else(PathBuf::new, Path::to_path_buf);
         Ok(Self {
             path,
+            project,
+            cwd: env::current_dir().unwrap_or_default(),
             images,
             lock: std::sync::Mutex::new(Some(lock)).into(),
         })
@@ -369,7 +466,7 @@ mod tests {
         fs::write(&saved, "keep").unwrap();
         let recent = create(old.succ_opt().unwrap());
         let other = root.join(old.to_string()).join("unrelated");
-        fs::create_dir(&other).unwrap();
+        fs::create_dir_all(&other).unwrap();
         let outside = temp.path().join("other").join(Uuid::new_v4().to_string());
         fs::create_dir_all(&outside).unwrap();
         symlink(outside.parent().unwrap(), root.join("2020-01-01")).unwrap();
@@ -377,7 +474,10 @@ mod tests {
         assert!(!empty.path.exists());
         assert!(recent.path.is_dir() && other.is_dir() && outside.is_dir());
         assert_eq!(fs::read_to_string(&saved).unwrap(), "keep");
-        assert_eq!(a.path.parent().unwrap(), root.join("2026-01-05"));
+        assert_eq!(a.path.parent().unwrap(), a.project.join("2026-01-05"));
+        assert_eq!(a.project.parent().unwrap(), root);
+        assert_eq!(a.project, root.join(project_key(&a.cwd)));
+        assert!(a.project.join("project.json").is_file());
         assert_eq!(
             Uuid::parse_str(a.path.file_name().unwrap().to_str().unwrap())
                 .unwrap()
@@ -418,5 +518,225 @@ mod tests {
         }
         cleanup(temp.path(), today + chrono::Days::new(8));
         assert_eq!(fs::read_dir(session.path).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn new_sessions_live_under_their_project_and_date() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let project = temp.path().join("work").join("nexi-agent");
+        fs::create_dir_all(&project).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let dir = SessionDir::pending_for(&root, &project, today);
+        let path = dir.writable_path().unwrap().to_owned();
+        assert_eq!(
+            path.parent().unwrap(),
+            root.join(project_key(&project)).join("2026-01-05")
+        );
+        assert_eq!(dir.project, root.join(project_key(&project)));
+        let marker = dir.project.join("project.json");
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(
+            json["cwd"],
+            serde_json::json!(fs::canonicalize(&project).unwrap())
+        );
+        assert_eq!(
+            fs::metadata(&marker).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+
+    #[test]
+    fn project_folders_stay_readable_unique_and_follow_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let one = temp.path().join("one").join("repo");
+        let two = temp.path().join("two").join("repo");
+        fs::create_dir_all(&one).unwrap();
+        fs::create_dir_all(&two).unwrap();
+        let link = temp.path().join("link");
+        symlink(&one, &link).unwrap();
+        let key = project_key(&one);
+        assert!(key.starts_with("repo-"), "{key}");
+        assert_eq!(key, project_key(&link));
+        assert_ne!(key, project_key(&two));
+        let missing = temp.path().join("gone");
+        assert!(project_key(&missing).starts_with("gone-"));
+        assert_eq!(clean_component(" my repo!! "), "my-repo");
+        assert_eq!(clean_component("..."), "");
+        assert_eq!(clean_component("日本語"), "");
+    }
+
+    #[test]
+    fn project_lists_keep_sessions_apart_but_accept_symlinked_invocations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let one = temp.path().join("one");
+        let two = temp.path().join("two");
+        fs::create_dir_all(&one).unwrap();
+        fs::create_dir_all(&two).unwrap();
+        let link = temp.path().join("link");
+        symlink(&one, &link).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let first = SessionDir::pending_for(&root, &one, today);
+        let first_path = first.writable_path().unwrap().to_owned();
+        let summary = serde_json::json!({
+            "cwd": &one,
+            "updated": 1,
+            "title": "one",
+            "opening": "hi",
+            "messages": 1,
+            "agents": 0,
+            "model": null,
+        });
+        fs::write(first_path.join("chat.jsonl"), format!("{summary}\n")).unwrap();
+        let second = SessionDir::pending_for(&root, &two, today);
+        let second_path = second.writable_path().unwrap().to_owned();
+        let summary = serde_json::json!({
+            "cwd": &two,
+            "updated": 2,
+            "title": "two",
+            "opening": "hi",
+            "messages": 1,
+            "agents": 0,
+            "model": null,
+        });
+        fs::write(second_path.join("chat.jsonl"), format!("{summary}\n")).unwrap();
+        assert_eq!(first.list().unwrap().len(), 1);
+        assert_eq!(first.list().unwrap()[0].path, first_path);
+        assert_eq!(second.list().unwrap().len(), 1);
+        assert_eq!(second.list().unwrap()[0].path, second_path);
+        // A session started through a symlink reports its raw cwd.
+        let via_link = SessionDir::pending_for(&root, &link, today);
+        assert_eq!(via_link.project, first.project);
+        assert!(
+            SessionDir::pending_for(&root, &temp.path().join("other"), today)
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+        // A session is only selectable once no writer holds its lock.
+        drop((first, second));
+        assert_eq!(via_link.select("").unwrap().path(), first_path);
+    }
+
+    fn legacy_session(root: &Path, date: &str, cwd: &Path, metadata: bool) -> PathBuf {
+        let dir = root.join(date).join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let image = format!("{}/image-1.png", dir.display());
+        let summary = serde_json::json!({
+            "cwd": cwd,
+            "updated": 1,
+            "title": "legacy",
+            "opening": "hi",
+            "messages": 1,
+            "agents": 0,
+            "model": null,
+        });
+        let row = serde_json::json!([
+            ["›", "see [#image 1]"],
+            [{ "range": { "start": 4, "end": 15 }, "body": { "Image": image } }]
+        ]);
+        let transcript = format!("{summary}\nnull\n{row}\n");
+        fs::write(dir.join("chat.jsonl"), &transcript).unwrap();
+        if metadata {
+            let mut meta = summary.clone();
+            meta["usage"] = serde_json::json!(null);
+            meta["bytes"] = serde_json::json!(transcript.len());
+            fs::write(
+                dir.join("metadata.json"),
+                serde_json::to_vec(&meta).unwrap(),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn migration_moves_legacy_sessions_and_rewrites_image_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let project_cwd = temp.path().join("work");
+        fs::create_dir_all(&project_cwd).unwrap();
+        let date = "2026-01-05";
+        let indexed = legacy_session(&root, date, &project_cwd, true);
+        let plain = legacy_session(&root, date, &project_cwd, false);
+        migrate::run(&root);
+        for (legacy, metadata) in [(&indexed, true), (&plain, false)] {
+            let id = legacy.file_name().unwrap();
+            assert!(!legacy.exists());
+            let moved = root.join(project_key(&project_cwd)).join(date).join(id);
+            assert!(moved.is_dir());
+            let transcript = fs::read_to_string(moved.join("chat.jsonl")).unwrap();
+            assert!(
+                transcript.contains(&format!("{}/image-1.png", moved.display())),
+                "{transcript}"
+            );
+            assert!(!transcript.contains(&format!("{}/image-", legacy.display())));
+            if metadata {
+                let json: serde_json::Value =
+                    serde_json::from_slice(&fs::read(moved.join("metadata.json")).unwrap())
+                        .unwrap();
+                assert_eq!(json["bytes"], serde_json::json!(transcript.len()));
+                assert_eq!(json["cwd"], serde_json::json!(&project_cwd));
+            }
+        }
+        assert!(!root.join(date).exists());
+        assert_eq!(
+            fs::read_to_string(root.join(".layout")).unwrap().trim(),
+            "2"
+        );
+        let moved_marker =
+            fs::read_to_string(root.join(project_key(&project_cwd)).join("project.json")).unwrap();
+        let cwd = fs::canonicalize(&project_cwd).unwrap();
+        assert!(moved_marker.contains(&cwd.display().to_string()));
+        let listed = SessionDir::pending_for(
+            &root,
+            &project_cwd,
+            NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
+        )
+        .list()
+        .unwrap();
+        assert_eq!(listed.len(), 2);
+        // A second run changes nothing.
+        let before = fs::read_to_string(listed[0].path.join("chat.jsonl")).unwrap();
+        migrate::run(&root);
+        assert_eq!(
+            fs::read_to_string(listed[0].path.join("chat.jsonl")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn migration_retries_locked_sessions_and_skips_empty_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let project_cwd = temp.path().join("work");
+        fs::create_dir_all(&project_cwd).unwrap();
+        let date = "2026-01-05";
+        let locked = legacy_session(&root, date, &project_cwd, true);
+        let lock = SessionDir::acquire_lock(&locked).unwrap();
+        let empty = root.join(date).join(Uuid::new_v4().to_string());
+        fs::create_dir(&empty).unwrap();
+        migrate::run(&root);
+        assert!(locked.is_dir() && empty.is_dir());
+        assert!(!root.join(".layout").exists());
+        drop(lock);
+        migrate::run(&root);
+        let id = locked.file_name().unwrap().to_owned();
+        assert!(!locked.exists());
+        assert!(
+            root.join(project_key(&project_cwd))
+                .join(date)
+                .join(id)
+                .is_dir()
+        );
+        assert!(
+            empty.is_dir(),
+            "folders without a working directory stay for cleanup"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".layout")).unwrap().trim(),
+            "2"
+        );
     }
 }

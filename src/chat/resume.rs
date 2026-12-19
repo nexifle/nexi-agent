@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::{Summary, append_journal, atomic_write, journal_reader};
+use crate::storage::{Summary, append_journal, atomic_write, journal_reader, same_directory};
 use anyhow::{Context, Result, ensure};
 use std::io::{BufRead, Write};
 
@@ -293,7 +293,7 @@ impl Chat {
                 None => (base, serde_json::from_str(&usage_line)?),
             };
             ensure!(
-                summary.cwd == std::env::current_dir()?,
+                same_directory(&summary.cwd, &std::env::current_dir()?),
                 "Session belongs to another working directory"
             );
             summary.updated = 0;
@@ -743,6 +743,53 @@ mod tests {
         assert_eq!(other.messages[1].1, "answer");
         assert_eq!(other.copy_text(0), expected);
         assert_eq!(other.images(Some(0)).next().unwrap().1, image);
+    }
+
+    #[test]
+    fn migrated_sessions_resume_with_their_image_attachments() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let mut chat = new_chat(&root);
+        let path = chat
+            .directory
+            .as_ref()
+            .unwrap()
+            .writable_path()
+            .unwrap()
+            .to_owned();
+        let image = path.join("image-1.png");
+        std::fs::write(&image, b"fixture").unwrap();
+        chat.input(b"see ");
+        chat.attach_image(1, image.clone());
+        chat.input(b"\r");
+        chat.messages.push(('●', "answer".into()));
+        chat.save_chat().unwrap();
+        // A second save commits the indexed snapshot with its byte offset.
+        chat.messages.push(('●', "more".into()));
+        chat.save_chat().unwrap();
+        drop(chat);
+
+        // Demote the session to the older flat date layout, then migrate it.
+        let date = path.parent().unwrap().file_name().unwrap().to_owned();
+        let flat = root.join(&date).join(path.file_name().unwrap());
+        std::fs::create_dir_all(flat.parent().unwrap()).unwrap();
+        std::fs::rename(&path, &flat).unwrap();
+        crate::storage::migrate::run(&root);
+        assert!(!flat.exists());
+        assert!(!root.join(&date).exists());
+
+        let mut other = new_chat(&root);
+        let selected = other.directory.as_ref().unwrap().select("").unwrap();
+        assert_eq!(selected.path(), path);
+        other.restore_chat(selected).unwrap();
+        assert_eq!(other.messages[2].1, "more");
+        assert_eq!(other.images(Some(0)).next().unwrap().1, image);
+        assert_eq!(
+            std::fs::read_to_string(root.join(crate::storage::migrate::LAYOUT))
+                .unwrap()
+                .trim(),
+            crate::storage::migrate::LAYOUT_VERSION
+        );
     }
 
     #[test]

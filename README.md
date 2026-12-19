@@ -34,7 +34,9 @@ Attachments appear as `[#image 1]`, `[#image 2]`, and so on, numbered in paste o
 
 **Ctrl+click** an underlined image label in the draft or chat history to open its PNG in a desktop app. Manually typed labels cannot open files. Nexi provides OSC 8 links and handles Ctrl+click when the terminal forwards SGR mouse events. Some terminals use their own link shortcuts. You can also open the file directly from the session folder.
 
-Nexi creates `~/.nexi-agent/sessions/YYYY-MM-DD/<uuid>/` when you send the first message or paste a clipboard image. Opening Nexi, browsing sessions, or running `/new` or `/clear` leaves no new folder by itself. Images are named `image-1.png`, `image-2.png`, and so on. At startup, Nexi removes only empty UUID directories dated at least seven calendar days ago. It keeps directories containing files.
+Nexi creates `~/.nexi-agent/sessions/<project>/YYYY-MM-DD/<uuid>/` when you send the first message or paste a clipboard image. `<project>` is the working directory you started Nexi in: a readable part of its name plus a short digest of its absolute path, so two projects with the same name keep separate folders. A `project.json` in that folder records the working directory. Opening Nexi, browsing sessions, or running `/new` or `/clear` leaves no new folder by itself. Images are named `image-1.png`, `image-2.png`, and so on. At startup, Nexi removes only empty UUID directories dated at least seven calendar days ago. It keeps directories containing files.
+
+Sessions written by earlier versions live in the flat `sessions/YYYY-MM-DD/<uuid>/` layout. The next start moves them into their project folder before anything else runs, and writes `sessions/migrate.log` with each move. A folder moves only after Nexi reads the working directory it recorded and locks it, so an open session is left for a later start. The move also repoints an image attachment path inside `chat.jsonl`, which would otherwise fail the resume check. Empty folders and folders without a readable working directory stay where they are for cleanup. Rollback is moving the logged folders back.
 
 ## Choose a model
 
@@ -112,7 +114,7 @@ Nexi reads `$XDG_CONFIG_HOME/nexi-agent/config.toml`. If the variable is unset o
 
 Nexi writes strict TOML 1.0 using a mixed `models` array, inline/dotted sub-tables, inline `effort`, and optional top-level `[presets]`. Legacy `models` + `settings` + `[effort_overrides]` files remain supported on load. See [Model settings](#model-settings).
 
-Session folders and images stay in `~/.nexi-agent/sessions/`.
+Session folders and images stay in `~/.nexi-agent/sessions/`, one folder per working directory.
 
 The example defaults to the Responses API. To use Chat Completions or another model at startup, specify a registered provider and model ID.
 
