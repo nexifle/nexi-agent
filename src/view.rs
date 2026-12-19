@@ -271,7 +271,7 @@ pub(crate) fn usage_details(chat: &Chat) -> String {
         write!(
             text,
             "\nContext       {}% ({} / {})",
-            marked(decimal(ratio * 100.0), chat.context_estimated),
+            marked(decimal(ratio * 100.0), totals.last_input_estimated),
             totals.last_input.unwrap(),
             chat.context_window.unwrap()
         )
@@ -315,7 +315,7 @@ fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: 
     let percent = ratio.map(|ratio| {
         marked(
             format!("{}%", decimal(ratio * 100.0)),
-            chat.context_estimated,
+            totals.last_input_estimated,
         )
     });
     // Context window of the active model, appended to the `ctx` reading.

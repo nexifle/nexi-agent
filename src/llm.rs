@@ -897,6 +897,9 @@ impl Llm {
                         .ingest(&Message::Assistant(reply.text.clone()), &[])?;
                     if self.policy.due(tools.context.borrow().window, true) {
                         body[key].as_array_mut().unwrap().truncate(prefix);
+                        // Publish the complete answer snapshot even for buffered JSON.
+                        // The UI keeps it live until the final reply is committed.
+                        emit("", reply.usage, reply.estimated_output())?;
                         // Optional maintenance must not discard the completed answer.
                         if let Err(error) =
                             compact(&body, true, &mut progress, &mut on_intermediate, &mut emit)

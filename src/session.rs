@@ -504,6 +504,7 @@ impl Session {
                 let first = std::cell::Cell::new(None);
                 let last_output = std::cell::Cell::new(0u64);
                 let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+                let mut answer_elapsed = None;
                 let mut result = client.turn_with_usage(
                     if wake {
                         &[]
@@ -525,14 +526,26 @@ impl Session {
                             .map_err(|_| anyhow::anyhow!("Session closed"))
                     },
                     |progress| {
+                        use crate::llm::Progress;
+                        match progress {
+                            Progress::Compacting => {
+                                answer_elapsed = Some(elapsed.get());
+                                prompt_tokens.set(None);
+                            }
+                            Progress::Compacted {
+                                post_turn: false, ..
+                            } => answer_elapsed = None,
+                            _ => {}
+                        }
                         if matches!(
                             progress,
-                            crate::llm::Progress::Superseded
-                                | crate::llm::Progress::Steered { .. }
-                                | crate::llm::Progress::Retrying(_)
-                                | crate::llm::Progress::Started { .. }
-                                | crate::llm::Progress::Received(_)
-                                | crate::llm::Progress::Completed(_)
+                            Progress::Superseded
+                                | Progress::Compacting
+                                | Progress::Steered { .. }
+                                | Progress::Retrying(_)
+                                | Progress::Started { .. }
+                                | Progress::Received(_)
+                                | Progress::Completed(_)
                         ) {
                             first.set(None);
                             last_output.set(0);
@@ -562,7 +575,7 @@ impl Session {
                         reply.usage,
                         context.borrow().estimate,
                         reply.estimated_output(),
-                        elapsed.get(),
+                        answer_elapsed.unwrap_or(elapsed.get()),
                     );
                 }
                 if result.is_err()
@@ -751,12 +764,14 @@ impl Session {
         loop {
             match self.replies.try_recv() {
                 Ok((id, event)) if id == generation => return Ok(Some(event)),
-                // Forward completed intermediate usage and steers
-                // already recorded right before Esc so totals and transcript stay aligned.
+                // Forward usage and transcript updates already committed before Esc.
                 Ok((
                     id,
                     event @ (Event::RequestUsage(_, _)
-                    | Event::Progress(crate::llm::Progress::Steered { .. })),
+                    | Event::Progress(
+                        crate::llm::Progress::Compacted { .. }
+                        | crate::llm::Progress::Steered { .. },
+                    )),
                 )) if self.stopping.get() && id + 1 == generation => {
                     return Ok(Some(event));
                 }
@@ -926,6 +941,108 @@ mod tests {
             default_model: "acme/m1".to_owned(),
             providers: BTreeMap::from([("acme".to_owned(), entry)]),
             ..Config::default()
+        }
+    }
+
+    #[test]
+    fn stop_forwards_committed_compaction_and_skips_live_events() {
+        use crate::llm::Progress;
+
+        let mut session = Session::from_parts(config("acme/m1", &["m1"]), None).unwrap();
+        let (events, replies) = mpsc::channel();
+        session.replies = replies;
+        for event in [
+            Event::Progress(Progress::Compacting),
+            Event::Delta(String::new(), Usage::default(), Estimate::default()),
+            Event::RequestUsage(Usage::default(), Estimate::default()),
+            Event::Progress(Progress::Compacted {
+                before: 70_000,
+                after: 4_000,
+                post_turn: true,
+            }),
+            Event::Finished(Err(anyhow::anyhow!("Interrupted request"))),
+        ] {
+            events.send((0, event)).unwrap();
+        }
+        session.stop();
+
+        assert!(matches!(
+            session.poll().unwrap(),
+            Some(Event::RequestUsage(..))
+        ));
+        assert!(matches!(
+            session.poll().unwrap(),
+            Some(Event::Progress(Progress::Compacted {
+                before: 70_000,
+                after: 4_000,
+                post_turn: true,
+            }))
+        ));
+        assert!(matches!(
+            session.poll().unwrap(),
+            Some(Event::Finished(Err(error))) if error.to_string() == "Stopped by user"
+        ));
+        assert!(session.poll().unwrap().is_none());
+    }
+
+    #[test]
+    fn post_turn_compaction_starts_its_own_stream_timing() {
+        use crate::llm::Progress;
+        use std::time::Duration;
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut config = http_config(&format!("http://{}/v1", server.server_addr()));
+        config.model_post_turn_compact_threshold_percent = 50;
+        let session = Session::from_parts(config, None).unwrap();
+        session
+            .send(Prompt {
+                text: "first task".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let respond = |body| {
+            server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap()
+                .respond(
+                    tiny_http::Response::from_string(body).with_header(
+                        "Content-Type: text/event-stream"
+                            .parse::<tiny_http::Header>()
+                            .unwrap(),
+                    ),
+                )
+                .unwrap();
+        };
+        respond(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"first answer\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":69990,\"completion_tokens\":10,\"total_tokens\":70000}}\n\n",
+            "data: [DONE]\n\n",
+        ));
+        respond(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"private summary\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ));
+
+        let mut compacting = false;
+        loop {
+            let (_, event) = session
+                .replies
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            match event {
+                Event::Progress(Progress::Compacting) => compacting = true,
+                Event::Delta(text, _, estimate) if compacting && estimate.output.is_some() => {
+                    assert!(text.is_empty());
+                    assert_eq!(estimate.elapsed, Duration::ZERO);
+                    break;
+                }
+                Event::Finished(result) => {
+                    result.unwrap();
+                    panic!("Compaction emitted no timed delta");
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1647,6 +1764,7 @@ data: [DONE]
                     cache_requests: 2,
                     cache_hits: 0,
                     last_input: Some(1200),
+                    last_input_estimated: false,
                 },
                 "{api:?}"
             );

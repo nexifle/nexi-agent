@@ -56,13 +56,15 @@ fn collect(
         reader.consume(1);
     }
     let mut checkpoint = None;
-    let response: Value = if reader.fill_buf()?.first() == Some(&b'{') {
-        serde_json::from_reader(reader)?
+    let (response, usage) = if reader.fill_buf()?.first() == Some(&b'{') {
+        let response: Value = serde_json::from_reader(reader)?;
+        let usage = Usage::parse(&response["usage"]);
+        (response, usage)
     } else {
         let mut data = String::new();
         let mut event = String::new();
         let mut completed = None;
-        let mut seen_usage = Usage::default();
+        let mut accumulated_usage = Usage::default();
         for line in reader.lines().chain(std::iter::once(Ok(String::new()))) {
             let line = line?;
             if let Some(value) = line.strip_prefix("data:") {
@@ -81,9 +83,12 @@ fn collect(
                         .filter(|v| !v.is_null())
                         .unwrap_or(&chunk["usage"]),
                 );
-                if usage != Usage::default() && usage != seen_usage {
-                    seen_usage = usage;
-                    live("", usage, 0)?;
+                if usage != Usage::default() {
+                    let previous_usage = accumulated_usage;
+                    accumulated_usage.merge(usage);
+                    if accumulated_usage != previous_usage {
+                        live("", accumulated_usage, 0)?;
+                    }
                 }
                 match chunk["type"].as_str().unwrap_or(&event) {
                     "response.output_item.done" if chunk["item"]["type"] == "compaction" => {
@@ -112,7 +117,10 @@ fn collect(
                 event.clear();
             }
         }
-        completed.context("Compaction stream ended before response.completed")?
+        (
+            completed.context("Compaction stream ended before response.completed")?,
+            accumulated_usage,
+        )
     };
     if let Some(message) = response["error"]["message"].as_str() {
         bail!("{message}");
@@ -157,7 +165,7 @@ fn collect(
         Reply {
             text: String::new(),
             estimate: Default::default(),
-            usage: Usage::parse(&response["usage"]),
+            usage,
             effort: response["reasoning"]["effort"].as_str().map(str::to_owned),
         },
     ))
@@ -243,6 +251,35 @@ mod tests {
         assert!(collect(stream.as_bytes(), &mut live).is_err());
         let json = json!({"output":[item]}).to_string();
         assert_eq!(collect(json.as_bytes(), &mut live).unwrap().0, item);
+    }
+
+    #[test]
+    fn merges_usage_snapshots_when_completion_omits_usage() {
+        let stream = concat!(
+            "data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":50}}}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"checkpoint\"},\"usage\":{\"output_tokens\":23}}\n\n",
+            "data: {\"usage\":{\"output_tokens\":23}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{}}\n\n"
+        );
+        let mut updates = Vec::new();
+        let (_, reply) = collect(stream.as_bytes(), &mut |_, usage, _| {
+            updates.push(usage);
+            Ok(())
+        })
+        .unwrap();
+
+        let input_usage = Usage {
+            input: Some(100),
+            cached: Some(50),
+            ..Default::default()
+        };
+        let complete_usage = Usage {
+            output: Some(23),
+            total: Some(123),
+            ..input_usage
+        };
+        assert_eq!(updates, [input_usage, complete_usage]);
+        assert_eq!(reply.usage, complete_usage);
     }
 
     #[test]

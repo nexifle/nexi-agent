@@ -140,6 +140,8 @@ pub struct SessionUsage {
     pub cache_hits: u64,
     #[serde(default)]
     pub last_input: Option<u64>,
+    #[serde(default)]
+    pub last_input_estimated: bool,
 }
 
 impl SessionUsage {
@@ -169,6 +171,7 @@ impl SessionUsage {
             cache_requests: u64::from(actual_input.is_some_and(|n| n > 0)),
             cache_hits: u64::from(cached.is_some_and(|n| n > 0)),
             last_input: actual.input,
+            last_input_estimated: false,
         }
     }
 
@@ -193,6 +196,11 @@ impl SessionUsage {
             cache_requests: self.cache_requests.saturating_add(next.cache_requests),
             cache_hits: self.cache_hits.saturating_add(next.cache_hits),
             last_input: next.last_input.or(self.last_input),
+            last_input_estimated: if next.last_input.is_some() {
+                next.last_input_estimated
+            } else {
+                self.last_input_estimated
+            },
         }
     }
 
