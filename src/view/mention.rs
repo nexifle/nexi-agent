@@ -6,7 +6,7 @@
 //! basename, and matched characters are underlined in the accent color.
 
 use super::*;
-use crate::chat::mention::Mention;
+use crate::chat::mention::{Mention, PanelView};
 use nexi_file_index::{CandidateKind, MatchSpan, SearchResult};
 
 const FOCUS: &str = "\x1b[22;1;33m";
@@ -17,6 +17,41 @@ const FILE: &str = "\x1b[22;39m";
 const FILE_SEL: &str = "\x1b[22;1;39m";
 const PARENT: &str = "\x1b[22;39;2m";
 const ERROR: &str = "\x1b[22;31m";
+// Held-button feedback: the row under the pointer becomes a solid bar.
+const PRESSED: &str = "\x1b[22;24;7m";
+const PRESSED_NAME: &str = "\x1b[22;24;1;7m";
+const PRESSED_MATCH: &str = "\x1b[22;24;1;4;7m";
+
+#[derive(Clone, Copy)]
+struct Palette {
+    parent: &'static str,
+    file: &'static str,
+    file_selected: &'static str,
+    dir: &'static str,
+    dir_selected: &'static str,
+    matched: &'static str,
+    reset: &'static str,
+}
+
+const NORMAL: Palette = Palette {
+    parent: PARENT,
+    file: FILE,
+    file_selected: FILE_SEL,
+    dir: DIR,
+    dir_selected: DIR_SEL,
+    matched: MATCH,
+    reset: RESET,
+};
+
+const PRESSED_PALETTE: Palette = Palette {
+    parent: PRESSED,
+    file: PRESSED_NAME,
+    file_selected: PRESSED_NAME,
+    dir: PRESSED_NAME,
+    dir_selected: PRESSED_NAME,
+    matched: PRESSED_MATCH,
+    reset: "",
+};
 
 const HINTS: [&str; 5] = [
     "↑↓ move  Tab/Enter insert  Esc close",
@@ -67,7 +102,7 @@ pub(super) fn draw(
     top: usize,
     height: usize,
     cols: usize,
-) -> usize {
+) -> PanelView {
     let (header, footer) = chrome(height);
     let items = height.saturating_sub(usize::from(header) + usize::from(footer));
     let content = cols.saturating_sub(4);
@@ -75,11 +110,13 @@ pub(super) fn draw(
     let rows = mention.rows();
     let count = rows.len();
     let selected = mention.selected().min(count.saturating_sub(1));
+    let pressed = mention.pressed();
     let mut row = top;
     if header {
         draw_header(frame, row, mention, count, selected, content);
         row += 1;
     }
+    let items_top = row;
     let first = if count == 0 {
         0
     } else {
@@ -89,13 +126,16 @@ pub(super) fn draw(
     };
     for index in 0..items {
         let screen_row = row + index;
-        match rows.get(first + index) {
+        let row_index = first + index;
+        match rows.get(row_index) {
             Some(result) => draw_item(
                 frame,
                 screen_row,
                 result,
-                first + index == selected,
+                row_index == selected,
+                pressed == Some(row_index),
                 path_width,
+                cols,
             ),
             None if index == 0 => draw_placeholder(frame, screen_row, mention, path_width),
             None => clear_row(frame, screen_row),
@@ -105,7 +145,15 @@ pub(super) fn draw(
     if footer {
         draw_footer(frame, row, mention, content);
     }
-    height
+    PanelView {
+        top: top.saturating_sub(1),
+        height,
+        items_top: items_top.saturating_sub(1),
+        items,
+        first,
+        count,
+        cols,
+    }
 }
 
 fn draw_header(
@@ -203,7 +251,26 @@ fn draw_footer(frame: &mut String, row: usize, mention: &Mention, content: usize
     write!(frame, " {MUTED}{hint}{RESET}").unwrap();
 }
 
-fn draw_item(frame: &mut String, row: usize, result: &SearchResult, selected: bool, width: usize) {
+fn draw_item(
+    frame: &mut String,
+    row: usize,
+    result: &SearchResult,
+    selected: bool,
+    pressed: bool,
+    width: usize,
+    cols: usize,
+) {
+    if pressed {
+        clear_row(frame, row);
+        write!(frame, " {PRESSED}│ {PRESSED_NAME}› ").unwrap();
+        let rendered = write_path_with(frame, result, selected, width, &PRESSED_PALETTE);
+        // Pad with reverse-video spaces instead of relying on erase-to-eol:
+        // terminals disagree on the background used by EL with SGR 7.
+        let fill = cols.saturating_sub(5 + rendered);
+        write!(frame, "{PRESSED}{}", " ".repeat(fill)).unwrap();
+        frame.push_str(RESET);
+        return;
+    }
     rail(frame, row, "│ ");
     let (marker, style) = if selected {
         ("› ", FOCUS)
@@ -216,8 +283,19 @@ fn draw_item(frame: &mut String, row: usize, result: &SearchResult, selected: bo
 }
 
 fn write_path(frame: &mut String, result: &SearchResult, selected: bool, width: usize) {
+    let _ = write_path_with(frame, result, selected, width, &NORMAL);
+}
+
+/// Writes the styled path and returns the number of cells it occupies.
+fn write_path_with(
+    frame: &mut String,
+    result: &SearchResult,
+    selected: bool,
+    width: usize,
+    palette: &Palette,
+) -> usize {
     if width == 0 {
-        return;
+        return 0;
     }
     let is_dir = result.kind == CandidateKind::Directory;
     let path = result.path.as_str();
@@ -225,17 +303,19 @@ fn write_path(frame: &mut String, result: &SearchResult, selected: bool, width: 
     let parent = &path[..base_start];
     let basename = &path[base_start..];
     let name_style = match (is_dir, selected) {
-        (true, true) => DIR_SEL,
-        (true, false) => DIR,
-        (false, true) => FILE_SEL,
-        (false, false) => FILE,
+        (true, true) => palette.dir_selected,
+        (true, false) => palette.dir,
+        (false, true) => palette.file_selected,
+        (false, false) => palette.file,
     };
+    let reset = palette.reset;
     let slash = if is_dir { "/" } else { "" };
     let name_width = basename.width() + usize::from(is_dir);
     if name_width > width {
-        let display = format!("{basename}{slash}");
-        write!(frame, "{name_style}{}{RESET}", compact(&display, width)).unwrap();
-        return;
+        let display = compact(&format!("{basename}{slash}"), width);
+        let rendered = display.width();
+        write!(frame, "{name_style}{display}{reset}").unwrap();
+        return rendered;
     }
     let remaining = width - name_width;
     let mut parent_start = 0usize;
@@ -251,14 +331,15 @@ fn write_path(frame: &mut String, result: &SearchResult, selected: bool, width: 
     }
     if parent_start < base_start {
         if ellipsis {
-            write!(frame, "{PARENT}…").unwrap();
+            write!(frame, "{}…", palette.parent).unwrap();
         }
         write_spans(
             frame,
             &path[parent_start..base_start],
             parent_start,
-            PARENT,
+            palette.parent,
             &result.matched_spans,
+            palette,
         );
     }
     write_spans(
@@ -267,10 +348,17 @@ fn write_path(frame: &mut String, result: &SearchResult, selected: bool, width: 
         base_start,
         name_style,
         &result.matched_spans,
+        palette,
     );
     if is_dir {
-        write!(frame, "{name_style}/{RESET}").unwrap();
+        write!(frame, "{name_style}/{reset}").unwrap();
     }
+    let parent_width = if parent_start < base_start {
+        path[parent_start..base_start].width() + usize::from(ellipsis)
+    } else {
+        0
+    };
+    parent_width + name_width
 }
 
 fn write_spans(
@@ -279,6 +367,7 @@ fn write_spans(
     original_start: usize,
     base_style: &str,
     spans: &[MatchSpan],
+    palette: &Palette,
 ) {
     if text.is_empty() {
         return;
@@ -309,7 +398,8 @@ fn write_spans(
         }
         write!(
             frame,
-            "{MATCH}{}",
+            "{}{}",
+            palette.matched,
             &text[span_start - start..span_end - start]
         )
         .unwrap();
@@ -318,7 +408,7 @@ fn write_spans(
     if cursor < end {
         write!(frame, "{base_style}{}", &text[cursor - start..end - start]).unwrap();
     }
-    frame.push_str(RESET);
+    frame.push_str(palette.reset);
 }
 
 #[cfg(test)]
@@ -431,5 +521,179 @@ mod tests {
                 assert!(chat.composer.area.start < rows);
             }
         }
+    }
+    fn press(col: usize, row: usize) -> String {
+        format!("\x1b[<0;{col};{}M", row + 1)
+    }
+
+    fn release(col: usize, row: usize) -> String {
+        format!("\x1b[<0;{col};{}m", row + 1)
+    }
+
+    /// Row index and zero-based chat-area screen row of the named candidate.
+    fn screen_row(chat: &Chat, path: &str) -> (usize, usize) {
+        let index = chat
+            .mention
+            .rows()
+            .iter()
+            .position(|row| row.path == path)
+            .expect("candidate row");
+        let view = chat.mention.panel_view().expect("panel geometry");
+        assert!(
+            index >= view.first && index < view.first + view.items,
+            "row {index} is not drawn"
+        );
+        (index, view.items_top + (index - view.first))
+    }
+
+    fn workspace_with(names: &[&str]) -> (tempfile::TempDir, Chat) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        for name in names {
+            std::fs::write(dir.path().join("src").join(name), "").unwrap();
+        }
+        let mut chat = Chat::default();
+        chat.attach_mention_workspace(dir.path(), None);
+        (dir, chat)
+    }
+
+    fn open_src(chat: &mut Chat, count: usize) {
+        chat.input(b"@src/");
+        wait_for(chat, |chat| {
+            chat.mention.is_open() && !chat.mention.pending() && chat.mention.rows().len() == count
+        });
+    }
+
+    #[test]
+    fn pointer_presses_for_feedback_and_selects_on_release() {
+        let (_dir, mut chat) = workspace_with(&["alpha.rs", "beta.rs", "gamma.rs"]);
+        let mut renderer = Renderer::default();
+        open_src(&mut chat, 4);
+        renderer.render(&mut chat, (80, 24));
+        let initial = chat.mention.selected();
+        let target = (0..chat.mention.rows().len())
+            .find(|&index| {
+                index != initial && chat.mention.rows()[index].kind == CandidateKind::File
+            })
+            .expect("another file row");
+        let path = chat.mention.rows()[target].path.clone();
+        let (_, row) = screen_row(&chat, &path);
+
+        chat.input(press(8, row).as_bytes());
+        assert!(chat.mention.is_open());
+        assert_eq!(chat.mention.selected(), initial, "press must not select");
+        assert_eq!(chat.draft, "@src/");
+        assert_eq!(chat.mention.pressed(), Some(target));
+        let held = renderer.render(&mut chat, (80, 24)).to_owned();
+        assert!(held.contains(PRESSED), "held row needs click feedback");
+        assert!(
+            crate::team::strip_ansi(&held).contains(&format!("› {path}")),
+            "the held row keeps its marker: {held:?}"
+        );
+
+        chat.input(release(8, row).as_bytes());
+        assert_eq!(chat.mention.pressed(), None);
+        assert_eq!(chat.draft, format!("@{path} "));
+        assert_eq!(chat.cursor, chat.draft.len());
+        assert!(!chat.mention.is_open());
+    }
+
+    #[test]
+    fn pointer_drag_away_cancels_the_press_and_clears_feedback() {
+        let (_dir, mut chat) = workspace_with(&["alpha.rs", "beta.rs", "gamma.rs"]);
+        let mut renderer = Renderer::default();
+        open_src(&mut chat, 4);
+        renderer.render(&mut chat, (80, 24));
+        let initial = chat.mention.selected();
+        let target = (0..chat.mention.rows().len())
+            .find(|&index| index != initial)
+            .expect("another row");
+        let path = chat.mention.rows()[target].path.clone();
+        let (_, row) = screen_row(&chat, &path);
+        let other = (0..chat.mention.rows().len())
+            .find(|&index| index != target)
+            .expect("another row");
+        let other_path = chat.mention.rows()[other].path.clone();
+        let (_, other) = screen_row(&chat, &other_path);
+
+        chat.input(press(8, row).as_bytes());
+        let held = renderer.render(&mut chat, (80, 24)).to_owned();
+        assert!(held.contains(PRESSED));
+
+        // Releasing on another row must not select that row either.
+        chat.input(release(8, other).as_bytes());
+        assert_eq!(chat.mention.pressed(), None);
+        assert_eq!(chat.mention.selected(), initial);
+        assert_eq!(chat.draft, "@src/");
+        assert!(chat.mention.is_open());
+        let cleared = renderer.render(&mut chat, (80, 24)).to_owned();
+        assert!(!cleared.contains(PRESSED), "feedback must clear");
+
+        // A drag keeps the press alive until the button is released.
+        chat.input(press(8, row).as_bytes());
+        let drag = format!("\x1b[<32;8;{}M", other + 1);
+        chat.input(drag.as_bytes());
+        assert_eq!(chat.mention.pressed(), Some(target));
+        chat.input(release(8, other).as_bytes());
+        assert_eq!(chat.mention.pressed(), None);
+        assert_eq!(chat.mention.selected(), initial);
+        assert_eq!(chat.draft, "@src/");
+    }
+
+    #[test]
+    fn pointer_release_on_a_directory_drills_into_it() {
+        let (dir, mut chat) = workspace_with(&["main.rs"]);
+        std::fs::create_dir_all(dir.path().join("src/widgets")).unwrap();
+        std::fs::write(dir.path().join("src/widgets/button.rs"), "").unwrap();
+        let mut renderer = Renderer::default();
+        open_src(&mut chat, 3);
+        renderer.render(&mut chat, (80, 24));
+        let (_, row) = screen_row(&chat, "src/widgets");
+
+        chat.input(press(8, row).as_bytes());
+        assert_eq!(chat.draft, "@src/", "press alone must not drill in");
+        chat.input(release(8, row).as_bytes());
+        assert_eq!(chat.draft, "@src/widgets/");
+        assert_eq!(chat.cursor, chat.draft.len());
+        wait_for(&mut chat, |chat| {
+            chat.mention.is_open()
+                && !chat.mention.pending()
+                && chat
+                    .mention
+                    .rows()
+                    .iter()
+                    .any(|row| row.path == "src/widgets/button.rs")
+        });
+    }
+
+    #[test]
+    fn pointer_rows_follow_the_workspace_header_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/b.rs"), "").unwrap();
+        let mut chat = Chat::default();
+        chat.attach_mention_workspace(dir.path(), None);
+        chat.workspace = Some(crate::chat::workspace::Workspace::new(
+            dir.path().to_owned(),
+        ));
+        let mut renderer = Renderer::default();
+        open_src(&mut chat, 3);
+        renderer.render(&mut chat, (80, 24));
+        let header = chat.workspace.as_ref().unwrap().layout.header;
+        assert_eq!(header, 1, "workspace header occupies the first row");
+        let initial = chat.mention.selected();
+        let target = (0..chat.mention.rows().len())
+            .find(|&index| index != initial && index != 0)
+            .expect("file row");
+        let path = chat.mention.rows()[target].path.clone();
+        let (_, row) = screen_row(&chat, &path);
+        let raw = row + header;
+
+        chat.input(press(8, raw).as_bytes());
+        assert!(chat.mention.pressed().is_some(), "raw click row translated");
+        chat.input(release(8, raw).as_bytes());
+        assert_eq!(chat.draft, format!("@{path} "));
+        assert!(!chat.mention.is_open());
     }
 }

@@ -2028,6 +2028,11 @@ impl Chat {
                                 Some(pane) => pane.pointer(&mouse, event),
                                 None => event,
                             };
+                            // The workspace reports chat-area rows without its header;
+                            // a release carries no row, so translate it the same way.
+                            let header =
+                                self.workspace.as_ref().map_or(0, |pane| pane.layout.header);
+                            let event = self.mention_pointer(&mouse, event, header);
                             match event {
                                 Some(Scroll::Press {
                                     col,

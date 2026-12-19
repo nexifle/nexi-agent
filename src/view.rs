@@ -2421,7 +2421,10 @@ impl Renderer {
             draw_suggestions(frame, chat, visible + 1, menu_height, cols, count);
         }
         if mention_height > 0 {
-            mention::draw(frame, &chat.mention, visible + 1, mention_height, cols);
+            let view = mention::draw(frame, &chat.mention, visible + 1, mention_height, cols);
+            chat.mention.set_panel_view(Some(view));
+        } else {
+            chat.mention.set_panel_view(None);
         }
         if !choices_open && self.footer_lines > 0 && (footer_dirty || layout_changed) {
             draw_stats(frame, chat, cols, stats_row, self.footer_lines);

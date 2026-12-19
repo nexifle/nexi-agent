@@ -57,6 +57,20 @@ pub enum Source {
     Folder,
 }
 
+/// Where the last painted picker sits on screen, in the chat area's own
+/// coordinates: zero-based rows and one-based columns. Pointer hits use it so
+/// a click can only land on a row that was actually drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PanelView {
+    pub top: usize,
+    pub height: usize,
+    pub items_top: usize,
+    pub items: usize,
+    pub first: usize,
+    pub count: usize,
+    pub cols: usize,
+}
+
 struct FolderJob {
     episode: u64,
     scope_epoch: u64,
@@ -89,6 +103,9 @@ pub struct Mention {
     revision: Option<Revision>,
     recent_cache: Vec<String>,
     recent_key: Option<(usize, Option<String>)>,
+    view: Option<PanelView>,
+    /// Row index held down by the pointer. Selection happens on release.
+    pressed: Option<usize>,
 }
 
 impl Default for Mention {
@@ -115,6 +132,8 @@ impl Default for Mention {
             revision: None,
             recent_cache: Vec::new(),
             recent_key: None,
+            view: None,
+            pressed: None,
         }
     }
 }
@@ -182,6 +201,8 @@ impl Mention {
         self.selected = 0;
         self.error.clear();
         self.pending = false;
+        self.view = None;
+        self.pressed = None;
         self.episode = self.episode.wrapping_add(1);
     }
 
@@ -214,6 +235,59 @@ impl Mention {
 
     pub(crate) fn index_loading(&self) -> bool {
         self.index.state() == State::Loading
+    }
+
+    /// Records where the last frame painted the panel. A press is cancelled
+    /// when the panel moves or closes under the pointer.
+    pub(crate) fn set_panel_view(&mut self, view: Option<PanelView>) {
+        if self.pressed.is_some() && self.view != view {
+            self.pressed = None;
+        }
+        self.view = view;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn panel_view(&self) -> Option<PanelView> {
+        self.view
+    }
+
+    /// Row under a pointer in chat-area coordinates, when it names a drawn
+    /// item. Rows and placeholders are not clickable.
+    pub(crate) fn row_at(&self, col: usize, row: usize) -> Option<usize> {
+        let view = self.view?;
+        if col == 0 || col > view.cols {
+            return None;
+        }
+        if row < view.items_top || row >= view.items_top.checked_add(view.items)? {
+            return None;
+        }
+        let index = view.first.checked_add(row - view.items_top)?;
+        (index < view.count && index < self.rows.len()).then_some(index)
+    }
+
+    pub(crate) fn panel_contains(&self, col: usize, row: usize) -> bool {
+        self.view.is_some_and(|view| {
+            col >= 1
+                && col <= view.cols
+                && row >= view.top
+                && row < view.top.saturating_add(view.height)
+        })
+    }
+
+    pub(crate) fn pressed(&self) -> Option<usize> {
+        self.pressed
+    }
+
+    pub(crate) fn press_row(&mut self, index: usize) {
+        self.pressed = Some(index);
+    }
+
+    pub(crate) fn clear_pressed(&mut self) {
+        self.pressed = None;
+    }
+
+    fn take_pressed(&mut self) -> Option<usize> {
+        self.pressed.take()
     }
 
     /// Header context: the folder prefix of an explicit query, or the
@@ -270,6 +344,7 @@ impl Mention {
         self.rows = rows.into_iter().take(MAX_ROWS).collect();
         self.source = Source::Index;
         self.pending = false;
+        self.pressed = None;
         self.error.clear();
         if self.index.state() == State::Failed && self.rows.is_empty() {
             self.error = "File index unavailable.".to_owned();
@@ -292,6 +367,7 @@ impl Mention {
     fn apply_folder_rows(&mut self, rows: Vec<SearchResult>) {
         self.source = Source::Folder;
         self.rows = rows;
+        self.pressed = None;
         self.error.clear();
         self.pending = false;
         let folder_self = self
@@ -313,6 +389,7 @@ impl Mention {
         self.selected = 0;
         self.source = Source::Folder;
         self.rows.clear();
+        self.pressed = None;
         let workspace_root = self.workspace_root.clone();
         let home = self.home.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -790,8 +867,87 @@ impl Chat {
         }
         let last = self.mention.rows.len().saturating_sub(1);
         self.mention.selected = self.mention.selected.saturating_add_signed(step).min(last);
+        self.mention.clear_pressed();
         self.mention.error.clear();
         true
+    }
+
+    /// Routes pointer events to the open picker. A press only marks the row
+    /// under the pointer for feedback; a release on the same row selects and
+    /// accepts it, so dragging away cancels. Returns events that belong to
+    /// something else.
+    pub(super) fn mention_pointer(
+        &mut self,
+        mouse: &Mouse,
+        event: Option<Scroll>,
+        header: usize,
+    ) -> Option<Scroll> {
+        if !self.mention.open {
+            self.mention.clear_pressed();
+            return event;
+        }
+        match event {
+            None => {
+                self.mention.clear_pressed();
+                None
+            }
+            Some(Scroll::Press {
+                col,
+                row,
+                ctrl: false,
+            }) => {
+                if let Some(index) = self.mention.row_at(col, row) {
+                    self.mention.press_row(index);
+                    None
+                } else {
+                    self.mention.clear_pressed();
+                    if self.mention.panel_contains(col, row) {
+                        None
+                    } else {
+                        Some(Scroll::Press {
+                            col,
+                            row,
+                            ctrl: false,
+                        })
+                    }
+                }
+            }
+            Some(Scroll::Press {
+                col,
+                row,
+                ctrl: true,
+            }) => {
+                self.mention.clear_pressed();
+                Some(Scroll::Press {
+                    col,
+                    row,
+                    ctrl: true,
+                })
+            }
+            Some(Scroll::Release) => {
+                let Some(index) = self.mention.take_pressed() else {
+                    return Some(Scroll::Release);
+                };
+                let row = mouse.row.checked_sub(header)?;
+                if mouse.button == 0 && self.mention.row_at(mouse.col, row) == Some(index) {
+                    self.mention.selected = index;
+                    self.mention.error.clear();
+                    self.mention_accept_selected();
+                }
+                None
+            }
+            Some(Scroll::Drag(_)) => {
+                if self.mention.pressed().is_some() {
+                    None
+                } else {
+                    event
+                }
+            }
+            other => {
+                self.mention.clear_pressed();
+                other
+            }
+        }
     }
 
     /// Esc closes the panel and keeps the typed token; the same token does not
