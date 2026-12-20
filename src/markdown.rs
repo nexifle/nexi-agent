@@ -131,13 +131,27 @@ impl Table {
         out.has_table = true;
         let count = self.align.len();
         let mut widths = vec![1; count];
+        let mut attachment_width = 0;
         for (i, cell) in self.cells.iter().enumerate() {
             let w = &mut widths[i % count];
-            *w = (*w).max(cell.text.width());
+            let size = cell.text.width();
+            *w = (*w).max(size);
+            if cell.text.contains('\x01') {
+                attachment_width = attachment_width.max(size);
+            }
         }
 
+        // Only widen gutters when each column can still fit 12 cells and any attachment.
+        let gaps = count - 1;
+        let wide_separator = "  │  ";
+        let (separator, junction) =
+            if width >= attachment_width.max(12) * count + wide_separator.width() * gaps {
+                (wide_separator, "──┼──")
+            } else {
+                (" │ ", "─┼─")
+            };
         // Cap the widest columns first, leaving short columns at natural width.
-        let budget = width.saturating_sub(3 * (count - 1));
+        let budget = width.saturating_sub(separator.width() * gaps);
         let mut low = 0;
         let mut high = widths.iter().copied().max()?.min(width);
         while low < high {
@@ -151,11 +165,7 @@ impl Table {
         let cap = low;
         // Keep image markers contiguous for hit testing. On very small screens
         // use one field per line and let the normal chat wrapper handle it.
-        let stacked = cap < 4 && widths.iter().any(|&w| w > cap)
-            || self
-                .cells
-                .iter()
-                .any(|c| c.text.contains('\x01') && c.text.width() > cap);
+        let stacked = cap < 4 && widths.iter().any(|&w| w > cap) || attachment_width > cap;
         for w in &mut widths {
             *w = (*w).min(cap);
         }
@@ -166,10 +176,10 @@ impl Table {
                 .iter()
                 .map(|w| "─".repeat(*w))
                 .collect::<Vec<_>>()
-                .join("─┼─")
+                .join(junction)
         };
         for (row, cells) in self.cells.chunks(count).enumerate() {
-            if row == 1 || stacked && row > 0 {
+            if row > 0 {
                 out.push(&divider, ACCENT);
                 out.newline();
             }
@@ -198,7 +208,7 @@ impl Table {
                 }
                 for (i, cell) in cells.iter().enumerate() {
                     if i > 0 {
-                        out.push(" │ ", ACCENT);
+                        out.push(separator, ACCENT);
                     }
                     let range = lines[i].get(line..=line + 1).map_or(0..0, |s| s[0]..s[1]);
                     let contents = cell.text[range.clone()].trim_end_matches(' ');
@@ -457,7 +467,7 @@ mod tests {
         let doc = parse(source, 40, std::iter::empty()).unwrap();
         assert_eq!(
             doc.text,
-            "Intro\n\nTitle\n\nText\n\n• One\n• Two\n\nA │ B\n──┼──\na │ b\n\nEnd\n\n────────\n\nDone"
+            "Intro\n\nTitle\n\nText\n\n• One\n• Two\n\nA  │  B\n───┼───\na  │  b\n\nEnd\n\n────────\n\nDone"
         );
     }
 
@@ -472,6 +482,24 @@ mod tests {
         }
         assert!(doc.indents.values().any(|&n| n == 6));
         assert_eq!(doc.indents[&doc.text.rfind("words").unwrap()], 4);
+    }
+
+    #[test]
+    fn table_dividers_separate_complete_rows_only() {
+        let source = "A | B\n---|---\nx | one two three\ny | four";
+        let doc = parse(source, 12, std::iter::empty()).unwrap();
+        assert_eq!(
+            doc.text,
+            "A │ B       \n──┼─────────\nx │ one two \n  │ three   \n──┼─────────\ny │ four    "
+        );
+        let mut frame = String::new();
+        doc.draw(&mut frame, &doc.text, 0, "");
+        assert_eq!(frame.matches("\x1b[33m──┼─────────\x1b[0m").count(), 2);
+        let wide = parse(source, 80, std::iter::empty()).unwrap();
+        assert!(
+            wide.text
+                .contains("x  │  one two three\n───┼───────────────\ny  │  four")
+        );
     }
 
     #[test]
@@ -524,7 +552,7 @@ mod tests {
     #[test]
     fn tables_and_control_entities() {
         let doc = parse("A | B\n---|---\na | b", 80, std::iter::empty()).unwrap();
-        assert_eq!(doc.text, "A │ B\n──┼──\na │ b");
+        assert_eq!(doc.text, "A  │  B\n───┼───\na  │  b");
         assert!(
             parse("**&#27;[2J**", 80, std::iter::empty())
                 .is_none_or(|doc| !doc.text.contains('\x1b'))

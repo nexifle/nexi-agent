@@ -2967,7 +2967,7 @@ mod tests {
                 if cols != 14 {
                     assert_eq!(
                         doc.text.lines().next().unwrap().width(),
-                        20.min(cols - TEXT_COL - COPY_GUTTER)
+                        22.min(cols - TEXT_COL - COPY_GUTTER)
                     );
                 }
             }
