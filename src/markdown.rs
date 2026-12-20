@@ -25,6 +25,67 @@ fn hyperlink(destination: &str) -> Option<Arc<str>> {
     matches!(url.scheme(), "http" | "https" | "mailto").then(|| Arc::from(url.as_str()))
 }
 
+// Bare http(s) URLs in prose are clickable too. Sentence punctuation and
+// unmatched closing delimiters stay outside the target.
+fn bare_urls(text: &str) -> Vec<(Range<usize>, Arc<str>)> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let prefix = if bytes[i..].starts_with(b"https://") {
+            8
+        } else if bytes[i..].starts_with(b"http://") {
+            7
+        } else {
+            i += 1;
+            continue;
+        };
+        if i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || matches!(bytes[i - 1], b'.' | b'_' | b'-' | b'+' | b'/' | b'@' | b':'))
+        {
+            i += prefix;
+            continue;
+        }
+        let start = i;
+        let mut end = i + prefix;
+        while end < bytes.len() {
+            let byte = bytes[end];
+            if byte <= b' ' || byte == 0x7f || matches!(byte, b'<' | b'>' | b'"' | b'\'' | b'`') {
+                break;
+            }
+            end += 1;
+        }
+        while end > start + prefix {
+            let trim = match bytes[end - 1] {
+                b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'"' => true,
+                b')' => closer_exceeds(text, start, end, b'(', b')'),
+                b']' => closer_exceeds(text, start, end, b'[', b']'),
+                b'}' => closer_exceeds(text, start, end, b'{', b'}'),
+                _ => false,
+            };
+            if !trim {
+                break;
+            }
+            end -= 1;
+        }
+        if end > start + prefix
+            && let Some(target) = hyperlink(&text[start..end])
+        {
+            found.push((start..end, target));
+            i = end;
+        } else {
+            i += prefix;
+        }
+    }
+    found
+}
+
+fn closer_exceeds(text: &str, start: usize, end: usize, open: u8, close: u8) -> bool {
+    let bytes = &text.as_bytes()[start..end];
+    bytes.iter().filter(|&&b| b == close).count() > bytes.iter().filter(|&&b| b == open).count()
+}
+
 #[derive(Default)]
 pub struct Document {
     pub text: String,
@@ -75,6 +136,143 @@ impl Document {
                 link: None,
             });
         }
+    }
+
+    // Underline bare URLs in the final visible text so clicks and OSC 8 links
+    // cover the whole URL even when the Markdown parser splits the source.
+    fn linkify(&mut self) {
+        let urls: Vec<(Range<usize>, Arc<str>)> = bare_urls(&self.text)
+            .into_iter()
+            .filter(|(range, _)| {
+                let first = self
+                    .spans
+                    .partition_point(|span| span.range.end <= range.start);
+                !self.spans[first..]
+                    .iter()
+                    .take_while(|span| span.range.start < range.end)
+                    .any(|span| span.style & (CODE | UNDERLINE) != 0 || span.link.is_some())
+            })
+            .collect();
+        if urls.is_empty() {
+            return;
+        }
+        // Formatting inside the URL survives; the link adds the underline.
+        let mut out = Vec::with_capacity(self.spans.len() + urls.len());
+        let mut next = 0;
+        for span in &self.spans {
+            while next < urls.len() && urls[next].0.end <= span.range.start {
+                next += 1;
+            }
+            let mut start = span.range.start;
+            let mut index = next;
+            while index < urls.len() && urls[index].0.start < span.range.end {
+                let (range, target) = &urls[index];
+                let overlap = range.start.max(start)..range.end.min(span.range.end);
+                if overlap.is_empty() {
+                    index += 1;
+                    continue;
+                }
+                if start < overlap.start {
+                    out.push(Span {
+                        range: start..overlap.start,
+                        style: span.style,
+                        link: span.link.clone(),
+                    });
+                }
+                out.push(Span {
+                    range: overlap.clone(),
+                    style: span.style | UNDERLINE,
+                    link: Some(target.clone()),
+                });
+                start = overlap.end;
+                if range.end <= span.range.end {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            if start < span.range.end {
+                out.push(Span {
+                    range: start..span.range.end,
+                    style: span.style,
+                    link: span.link.clone(),
+                });
+            }
+        }
+        // Plain prose has no span to split: cover those gaps with a new one.
+        for (range, target) in &urls {
+            let mut cursor = range.start;
+            let first = self
+                .spans
+                .partition_point(|span| span.range.end <= range.start);
+            for span in &self.spans[first..] {
+                if span.range.start >= range.end {
+                    break;
+                }
+                let start = span.range.start.max(range.start);
+                let end = span.range.end.min(range.end);
+                if cursor < start {
+                    out.push(Span {
+                        range: cursor..start,
+                        style: UNDERLINE,
+                        link: Some(target.clone()),
+                    });
+                }
+                cursor = cursor.max(end);
+            }
+            if cursor < range.end {
+                out.push(Span {
+                    range: cursor..range.end,
+                    style: UNDERLINE,
+                    link: Some(target.clone()),
+                });
+            }
+        }
+        out.sort_by_key(|span| span.range.start);
+        let mut merged: Vec<Span> = Vec::with_capacity(out.len());
+        for span in out {
+            match merged.last_mut() {
+                Some(last)
+                    if last.range.end == span.range.start
+                        && last.style == span.style
+                        && last.link.as_deref() == span.link.as_deref() =>
+                {
+                    last.range.end = span.range.end;
+                }
+                _ => merged.push(span),
+            }
+        }
+        self.spans = merged;
+    }
+
+    /// Linked byte ranges inside `text`, which starts at `offset` in this document.
+    pub fn links(&self, text: &str, offset: usize) -> Vec<(Range<usize>, Arc<str>)> {
+        let mut links: Vec<(Range<usize>, Arc<str>)> = Vec::new();
+        if text.is_empty() {
+            return links;
+        }
+        let end = offset + text.len();
+        let first = self.spans.partition_point(|span| span.range.end <= offset);
+        for span in &self.spans[first..] {
+            if span.range.start >= end {
+                break;
+            }
+            let Some(url) = &span.link else { continue };
+            let start = span.range.start.saturating_sub(offset);
+            let stop = (span.range.end - offset).min(text.len());
+            if start >= stop {
+                continue;
+            }
+            match links.last_mut() {
+                Some((last, previous))
+                    if last.end == start && previous.as_ref() == url.as_ref() =>
+                {
+                    last.end = stop;
+                }
+                _ => links.push((start..stop, url.clone())),
+            }
+        }
+        links
     }
 
     fn append_slice(&mut self, cell: &Document, range: Range<usize>) {
@@ -270,6 +468,7 @@ pub fn parse<'a>(
     if !source.starts_with("    ")
         && !source.contains([
             '*', '_', '~', '#', '[', '\x60', '>', '-', '+', '|', '=', '.', ')', '&', '<', '\n',
+            ':', '/',
         ])
     {
         return None;
@@ -491,6 +690,7 @@ pub fn parse<'a>(
     if doc.text.chars().any(|c| c.is_control() && c != '\n') || doc.text.is_empty() {
         return None;
     }
+    doc.linkify();
     if doc.spans.is_empty() {
         return None;
     }
@@ -553,6 +753,48 @@ mod tests {
         assert!(hyperlink("javascript:alert(1)").is_none());
     }
 
+    #[test]
+    fn bare_urls_become_clickable_and_trim_punctuation() {
+        let source = "Lihat https://example.org/a?b=1. Juga (https://example.org/wiki/Foo_(bar)) dan http://localhost:3000.";
+        let doc = parse(source, 80, std::iter::empty()).unwrap();
+        assert_eq!(doc.text, source);
+        let links = doc.links(&doc.text, 0);
+        let visible: Vec<&str> = links
+            .iter()
+            .map(|(range, _)| &doc.text[range.clone()])
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                "https://example.org/a?b=1",
+                "https://example.org/wiki/Foo_(bar)",
+                "http://localhost:3000"
+            ]
+        );
+        let mut frame = String::new();
+        doc.draw(&mut frame, &doc.text, 0, "");
+        assert!(frame.contains(
+            "\x1b[4;36m\x1b]8;;https://example.org/a?b=1\x1b\\https://example.org/a?b=1\x1b]8;;\x1b\\\x1b[0m"
+        ));
+        assert!(
+            frame.contains("\x1b]8;;http://localhost:3000/\x1b\\http://localhost:3000\x1b]8;;")
+        );
+        assert_eq!(frame.matches("\x1b]8;;").count(), 6);
+    }
+
+    #[test]
+    fn code_spans_and_blocks_keep_raw_urls_literal() {
+        let doc = parse(
+            "Path `https://example.org`\n\n```\nhttps://example.org\n```",
+            80,
+            std::iter::empty(),
+        )
+        .unwrap();
+        assert!(doc.links(&doc.text, 0).is_empty());
+        let mut frame = String::new();
+        doc.draw(&mut frame, &doc.text, 0, "");
+        assert!(!frame.contains("\x1b]8;;"));
+    }
     #[test]
     fn inline_code_stays_green_without_inheriting_bold() {
         let doc = parse("**before `code` after** plain", 80, std::iter::empty()).unwrap();

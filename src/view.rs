@@ -25,6 +25,7 @@ use std::{
     fmt::Write,
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -1136,15 +1137,40 @@ fn thumb(top: usize, total: usize, height: usize) -> std::ops::Range<usize> {
     start..start + size
 }
 // Rows are zero-based and columns one-based, like decoded mouse events.
-struct ImageLink {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkTarget {
+    Image(PathBuf),
+    Url(Arc<str>),
+}
+
+struct LinkHit {
     row: usize,
     columns: Range<usize>,
-    path: PathBuf,
+    target: LinkTarget,
+}
+
+fn push_document_links(
+    links: &mut Vec<LinkHit>,
+    doc: &Document,
+    row: usize,
+    col: usize,
+    text: &str,
+    offset: usize,
+) {
+    for (range, url) in doc.links(text, offset) {
+        let start = col + text[..range.start].width();
+        let end = start + text[range.clone()].width();
+        links.push(LinkHit {
+            row,
+            columns: start..end,
+            target: LinkTarget::Url(url),
+        });
+    }
 }
 
 fn linked_text<'a>(
     frame: &mut String,
-    links: &mut Vec<ImageLink>,
+    links: &mut Vec<LinkHit>,
     (row, col, base): (usize, usize, &str),
     text: &str,
     offset: usize,
@@ -1152,9 +1178,12 @@ fn linked_text<'a>(
     document: Option<&Document>,
 ) {
     let mut written = 0;
-    let draw = |frame: &mut String, range: Range<usize>| {
+    let draw = |frame: &mut String, links: &mut Vec<LinkHit>, range: Range<usize>| {
         if let Some(doc) = document {
-            doc.draw(frame, &text[range.clone()], offset + range.start, base);
+            let start = col + text[..range.start].width();
+            let segment = &text[range.clone()];
+            doc.draw(frame, segment, offset + range.start, base);
+            push_document_links(links, doc, row, start, segment, offset + range.start);
         } else {
             frame.push_str(&text[range]);
         }
@@ -1172,7 +1201,7 @@ fn linked_text<'a>(
         let Ok(url) = reqwest::Url::from_file_path(path) else {
             continue;
         };
-        draw(frame, written..start);
+        draw(frame, links, written..start);
         let label = &text[start..end];
         write!(
             frame,
@@ -1180,14 +1209,14 @@ fn linked_text<'a>(
         )
         .unwrap();
         let column = col + text[..start].width();
-        links.push(ImageLink {
+        links.push(LinkHit {
             row,
             columns: column..column + label.width(),
-            path: path.to_owned(),
+            target: LinkTarget::Image(path.to_owned()),
         });
         written = end;
     }
-    draw(frame, written..text.len());
+    draw(frame, links, written..text.len());
 }
 
 fn draw_waiting_row(
@@ -1380,7 +1409,7 @@ impl Viewport {
         (cols, allow_scroll): (usize, bool),
         history: &History,
         chat: &Chat,
-        (frame, links): (&mut String, &mut Vec<ImageLink>),
+        (frame, links): (&mut String, &mut Vec<LinkHit>),
         shimmer: shimmer::ShimmerFrame,
     ) {
         if self.only_animated_changed(previous) {
@@ -1577,7 +1606,9 @@ impl Viewport {
                     write!(frame, " {color}{mark}{BASE} ").unwrap();
                     frame.extend(std::iter::repeat_n(' ', indent));
                     if let Some(doc) = doc {
-                        doc.draw(frame, text, offset, BASE)
+                        let start = gutter + TEXT_COL + indent;
+                        doc.draw(frame, text, offset, BASE);
+                        push_document_links(links, doc, row, start, text, offset);
                     } else {
                         frame.push_str(text)
                     }
@@ -1668,7 +1699,7 @@ impl ChromeCache {
 pub struct Renderer {
     workspace: workspace::Frame,
     history: History,
-    links: Vec<ImageLink>,
+    links: Vec<LinkHit>,
     frame: String,
     welcome_tip: usize,
     agents_frame: Option<agents::PanelFrame>,
@@ -1965,11 +1996,11 @@ impl Renderer {
         })
     }
 
-    pub fn image_at(&self, col: usize, row: usize) -> Option<&Path> {
+    pub fn link_at(&self, col: usize, row: usize) -> Option<&LinkTarget> {
         self.links
             .iter()
             .find(|link| link.row == row && link.columns.contains(&col))
-            .map(|link| link.path.as_path())
+            .map(|link| &link.target)
     }
 
     pub fn render(&mut self, chat: &mut Chat, size: (usize, usize)) -> &str {
@@ -3003,9 +3034,12 @@ mod tests {
         let row = r.links[0].row;
         chat.scroll.push(Scroll::Lines(-1));
         r.render(&mut chat, (60, 24));
-        assert!(r.image_at(4, row).is_none());
-        assert_eq!(r.image_at(4, row + 1), None);
-        assert_eq!(r.image_at(6, row + 1), Some(Path::new("/tmp/image.png")));
+        assert!(r.link_at(4, row).is_none());
+        assert_eq!(r.link_at(4, row + 1), None);
+        assert_eq!(
+            r.link_at(6, row + 1),
+            Some(&LinkTarget::Image("/tmp/image.png".into()))
+        );
     }
 
     #[test]
@@ -3037,10 +3071,10 @@ mod tests {
         r.render(&mut chat, (26, 24));
         assert_eq!(r.links[0].columns.start, TEXT_COL + 2);
         let row = r.links[0].row;
-        assert_eq!(r.image_at(TEXT_COL, row), None);
+        assert_eq!(r.link_at(TEXT_COL, row), None);
         assert_eq!(
-            r.image_at(TEXT_COL + 2, row),
-            Some(Path::new("/tmp/list.png"))
+            r.link_at(TEXT_COL + 2, row),
+            Some(&LinkTarget::Image("/tmp/list.png".into()))
         );
     }
 
@@ -3071,16 +3105,126 @@ mod tests {
         assert!(r.frame.contains(&format!("{RESET}{SURFACE} [#image 1]")));
         assert_eq!(r.links[0].columns, 9..19);
         let row = r.links[0].row;
-        assert_eq!(r.image_at(19, row), None);
+        assert_eq!(r.link_at(19, row), None);
         chat.input(format!("\x1b[<16;9;{}M", row + 1).as_bytes());
         let (col, row) = chat.link_click.unwrap();
-        assert_eq!(r.image_at(col, row), Some(path));
+        assert_eq!(r.link_at(col, row), Some(&LinkTarget::Image(path.into())));
         r.render(&mut chat, (13, 24));
         assert!(r.links.len() > 1);
         assert_eq!(r.links.iter().map(|l| l.columns.len()).sum::<usize>(), 10);
         r.render(&mut chat, (6, 2));
         assert!(r.links.is_empty());
     }
+    #[test]
+    fn markdown_links_resolve_from_ctrl_click_and_plain_click() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.messages
+            .push(('●', "See [Google](https://google.com) now".into()));
+        r.render(&mut chat, (60, 24));
+        let target = LinkTarget::Url("https://google.com/".into());
+        let hits: Vec<(usize, Range<usize>)> = r
+            .links
+            .iter()
+            .filter(|link| link.target == target)
+            .map(|link| (link.row, link.columns.clone()))
+            .collect();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].1.len(), "Google".width());
+        assert_eq!(hits[1].1.len(), "https://google.com".width());
+        let (row, columns) = &hits[0];
+        let col = columns.start;
+        chat.input(format!("\x1b[<16;{col};{}M", row + 1).as_bytes());
+        assert_eq!(chat.link_click, Some((col, *row)));
+        assert_eq!(r.link_at(col, *row), Some(&target));
+        chat.link_click = None;
+        chat.input(format!("\x1b[<0;{col};{}M", row + 1).as_bytes());
+        assert_eq!(chat.link_click, Some((col, *row)));
+        assert_eq!(r.link_at(col, *row), Some(&target));
+        assert_eq!(r.link_at(columns.end, *row), None);
+        assert_eq!(r.link_at(0, *row), None);
+        let (row, columns) = &hits[1];
+        assert_eq!(r.link_at(columns.start, *row), Some(&target));
+    }
+
+    #[test]
+    fn bare_urls_in_replies_render_click_targets_across_wraps() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.messages.push((
+            '●',
+            "Atau dalam bentuk URL mentah: https://google.com".into(),
+        ));
+        r.render(&mut chat, (20, 20));
+        let target = LinkTarget::Url("https://google.com/".into());
+        let hits: Vec<(usize, Range<usize>)> = r
+            .links
+            .iter()
+            .filter(|link| link.target == target)
+            .map(|link| (link.row, link.columns.clone()))
+            .collect();
+        assert!(hits.len() >= 2);
+        assert_eq!(
+            hits.iter().map(|(_, columns)| columns.len()).sum::<usize>(),
+            "https://google.com".width()
+        );
+        for (row, columns) in &hits {
+            assert_eq!(r.link_at(columns.start, *row), Some(&target));
+            assert_eq!(r.link_at(columns.end, *row), None);
+        }
+    }
+
+    #[test]
+    fn user_markdown_links_are_click_targets() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.input(b"see https://example.org/u\r");
+        r.render(&mut chat, (60, 24));
+        let target = LinkTarget::Url("https://example.org/u".into());
+        let hit = r
+            .links
+            .iter()
+            .find(|link| link.target == target)
+            .expect("user message link");
+        assert_eq!(r.link_at(hit.columns.start, hit.row), Some(&target));
+    }
+
+    #[test]
+    fn link_hitboxes_follow_history_scroll_and_resize() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.messages.push(('●', "line\n".repeat(20)));
+        chat.messages
+            .push(('●', "[Docs](https://example.org/docs)".into()));
+        r.render(&mut chat, (60, 24));
+        let target = LinkTarget::Url("https://example.org/docs".into());
+        let hit = r
+            .links
+            .iter()
+            .find(|link| link.target == target)
+            .expect("link target");
+        let (row, col) = (hit.row, hit.columns.start);
+        chat.scroll.push(Scroll::Lines(-1));
+        r.render(&mut chat, (60, 24));
+        assert_eq!(r.link_at(col, row + 1), Some(&target));
+        chat.scroll.push(Scroll::Bottom);
+        r.render(&mut chat, (24, 24));
+        let hits: Vec<&LinkHit> = r
+            .links
+            .iter()
+            .filter(|link| link.target == target)
+            .collect();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(
+            hits.iter().map(|link| link.columns.len()).sum::<usize>(),
+            "Docs".width() + "https://example.org/docs".width()
+        );
+        for hit in &hits {
+            assert_eq!(r.link_at(hit.columns.start, hit.row), Some(&target));
+        }
+        let _ = (col, row);
+    }
+
     #[test]
     fn page_keys_move_in_overflowing_composer_and_leave_history_alone() {
         let mut chat = Chat::default();

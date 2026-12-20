@@ -24,7 +24,7 @@ Press **Ctrl+X** to open or focus the workspace. Press it again while focused to
 
 ## Markdown in chat
 
-User messages and model replies support headings, bold, italics, strikethrough, block quotes, lists, checkboxes, tables, links, inline code, and code blocks. The composer shows Markdown source and sends the original text to the model. Links show the URL beside the title. Inline code appears in bold on a caramel background. Code blocks preserve indentation and have a distinct background.
+User messages and model replies support headings, bold, italics, strikethrough, block quotes, lists, checkboxes, tables, links, inline code, and code blocks. The composer shows Markdown source and sends the original text to the model. Links show the URL beside the title, and bare `http://` and `https://` URLs are underlined too. **Click** or **Ctrl+click** an underlined link or URL to open it with the desktop opener. Nexi also emits OSC 8 hyperlinks so terminals with their own link shortcut can open them. Inline code appears in bold on a caramel background. Code blocks preserve indentation and have a distinct background.
 
 Sent prompts appear in tinted Markdown blocks when the terminal reports its background color. The copy icon copies the original prompt.
 
@@ -36,7 +36,7 @@ Copy an image or screenshot and press **Ctrl+V** or **Alt+V** in the composer. N
 
 Attachments appear as `[#image 1]`, `[#image 2]`, and so on, numbered in paste order within each session. You can move across an attachment, delete it, undo, or redo. Press Enter to send images with or without text. The model receives images in draft order. Removing an attachment from the draft excludes it from the message and leaves the PNG in the session folder.
 
-**Ctrl+click** an underlined image label in the draft or chat history to open its PNG in a desktop app. Manually typed labels cannot open files. Nexi provides OSC 8 links and handles Ctrl+click when the terminal forwards SGR mouse events. Some terminals use their own link shortcuts. You can also open the file directly from the session folder.
+**Click** or **Ctrl+click** an underlined image label in the chat history, or **Ctrl+click** it in the draft, to open its PNG in a desktop app. Manually typed labels cannot open files. Nexi provides OSC 8 links and handles clicks when the terminal forwards SGR mouse events. Some terminals use their own link shortcuts. You can also open the file directly from the session folder.
 
 Nexi creates `~/.nexi-agent/sessions/<project>/YYYY-MM-DD/<uuid>/` when you send the first message or paste a clipboard image. `<project>` is the working directory you started Nexi in: a readable part of its name plus a short digest of its absolute path, so two projects with the same name keep separate folders. A `project.json` in that folder records the working directory. Opening Nexi, browsing sessions, or running `/new` or `/clear` leaves no new folder by itself. Images are named `image-1.png`, `image-2.png`, and so on. At startup, Nexi removes only empty UUID directories dated at least seven calendar days ago. It keeps directories containing files.
 

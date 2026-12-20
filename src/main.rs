@@ -140,7 +140,7 @@ fn wait_input(input: &impl std::os::fd::AsFd, buffer: &mut [u8]) -> io::Result<O
     Ok(Some(rustix::io::read(input, buffer)?))
 }
 
-fn open_image(path: &std::path::Path) -> io::Result<()> {
+fn open_target(target: &std::ffi::OsStr) -> io::Result<()> {
     use std::process::{Command, Stdio};
     let opener = if cfg!(target_os = "macos") {
         "open"
@@ -148,7 +148,7 @@ fn open_image(path: &std::path::Path) -> io::Result<()> {
         "xdg-open"
     };
     let mut child = Command::new(opener)
-        .arg(path)
+        .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -735,12 +735,19 @@ fn main() -> anyhow::Result<()> {
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
             }
             if let Some((col, row)) = chat.link_click.take()
-                && let Some(path) = renderer.image_at(col, row)
-                && let Err(error) = open_image(path)
+                && let Some(target) = renderer.link_at(col, row)
             {
-                chat.messages
-                    .push(('!', format!("Failed to open image ({error})")));
-                chat.scroll.push(chat::Scroll::Bottom);
+                let (result, label) = match target {
+                    view::LinkTarget::Image(path) => (open_target(path.as_os_str()), "image"),
+                    view::LinkTarget::Url(url) => {
+                        (open_target(std::ffi::OsStr::new(url.as_ref())), "link")
+                    }
+                };
+                if let Err(error) = result {
+                    chat.messages
+                        .push(('!', format!("Failed to open {label} ({error})")));
+                    chat.scroll.push(chat::Scroll::Bottom);
+                }
             }
             if let Some(session) = &session {
                 while chat.cancel_steer_requested > 0 {

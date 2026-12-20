@@ -2172,6 +2172,18 @@ impl Chat {
                                 {
                                     self.click(col, row)
                                 }
+                                Some(
+                                    action @ Scroll::Press {
+                                        col,
+                                        row,
+                                        ctrl: false,
+                                    },
+                                ) => {
+                                    // A plain click can open a link; hit testing
+                                    // happens in the renderer against the drawn frame.
+                                    self.link_click = Some((col, row));
+                                    self.scroll.push(action);
+                                }
                                 Some(action) => self.scroll.push(action),
                                 None => {}
                             }
