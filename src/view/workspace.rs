@@ -1,6 +1,6 @@
 #[path = "workspace/background.rs"]
 mod background;
-use super::{RESET, pending_actions, shimmer};
+use super::{ACCENT, RESET, pending_actions, shimmer};
 use crate::chat::workspace::{Hit, Layout, Page, Pointer, Tab, Workspace};
 use crate::chat::{Action, ActionState, Chat, clean};
 use crate::team::{AgentView, Status, tree_order};
@@ -16,6 +16,7 @@ use unicode_width::UnicodeWidthStr;
 const FAINT: &str = "\x1b[22;2;39m";
 const NORMAL: &str = "\x1b[22;39m";
 const BOLD: &str = "\x1b[22;1;39m";
+const BOLD_ACCENT: &str = "\x1b[22;1;33m";
 const SELECTED: &str = "\x1b[7m";
 const SIDEBAR_ICON: &str = "[|]";
 const BRAND: &str = " NEXI ";
@@ -67,11 +68,11 @@ impl Colors {
         Self {
             surface,
             rule,
-            brand: "\x1b[1;36;7m",
-            accent: "\x1b[22;1;36m",
+            brand: "\x1b[1;33;7m",
+            accent: BOLD_ACCENT,
             title: "\x1b[22;1;34m",
             good: "\x1b[22;32m",
-            warn: "\x1b[22;33m",
+            warn: ACCENT,
             bad: "\x1b[22;31m",
         }
     }
@@ -1219,6 +1220,8 @@ mod tests {
         let colors = Colors::new(shimmer::ShimmerStyle::default(), None);
         pane.layout = pane.layout((120, 18));
         let rendered = header(&chat, &mut pane, &colors);
+        assert!(rendered.contains("\x1b[1;33;7m NEXI "));
+        assert_eq!(colors.accent, "\x1b[22;1;33m");
         assert!(rendered.contains(&format!("{NORMAL}Audit the release")));
         assert!(!rendered.contains("\x1b[22;1;34m"));
         let line = crate::team::strip_ansi(&rendered);

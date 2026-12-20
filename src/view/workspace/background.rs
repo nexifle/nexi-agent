@@ -210,15 +210,14 @@ impl Dialog {
         match part {
             Part::Title(State::Completed, _) => "\x1b[1;32m",
             Part::Title(State::TimedOut | State::Failed, _) | Part::Confirm => "\x1b[1;31m",
-            Part::Title(State::Running, _) | Part::Heading => "\x1b[1;36m",
-            Part::Title(..) => "\x1b[1;33m",
+            Part::Title(..) | Part::Heading => BOLD_ACCENT,
             Part::Metadata => match self.level {
                 TrueColor => "\x1b[38;2;151;164;183m",
                 Ansi256 => "\x1b[38;5;247m",
                 _ => FAINT,
             },
             Part::Command(..) => "\x1b[1m",
-            Part::Footer => "\x1b[36m",
+            Part::Footer => ACCENT,
             Part::Output => "",
         }
     }
@@ -299,7 +298,7 @@ impl Dialog {
                     (NoColor, _, _) => BOLD,
                     (_, Some(true), _) => "\x1b[1;32m",
                     (_, Some(false), _) => "\x1b[1;31m",
-                    (_, None, _) => "\x1b[1;36m",
+                    (_, None, _) => BOLD_ACCENT,
                 };
                 line.put(ink, label, self.copy_width());
             } else {
@@ -595,6 +594,7 @@ mod tests {
             .unwrap();
         let list = renderer.render(&mut chat, (122, 24));
         assert!(list.contains("Background Commands (0 running)"));
+        assert!(list.contains(&format!("{BOLD_ACCENT}Background Commands")));
         chat.input(b"\x18\x1b[13u");
         let frame = renderer.render(&mut chat, (122, 24));
         for text in [
@@ -751,6 +751,9 @@ mod tests {
         chat.input(b"\x18\r");
         let frame = renderer.render(&mut chat, size);
         assert!(frame.contains("⧉ Copy"));
+        assert!(frame.contains(&format!("{BOLD_ACCENT}  ⧉ Copy")));
+        assert!(frame.contains(&format!("{BOLD_ACCENT}Output  ")));
+        assert!(frame.contains(&format!("{ACCENT}Following")));
         let bg = &chat.workspace.as_ref().unwrap().background;
         let detail = bg.detail.as_ref().unwrap();
         let (row, span) = detail.copy.clone().unwrap();

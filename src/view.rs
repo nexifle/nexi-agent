@@ -2404,7 +2404,7 @@ impl Renderer {
             if viewport.total == 0 && chat.messages.is_empty() {
                 let accent = match shimmer.style.level {
                     shimmer::ColorLevel::NoColor => "",
-                    _ => "\x1b[22;36m",
+                    _ => ACCENT,
                 };
                 let reserved_top =
                     welcome::draw(frame, cols, visible, chat_gutter, self.welcome_tip, accent);
@@ -2665,6 +2665,7 @@ mod tests {
         let size = (88, 30);
         let start = renderer.render(&mut chat, size);
         assert!(start.contains("Nexi Agent") && start.contains(FIRST));
+        assert!(start.contains(&format!("{ACCENT}██▄ █")));
         chat.input(b"/");
         assert!(renderer.render(&mut chat, (87, 30)).contains(FIRST));
         chat.input(b"\x03");
