@@ -3966,13 +3966,13 @@ mod tests {
         assert!(chat.waiting && !chat.stop_requested);
         assert!(chat.draft.is_empty());
 
-        // Scroll lines (index 3) -> 7: defaults start empty, so Enter + 7 + Enter saves
+        // Scroll lines (index 2) -> 7: defaults start empty, so Enter + 7 + Enter saves
         // immediately without backspacing or triggering a client reconfigure.
-        assert!(chat.input(b"\x1b[B\x1b[B\x1b[B\r7\r"));
+        assert!(chat.input(b"\x1b[B\x1b[B\r7\r"));
         assert_eq!(chat.config.scroll_lines, 7);
         assert!(chat.take_config_change().is_none());
 
-        // Paste collapse lines (index 4) -> 0: disables line-count check, no reconfigure.
+        // Paste collapse lines (index 3) -> 0: disables line-count check, no reconfigure.
         assert!(chat.input(b"\x1b[B\r0\r"));
         assert_eq!(chat.config.paste_collapse_lines, 0);
         assert!(chat.take_config_change().is_none());
@@ -3982,7 +3982,7 @@ mod tests {
         assert!(chat.should_notify());
         assert!(chat.take_config_change().is_none());
 
-        // Request timeout (index 6) -> 45: triggers client reconfigure.
+        // Request timeout (index 5) -> 45: triggers client reconfigure.
         assert!(chat.input(b"\x1b[B\r45\r"));
         assert_eq!(chat.config.request_timeout_secs, 45);
         assert!(chat.take_config_change().is_some());

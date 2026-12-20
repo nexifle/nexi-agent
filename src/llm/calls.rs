@@ -1535,6 +1535,23 @@ mod tests {
             ))
             .unwrap();
 
+        // The final answer also exceeds the same threshold, so expect a second handoff.
+        let mut post = receive();
+        let snapshot: Value = serde_json::from_reader(post.as_reader()).unwrap();
+        assert!(
+            snapshot
+                .to_string()
+                .contains("CONTEXT CHECKPOINT COMPACTION")
+        );
+        assert!(snapshot.to_string().contains("final"));
+        post.respond(Response::from_string(
+            json!({
+                "choices":[{"message":{"content":"final handoff"}}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
         let (reply, events) = worker.join().unwrap();
         assert_eq!(reply.text, "final");
         assert!(events.iter().any(|event| matches!(

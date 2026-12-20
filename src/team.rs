@@ -2334,8 +2334,6 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
-        assert!(f.wait().contains("Read complete"));
-        f.team.send(Some(0), 1, "Continue").unwrap();
         let (summary, snapshot) = f.capture("CONTEXT CHECKPOINT COMPACTION");
         let history = snapshot["messages"].to_string();
         assert!(history.contains("Read complete") && history.contains("archived observation"));
@@ -2347,6 +2345,8 @@ mod tests {
                 .any(|m| m["content"] == "Continue")
         );
         f.answer(summary, "Reader handoff");
+        assert!(f.wait().contains("Read complete"));
+        f.team.send(Some(0), 1, "Continue").unwrap();
         let (req, body) = f.capture("Continue");
         let messages = body["messages"].to_string();
         assert!(messages.contains("Keep this requirement") && messages.contains("Reader handoff"));

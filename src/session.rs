@@ -1040,7 +1040,7 @@ mod tests {
 
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let mut config = http_config(&format!("http://{}/v1", server.server_addr()));
-        config.model_post_turn_compact_threshold_percent = 50;
+        config.model_auto_compact_threshold_percent = Some(50);
         let session = Session::from_parts(config, None).unwrap();
         session
             .send(Prompt {
@@ -1094,7 +1094,7 @@ mod tests {
 
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let mut config = http_config(&format!("http://{}/v1", server.server_addr()));
-        config.model_post_turn_compact_threshold_percent = 50;
+        config.model_auto_compact_threshold_percent = Some(50);
         let session = Session::from_parts(config, None).unwrap();
         session
             .send(Prompt {
@@ -1975,7 +1975,7 @@ data: [DONE]
         let session = start.session.expect("a client is built");
         assert_eq!(session.context_window(), Some(1_000));
 
-        // The same model moves to a second server with a bigger context window.
+        // Leave room for the tool schemas: this server handles one request, not a handoff.
         let mut second = http_config(&base_b);
         second
             .providers
@@ -1984,11 +1984,11 @@ data: [DONE]
             .settings
             .entry("m1".to_owned())
             .or_default()
-            .context_window = NonZeroU64::new(8_000);
+            .context_window = NonZeroU64::new(80_000);
         session.reconfigure(second).expect("the save applies");
         // The footer state is correct before any reply arrives.
         assert_eq!(session.status(), "(Acme) m1");
-        assert_eq!(session.context_window(), Some(8_000));
+        assert_eq!(session.context_window(), Some(80_000));
         assert_eq!(session.config().default_model, "acme/m1");
 
         session

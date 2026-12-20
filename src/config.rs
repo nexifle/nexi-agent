@@ -12,6 +12,16 @@ use std::{
 };
 
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+const DEFAULT_COMPACT_PERCENT: u8 = 75;
+
+fn compact_trigger(window: u64, percent: u8) -> u64 {
+    (u128::from(window) * u128::from(percent) / 100) as u64
+}
+
+pub(crate) fn compact_safety_cap(window: Option<u64>) -> u64 {
+    compact_trigger(window.unwrap_or(DEFAULT_CONTEXT_WINDOW), 95)
+}
+
 pub const DEFAULT_SCROLL_LINES: u8 = 3;
 pub const MIN_SCROLL_LINES: u8 = 1;
 pub const MAX_SCROLL_LINES: u8 = 100;
@@ -87,9 +97,8 @@ pub enum SettingEffect {
 /// Exhaustive identifier for every global setting exposed by `/config`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum SettingId {
-    AutoCompactTokenLimit,
+    AutoCompactThresholdPercent,
     AutoCompactScope,
-    PostTurnCompactThresholdPercent,
     ScrollLines,
     PasteCollapseLines,
     Notifications,
@@ -115,12 +124,6 @@ impl SettingContext {
         }
     }
 
-    /// 95% overflow-safety ceiling, matching `llm::compact::Policy::new`.
-    pub const fn hard_cap(self) -> u64 {
-        let (window, _) = self.effective_window();
-        (window as u128 * 95 / 100) as u64
-    }
-
     fn window_label(self) -> String {
         let (window, is_explicit) = self.effective_window();
         let size = format_window_size(window);
@@ -136,7 +139,6 @@ impl SettingContext {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SettingPreview {
     pub text: String,
-    pub clamped: bool,
 }
 
 /// One selectable value of an enum-typed global setting.
@@ -160,12 +162,11 @@ pub struct IntegerUnit {
 /// Input shape and bounds of a global setting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingKind {
-    TokenCount {
+    Enum(&'static [EnumOption]),
+    Percent {
         min: u64,
         max: u64,
     },
-    Enum(&'static [EnumOption]),
-    Percent,
     Integer {
         min: u64,
         max: u64,
@@ -249,19 +250,18 @@ const RETRIES_UNIT: IntegerUnit = IntegerUnit {
 /// Ordered registry of all global settings (Compaction -> Interface -> Requests).
 pub const SETTINGS: &[SettingSpec] = &[
     SettingSpec {
-        id: SettingId::AutoCompactTokenLimit,
-        key: "model_auto_compact_token_limit",
+        id: SettingId::AutoCompactThresholdPercent,
+        key: "model_auto_compact_threshold_percent",
         section: SettingSection::Compaction,
-        label: "Auto-compact token limit",
-        description: "Compact conversation when the active request reaches this many tokens.",
-        keywords: &["context", "window", "memory", "tokens"],
-        placeholder: "e.g. 60000 or 64k",
-        input_hint: "Enter tokens (e.g. 60000, 64k). Empty or \"auto\" uses 75% of window.",
-        default_display: "auto (75%)",
-        kind: SettingKind::TokenCount {
-            min: 1,
-            max: i64::MAX as u64,
-        },
+        label: "Compaction threshold",
+        description: "Compact at this share of context during a turn or after a reply.",
+        keywords: &[
+            "context", "window", "memory", "tokens", "auto", "limit", "percent", "headroom",
+        ],
+        placeholder: "1–95, e.g. 85%",
+        input_hint: "Enter 1–95% of the context window. Empty resets to 75%.",
+        default_display: "75%",
+        kind: SettingKind::Percent { min: 1, max: 95 },
         effect: SettingEffect::NextTurn,
     },
     SettingSpec {
@@ -269,25 +269,12 @@ pub const SETTINGS: &[SettingSpec] = &[
         key: "model_auto_compact_token_limit_scope",
         section: SettingSection::Compaction,
         label: "Auto-compact scope",
-        description: "Choose which tokens count toward the auto-compact limit.",
+        description: "Choose which tokens count toward the compaction threshold.",
         keywords: &["context", "prefix", "window"],
         placeholder: "",
         input_hint: "Press Space, Enter, or ←/→ to switch.",
         default_display: "Full request",
         kind: SettingKind::Enum(AUTO_COMPACT_SCOPE_OPTIONS),
-        effect: SettingEffect::NextTurn,
-    },
-    SettingSpec {
-        id: SettingId::PostTurnCompactThresholdPercent,
-        key: "model_post_turn_compact_threshold_percent",
-        section: SettingSection::Compaction,
-        label: "Post-turn compact threshold",
-        description: "Compact after a reply once usage reaches this share of usable headroom.",
-        keywords: &["percent", "after", "reply", "context"],
-        placeholder: "0–100, e.g. 80",
-        input_hint: "Enter 0 or \"off\" to disable, or 1–100 (e.g. 80).",
-        default_display: "off",
-        kind: SettingKind::Percent,
         effect: SettingEffect::NextTurn,
     },
     SettingSpec {
@@ -436,9 +423,8 @@ impl SettingSpec {
 /// Typed single-setting update persisted by [`Config::save_setting`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SettingPatch {
-    AutoCompactTokenLimit(Option<NonZeroU64>),
+    AutoCompactThresholdPercent(Option<u8>),
     AutoCompactScope(AutoCompactScope),
-    PostTurnCompactThresholdPercent(u8),
     Notifications(Notifications),
     ScrollLines(u8),
     PasteCollapseLines(u32),
@@ -461,11 +447,8 @@ impl SettingId {
 
     fn default_patch(self) -> SettingPatch {
         match self {
-            Self::AutoCompactTokenLimit => SettingPatch::AutoCompactTokenLimit(None),
+            Self::AutoCompactThresholdPercent => SettingPatch::AutoCompactThresholdPercent(None),
             Self::AutoCompactScope => SettingPatch::AutoCompactScope(AutoCompactScope::default()),
-            Self::PostTurnCompactThresholdPercent => {
-                SettingPatch::PostTurnCompactThresholdPercent(0)
-            }
             Self::Notifications => SettingPatch::Notifications(Notifications::default()),
             Self::ScrollLines => SettingPatch::ScrollLines(DEFAULT_SCROLL_LINES),
             Self::PasteCollapseLines => {
@@ -496,8 +479,7 @@ impl SettingId {
                 )),
                 _ => Err(enum_options_error(spec)),
             },
-            Self::AutoCompactTokenLimit
-            | Self::PostTurnCompactThresholdPercent
+            Self::AutoCompactThresholdPercent
             | Self::ScrollLines
             | Self::PasteCollapseLines
             | Self::RequestTimeoutSecs
@@ -515,28 +497,6 @@ impl SettingId {
         }
         let spec = self.spec();
         match spec.kind {
-            SettingKind::TokenCount { min, max } => {
-                if trimmed.eq_ignore_ascii_case("auto") {
-                    return Ok(self.default_patch());
-                }
-                let tokens = parse_token_count(trimmed, min, max)?;
-                match self {
-                    Self::AutoCompactTokenLimit => {
-                        Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(tokens)))
-                    }
-                    Self::Notifications
-                    | Self::AutoCompactScope
-                    | Self::PostTurnCompactThresholdPercent
-                    | Self::ScrollLines
-                    | Self::PasteCollapseLines
-                    | Self::RequestTimeoutSecs
-                    | Self::MaxRetries
-                    | Self::SubagentModel
-                    | Self::SubagentEffort => {
-                        unreachable!("non-token-count setting matched SettingKind::TokenCount")
-                    }
-                }
-            }
             SettingKind::Enum(options) => {
                 let matched = options.iter().find(|option| {
                     option.value.eq_ignore_ascii_case(trimmed)
@@ -547,31 +507,13 @@ impl SettingId {
                     None => Err(enum_options_error(spec)),
                 }
             }
-            SettingKind::Percent => {
-                let percent = if is_off_keyword(trimmed) {
-                    0
-                } else {
-                    let body = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
-                    let value = parse_bounded_u64(body, 0, 100, spec.label)?;
-                    u8::try_from(value)
-                        .map_err(|_| format!("{} must be between 0 and 100", spec.label))?
-                };
-                match self {
-                    Self::PostTurnCompactThresholdPercent => {
-                        Ok(SettingPatch::PostTurnCompactThresholdPercent(percent))
-                    }
-                    Self::AutoCompactTokenLimit
-                    | Self::Notifications
-                    | Self::AutoCompactScope
-                    | Self::ScrollLines
-                    | Self::PasteCollapseLines
-                    | Self::RequestTimeoutSecs
-                    | Self::MaxRetries
-                    | Self::SubagentModel
-                    | Self::SubagentEffort => {
-                        unreachable!("non-percent setting matched SettingKind::Percent")
-                    }
+            SettingKind::Percent { min, max } => {
+                if trimmed.eq_ignore_ascii_case("auto") {
+                    return Ok(self.default_patch());
                 }
+                let body = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+                let percent = parse_bounded_u64(body, min, max, spec.label)? as u8;
+                Ok(SettingPatch::AutoCompactThresholdPercent(Some(percent)))
             }
             SettingKind::Integer {
                 min,
@@ -600,10 +542,9 @@ impl SettingId {
                     Self::MaxRetries => Ok(SettingPatch::MaxRetries(
                         u32::try_from(value).map_err(|_| overflow_err())?,
                     )),
-                    Self::AutoCompactTokenLimit
+                    Self::AutoCompactThresholdPercent
                     | Self::Notifications
                     | Self::AutoCompactScope
-                    | Self::PostTurnCompactThresholdPercent
                     | Self::SubagentModel
                     | Self::SubagentEffort => {
                         unreachable!("non-integer setting matched SettingKind::Integer")
@@ -683,9 +624,8 @@ impl SettingPatch {
     /// Returns the identifier of the setting carried by this patch.
     pub fn id(&self) -> SettingId {
         match self {
-            Self::AutoCompactTokenLimit(_) => SettingId::AutoCompactTokenLimit,
+            Self::AutoCompactThresholdPercent(_) => SettingId::AutoCompactThresholdPercent,
             Self::AutoCompactScope(_) => SettingId::AutoCompactScope,
-            Self::PostTurnCompactThresholdPercent(_) => SettingId::PostTurnCompactThresholdPercent,
             Self::Notifications(_) => SettingId::Notifications,
             Self::ScrollLines(_) => SettingId::ScrollLines,
             Self::PasteCollapseLines(_) => SettingId::PasteCollapseLines,
@@ -708,13 +648,12 @@ impl SettingPatch {
     fn validate(&self) -> Result<()> {
         let spec = self.id().spec();
         match self {
-            Self::AutoCompactTokenLimit(Some(limit)) => validate_setting_value(spec, limit.get()),
-            Self::AutoCompactTokenLimit(None)
-            | Self::AutoCompactScope(_)
-            | Self::Notifications(_) => Ok(()),
-            Self::PostTurnCompactThresholdPercent(percent) => {
+            Self::AutoCompactThresholdPercent(Some(percent)) => {
                 validate_setting_value(spec, u64::from(*percent))
             }
+            Self::AutoCompactThresholdPercent(None)
+            | Self::AutoCompactScope(_)
+            | Self::Notifications(_) => Ok(()),
             Self::ScrollLines(lines) => validate_setting_value(spec, u64::from(*lines)),
             Self::PasteCollapseLines(lines) => validate_setting_value(spec, u64::from(*lines)),
             Self::RequestTimeoutSecs(secs) => validate_setting_value(spec, *secs),
@@ -739,16 +678,19 @@ impl SettingPatch {
     fn apply(&self, doc: &mut toml_edit::DocumentMut) -> Result<()> {
         self.validate()?;
         let key = self.id().spec().key;
+        if self.id() == SettingId::AutoCompactThresholdPercent {
+            doc.remove("model_auto_compact_token_limit");
+            doc.remove("model_post_turn_compact_threshold_percent");
+        }
         if self.is_default() {
             doc.remove(key);
             return Ok(());
         }
         let value = match self {
-            Self::AutoCompactTokenLimit(Some(limit)) => u64_to_i64(limit.get())?.into(),
-            Self::AutoCompactTokenLimit(None) => unreachable!("default handled above"),
+            Self::AutoCompactThresholdPercent(Some(percent)) => i64::from(*percent).into(),
+            Self::AutoCompactThresholdPercent(None) => unreachable!("default handled above"),
             Self::Notifications(mode) => toml_edit::Value::from(mode.as_str()),
             Self::AutoCompactScope(scope) => toml_edit::Value::from(scope.as_str()),
-            Self::PostTurnCompactThresholdPercent(percent) => i64::from(*percent).into(),
             Self::ScrollLines(lines) => i64::from(*lines).into(),
             Self::PasteCollapseLines(lines) => i64::from(*lines).into(),
             Self::RequestTimeoutSecs(secs) => u64_to_i64(*secs)?.into(),
@@ -798,12 +740,6 @@ pub(crate) fn format_context(tokens: u64) -> String {
     } else {
         format_grouped(tokens)
     }
-}
-
-/// Smallest active token count satisfying `active * 100 >= hard_cap * percent`,
-/// matching `llm::compact::Policy::due`.
-fn post_turn_trigger(hard_cap: u64, percent: u8) -> u64 {
-    (u128::from(hard_cap) * u128::from(percent)).div_ceil(100) as u64
 }
 
 fn format_window_share(tokens: u64, window: u64) -> String {
@@ -940,91 +876,14 @@ fn parse_bounded_u64(
     Ok(value)
 }
 
-fn parse_token_count(text: &str, min: u64, max: u64) -> std::result::Result<u64, String> {
-    let trimmed = text.trim();
-    let without_unit = ["tokens", "token", "tok"]
-        .iter()
-        .find_map(|suffix| strip_ascii_suffix(trimmed, suffix))
-        .unwrap_or(trimmed);
-    let cleaned: String = without_unit
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != ',' && *c != '_')
-        .collect();
-    let (digits, factor): (&str, u64) = match cleaned.chars().last() {
-        // Binary units match `/provider` (`128k` = 131,072; `1m` = 1,048,576).
-        Some('k' | 'K') => (&cleaned[..cleaned.len() - 1], 1_024),
-        Some('m' | 'M') => (&cleaned[..cleaned.len() - 1], 1_048_576),
-        _ => (cleaned.as_str(), 1),
-    };
-    let invalid = || "Enter a token count such as 60000 or 64k".to_owned();
-    let out_of_range = |too_high: bool| {
-        if max >= u32::MAX as u64 {
-            range_error_message(min, max, "Token count", too_high)
-        } else {
-            format!(
-                "Token count must be between {min} and {}",
-                format_grouped(max)
-            )
-        }
-    };
-    if digits.is_empty() {
-        return Err(invalid());
-    }
-    if is_negative_digits(digits) {
-        return Err(out_of_range(false));
-    }
-    let value = if let Some((whole, frac)) = digits.split_once('.') {
-        if factor == 1
-            || frac.is_empty()
-            || !whole.chars().all(|c| c.is_ascii_digit())
-            || !frac.chars().all(|c| c.is_ascii_digit())
-        {
-            return Err(invalid());
-        }
-        let whole_val: u128 = if whole.is_empty() {
-            0
-        } else {
-            whole.parse().map_err(|_| out_of_range(true))?
-        };
-        let frac_slice = &frac[..frac.len().min(12)];
-        let scale = 10u128.pow(frac_slice.len() as u32);
-        let frac_val: u128 = frac_slice.parse().map_err(|_| out_of_range(true))?;
-        let factor = u128::from(factor);
-        let scaled = whole_val
-            .checked_mul(scale)
-            .and_then(|v| v.checked_add(frac_val))
-            .and_then(|v| v.checked_mul(factor))
-            .and_then(|v| v.checked_add(scale / 2))
-            .ok_or_else(|| out_of_range(true))?
-            / scale;
-        u64::try_from(scaled).map_err(|_| out_of_range(true))?
-    } else if !digits.chars().all(|c| c.is_ascii_digit()) {
-        return Err(invalid());
-    } else {
-        let base: u64 = digits.parse().map_err(|_| out_of_range(true))?;
-        base.checked_mul(factor).ok_or_else(|| out_of_range(true))?
-    };
-    if value < min {
-        return Err(out_of_range(false));
-    }
-    if value > max {
-        return Err(out_of_range(true));
-    }
-    Ok(value)
-}
-
 fn validate_setting_value(spec: &SettingSpec, value: u64) -> Result<()> {
     match spec.kind {
-        SettingKind::TokenCount { min, max } | SettingKind::Integer { min, max, .. } => {
+        SettingKind::Percent { min, max } | SettingKind::Integer { min, max, .. } => {
             ensure!(
                 (min..=max).contains(&value),
                 "{} must be between {min} and {max}",
                 spec.key
             );
-            Ok(())
-        }
-        SettingKind::Percent => {
-            ensure!(value <= 100, "{} must be between 0 and 100", spec.key);
             Ok(())
         }
         SettingKind::Enum(_) | SettingKind::Model | SettingKind::Effort => Ok(()),
@@ -1210,10 +1069,10 @@ pub struct Config {
     pub subagent_effort: Option<Effort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_auto_compact_token_limit: Option<NonZeroU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_auto_compact_threshold_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub model_auto_compact_token_limit_scope: AutoCompactScope,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub model_post_turn_compact_threshold_percent: u8,
     #[serde(default, skip_serializing_if = "is_default")]
     pub notifications: Notifications,
     #[serde(
@@ -1301,8 +1160,8 @@ impl Default for Config {
             subagent_model: None,
             subagent_effort: None,
             model_auto_compact_token_limit: None,
+            model_auto_compact_threshold_percent: None,
             model_auto_compact_token_limit_scope: AutoCompactScope::default(),
-            model_post_turn_compact_threshold_percent: 0,
             notifications: Notifications::default(),
             scroll_lines: DEFAULT_SCROLL_LINES,
             paste_collapse_lines: DEFAULT_PASTE_COLLAPSE_LINES,
@@ -1330,10 +1189,10 @@ impl PartialEq for Config {
             && self.subagent_model == other.subagent_model
             && self.subagent_effort == other.subagent_effort
             && self.model_auto_compact_token_limit == other.model_auto_compact_token_limit
+            && self.model_auto_compact_threshold_percent
+                == other.model_auto_compact_threshold_percent
             && self.model_auto_compact_token_limit_scope
                 == other.model_auto_compact_token_limit_scope
-            && self.model_post_turn_compact_threshold_percent
-                == other.model_post_turn_compact_threshold_percent
             && self.notifications == other.notifications
             && self.scroll_lines == other.scroll_lines
             && self.paste_collapse_lines == other.paste_collapse_lines
@@ -1429,10 +1288,13 @@ impl Config {
     /// The global trigger defaults to 75% of the raw window. Explicit limits may
     /// raise it up to 95%. Use the projection fallback for missing window metadata.
     pub fn auto_compact_limit(&self, window: Option<u64>) -> u64 {
-        let window = u128::from(window.unwrap_or(DEFAULT_CONTEXT_WINDOW));
         match self.model_auto_compact_token_limit {
-            Some(limit) => limit.get().min((window * 95 / 100) as u64),
-            None => (window * 75 / 100) as u64,
+            Some(limit) => limit.get().min(compact_safety_cap(window)),
+            None => compact_trigger(
+                window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+                self.model_auto_compact_threshold_percent
+                    .unwrap_or(DEFAULT_COMPACT_PERCENT),
+            ),
         }
     }
 
@@ -1467,16 +1329,11 @@ impl Config {
 
     fn setting_value(&self, id: SettingId) -> SettingPatch {
         match id {
-            SettingId::AutoCompactTokenLimit => {
-                SettingPatch::AutoCompactTokenLimit(self.model_auto_compact_token_limit)
+            SettingId::AutoCompactThresholdPercent => {
+                SettingPatch::AutoCompactThresholdPercent(self.model_auto_compact_threshold_percent)
             }
             SettingId::AutoCompactScope => {
                 SettingPatch::AutoCompactScope(self.model_auto_compact_token_limit_scope)
-            }
-            SettingId::PostTurnCompactThresholdPercent => {
-                SettingPatch::PostTurnCompactThresholdPercent(
-                    self.model_post_turn_compact_threshold_percent,
-                )
             }
             SettingId::Notifications => SettingPatch::Notifications(self.notifications),
             SettingId::ScrollLines => SettingPatch::ScrollLines(self.scroll_lines),
@@ -1545,31 +1402,21 @@ impl Config {
     pub fn format_setting_for(&self, id: SettingId, ctx: SettingContext) -> String {
         let spec = id.spec();
         match (self.setting_value(id), spec.kind) {
-            (SettingPatch::AutoCompactTokenLimit(None), _) => {
-                format!(
-                    "auto ({} tokens)",
-                    format_grouped(self.auto_compact_limit(ctx.context_window))
-                )
-            }
-            (SettingPatch::AutoCompactTokenLimit(Some(tokens)), _) => {
-                let n = tokens.get();
-                let hard = ctx.hard_cap();
-                if n > hard {
-                    format!(
-                        "{} tokens (clamped to {})",
-                        format_grouped(n),
-                        format_grouped(hard)
-                    )
+            (SettingPatch::AutoCompactThresholdPercent(percent), _) => {
+                if self.model_auto_compact_token_limit.is_some() {
+                    let share = format_window_share(
+                        self.auto_compact_limit(ctx.context_window),
+                        ctx.effective_window().0,
+                    );
+                    format!("{share} (legacy)")
                 } else {
-                    format!("{} tokens", format_grouped(n))
+                    format!("{}%", percent.unwrap_or(DEFAULT_COMPACT_PERCENT))
                 }
             }
             (patch, SettingKind::Enum(_)) => patch
                 .enum_label()
                 .expect("registered enum value")
                 .to_owned(),
-            (SettingPatch::PostTurnCompactThresholdPercent(0), _) => "off".to_owned(),
-            (SettingPatch::PostTurnCompactThresholdPercent(percent), _) => format!("{percent}%"),
             (SettingPatch::ScrollLines(lines), _) => format_integer_setting(id, u64::from(lines)),
             (SettingPatch::PasteCollapseLines(lines), _) => {
                 format_integer_setting(id, u64::from(lines))
@@ -1593,42 +1440,21 @@ impl Config {
             SettingEffect::Immediate => "Applies immediately",
             SettingEffect::NextTurn => "Applies next turn",
         };
-        let (window, _) = ctx.effective_window();
-        let hard = ctx.hard_cap();
         let win_label = ctx.window_label();
         match self.setting_value(id) {
-            SettingPatch::AutoCompactTokenLimit(Some(tokens)) if tokens.get() > hard => {
-                format!(
-                    "Clamped to {} (max 95% to avoid overflow) · Default: auto",
-                    format_grouped(hard)
-                )
-            }
-            SettingPatch::AutoCompactTokenLimit(_) => {
-                let auto_tokens = (u128::from(window) * 75 / 100) as u64;
-                format!(
-                    "Default: auto ({} tokens = 75% of {win_label}) · {effect}",
-                    format_grouped(auto_tokens)
-                )
+            SettingPatch::AutoCompactThresholdPercent(_) => {
+                let trigger = format_grouped(self.auto_compact_limit(ctx.context_window));
+                if self.model_auto_compact_token_limit.is_some() {
+                    format!("Legacy limit: {trigger} tokens · Enter a percentage to replace it")
+                } else {
+                    format!("Triggers at {trigger} tokens ({win_label}) · Default: 75% · Next turn")
+                }
             }
             SettingPatch::AutoCompactScope(scope) => {
                 format!(
                     "Config: {} · Default: {} · {effect}",
                     scope.as_str(),
                     spec.default_display
-                )
-            }
-            SettingPatch::PostTurnCompactThresholdPercent(0) => {
-                let sample = post_turn_trigger(hard, 80);
-                format!(
-                    "Default: off · e.g. 80% = {} tokens ({win_label}) · Next turn",
-                    format_grouped(sample)
-                )
-            }
-            SettingPatch::PostTurnCompactThresholdPercent(percent) => {
-                let trigger = post_turn_trigger(hard, percent);
-                format!(
-                    "Triggers at {} tokens ({win_label}) · Default: off · Next turn",
-                    format_grouped(trigger)
                 )
             }
             SettingPatch::Notifications(_)
@@ -1673,57 +1499,22 @@ impl Config {
     ) -> Option<SettingPreview> {
         let patch = id.parse_input(raw).ok()?;
         let (window, _) = ctx.effective_window();
-        let hard = ctx.hard_cap();
         let win_label = ctx.window_label();
         let preview = match patch {
-            SettingPatch::AutoCompactTokenLimit(None) => {
-                let auto_tokens = (u128::from(window) * 75 / 100) as u64;
+            SettingPatch::AutoCompactThresholdPercent(percent) => {
+                let percent = percent.unwrap_or(DEFAULT_COMPACT_PERCENT);
+                let trigger = compact_trigger(window, percent);
                 SettingPreview {
                     text: format!(
-                        "→ auto: {} tokens (75% of {win_label})",
-                        format_grouped(auto_tokens)
+                        "→ {percent}% of {win_label} = {} tokens",
+                        format_grouped(trigger)
                     ),
-                    clamped: false,
-                }
-            }
-            SettingPatch::AutoCompactTokenLimit(Some(tokens)) => {
-                let n = tokens.get();
-                if n > hard {
-                    SettingPreview {
-                        text: format!(
-                            "→ {} tokens (clamped to {}; max 95% to avoid overflow)",
-                            format_grouped(n),
-                            format_grouped(hard)
-                        ),
-                        clamped: true,
-                    }
-                } else {
-                    let share = format_window_share(n, window);
-                    SettingPreview {
-                        text: format!("→ {} tokens ({share} of {win_label})", format_grouped(n)),
-                        clamped: false,
-                    }
                 }
             }
             SettingPatch::AutoCompactScope(_) | SettingPatch::Notifications(_) => {
                 let label = patch.enum_label()?;
                 SettingPreview {
                     text: format!("→ {label}"),
-                    clamped: false,
-                }
-            }
-            SettingPatch::PostTurnCompactThresholdPercent(0) => SettingPreview {
-                text: "→ off (only the auto-compact token limit applies)".to_owned(),
-                clamped: false,
-            },
-            SettingPatch::PostTurnCompactThresholdPercent(percent) => {
-                let trigger = post_turn_trigger(hard, percent);
-                SettingPreview {
-                    text: format!(
-                        "→ compacts after a reply at {} tokens ({win_label})",
-                        format_grouped(trigger)
-                    ),
-                    clamped: false,
                 }
             }
             SettingPatch::ScrollLines(lines) => SettingPreview {
@@ -1731,30 +1522,24 @@ impl Config {
                     "→ {} per wheel step",
                     format_integer_setting(id, u64::from(lines))
                 ),
-                clamped: false,
             },
             SettingPatch::PasteCollapseLines(0) => SettingPreview {
                 text: "→ off (line limit disabled)".to_owned(),
-                clamped: false,
             },
             SettingPatch::PasteCollapseLines(lines) => SettingPreview {
                 text: format!(
                     "→ collapse over {}",
                     format_integer_setting(id, u64::from(lines))
                 ),
-                clamped: false,
             },
             SettingPatch::RequestTimeoutSecs(secs) => SettingPreview {
                 text: format!("→ {} timeout", format_integer_setting(id, secs)),
-                clamped: false,
             },
             SettingPatch::MaxRetries(0) => SettingPreview {
                 text: "→ off (retries disabled)".to_owned(),
-                clamped: false,
             },
             SettingPatch::MaxRetries(retries) => SettingPreview {
                 text: format!("→ {}", format_integer_setting(id, u64::from(retries))),
-                clamped: false,
             },
             // Only typed kinds reach here; selector rows are never previewed.
             SettingPatch::SubagentModel(_) | SettingPatch::SubagentEffort(_) => return None,
@@ -1769,11 +1554,10 @@ impl Config {
             return String::new();
         }
         match self.setting_value(id) {
-            SettingPatch::AutoCompactTokenLimit(None) => String::new(),
-            SettingPatch::AutoCompactTokenLimit(Some(tokens)) => tokens.get().to_string(),
+            SettingPatch::AutoCompactThresholdPercent(None) => String::new(),
+            SettingPatch::AutoCompactThresholdPercent(Some(percent)) => percent.to_string(),
             SettingPatch::Notifications(mode) => mode.as_str().to_owned(),
             SettingPatch::AutoCompactScope(scope) => scope.as_str().to_owned(),
-            SettingPatch::PostTurnCompactThresholdPercent(percent) => percent.to_string(),
             SettingPatch::ScrollLines(lines) => lines.to_string(),
             SettingPatch::PasteCollapseLines(lines) => lines.to_string(),
             SettingPatch::RequestTimeoutSecs(secs) => secs.to_string(),
@@ -1785,12 +1569,17 @@ impl Config {
 
     /// Returns `true` when `id` currently equals `patch`.
     pub fn setting_matches(&self, patch: &SettingPatch) -> bool {
+        if patch.id() == SettingId::AutoCompactThresholdPercent
+            && self.model_auto_compact_token_limit.is_some()
+        {
+            return false;
+        }
         self.setting_value(patch.id()) == *patch
     }
 
     /// Returns `true` when `id` currently equals its built-in default value.
     pub fn setting_is_default(&self, id: SettingId) -> bool {
-        self.setting_value(id).is_default()
+        self.setting_matches(&id.default_patch())
     }
 
     /// Atomically updates a single global setting on disk while preserving
@@ -2669,6 +2458,10 @@ impl Config {
         validate_read_max_line_bytes(self.read_max_line_bytes)?;
         validate_read_max_output_bytes(self.read_max_output_bytes)?;
         validate_read_max_image_bytes(self.read_max_image_bytes)?;
+        validate_compact_threshold(
+            self.model_auto_compact_threshold_percent,
+            self.model_auto_compact_token_limit,
+        )?;
         for spec in SETTINGS {
             self.setting_value(spec.id).validate()?;
         }
@@ -3670,6 +3463,8 @@ struct RawConfig {
     #[serde(default)]
     model_auto_compact_token_limit: Option<NonZeroU64>,
     #[serde(default)]
+    model_auto_compact_threshold_percent: Option<u8>,
+    #[serde(default)]
     model_auto_compact_token_limit_scope: AutoCompactScope,
     #[serde(default)]
     model_post_turn_compact_threshold_percent: u8,
@@ -3873,19 +3668,32 @@ impl<'de> Deserialize<'de> for RawSettingsEntry {
     }
 }
 
-fn validate_post_turn_threshold(percent: u8) -> Result<()> {
-    validate_setting_value(
-        SettingId::PostTurnCompactThresholdPercent.spec(),
-        u64::from(percent),
-    )
+fn validate_compact_threshold(percent: Option<u8>, legacy: Option<NonZeroU64>) -> Result<()> {
+    if let Some(limit) = legacy {
+        ensure!(
+            percent.is_none(),
+            "Set only one of model_auto_compact_threshold_percent and model_auto_compact_token_limit"
+        );
+        u64_to_i64(limit.get())?;
+    }
+    SettingPatch::AutoCompactThresholdPercent(percent).validate()
 }
 
 impl TryFrom<RawConfig> for Config {
     type Error = String;
 
     fn try_from(raw: RawConfig) -> std::result::Result<Self, Self::Error> {
-        validate_post_turn_threshold(raw.model_post_turn_compact_threshold_percent)
-            .map_err(|e| e.to_string())?;
+        // Older files may contain a separate post-turn trigger. Only the main threshold applies now.
+        if raw.model_post_turn_compact_threshold_percent > 100 {
+            return Err(
+                "model_post_turn_compact_threshold_percent must be between 0 and 100".into(),
+            );
+        }
+        validate_compact_threshold(
+            raw.model_auto_compact_threshold_percent,
+            raw.model_auto_compact_token_limit,
+        )
+        .map_err(|e| e.to_string())?;
         validate_command_output_limit_bytes(raw.command_output_limit_bytes)
             .map_err(|e| e.to_string())?;
         validate_tool_result_limit_bytes(raw.tool_result_limit_bytes).map_err(|e| e.to_string())?;
@@ -4008,9 +3816,8 @@ impl TryFrom<RawConfig> for Config {
                 .map(str::to_owned),
             subagent_effort: raw.subagent_effort,
             model_auto_compact_token_limit: raw.model_auto_compact_token_limit,
+            model_auto_compact_threshold_percent: raw.model_auto_compact_threshold_percent,
             model_auto_compact_token_limit_scope: raw.model_auto_compact_token_limit_scope,
-            model_post_turn_compact_threshold_percent: raw
-                .model_post_turn_compact_threshold_percent,
             notifications: raw.notifications,
             scroll_lines: raw.scroll_lines,
             paste_collapse_lines: raw.paste_collapse_lines,
@@ -5113,8 +4920,12 @@ fn patch_presets(
 
 impl Config {
     fn patch_compaction(&self, doc: &mut toml_edit::DocumentMut, old: &Self) -> Result<()> {
+        if self.model_auto_compact_threshold_percent != old.model_auto_compact_threshold_percent {
+            self.setting_value(SettingId::AutoCompactThresholdPercent)
+                .apply(doc)?;
+        }
         if self.model_auto_compact_token_limit != old.model_auto_compact_token_limit {
-            let key = SettingId::AutoCompactTokenLimit.spec().key;
+            let key = "model_auto_compact_token_limit";
             if let Some(limit) = self.model_auto_compact_token_limit {
                 set_value_preserving_decor(&mut doc[key], u64_to_i64(limit.get())?.into());
             } else {
@@ -5127,14 +4938,6 @@ impl Config {
                 self.model_auto_compact_token_limit_scope.as_str(),
             );
         }
-        let percent = self.model_post_turn_compact_threshold_percent;
-        if percent != old.model_post_turn_compact_threshold_percent {
-            validate_post_turn_threshold(percent)?;
-            set_value_preserving_decor(
-                &mut doc[SettingId::PostTurnCompactThresholdPercent.spec().key],
-                i64::from(percent).into(),
-            );
-        }
         Ok(())
     }
 
@@ -5142,9 +4945,7 @@ impl Config {
         for spec in SETTINGS {
             if matches!(
                 spec.id,
-                SettingId::AutoCompactTokenLimit
-                    | SettingId::AutoCompactScope
-                    | SettingId::PostTurnCompactThresholdPercent
+                SettingId::AutoCompactThresholdPercent | SettingId::AutoCompactScope
             ) {
                 continue;
             }
@@ -5774,11 +5575,29 @@ mod tests {
     }
 
     #[test]
+    fn one_percentage_replaces_legacy_triggers_and_tracks_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "model_auto_compact_token_limit = 325000\nmodel_post_turn_compact_threshold_percent = 65\n# other settings\n").unwrap();
+        let legacy = Config::load(&path).unwrap().unwrap();
+        assert_eq!(legacy.auto_compact_limit(Some(200_000)), 190_000);
+        let id = SettingId::AutoCompactThresholdPercent;
+        assert!(!legacy.setting_is_default(id));
+        let updated = Config::save_setting(&path, id.parse_input("85%").unwrap()).unwrap();
+        assert_eq!(updated.auto_compact_limit(Some(200_000)), 170_000);
+        assert_eq!(updated.auto_compact_limit(None), 108_800);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("model_auto_compact_threshold_percent = 85"));
+        assert!(text.contains("# other settings"));
+        assert!(!text.contains("model_auto_compact_token_limit"));
+        assert!(!text.contains("model_post_turn"));
+    }
+
+    #[test]
     fn global_compaction_round_trips_and_patches_without_model_settings() {
         let mut config = valid_config();
         config.model_auto_compact_token_limit = NonZeroU64::new(40_000);
         config.model_auto_compact_token_limit_scope = AutoCompactScope::BodyAfterPrefix;
-        config.model_post_turn_compact_threshold_percent = 100;
         assert_eq!(
             toml::from_str::<Config>(&toml_text(&config)).unwrap(),
             config
@@ -5807,6 +5626,9 @@ mod tests {
     fn compaction_settings_are_global_only_and_validated() {
         for invalid in [
             "model_auto_compact_token_limit = 0",
+            "model_auto_compact_threshold_percent = 0",
+            "model_auto_compact_threshold_percent = 96",
+            "model_auto_compact_threshold_percent = 85\nmodel_auto_compact_token_limit = 1000",
             "model_post_turn_compact_threshold_percent = 101",
             r#"model_auto_compact_token_limit_scope = "unknown""#,
             "[presets.example]\nmodel_auto_compact_token_limit = 100",
@@ -5818,7 +5640,7 @@ models = [{ id = "m", model_auto_compact_token_limit = 100 }]"#,
             assert!(toml::from_str::<Config>(invalid).is_err(), "{invalid}");
         }
         let config = Config {
-            model_post_turn_compact_threshold_percent: 101,
+            model_auto_compact_threshold_percent: Some(96),
             ..Config::default()
         };
         assert!(config.validate().is_err());
@@ -7902,10 +7724,9 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
 
     #[test]
     fn settings_registry_is_exhaustive_unique_and_round_trips() {
-        const ALL: [SettingId; 10] = [
-            SettingId::AutoCompactTokenLimit,
+        const ALL: [SettingId; 9] = [
+            SettingId::AutoCompactThresholdPercent,
             SettingId::AutoCompactScope,
-            SettingId::PostTurnCompactThresholdPercent,
             SettingId::ScrollLines,
             SettingId::PasteCollapseLines,
             SettingId::Notifications,
@@ -7917,9 +7738,8 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
         // Compile-time guard: fails if a SettingId variant is added without updating ALL.
         for id in ALL {
             match id {
-                SettingId::AutoCompactTokenLimit
+                SettingId::AutoCompactThresholdPercent
                 | SettingId::AutoCompactScope
-                | SettingId::PostTurnCompactThresholdPercent
                 | SettingId::ScrollLines
                 | SettingId::PasteCollapseLines
                 | SettingId::Notifications
@@ -7983,10 +7803,10 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
 
         let cases = [
             (
-                SettingId::AutoCompactTokenLimit,
-                "96,000",
-                "96,000 tokens",
-                "96000",
+                SettingId::AutoCompactThresholdPercent,
+                "85%",
+                "85%",
+                "85",
                 true,
             ),
             (
@@ -7994,13 +7814,6 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
                 "body_after_prefix",
                 "After initial input",
                 "body_after_prefix",
-                true,
-            ),
-            (
-                SettingId::PostTurnCompactThresholdPercent,
-                "80%",
-                "80%",
-                "80",
                 true,
             ),
             (SettingId::ScrollLines, "12", "12 lines", "12", false),
@@ -8049,26 +7862,22 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
         }
         assert_eq!(Config::load(&path).unwrap().unwrap(), Config::default());
         assert_eq!(
-            Config::default().format_setting_for(SettingId::AutoCompactTokenLimit, default_ctx),
-            "auto (96,000 tokens)"
+            Config::default()
+                .format_setting_for(SettingId::AutoCompactThresholdPercent, default_ctx),
+            "75%"
         );
         assert_eq!(
             Config::default().format_setting_for(
-                SettingId::AutoCompactTokenLimit,
+                SettingId::AutoCompactThresholdPercent,
                 SettingContext {
                     context_window: Some(200_000),
                 }
             ),
-            "auto (150,000 tokens)"
+            "75%"
         );
         assert_eq!(
             Config::default().format_setting_for(SettingId::AutoCompactScope, default_ctx),
             "Full request"
-        );
-        assert_eq!(
-            Config::default()
-                .format_setting_for(SettingId::PostTurnCompactThresholdPercent, default_ctx),
-            "off"
         );
         assert_eq!(
             Config::default().format_setting_for(SettingId::ScrollLines, default_ctx),
@@ -8317,29 +8126,19 @@ models = ["other"]
 
     #[test]
     fn global_settings_parse_input_and_cycle_value() {
-        assert_eq!(
-            SettingId::AutoCompactTokenLimit.parse_input("128k"),
-            Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(
-                131_072
-            )))
-        );
-        assert_eq!(
-            SettingId::AutoCompactTokenLimit.parse_input("1.5K"),
-            Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(1_536)))
-        );
-        assert_eq!(
-            SettingId::AutoCompactTokenLimit.parse_input("1m"),
-            Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(
-                1_048_576
-            )))
-        );
-        assert_eq!(
-            SettingId::AutoCompactTokenLimit.parse_input(&i64::MAX.to_string()),
-            Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(
-                i64::MAX as u64
-            )))
-        );
+        for (input, percent) in [("1", 1), ("85%", 85), ("95 %", 95)] {
+            assert_eq!(
+                SettingId::AutoCompactThresholdPercent.parse_input(input),
+                Ok(SettingPatch::AutoCompactThresholdPercent(Some(percent)))
+            );
+        }
         for bad in [
+            "96",
+            "100%",
+            "off",
+            "64k",
+            "60 tokens",
+            "85%%",
             "0",
             "0k",
             "-1",
@@ -8350,7 +8149,9 @@ models = ["other"]
             "8796093022208.0m",
         ] {
             assert!(
-                SettingId::AutoCompactTokenLimit.parse_input(bad).is_err(),
+                SettingId::AutoCompactThresholdPercent
+                    .parse_input(bad)
+                    .is_err(),
                 "{bad}"
             );
         }
@@ -8370,7 +8171,7 @@ models = ["other"]
         assert!(SettingId::ScrollLines.parse_input("0").is_err());
         assert!(SettingId::ScrollLines.parse_input("101").is_err());
         assert!(
-            SettingId::PostTurnCompactThresholdPercent
+            SettingId::AutoCompactThresholdPercent
                 .parse_input("101%")
                 .is_err()
         );
@@ -8395,45 +8196,39 @@ models = ["other"]
             Some(SettingPatch::AutoCompactScope(AutoCompactScope::Total))
         );
         assert_eq!(SettingId::ScrollLines.cycle_value(&cfg), None);
-        assert_eq!(SettingId::AutoCompactTokenLimit.cycle_value(&cfg), None);
+        assert_eq!(
+            SettingId::AutoCompactThresholdPercent.cycle_value(&cfg),
+            None
+        );
 
         // Forgiving keywords, unit suffixes, human-readable enum labels, and `default`.
         assert_eq!(
-            SettingId::AutoCompactTokenLimit.parse_input("auto"),
-            Ok(SettingPatch::AutoCompactTokenLimit(None))
+            SettingId::AutoCompactThresholdPercent.parse_input("auto"),
+            Ok(SettingPatch::AutoCompactThresholdPercent(None))
         );
         assert_eq!(
-            SettingId::AutoCompactTokenLimit.parse_input("AUTO"),
-            Ok(SettingPatch::AutoCompactTokenLimit(None))
+            SettingId::AutoCompactThresholdPercent.parse_input("AUTO"),
+            Ok(SettingPatch::AutoCompactThresholdPercent(None))
         );
-        assert_eq!(
-            SettingId::AutoCompactTokenLimit.parse_input("60000 tokens"),
-            Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(60_000)))
-        );
-        assert_eq!(
-            SettingId::AutoCompactTokenLimit.parse_input("64k TOK"),
-            Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(65_536)))
-        );
-        assert_eq!(
-            SettingId::AutoCompactTokenLimit.parse_input("60,000 TOKENS"),
-            Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(60_000)))
-        );
+        for bad in ["60000 tokens", "64k TOK", "60,000 TOKENS"] {
+            assert!(
+                SettingId::AutoCompactThresholdPercent
+                    .parse_input(bad)
+                    .is_err()
+            );
+        }
         assert!(
-            SettingId::AutoCompactTokenLimit
+            SettingId::AutoCompactThresholdPercent
                 .parse_input("tokens")
                 .is_err()
         );
         assert!(
-            SettingId::AutoCompactTokenLimit
+            SettingId::AutoCompactThresholdPercent
                 .parse_input("64 tokens tokens")
                 .is_err()
         );
 
         for word in ["off", "OFF", "none", "None"] {
-            assert_eq!(
-                SettingId::PostTurnCompactThresholdPercent.parse_input(word),
-                Ok(SettingPatch::PostTurnCompactThresholdPercent(0))
-            );
             assert_eq!(
                 SettingId::PasteCollapseLines.parse_input(word),
                 Ok(SettingPatch::PasteCollapseLines(0))
@@ -8496,9 +8291,12 @@ models = ["other"]
 
         // Large-bound errors never dump raw i64::MAX / u32::MAX digits.
         for (id, bad) in [
-            (SettingId::AutoCompactTokenLimit, "0"),
-            (SettingId::AutoCompactTokenLimit, "-1"),
-            (SettingId::AutoCompactTokenLimit, "9223372036854775808"),
+            (SettingId::AutoCompactThresholdPercent, "0"),
+            (SettingId::AutoCompactThresholdPercent, "-1"),
+            (
+                SettingId::AutoCompactThresholdPercent,
+                "9223372036854775808",
+            ),
             (SettingId::RequestTimeoutSecs, "0"),
             (SettingId::RequestTimeoutSecs, "abc"),
             (SettingId::RequestTimeoutSecs, "9223372036854775808"),
@@ -8572,170 +8370,101 @@ models = ["shared", "unique"]
 
         let default_ctx = SettingContext::default();
         assert_eq!(default_ctx.effective_window(), (128_000, false));
-        assert_eq!(default_ctx.hard_cap(), 121_600);
         let model_ctx = SettingContext {
             context_window: Some(200_000),
         };
         assert_eq!(model_ctx.effective_window(), (200_000, true));
-        assert_eq!(model_ctx.hard_cap(), 190_000);
 
         let base = Config::default();
         assert_eq!(
-            base.setting_detail_note(SettingId::AutoCompactTokenLimit, default_ctx),
-            "Default: auto (96,000 tokens = 75% of 128k default) · Applies next turn"
+            base.setting_detail_note(SettingId::AutoCompactThresholdPercent, default_ctx),
+            "Triggers at 96,000 tokens (128k default) · Default: 75% · Next turn"
         );
         assert_eq!(
-            base.setting_detail_note(SettingId::AutoCompactTokenLimit, model_ctx),
-            "Default: auto (150,000 tokens = 75% of 200k model) · Applies next turn"
+            base.setting_detail_note(SettingId::AutoCompactThresholdPercent, model_ctx),
+            "Triggers at 150,000 tokens (200k model) · Default: 75% · Next turn"
         );
         assert_eq!(
             base.setting_detail_note(SettingId::AutoCompactScope, default_ctx),
             "Config: total · Default: Full request · Applies next turn"
         );
-        assert_eq!(
-            base.setting_detail_note(SettingId::PostTurnCompactThresholdPercent, default_ctx),
-            "Default: off · e.g. 80% = 97,280 tokens (128k default) · Next turn"
-        );
-        assert_eq!(
-            base.setting_detail_note(SettingId::PostTurnCompactThresholdPercent, model_ctx),
-            "Default: off · e.g. 80% = 152,000 tokens (200k model) · Next turn"
-        );
 
         let custom = Config {
             model_auto_compact_token_limit: NonZeroU64::new(204_800),
             model_auto_compact_token_limit_scope: AutoCompactScope::BodyAfterPrefix,
-            model_post_turn_compact_threshold_percent: 80,
             ..Config::default()
         };
         assert_eq!(
-            custom.format_setting_for(SettingId::AutoCompactTokenLimit, default_ctx),
-            "204,800 tokens (clamped to 121,600)"
+            custom.format_setting_for(SettingId::AutoCompactThresholdPercent, default_ctx),
+            "95% (legacy)"
         );
         assert_eq!(
-            custom.setting_detail_note(SettingId::AutoCompactTokenLimit, default_ctx),
-            "Clamped to 121,600 (max 95% to avoid overflow) · Default: auto"
+            custom.setting_detail_note(SettingId::AutoCompactThresholdPercent, default_ctx),
+            "Legacy limit: 121,600 tokens · Enter a percentage to replace it"
         );
         assert_eq!(
             custom.setting_detail_note(SettingId::AutoCompactScope, default_ctx),
             "Config: body_after_prefix · Default: Full request · Applies next turn"
         );
-        assert_eq!(
-            custom.setting_detail_note(SettingId::PostTurnCompactThresholdPercent, default_ctx),
-            "Triggers at 97,280 tokens (128k default) · Default: off · Next turn"
-        );
 
         // Live previews.
         assert_eq!(
-            base.preview_setting_input(SettingId::AutoCompactTokenLimit, "", default_ctx),
+            base.preview_setting_input(SettingId::AutoCompactThresholdPercent, "", default_ctx),
             Some(SettingPreview {
-                text: "→ auto: 96,000 tokens (75% of 128k default)".to_owned(),
-                clamped: false,
+                text: "→ 75% of 128k default = 96,000 tokens".to_owned(),
             })
         );
         assert_eq!(
-            base.preview_setting_input(SettingId::AutoCompactTokenLimit, "auto", model_ctx),
+            base.preview_setting_input(SettingId::AutoCompactThresholdPercent, "auto", model_ctx),
             Some(SettingPreview {
-                text: "→ auto: 150,000 tokens (75% of 200k model)".to_owned(),
-                clamped: false,
+                text: "→ 75% of 200k model = 150,000 tokens".to_owned(),
             })
         );
         assert_eq!(
-            base.preview_setting_input(SettingId::AutoCompactTokenLimit, "64k", default_ctx),
+            base.preview_setting_input(SettingId::AutoCompactThresholdPercent, "95%", default_ctx),
             Some(SettingPreview {
-                text: "→ 65,536 tokens (51% of 128k default)".to_owned(),
-                clamped: false,
-            })
-        );
-        assert!(
-            !base
-                .preview_setting_input(SettingId::AutoCompactTokenLimit, "121600", default_ctx)
-                .unwrap()
-                .clamped
-        );
-        assert_eq!(
-            base.preview_setting_input(SettingId::AutoCompactTokenLimit, "200k", default_ctx),
-            Some(SettingPreview {
-                text: "→ 204,800 tokens (clamped to 121,600; max 95% to avoid overflow)".to_owned(),
-                clamped: true,
+                text: "→ 95% of 128k default = 121,600 tokens".to_owned()
             })
         );
         assert_eq!(
-            base.preview_setting_input(SettingId::AutoCompactTokenLimit, "200k", model_ctx),
-            Some(SettingPreview {
-                text: "→ 204,800 tokens (clamped to 190,000; max 95% to avoid overflow)".to_owned(),
-                clamped: true,
-            })
-        );
-        assert_eq!(
-            base.preview_setting_input(SettingId::AutoCompactTokenLimit, "abc", default_ctx),
+            base.preview_setting_input(SettingId::AutoCompactThresholdPercent, "96%", model_ctx),
             None
         );
         assert_eq!(
-            base.preview_setting_input(
-                SettingId::PostTurnCompactThresholdPercent,
-                "off",
-                default_ctx
-            ),
-            Some(SettingPreview {
-                text: "→ off (only the auto-compact token limit applies)".to_owned(),
-                clamped: false,
-            })
+            base.preview_setting_input(SettingId::AutoCompactThresholdPercent, "abc", default_ctx),
+            None
         );
-        assert_eq!(
-            base.preview_setting_input(
-                SettingId::PostTurnCompactThresholdPercent,
-                "80",
-                default_ctx
-            ),
-            Some(SettingPreview {
-                text: "→ compacts after a reply at 97,280 tokens (128k default)".to_owned(),
-                clamped: false,
-            })
-        );
-        assert_eq!(
-            base.preview_setting_input(SettingId::PostTurnCompactThresholdPercent, "80", model_ctx),
-            Some(SettingPreview {
-                text: "→ compacts after a reply at 152,000 tokens (200k model)".to_owned(),
-                clamped: false,
-            })
-        );
-        // Verify ceiling division matches `compact::Policy::due` on odd windows (950 * 33 / 100 = 313.5 -> 314).
         let odd_ctx = SettingContext {
             context_window: Some(1_001),
         };
         assert_eq!(
-            base.preview_setting_input(SettingId::PostTurnCompactThresholdPercent, "33", odd_ctx),
+            base.preview_setting_input(SettingId::AutoCompactThresholdPercent, "33", odd_ctx),
             Some(SettingPreview {
-                text: "→ compacts after a reply at 314 tokens (1,001 model)".to_owned(),
-                clamped: false,
+                text: "→ 33% of 1,001 model = 330 tokens".to_owned(),
             })
         );
         assert_eq!(
             base.preview_setting_input(SettingId::ScrollLines, "5", default_ctx),
             Some(SettingPreview {
                 text: "→ 5 lines per wheel step".to_owned(),
-                clamped: false,
             })
         );
         assert_eq!(
             base.preview_setting_input(SettingId::PasteCollapseLines, "0", default_ctx),
             Some(SettingPreview {
                 text: "→ off (line limit disabled)".to_owned(),
-                clamped: false,
             })
         );
         assert_eq!(
             base.preview_setting_input(SettingId::RequestTimeoutSecs, "120", default_ctx),
             Some(SettingPreview {
                 text: "→ 120s timeout".to_owned(),
-                clamped: false,
             })
         );
         assert_eq!(
             base.preview_setting_input(SettingId::MaxRetries, "3", default_ctx),
             Some(SettingPreview {
                 text: "→ 3 retries".to_owned(),
-                clamped: false,
             })
         );
     }
@@ -8775,7 +8504,7 @@ models = ["shared", "unique"]
         );
         assert_eq!(
             matched("headroom"),
-            vec![SettingId::PostTurnCompactThresholdPercent]
+            vec![SettingId::AutoCompactThresholdPercent]
         );
         assert_eq!(
             matched("body_after_prefix"),
@@ -8784,7 +8513,7 @@ models = ["shared", "unique"]
         assert_eq!(matched("INITIAL"), vec![SettingId::AutoCompactScope]);
         assert_eq!(
             matched("compact turn"),
-            vec![SettingId::PostTurnCompactThresholdPercent]
+            vec![SettingId::AutoCompactThresholdPercent]
         );
         assert!(matched("rto retries").is_empty());
         assert!(matched("definitely-nonexistent").is_empty());
@@ -9009,7 +8738,7 @@ models = ["m\u001b[2J"]
 
         // Default patch on missing path returns defaults without creating parent dir or file.
         for default_patch in [
-            SettingPatch::AutoCompactTokenLimit(None),
+            SettingPatch::AutoCompactThresholdPercent(None),
             SettingPatch::AutoCompactScope(AutoCompactScope::Total),
             SettingPatch::ScrollLines(DEFAULT_SCROLL_LINES),
             SettingPatch::MaxRetries(DEFAULT_MAX_RETRIES),

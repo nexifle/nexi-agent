@@ -46,7 +46,6 @@ pub(super) struct Policy {
     limit: u64,
     scope: AutoCompactScope,
     hard: u64,
-    post_percent: u8,
 }
 
 impl Policy {
@@ -55,13 +54,12 @@ impl Policy {
         Self {
             limit: config.auto_compact_limit(window),
             scope: config.model_auto_compact_token_limit_scope,
-            hard: (u128::from(window.unwrap_or(128_000)) * 95 / 100) as u64,
-            post_percent: config.model_post_turn_compact_threshold_percent,
+            hard: crate::config::compact_safety_cap(window),
         }
     }
 
-    pub(super) fn due(self, window: Window, post: bool) -> bool {
-        if window.active == 0 || (post && self.post_percent == 0) {
+    pub(super) fn due(self, window: Window) -> bool {
+        if window.active == 0 {
             return false;
         }
         let counted = match self.scope {
@@ -70,11 +68,7 @@ impl Policy {
                 .active
                 .saturating_sub(window.prefill.unwrap_or(window.active)),
         };
-        counted >= self.limit
-            || window.active >= self.hard
-            || (post
-                && u128::from(window.active) * 100
-                    >= u128::from(self.hard) * u128::from(self.post_percent))
+        counted >= self.limit || window.active >= self.hard
     }
 }
 
@@ -204,30 +198,40 @@ mod tests {
     use tiny_http::{Response, Server};
 
     #[test]
-    fn exact_limits_and_optional_post_turn_use_the_active_window() {
+    fn unified_threshold_honors_scope_and_hard_cap() {
         let mut config = Config::default();
         let settings = ModelSettings::default();
-        let policy = Policy::new(&config, &settings);
-        let window = |active| Window {
+        let with_prefill = |active, prefill| Window {
             active,
-            prefill: Some(95_000),
+            prefill: Some(prefill),
             observed: true,
         };
-        assert!(!policy.due(window(95_999), false));
-        assert!(policy.due(window(96_000), false));
-        assert!(!policy.due(window(96_000), true));
-        config.model_auto_compact_token_limit_scope = AutoCompactScope::BodyAfterPrefix;
-        config.model_auto_compact_token_limit = std::num::NonZeroU64::new(1000);
-        config.model_post_turn_compact_threshold_percent = 50;
+
+        // The default threshold is 75% of the 128K fallback window.
         let policy = Policy::new(&config, &settings);
-        assert!(!policy.due(window(95_999), false));
-        assert!(policy.due(window(96_000), false));
-        assert!(!policy.due(window(60_799), true));
-        assert!(policy.due(window(60_800), true));
+        assert!(!policy.due(with_prefill(95_999, 95_000)));
+        assert!(policy.due(with_prefill(96_000, 95_000)));
+
+        // A percentage threshold drives both scopes identically.
+        config.model_auto_compact_threshold_percent = Some(50);
+        let policy = Policy::new(&config, &settings);
+        assert!(!policy.due(with_prefill(63_999, 20_000)));
+        assert!(policy.due(with_prefill(64_000, 20_000)));
+        config.model_auto_compact_token_limit_scope = AutoCompactScope::BodyAfterPrefix;
+        let policy = Policy::new(&config, &settings);
+        assert!(!policy.due(with_prefill(83_999, 20_000)));
+        assert!(policy.due(with_prefill(84_000, 20_000)));
+
+        // Legacy files use the same scope and safety cap.
+        config.model_auto_compact_threshold_percent = None;
+        config.model_auto_compact_token_limit = std::num::NonZeroU64::new(1000);
+        let policy = Policy::new(&config, &settings);
+        assert!(!policy.due(with_prefill(95_999, 95_000)));
+        assert!(policy.due(with_prefill(96_000, 95_000)));
         config.model_auto_compact_token_limit = None;
         let policy = Policy::new(&config, &settings);
-        assert!(!policy.due(window(121_599), false));
-        assert!(policy.due(window(121_600), false));
+        assert!(!policy.due(with_prefill(121_599, 95_000)));
+        assert!(policy.due(with_prefill(121_600, 95_000)));
     }
 
     #[test]
@@ -291,6 +295,9 @@ mod tests {
                     && !history.contains("CONTEXT CHECKPOINT COMPACTION")
             );
         }
+        let last_snapshot = respond("last summary", 1000);
+        assert!(last_snapshot.contains("CONTEXT CHECKPOINT COMPACTION"));
+        assert!(last_snapshot.contains("last answer"));
         worker.join().unwrap();
     }
 
@@ -302,8 +309,7 @@ mod tests {
             "base_url":format!("http://{}/v1", server.server_addr())
         }))
         .unwrap();
-        let config: Config =
-            toml::from_str("model_post_turn_compact_threshold_percent = 50").unwrap();
+        let config: Config = toml::from_str("model_auto_compact_threshold_percent = 50").unwrap();
         let client = Llm::new(&provider, "test")
             .unwrap()
             .with_compaction(&config);
@@ -352,8 +358,8 @@ mod tests {
             request.respond(Response::from_string(json!({"choices":[{"message":{"content":text}}], "usage":{"total_tokens":total}}).to_string())).unwrap();
             body["messages"].to_string()
         };
-        // 70,000 tokens clear the optional 50% threshold (60,800) but not the
-        // ordinary 75% limit, so compaction waits for the finished answer.
+        // 70,000 tokens clear the unified 50% threshold (64,000), so the
+        // optional maintenance runs after the finished answer.
         assert!(respond("first answer", 70_000).contains("first task"));
         let summary = respond("private summary", 1_000);
         assert!(summary.contains("CONTEXT CHECKPOINT COMPACTION"));
@@ -380,10 +386,8 @@ mod tests {
             "base_url":format!("http://{}/v1", server.server_addr())
         }))
         .unwrap();
-        let config: Config = toml::from_str("model_auto_compact_token_limit = 5000").unwrap();
-        let client = Llm::new(&provider, "test")
-            .unwrap()
-            .with_compaction(&config);
+        let client = Llm::new(&provider, "test").unwrap();
+        let config: Config = toml::from_str("model_auto_compact_threshold_percent = 3").unwrap();
         let live = Arc::new(Mutex::new(
             Vec::<(String, Option<u64>, Option<u64>, u64)>::new(),
         ));
@@ -411,6 +415,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(first.text, "first answer");
+            let client = client.with_compaction(&config);
             let second = client
                 .turn_with_usage(
                     &[Message::User {
@@ -455,7 +460,7 @@ mod tests {
             body["messages"].to_string()
         };
         assert!(respond("first answer", 4_000, 1_000, 5_000).contains("first task"));
-        // The second turn crosses the limit and compacts before its own request.
+        // Lowering the threshold between turns triggers compaction before the next prompt.
         let mut compaction = server
             .recv_timeout(Duration::from_secs(3))
             .unwrap()

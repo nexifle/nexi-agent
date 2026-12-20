@@ -80,7 +80,6 @@ struct DetailLines {
     primary_muted: bool,
     secondary: Option<String>,
     secondary_is_error: bool,
-    secondary_clamped: bool,
     reserve_secondary: bool,
 }
 
@@ -785,14 +784,7 @@ impl ConfigPanel {
                 Some(text) if detail.secondary_is_error => {
                     styled(&format!("{indent}{text}"), width, DANGER)
                 }
-                Some(text) => {
-                    let style = if detail.secondary_clamped {
-                        ACCENT
-                    } else {
-                        MUTED
-                    };
-                    styled(&format!("{indent}{text}"), width, style)
-                }
+                Some(text) => styled(&format!("{indent}{text}"), width, MUTED),
                 None => String::new(),
             };
             push(line, None);
@@ -829,7 +821,6 @@ impl ConfigPanel {
                 primary_muted: true,
                 secondary: None,
                 secondary_is_error: false,
-                secondary_clamped: false,
                 reserve_secondary: false,
             };
         };
@@ -840,7 +831,6 @@ impl ConfigPanel {
                     primary_muted: false,
                     secondary: Some(clean(message).replace('\n', " ")),
                     secondary_is_error: true,
-                    secondary_clamped: false,
                     reserve_secondary: true,
                 };
             }
@@ -850,7 +840,6 @@ impl ConfigPanel {
             return DetailLines {
                 primary: spec.input_hint.to_owned(),
                 primary_muted: false,
-                secondary_clamped: preview.as_ref().is_some_and(|p| p.clamped),
                 secondary: preview.map(|p| p.text),
                 secondary_is_error: false,
                 reserve_secondary: true,
@@ -877,7 +866,6 @@ impl ConfigPanel {
             primary_muted: false,
             secondary: Some(self.config.setting_detail_note(spec.id, self.context)),
             secondary_is_error: false,
-            secondary_clamped: false,
             reserve_secondary: true,
         }
     }
@@ -1566,7 +1554,6 @@ fn tail_fit(text: &str, width: usize) -> String {
 mod tests {
     use super::*;
     use crate::config::{AutoCompactScope, Effort, Provider, SettingId, SettingPatch};
-    use std::num::NonZeroU64;
 
     fn strip_sgr(text: &str) -> String {
         let mut out = String::new();
@@ -1617,7 +1604,7 @@ mod tests {
         let plain = strip_sgr(&raw);
 
         assert!(plain.contains("Config"));
-        assert!(plain.contains("1/10"));
+        assert!(plain.contains("1/9"));
         for section in ["Compaction", "Interface", "Requests", "Subagents"] {
             assert!(plain.contains(section), "missing section {section}");
         }
@@ -1678,12 +1665,19 @@ mod tests {
         assert!(strip_sgr(desc_line).contains(SETTINGS[0].description));
         assert!(!desc_line.contains(MUTED), "description must not be muted");
 
-        // Secondary note line is muted and omits confusing 95% wording when default.
+        // Secondary note line is muted and states the trigger point and default.
         let note_line = &layout.lines[divider_idx + 2];
         assert!(note_line.contains(MUTED));
-        assert!(strip_sgr(note_line).contains("96,000 tokens = 75% of 128k default"));
-        assert!(!strip_sgr(note_line).contains("95%"));
-        assert!(!strip_sgr(note_line).contains("hard cap"));
+        let note = strip_sgr(note_line);
+        assert!(
+            note.contains("Triggers at 96,000 tokens (128k default)"),
+            "{note}"
+        );
+        assert!(note.contains("Default: 75%"), "{note}");
+        assert!(
+            !note.contains("clamped") && !note.contains("hard cap"),
+            "{note}"
+        );
     }
 
     #[test]
@@ -1696,7 +1690,7 @@ mod tests {
         assert_eq!(panel.input_deferred(b"\r"), PanelOutcome::Open);
         assert!(panel.mode == Mode::Edit && panel.edit.is_empty());
         assert!(
-            joined_plain(&panel, 76).contains("█ e.g. 60000 or 64k"),
+            joined_plain(&panel, 76).contains(&format!("█ {}", SETTINGS[0].placeholder)),
             "empty edit shows ghost placeholder"
         );
         assert_eq!(panel.input_deferred(b"\r"), PanelOutcome::Open);
@@ -1707,26 +1701,23 @@ mod tests {
             "unchanged default must not create config.toml"
         );
 
-        // Auto-compact token limit -> 64k (65,536) then empty -> auto.
-        assert_eq!(panel.input_deferred(b"\r64k"), PanelOutcome::Open);
-        assert!(joined_plain(&panel, 76).contains("→ 65,536 tokens (51% of 128k default)"));
+        // Compaction threshold -> 85% then empty -> default 75%.
+        assert_eq!(panel.input_deferred(b"\r85"), PanelOutcome::Open);
+        assert!(joined_plain(&panel, 76).contains("→ 85% of 128k default = 108,800 tokens"));
         assert_eq!(panel.input_deferred(b"\r"), PanelOutcome::Open);
         assert_eq!(panel.mode, Mode::Browse);
         assert!(path.exists());
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
-        assert_eq!(
-            save.config.model_auto_compact_token_limit,
-            NonZeroU64::new(65_536)
-        );
+        assert_eq!(save.config.model_auto_compact_threshold_percent, Some(85));
         assert!(joined_plain(&panel, 76).contains("Saved · applies next turn"));
         // Customized value pre-fills on Enter.
         panel.input_deferred(b"\r");
-        assert_eq!(panel.edit.value(), "65536");
+        assert_eq!(panel.edit.value(), "85");
         assert_eq!(panel.input_deferred(b"\x03\r"), PanelOutcome::Open);
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
-        assert_eq!(save.config.model_auto_compact_token_limit, None);
+        assert_eq!(save.config.model_auto_compact_threshold_percent, None);
 
         // 1: Auto-compact scope -> toggle via Space, Enter, Right, and Left.
         panel.input_deferred(b"\x1b[B ");
@@ -1764,22 +1755,7 @@ mod tests {
             AutoCompactScope::Total
         );
 
-        // 2: Post-turn compact threshold -> default starts empty; type 80% directly, then reset.
-        panel.input_deferred(b"\x1b[B\r80%\r");
-        let save = panel.take_saved().unwrap();
-        assert!(save.affects_client);
-        assert_eq!(save.config.model_post_turn_compact_threshold_percent, 80);
-        panel.input_deferred(b"\r\x03\r");
-        assert_eq!(
-            panel
-                .take_saved()
-                .unwrap()
-                .config
-                .model_post_turn_compact_threshold_percent,
-            0
-        );
-
-        // 3: Scroll lines -> 12 (UI-only: affects_client == false), then reset -> 3.
+        // 2: Scroll lines -> 12 (UI-only: affects_client == false), then reset -> 3.
         panel.input_deferred(b"\x1b[B\r12\r");
         let save = panel.take_saved().unwrap();
         assert!(!save.affects_client);
@@ -1791,7 +1767,7 @@ mod tests {
         assert!(!save.affects_client);
         assert_eq!(save.config.scroll_lines, 3);
 
-        // 4: Paste collapse lines -> 0 (off, UI-only), then reset -> 30.
+        // 3: Paste collapse lines -> 0 (off, UI-only), then reset -> 30.
         panel.input_deferred(b"\x1b[B\r0\r");
         let save = panel.take_saved().unwrap();
         assert!(!save.affects_client);
@@ -1800,7 +1776,7 @@ mod tests {
         panel.input_deferred(b"\r\x03\r");
         assert_eq!(panel.take_saved().unwrap().config.paste_collapse_lines, 30);
 
-        // 5: Notifications cycle immediately and survive a reload.
+        // 4: Notifications cycle immediately and survive a reload.
         use crate::config::Notifications;
         panel.input_deferred(b"\x1b[B");
         for mode in [
@@ -1815,7 +1791,7 @@ mod tests {
             assert_eq!(Config::load(&path).unwrap().unwrap().notifications, mode);
         }
 
-        // 6: Request timeout -> 45s (client-affecting), then reset -> 120.
+        // 5: Request timeout -> 45s (client-affecting), then reset -> 120.
         panel.input_deferred(b"\x1b[B\r45s\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
@@ -1823,7 +1799,7 @@ mod tests {
         panel.input_deferred(b"\r\x03\r");
         assert_eq!(panel.take_saved().unwrap().config.request_timeout_secs, 120);
 
-        // 7: Max retries -> 0 (off, client-affecting), then reset -> 3.
+        // 6: Max retries -> 0 (off, client-affecting), then reset -> 3.
         panel.input_deferred(b"\x1b[B\r0\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
@@ -1838,7 +1814,7 @@ mod tests {
         panel.input_deferred(b"\r\x03\r");
         assert_eq!(panel.take_saved().unwrap().config.max_retries, 3);
 
-        // 8: Subagent model -> Enter hands the row to the shared `/models`
+        // 7: Subagent model -> Enter hands the row to the shared `/models`
         // selector; applying the inherit row keeps the default and saves nothing.
         panel.input_deferred(b"\x1b[B\r");
         assert_eq!(
@@ -1853,7 +1829,7 @@ mod tests {
         panel.apply_pick(SettingPatch::SubagentModel(None));
         assert!(panel.take_saved().is_none());
 
-        // 9: Subagent effort -> same selector request; the model default keeps
+        // 8: Subagent effort -> same selector request; the model default keeps
         // the default and saves nothing.
         panel.input_deferred(b"\x1b[B\r");
         assert_eq!(panel.take_pick_request(), Some(SettingId::SubagentEffort));
@@ -1883,9 +1859,9 @@ mod tests {
         let (mut panel, path) = panel_in(&dir);
 
         let invalid_cases: [(SettingId, &str); 8] = [
-            (SettingId::AutoCompactTokenLimit, "0"),
-            (SettingId::AutoCompactTokenLimit, "9223372036854775808"),
-            (SettingId::PostTurnCompactThresholdPercent, "101"),
+            (SettingId::AutoCompactThresholdPercent, "0"),
+            (SettingId::AutoCompactThresholdPercent, "96"),
+            (SettingId::AutoCompactThresholdPercent, "abc"),
             (SettingId::ScrollLines, "0"),
             (SettingId::ScrollLines, "101"),
             (SettingId::PasteCollapseLines, "-1"),
@@ -1940,7 +1916,7 @@ mod tests {
         let (mut panel, _) = panel_in(&dir);
         // Toggle AutoCompactScope (client-affecting) then edit ScrollLines (UI-only)
         // in one input call before draining `take_saved`.
-        panel.input_deferred(b"\x1b[B \x1b[B\x1b[B\r9\r");
+        panel.input_deferred(b"\x1b[B \x1b[B\r9\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
         assert_eq!(save.config.scroll_lines, 9);
@@ -1990,17 +1966,17 @@ mod tests {
         // submit or leak; Ctrl+J does not submit; BS honors backspace_is_bs.
         panel.input_deferred(b"\x1b[A\x1b[27;1;13~");
         assert_eq!(panel.mode, Mode::Edit);
-        panel.input_deferred(b"\x1b[200~64k\r\n\x1b[201~");
+        panel.input_deferred(b"\x1b[200~85\r\n\x1b[201~");
         assert_eq!(panel.mode, Mode::Edit);
-        assert_eq!(panel.edit.value(), "64k");
+        assert_eq!(panel.edit.value(), "85");
         panel.input_deferred(b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\");
-        assert_eq!(panel.edit.value(), "64k");
+        assert_eq!(panel.edit.value(), "85");
         panel.input_deferred(b"\n");
         assert_eq!(panel.mode, Mode::Edit);
 
         panel.set_backspace_is_bs(true);
         panel.input_deferred(b"\x08");
-        assert_eq!(panel.edit.value(), "64");
+        assert_eq!(panel.edit.value(), "8");
         panel.set_backspace_is_bs(false);
         panel.input_deferred(b"\x08");
         assert_eq!(panel.edit.value(), "");
@@ -2058,7 +2034,7 @@ mod tests {
                     match state {
                         1 => panel.edit.set(long_input.clone()),
                         4 => panel.edit.clear(),
-                        5 => panel.edit.set("200k"),
+                        5 => panel.edit.set("85"),
                         6 | 12 => panel.edit.set("abc"),
                         _ => {}
                     }
@@ -2113,7 +2089,7 @@ mod tests {
         panel.set_rows(24);
         panel.set_max_height(14);
         let standard = joined_plain(&panel, 76);
-        assert!(standard.contains("1/10"));
+        assert!(standard.contains("1/9"));
         assert!(standard.contains("───"), "80x24 shows hairline divider");
         assert!(standard.contains("● Full request  ○ After initial input"));
         assert!(!standard.contains("  default"));
@@ -2150,7 +2126,7 @@ mod tests {
     }
 
     #[test]
-    fn default_browse_omits_95_percent_and_clamped_value_warns_only_when_exceeded() {
+    fn default_browse_has_no_clamp_wording_and_bad_input_keeps_the_note_slot() {
         let dir = tempfile::tempdir().unwrap();
         let (mut panel, _) = panel_in(&dir);
         panel.set_max_height(24);
@@ -2159,8 +2135,8 @@ mod tests {
             for width in [76, 116] {
                 let plain = joined_plain(&panel, width);
                 assert!(
-                    !plain.contains("95%"),
-                    "default browse sel={index} width={width} leaked 95%:\n{plain}"
+                    !plain.contains("clamped"),
+                    "default browse sel={index} width={width} leaked clamping:\n{plain}"
                 );
                 assert!(
                     !plain.contains("hard cap"),
@@ -2168,27 +2144,18 @@ mod tests {
                 );
             }
         }
-        // Typing above the ceiling renders the clamped preview in ACCENT.
+        // Out-of-range input offers no preview; Enter reports the error inside the
+        // note slot so the panel keeps the same height on 80x24.
         panel.selected = 0;
-        panel.input_deferred(b"\r200k");
-        let lines = panel.lines(116);
-        let preview = lines
-            .iter()
-            .find(|line| strip_sgr(line).contains("clamped to 121,600"))
-            .expect("expected clamped preview");
-        assert!(preview.contains(ACCENT));
-        assert!(strip_sgr(preview).contains("max 95% to avoid overflow"));
-        // Saving above the ceiling keeps a clamped note in browse mode.
-        panel.input_deferred(b"\r");
-        let plain = joined_plain(&panel, 116);
-        assert!(plain.contains("(clamped to 121,600)"));
-        assert!(plain.contains("Clamped to 121,600"));
-        // Invalid input on Enter replaces the preview slot (no height jump on 80x24).
         panel.set_max_height(14);
-        panel.input_deferred(b"\r\x03abc");
+        panel.input_deferred(b"\r96");
+        assert_eq!(panel.mode, Mode::Edit);
+        let typing = joined_plain(&panel, 76);
+        assert!(!typing.contains("→"), "no preview for 96:\n{typing}");
         let before_err = panel.lines(76);
         panel.input_deferred(b"\r");
         let after_err = panel.lines(76);
+        assert_eq!(panel.mode, Mode::Edit);
         assert_eq!(before_err.len(), after_err.len());
         assert_eq!(
             after_err
@@ -2215,9 +2182,8 @@ mod tests {
         };
         let default_cfg = Config::default();
         let custom_cfg = Config {
-            model_auto_compact_token_limit: NonZeroU64::new(204_800),
+            model_auto_compact_threshold_percent: Some(85),
             model_auto_compact_token_limit_scope: AutoCompactScope::BodyAfterPrefix,
-            model_post_turn_compact_threshold_percent: 80,
             subagent_model: Some("openai/gpt-4.1-mini".into()),
             ..Config::default()
         };
@@ -2250,11 +2216,9 @@ mod tests {
             }
         }
         for (id, raw) in [
-            (SettingId::AutoCompactTokenLimit, "auto"),
-            (SettingId::AutoCompactTokenLimit, "64k"),
-            (SettingId::AutoCompactTokenLimit, "200k"),
-            (SettingId::PostTurnCompactThresholdPercent, "off"),
-            (SettingId::PostTurnCompactThresholdPercent, "80"),
+            (SettingId::AutoCompactThresholdPercent, "auto"),
+            (SettingId::AutoCompactThresholdPercent, "85"),
+            (SettingId::AutoCompactThresholdPercent, "85%"),
             (SettingId::ScrollLines, "12"),
             (SettingId::PasteCollapseLines, "off"),
             (SettingId::PasteCollapseLines, "30"),
@@ -2431,7 +2395,7 @@ mod tests {
     }
 
     #[test]
-    fn medium_width_aligns_values_and_hides_orphan_trailing_heading() {
+    fn medium_width_aligns_values_and_keeps_heading_clicks_inert() {
         let dir = tempfile::tempdir().unwrap();
         let (mut panel, _) = panel_in(&dir);
         let width = 46; // 50 - 4
@@ -2444,7 +2408,7 @@ mod tests {
         let plain_lines: Vec<String> = layout.lines.iter().map(|line| strip_sgr(line)).collect();
         assert_eq!(plain_lines.len(), cap);
 
-        // All three Compaction values share the exact same display start column.
+        // Both Compaction values share the exact same display start column.
         let value_col = |label: &str, value: &str| {
             let line = plain_lines
                 .iter()
@@ -2455,28 +2419,23 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {value:?} in {line:?}"));
             width_of(&line[..byte_pos])
         };
-        let c0 = value_col("Auto-compact token limit", "auto");
-        let c1 = value_col("Auto-compact scope", "Full request");
-        let c2 = value_col("Post-turn compact threshold", "off");
+        let c0 = value_col("Compaction threshold", "75%");
+        let c1 = value_col("Auto-compact scope", "‹ Full request ›");
         assert_eq!(c0, c1, "rows 0 and 1 misaligned: {plain_lines:#?}");
-        assert_eq!(c1, c2, "rows 1 and 2 misaligned: {plain_lines:#?}");
-        // indent (2) + marker (2) + widest label (27) + COMPACT_COLUMN_GAP (2) = 33.
-        assert_eq!(c0, 33);
+        // indent (2) + marker (2) + widest label (20) + COMPACT_COLUMN_GAP (2) = 26.
+        assert_eq!(c0, 26);
 
-        // At 1/8 on 50x16, `Interface` would be the lone trailing body row and
-        // is suppressed with a blank line instead of dangling without items.
-        assert!(
-            !plain_lines.iter().any(|line| line.trim() == "Interface"),
-            "orphan heading should be omitted: {plain_lines:#?}"
-        );
-        // Body layout: row 1 header, 2 Compaction, 3 row 0, 4 row 1, 5 row 2, 6 blanked.
-        assert_eq!(plain_lines[5], "");
-        assert_eq!(layout.line_settings[5], None);
-        // Clicking row 3 (row 0) vs row 5 (row 2) vs blanked row 6 works accurately.
+        // Body layout: row 1 header, 2 Compaction, 3 row 0, 4 row 1, 5 Interface,
+        // 6 row 2. Clicking the heading and the detail line are both ignored.
+        assert!(plain_lines[4].contains("Interface"), "{plain_lines:#?}");
+        assert_eq!(layout.line_settings[4], None);
+        assert!(plain_lines[5].contains("Scroll lines"), "{plain_lines:#?}");
         panel.input_deferred(b"\x1b[<0;5;5M");
-        assert_eq!(panel.selected, 2);
+        assert_eq!(panel.selected, 0, "click on section heading is ignored");
         panel.input_deferred(b"\x1b[<0;5;6M");
-        assert_eq!(panel.selected, 2, "click on blanked orphan row is ignored");
+        assert_eq!(panel.selected, 2);
+        panel.input_deferred(b"\x1b[<0;5;7M");
+        assert_eq!(panel.selected, 2, "click on the detail line is ignored");
 
         // Scrolling down to `Scroll lines` brings `Interface` into view above it.
         panel.input_deferred(b"\x1b[B");
@@ -2498,7 +2457,7 @@ mod tests {
             sb,
             PanelScrollbar {
                 top: 0,
-                total: 14,
+                total: 13,
                 start_row: 1,
                 visible: 9,
             }
@@ -2510,7 +2469,7 @@ mod tests {
             sb_search,
             PanelScrollbar {
                 top: 0,
-                total: 14,
+                total: 13,
                 start_row: 2,
                 visible: 8,
             }
@@ -2551,7 +2510,7 @@ mod tests {
         assert_eq!(panel.selected, SETTINGS.len() - 1);
         assert_eq!(panel.status, Some(Status::Saved("Saved")));
 
-        // Filtered list ("compaction" -> indices 0, 1, 2): wheel clamps at 0 and 2.
+        // Filtered list ("compaction" -> indices 0 and 1): wheel clamps at 0 and 1.
         panel.set_query("compaction");
         panel.selected = 0;
         panel.status = Some(Status::Saved("Saved"));
@@ -2559,10 +2518,10 @@ mod tests {
         assert_eq!(panel.selected, 0);
         assert_eq!(panel.status, Some(Status::Saved("Saved")));
         panel.input_deferred(b"\x1b[<65;5;5M\x1b[<65;5;5M");
-        assert_eq!(panel.selected, 2);
+        assert_eq!(panel.selected, 1);
         panel.status = Some(Status::Saved("Saved"));
         panel.input_deferred(b"\x1b[<65;5;5M");
-        assert_eq!(panel.selected, 2);
+        assert_eq!(panel.selected, 1);
         assert_eq!(panel.status, Some(Status::Saved("Saved")));
     }
 
@@ -2601,15 +2560,15 @@ mod tests {
         panel.set_max_height(14);
         panel.set_bounds(0, 14, 0, 76);
         panel.set_query("network");
+        assert_eq!(panel.selected, 5);
+        panel.input_deferred(b"\x1b[6~");
         assert_eq!(panel.selected, 6);
         panel.input_deferred(b"\x1b[6~");
-        assert_eq!(panel.selected, 7);
-        panel.input_deferred(b"\x1b[6~");
-        assert_eq!(panel.selected, 7);
-        panel.input_deferred(b"\x1b[5~");
         assert_eq!(panel.selected, 6);
         panel.input_deferred(b"\x1b[5~");
-        assert_eq!(panel.selected, 6);
+        assert_eq!(panel.selected, 5);
+        panel.input_deferred(b"\x1b[5~");
+        assert_eq!(panel.selected, 5);
     }
 
     #[test]
@@ -2660,7 +2619,7 @@ mod tests {
         assert_eq!(panel.mode, Mode::Search);
         assert_eq!(panel.search.value(), "rto");
         assert_eq!(panel.status, None);
-        assert_eq!(panel.selected, 6);
+        assert_eq!(panel.selected, 5);
         assert!(joined_plain(&panel, 76).contains("/ rto█"));
 
         // Backspace on active filter in Browse re-enters Search and deletes last char.
@@ -2681,9 +2640,9 @@ mod tests {
         assert_eq!(panel.layout(76).search_row, None);
 
         // Space inside Search inserts a space for multi-word queries.
-        panel.input_deferred(b"compact turn");
-        assert_eq!(panel.search.value(), "compact turn");
-        assert_eq!(panel.filtered_indices(), vec![2]);
+        panel.input_deferred(b"max retries");
+        assert_eq!(panel.search.value(), "max retries");
+        assert_eq!(panel.filtered_indices(), vec![6]);
 
         // `/` and Ctrl+F (raw, modifyOtherKeys, Kitty) enter Search without inserting `/`.
         for trigger in [&b"/"[..], b"\x06", b"\x1b[27;5;102~", b"\x1b[102;5u"] {
@@ -2711,22 +2670,22 @@ mod tests {
         panel.input_deferred(b"/compaction");
         assert_eq!(panel.mode, Mode::Search);
         assert_eq!(panel.selected, 1);
-        assert_eq!(panel.filtered_indices(), vec![0, 1, 2]);
+        assert_eq!(panel.filtered_indices(), vec![0, 1]);
 
         let plain = joined_plain(&panel, 76);
-        assert!(plain.contains("2/3 of 10"), "{plain}");
+        assert!(plain.contains("2/2 of 9"), "{plain}");
         assert!(plain.contains("Compaction"));
         assert!(!plain.contains("Interface"));
         assert!(!plain.contains("Requests"));
-        // Narrow header drops ` of 8`.
-        assert!(joined_plain(&panel, 28).contains("2/3"));
-        assert!(!joined_plain(&panel, 28).contains("of 10"));
+        // Narrow header drops ` of 9`.
+        assert!(joined_plain(&panel, 28).contains("2/2"));
+        assert!(!joined_plain(&panel, 28).contains("of 9"));
 
         // Up/Down/Wheel navigate live while staying in Search.
         panel.input_deferred(b"\x1b[B");
         assert_eq!(panel.mode, Mode::Search);
-        assert_eq!(panel.selected, 2);
-        panel.input_deferred(b"\x1b[<64;5;5M");
+        assert_eq!(panel.selected, 0);
+        panel.input_deferred(b"\x1b[<65;5;5M");
         assert_eq!(panel.mode, Mode::Search);
         assert_eq!(panel.selected, 1);
 
@@ -2734,13 +2693,10 @@ mod tests {
         panel.input_deferred(b"\r");
         assert_eq!(panel.mode, Mode::Browse);
         assert_eq!(panel.search.value(), "compaction");
-        panel.input_deferred(b"\x1b[A\r64k\r");
+        panel.input_deferred(b"\x1b[A\r85\r");
         assert_eq!(panel.mode, Mode::Browse);
         assert_eq!(panel.search.value(), "compaction");
-        assert_eq!(
-            panel.config.model_auto_compact_token_limit,
-            NonZeroU64::new(65_536)
-        );
+        assert_eq!(panel.config.model_auto_compact_threshold_percent, Some(85));
 
         // Clicking the search bar in Browse focuses Search.
         let layout = panel.layout(76);
@@ -2780,13 +2736,13 @@ mod tests {
 
         // Narrowing out the selected item falls back to first match; clearing preserves it.
         panel.input_deferred(b"\x06\x03rto");
-        assert_eq!(panel.selected, 6);
+        assert_eq!(panel.selected, 5);
         panel.input_deferred(b"\r");
-        // 1st Esc clears filter, keeping Request timeout (6) selected.
+        // 1st Esc clears filter, keeping Request timeout (5) selected.
         panel.input_deferred(b"\x1b");
         assert_eq!(panel.expire_escape(), (PanelOutcome::Open, true));
         assert!(panel.search.is_empty());
-        assert_eq!(panel.selected, 6);
+        assert_eq!(panel.selected, 5);
         // 2nd Esc closes panel.
         panel.input_deferred(b"\x1b");
         assert_eq!(panel.expire_escape(), (PanelOutcome::Close, true));
@@ -2813,7 +2769,7 @@ mod tests {
         let raw_lines = panel.lines(76);
         let raw = raw_lines.join("\n");
         let plain = strip_sgr(&raw);
-        assert!(plain.contains("0/10"), "{plain}");
+        assert!(plain.contains("0/9"), "{plain}");
         assert!(plain.contains("No settings match \"nomatch\""), "{plain}");
         assert!(plain.contains(EMPTY_SEARCH_DETAIL), "{plain}");
         for spec in SETTINGS {

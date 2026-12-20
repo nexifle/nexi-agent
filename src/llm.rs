@@ -689,7 +689,7 @@ impl Llm {
                 live,
             )
         };
-        if self.policy.due(tools.context.borrow().window, false) {
+        if self.policy.due(tools.context.borrow().window) {
             compact(&body, false, &mut progress, &mut on_intermediate, &mut emit).map_err(
                 |error| anyhow::anyhow!("Automatic context compaction failed: {error:#}"),
             )?;
@@ -782,7 +782,7 @@ impl Llm {
             // aliases immediately even while an older prefix is in flight.
             tools.reconcile_mcp();
             body[key].as_array_mut().unwrap().truncate(prefix);
-            if continuation && self.policy.due(tools.context.borrow().window, false) {
+            if continuation && self.policy.due(tools.context.borrow().window) {
                 compact(&body, false, &mut progress, &mut on_intermediate, &mut emit).map_err(
                     |error| anyhow::anyhow!("Automatic context compaction failed: {error:#}"),
                 )?;
@@ -938,7 +938,7 @@ impl Llm {
                         .context
                         .borrow_mut()
                         .ingest(&Message::Assistant(reply.text.clone()), &[])?;
-                    if self.policy.due(tools.context.borrow().window, true) {
+                    if self.policy.due(tools.context.borrow().window) {
                         body[key].as_array_mut().unwrap().truncate(prefix);
                         progress(Progress::AnswerReady {
                             text: reply.text.clone(),
@@ -1410,7 +1410,7 @@ mod tests {
             let mut provider = bare_provider();
             provider.base_url = format!("http://{}/v1", server.server_addr());
             let config: Config =
-                toml::from_str("model_post_turn_compact_threshold_percent = 50").unwrap();
+                toml::from_str("model_auto_compact_threshold_percent = 50").unwrap();
             let worker = std::thread::spawn(move || {
                 let dir = tempfile::tempdir().unwrap();
                 let journal = dir.path().join("journal");
@@ -1516,7 +1516,7 @@ mod tests {
                 .err()
                 .expect("the turn fails");
             assert!(error.to_string().contains("Request was rejected"));
-            assert!(client.policy.due(tools.context.borrow().window, false));
+            assert!(client.policy.due(tools.context.borrow().window));
             assert!(events.iter().any(|event| matches!(
                 event,
                 Progress::Compacted {

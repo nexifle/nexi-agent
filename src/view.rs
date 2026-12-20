@@ -4945,7 +4945,7 @@ mod tests {
         chat.input(format!("\x1b[<0;5;{}M", divider + 3).as_bytes());
         assert!(
             r.render(&mut chat, (120, 44))
-                .contains("› Auto-compact token limit")
+                .contains("› Compaction threshold")
         );
         chat.input(format!("\x1b[<0;5;{}M", divider + 5).as_bytes());
         assert!(
@@ -4963,11 +4963,11 @@ mod tests {
         chat.status = Some("m".into());
         chat.workdir.clear();
         let _ = r.render(&mut chat, (32, 16));
-        assert!(r.render(&mut chat, (32, 16)).contains("2/10"));
+        assert!(r.render(&mut chat, (32, 16)).contains("2/9"));
         let narrow_div = chat.composer.area.start;
         // Header (+1), "Compaction" (+2), row 0 label (+3), row 0 value (+4).
         chat.input(format!("\x1b[<0;4;{}M", narrow_div + 4).as_bytes());
-        assert!(r.render(&mut chat, (32, 16)).contains("1/10"));
+        assert!(r.render(&mut chat, (32, 16)).contains("1/9"));
     }
 
     #[test]
@@ -4992,7 +4992,7 @@ mod tests {
             slice.contains(&thumb_seq) || slice.contains(&track_seq)
         };
 
-        // Unfiltered 80x24: 10 body lines fit into 9 visible body rows (header at 0,
+        // Unfiltered 80x24: 13 body lines fit into 9 visible body rows (header at 0,
         // divider/desc/note/hints at 10..14).
         let frame = r.render(&mut chat, (cols, rows)).to_owned();
         let divider = chat.composer.area.start;

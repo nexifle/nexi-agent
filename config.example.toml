@@ -2,14 +2,11 @@
 # Copy to ~/.config/nexi-agent/config.toml (or $XDG_CONFIG_HOME/nexi-agent/config.toml).
 default_model = "openai/gpt-4.1-mini"
 
-# Global only. The trigger defaults to 75% of the active context window.
-# An explicit token limit is capped at 95% of that window. If the model has no
-# context_window, Nexi uses 128000 tokens for these calculations.
-# model_auto_compact_token_limit = 100000
+# Global threshold during and after turns: 1–95% of the context window.
+# Defaults to 75%. Unknown windows use 128000 tokens.
+# model_auto_compact_threshold_percent = 85
 # Global scope: "total" (default) or "body_after_prefix".
 # model_auto_compact_token_limit_scope = "total"
-# Optional post-turn compaction threshold (0 disables it; maximum 100).
-# model_post_turn_compact_threshold_percent = 0
 
 # Interface defaults (global only).
 # Lines scrolled per mouse wheel step (1 to 100; default 3).
