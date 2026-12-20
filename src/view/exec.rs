@@ -89,6 +89,7 @@ pub(crate) enum Part {
 pub(crate) struct CopyRequest {
     key: Key,
     part: Part,
+    agent: bool,
     pub text: String,
 }
 
@@ -706,12 +707,66 @@ impl History {
 
 impl Renderer {
     pub fn exec_feedback(&mut self, request: Option<(&CopyRequest, bool)>) {
+        if let Some(transcript) = &mut self.agent_transcript
+            && request.is_none_or(|(r, _)| r.agent)
+        {
+            transcript.renderer.set_exec_feedback(request);
+        }
+        if request.is_none_or(|(r, _)| !r.agent) {
+            self.set_exec_feedback(request);
+        }
+    }
+
+    fn set_exec_feedback(&mut self, request: Option<(&CopyRequest, bool)>) {
         let inspector = &mut self.history.inspector;
         inspector.feedback = request.map(|(r, ok)| (r.key, r.part, ok));
         inspector.epoch = inspector.epoch.wrapping_add(1);
     }
 
     pub fn exec_input(&mut self, chat: &mut Chat) -> Option<CopyRequest> {
+        if let Some(panel) = &mut chat.panel {
+            let Some(transcript) = self
+                .agent_transcript
+                .as_mut()
+                .filter(|transcript| transcript.selected == panel.selected)
+            else {
+                panel.flush_transcript_scroll();
+                panel.transcript_key = None;
+                panel.transcript_copy = false;
+                return None;
+            };
+            let child = &mut transcript.renderer;
+            let local = |col: usize, row: usize| {
+                let col = col.checked_sub(transcript.x)?;
+                let row = row.checked_sub(transcript.top)?;
+                (col < child.size.0 && row < child.viewport.height).then_some((col + 1, row))
+            };
+            transcript.chat.exec_key = panel.transcript_key.take();
+            transcript.chat.copy_latest = std::mem::take(&mut panel.transcript_copy);
+            transcript.chat.scroll = std::mem::take(&mut panel.transcript_scroll)
+                .into_iter()
+                .filter_map(|event| match event {
+                    Scroll::Press { col, row, ctrl } => {
+                        local(col, row).map(|(col, row)| Scroll::Press { col, row, ctrl })
+                    }
+                    Scroll::Wheel { col, row, delta } => {
+                        Some(local(col, row).map_or(Scroll::Lines(delta), |(col, row)| {
+                            Scroll::Wheel { col, row, delta }
+                        }))
+                    }
+                    event => Some(event),
+                })
+                .collect();
+            let request = child.exec_input_at(&mut transcript.chat, Instant::now());
+            transcript.chat.copy_latest = false;
+            for event in transcript.chat.scroll.drain(..) {
+                panel.apply_transcript_scroll(event);
+            }
+            return request.map(|request| CopyRequest {
+                agent: true,
+                ..request
+            });
+        }
         self.exec_input_at(chat, Instant::now())
     }
 
@@ -958,6 +1013,7 @@ impl Renderer {
         (!text.is_empty()).then(|| CopyRequest {
             key,
             part,
+            agent: false,
             text: text.to_owned(),
         })
     }
@@ -1183,6 +1239,82 @@ mod tests {
             panel.draw(&mut frame, row, None, Default::default(), false);
             assert!(frame.ends_with(&format!("{ACCENT}{stroke}{RESET}")));
         }
+    }
+
+    #[test]
+    fn agent_transcript_uses_local_inspector_and_routes_copy_feedback() {
+        let mut chat = Chat::default();
+        let mut renderer = Renderer::default();
+        chat.input(b"\x14");
+        let mut transcript = Box::<agents::Transcript>::default();
+        transcript.selected = chat.panel.as_ref().unwrap().selected;
+        transcript.x = 36;
+        transcript.top = 3;
+        command(&mut transcript.chat, "first", "first output");
+        command(
+            &mut transcript.chat,
+            "second",
+            &"second output\n".repeat(60),
+        );
+        transcript.renderer.render(&mut transcript.chat, (60, 30));
+        renderer.agent_transcript = Some(transcript);
+
+        chat.input(b"\x0f");
+        renderer.exec_input(&mut chat);
+        assert!(renderer.history.inspector.selected.is_none());
+        chat.input(b"\x15");
+        renderer.exec_input(&mut chat);
+        chat.input(b"\x12");
+        let request = renderer.exec_input(&mut chat).unwrap();
+        assert_eq!(request.text, "first output");
+        renderer.exec_feedback(Some((&request, true)));
+        assert!(renderer.history.inspector.feedback.is_none());
+        assert!(
+            renderer
+                .agent_transcript
+                .as_ref()
+                .unwrap()
+                .renderer
+                .history
+                .inspector
+                .feedback
+                .is_some()
+        );
+
+        chat.input(b"\x0e");
+        renderer.exec_input(&mut chat);
+        let transcript = renderer.agent_transcript.as_mut().unwrap();
+        transcript.renderer.render(&mut transcript.chat, (60, 30));
+        let row = find_row(
+            &transcript.renderer,
+            &transcript.chat,
+            activity::Row::Panel(2),
+        );
+        let col = transcript.x + transcript.renderer.viewport.gutter + 8;
+        chat.input(format!("\x1b[<65;{col};{}M", transcript.top + row + 1).as_bytes());
+        renderer.exec_input(&mut chat);
+        let inspector_top = |renderer: &Renderer| {
+            renderer
+                .agent_transcript
+                .as_ref()
+                .unwrap()
+                .renderer
+                .history
+                .inspector
+                .panel
+                .as_ref()
+                .unwrap()
+                .top
+        };
+        let after_wheel = inspector_top(&renderer);
+        assert!(after_wheel > 0);
+        chat.input(b"\x1b[6~");
+        renderer.exec_input(&mut chat);
+        assert!(inspector_top(&renderer) > after_wheel);
+        assert_eq!(chat.panel.as_ref().unwrap().offset, 0);
+        chat.input(b"\x1b[<64;1;1M");
+        renderer.exec_input(&mut chat);
+        assert!(chat.panel.as_ref().unwrap().offset > 0);
     }
 
     #[test]

@@ -24,109 +24,9 @@ fn is_direct_child(parent_path: &str, sender: &str) -> bool {
         })
 }
 
-struct StyledLine {
-    text: String,
-    prefix_len: usize,
-    prefix_style: &'static str,
-    style: &'static str,
-}
-
-fn format_log_entry(agent_path: &str, entry: &str) -> (String, usize, &'static str, &'static str) {
-    if entry.starts_with("Result · ") {
-        return (entry.to_owned(), "Result · ".len(), "\x1b[32m", BASE);
-    }
-    if let Some((sender, body)) = entry
-        .strip_prefix("From ")
-        .and_then(|rest| rest.split_once(" · "))
-        && is_direct_child(agent_path, sender)
-    {
-        if let Some(rest) = body.strip_prefix("Result · ") {
-            let label = format!("Completed {sender} · ");
-            let len = label.len();
-            return (format!("{label}{rest}"), len, "\x1b[32m", BASE);
-        }
-        if let Some(rest) = body.strip_prefix("Failed · ") {
-            let label = format!("Failed {sender} · ");
-            let len = label.len();
-            return (format!("{label}{rest}"), len, "\x1b[31m", BASE);
-        }
-        if crate::team::is_stopped_body(body) {
-            let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
-            let label = if first == "Stopped by user" {
-                format!("Stopped {sender}")
-            } else {
-                format!("Stopped {sender} · {first}")
-            };
-            let detail = rest.trim();
-            return if detail.is_empty() {
-                (label, 0, BASE, status_style(Status::Stopped))
-            } else {
-                let len = label.len();
-                (
-                    format!("{label}\n{detail}"),
-                    len,
-                    status_style(Status::Stopped),
-                    BASE,
-                )
-            };
-        }
-    }
-    let style = if entry.starts_with("Tool ·") {
-        MUTED
-    } else if entry.starts_with("Failed ·") || entry.starts_with("Error ·") {
-        "\x1b[31m"
-    } else if entry.starts_with("From ") || entry.starts_with("To ") {
-        ACCENT
-    } else {
-        BASE
-    };
-    (entry.to_owned(), 0, BASE, style)
-}
-
-fn format_styled_line(line: &StyledLine, limit: usize) -> String {
-    if limit == 0 {
-        return String::new();
-    }
-    let cleaned = clean(&line.text).replace('\n', " ");
-    let fitted = fit(&cleaned, limit);
-    if line.prefix_len == 0 {
-        return format!("{}{fitted}{RESET}", line.style);
-    }
-    let mut end = line.prefix_len.min(line.text.len());
-    while !line.text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let prefix_source = clean(&line.text[..end]).replace('\n', " ");
-    let prefix_end = fitted
-        .strip_prefix(&prefix_source)
-        .map_or(fitted.len(), |rest| fitted.len() - rest.len());
-    let (head, tail) = fitted.split_at(prefix_end);
-    if tail.is_empty() {
-        format!("{}{head}{RESET}", line.prefix_style)
-    } else {
-        format!(
-            "{}{head}{RESET}{}{tail}{RESET}",
-            line.prefix_style, line.style
-        )
-    }
-}
-
-fn wrap_log_entry(agent_path: &str, entry: &str, width: usize, out: &mut Vec<StyledLine>) {
-    let text = clean(entry);
-    let (display, prefix_len, prefix_style, style) = format_log_entry(agent_path, &text);
-    let mut breaks = vec![];
-    wrap_words(&display, width, |i| breaks.push(i));
-    breaks.push(display.len());
-    for pair in breaks.windows(2) {
-        let slice = display[pair[0]..pair[1]].trim_end();
-        out.push(StyledLine {
-            text: slice.to_owned(),
-            prefix_len: prefix_len.saturating_sub(pair[0]).min(slice.len()),
-            prefix_style,
-            style,
-        });
-    }
-}
+#[path = "agents/transcript.rs"]
+mod transcript;
+pub(super) use transcript::Transcript;
 
 fn format_header(
     path: &str,
@@ -228,8 +128,8 @@ impl PanelFrame {
                 continue;
             }
             frame.push_str(line);
-            if previous.is_some() {
-                // Erase a longer previous line's tail only after writing.
+            if i == 0 && previous.is_some() {
+                // Body rows clear before painting to preserve the user message tint.
                 frame.push_str("\x1b[K");
             }
         }
@@ -237,7 +137,13 @@ impl PanelFrame {
     }
 }
 
-pub(super) fn draw(chat: &mut Chat, cols: usize, rows: usize) -> PanelFrame {
+pub(super) fn draw(
+    chat: &mut Chat,
+    cols: usize,
+    rows: usize,
+    transcript: &mut Transcript,
+    shimmer: shimmer::ShimmerFrame,
+) -> PanelFrame {
     let agents = {
         let p = chat.panel.as_mut().unwrap();
         p.sync_team(chat.team.as_ref());
@@ -246,7 +152,7 @@ pub(super) fn draw(chat: &mut Chat, cols: usize, rows: usize) -> PanelFrame {
             .map(|t| t.snapshot(p.selected))
             .unwrap_or_default()
     };
-    draw_snapshot(chat, agents, cols, rows)
+    draw_snapshot(chat, agents, cols, rows, transcript, shimmer)
 }
 
 fn draw_snapshot(
@@ -254,6 +160,8 @@ fn draw_snapshot(
     mut agents: Vec<AgentView>,
     cols: usize,
     rows: usize,
+    transcript: &mut Transcript,
+    shimmer: shimmer::ShimmerFrame,
 ) -> PanelFrame {
     let mut panel = PanelFrame::default();
     let frame = &mut panel.chrome;
@@ -388,15 +296,18 @@ fn draw_snapshot(
                 .map_or("unknown", |parent| parent.path.as_str()),
         };
         let w = cols - x;
-        let mut lines = vec![];
-        for entry in &a.log {
-            wrap_log_entry(&a.path, entry, w, &mut lines);
-        }
+        p.flush_transcript_scroll();
         p.page = bottom.saturating_sub(top).max(1);
-        p.offset = p.offset.min(lines.len().saturating_sub(p.page));
-        let end = lines.len() - p.offset;
+        let actions = chat
+            .team
+            .as_ref()
+            .map(|team| team.agent_actions(p.selected))
+            .unwrap_or_default();
+        transcript.update(a, actions, p, (x, top, w));
+        let total = transcript.renderer.viewport.total;
+        let end = total - p.offset;
         let scroll = if p.offset > 0 {
-            format!(" · {end}/{}", lines.len())
+            format!(" · {end}/{total}")
         } else {
             String::new()
         };
@@ -411,15 +322,7 @@ fn draw_snapshot(
         let mut title = String::new();
         put_raw(&mut title, top, x, "\x1b[1m", &header);
         panel.detail.push(title);
-        for (i, line) in lines[end.saturating_sub(p.page)..end].iter().enumerate() {
-            let row = top + i + 1;
-            if row <= rows && x < cols {
-                panel.detail.push(format!(
-                    "\x1b[{row};{x}H{}",
-                    format_styled_line(line, cols - x)
-                ));
-            }
-        }
+        transcript.draw(&mut panel.detail, shimmer);
     }
     let selected_path = selected_agent.map_or("", |a| a.path.as_str());
     if p.mode == Mode::Message {
@@ -707,7 +610,7 @@ mod tests {
         chat.team = Some(team.clone());
         chat.input(b"/agents\r");
         let mut renderer = Renderer::default();
-        let frame = renderer.render(&mut chat, (100, 20)).to_owned();
+        let frame = renderer.render(&mut chat, (100, 30)).to_owned();
         let roster = chat.panel.as_ref().unwrap().roster;
         assert_eq!(roster.left, 33);
         assert_eq!(roster.stride, 2);
@@ -750,49 +653,28 @@ mod tests {
             "{frame:?}"
         );
 
-        // Detail log styling: direct-child entries formatted, peer/grandchild untouched,
-        // own Result keeps text with plain green prefix and BASE continuation.
-        assert!(
-            frame.contains(&format!(
-                "\x1b[32mCompleted supervisor/rani/sub · {RESET}{BASE}sub ok{RESET}"
-            )),
-            "{frame:?}"
-        );
-        assert!(
-            frame.contains(&format!(
-                "\x1b[31mFailed supervisor/rani/err · {RESET}{BASE}boom{RESET}"
-            )),
-            "{frame:?}"
-        );
-        assert!(
-            frame.contains(&format!(
-                "{}Stopped supervisor/rani/halt{RESET}",
-                status_style(Status::Stopped)
-            )),
-            "{frame:?}"
-        );
-        assert!(
-            frame.contains(&format!(
-                "{ACCENT}From supervisor/peer · Result · peer ok{RESET}"
-            )),
-            "{frame:?}"
-        );
-        assert!(
-            frame.contains(&format!(
-                "{ACCENT}From supervisor/rani/sub/grand · Result · grand ok{RESET}"
-            )),
-            "{frame:?}"
-        );
-        assert!(
-            frame.contains(&format!("\x1b[32mResult · {RESET}{BASE}line one{RESET}")),
-            "{frame:?}"
-        );
-        assert!(!frame.contains("\x1b[1;32m"), "{frame:?}");
-        assert!(
-            frame.contains(&format!("\x1b[11;37H{BASE}line two{RESET}")),
-            "{frame:?}"
-        );
-
+        // Metadata has a separate row; payloads use the normal chat renderer.
+        for label in [
+            "\x1b[32m✓ Completed supervisor/rani/sub",
+            "\x1b[31m! Failed supervisor/rani/err",
+            "\x1b[35m× Stopped supervisor/rani/halt",
+            "\x1b[32m✓ Result",
+        ] {
+            assert!(frame.contains(label), "{frame:?}");
+        }
+        for text in [
+            "● sub ok",
+            "! boom",
+            "← From supervisor/peer",
+            "› Result · peer ok",
+            "← From supervisor/rani/sub/grand",
+            "› Result · grand ok",
+            "● line one",
+            "line two",
+        ] {
+            assert!(plain.contains(text), "{text}: {plain}");
+        }
+        assert!(!frame.contains("\x1b[1;32m"));
         // A short viewport forces the detail log to scroll. At the bottom,
         // repeated wheel and Page Down inputs must not even clear the screen.
         let size = (100, 10);
@@ -833,74 +715,96 @@ mod tests {
         }
         team.close();
 
-        // Wrapped styled prefix retains prefix color across wrapped rows when w < prefix.width().
-        let wrap_entry = |parent: &str, raw: &str, w: usize| -> Vec<String> {
-            let mut lines = vec![];
-            wrap_log_entry(parent, raw, w, &mut lines);
-            lines
-                .iter()
-                .map(|styled| format_styled_line(styled, w))
-                .collect()
-        };
-        let wrapped_ok = wrap_entry(
-            "supervisor/rani",
-            "From supervisor/rani/very_long_child · Result · done\nmore",
-            20,
-        );
-        assert_eq!(
-            wrapped_ok,
-            vec![
-                format!("\x1b[32mCompleted{RESET}"),
-                format!("\x1b[32msupervisor/rani/very{RESET}"),
-                format!("\x1b[32m_long_child · {RESET}{BASE}done{RESET}"),
-                format!("{BASE}more{RESET}"),
-            ]
-        );
-        for line in &wrapped_ok {
-            assert!(crate::team::strip_ansi(line).width() <= 20, "{line:?}");
-        }
-
-        let wrapped_fail = wrap_entry(
-            "supervisor/rani",
-            "From supervisor/rani/very_long_child · Failed · err",
-            20,
-        );
-        assert!(wrapped_fail[0].starts_with("\x1b[31m"), "{wrapped_fail:?}");
-        assert!(wrapped_fail[1].starts_with("\x1b[31m"), "{wrapped_fail:?}");
-        assert!(
-            wrapped_fail
-                .last()
-                .unwrap()
-                .contains(&format!("· {RESET}{BASE}err{RESET}")),
-            "{wrapped_fail:?}"
-        );
-
-        // Narrow-width UTF-8 / CJK / combining grapheme prefix truncation.
-        for raw in [
-            "Result · 你好世界",
-            "From supervisor/花子 · Result · こんにちは",
-            "Result · e\u{0301}x",
-        ] {
-            let cleaned = clean(raw);
-            let (display, prefix_len, prefix_style, style) =
-                format_log_entry("supervisor", &cleaned);
-            let styled = StyledLine {
-                text: display,
-                prefix_len,
-                prefix_style,
-                style,
-            };
-            for limit in 0..=40 {
-                let out = format_styled_line(&styled, limit);
-                assert!(!out.contains('\n'), "limit={limit} out={out:?}");
-                let visible = crate::team::strip_ansi(&out);
+        // Narrow panes must preserve full labels, Unicode and continuation colors.
+        let mut chat = Chat::default();
+        chat.input(b"/agents\r");
+        let mut transcript = Transcript::default();
+        for (kind, color) in [("Result", "\x1b[32m"), ("Failed", "\x1b[31m")] {
+            let mut agents = team.snapshot(1);
+            agents[1].log = vec![format!(
+                "From supervisor/rani/very_long_child · {kind} · 你好世界 e\u{301}\nmore"
+            )];
+            for width in 20..=40 {
+                let panel = draw_snapshot(
+                    &mut chat,
+                    agents.clone(),
+                    width,
+                    40,
+                    &mut transcript,
+                    Default::default(),
+                );
+                assert!(panel.detail[1].contains(color) && panel.detail[2].contains(color));
+                for line in &panel.detail {
+                    let visible = crate::team::strip_ansi(line);
+                    assert!(
+                        !visible.contains('\n') && visible.width() <= width - 2,
+                        "{line:?}"
+                    );
+                }
+                let body = crate::team::strip_ansi(&panel.detail.join(""));
                 assert!(
-                    visible.width() <= limit,
-                    "raw={raw:?} limit={limit} width={} visible={visible:?}",
-                    visible.width()
+                    body.contains("你好世界") && body.contains("e\u{301}") && body.contains("more"),
+                    "{body}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn agent_mail_separates_direction_status_and_markdown_payloads() {
+        let mut chat = Chat::default();
+        chat.input(b"/agents\r");
+        let agent = |name: &str, parent, log| AgentView {
+            name: name.into(),
+            path: name.into(),
+            parent,
+            status: Status::Idle,
+            model: None,
+            effort: None,
+            log,
+        };
+        let agents = vec![
+            agent(ROOT_NAME, None, vec![]),
+            agent(
+                "reviewer",
+                Some(0),
+                vec![
+                    "Background command cmd-52 completed. Exit code: 0. Log: /tmp/cmd-52.log"
+                        .into(),
+                    "Tool · exec cargo test".into(),
+                    "To supervisor · Passed `cargo test`".into(),
+                    "Result · ## Summary\n\n**Verified**".into(),
+                    "From supervisor · Check `fixture.txt`".into(),
+                    "Background command cmd-62 failed. Exit code: 1. Log: /tmp/cmd-62.log".into(),
+                ],
+            ),
+        ];
+        let panel = draw_snapshot(
+            &mut chat,
+            agents,
+            120,
+            40,
+            &mut Transcript::default(),
+            Default::default(),
+        );
+        let detail = panel.detail.join("\n");
+        let plain = crate::team::strip_ansi(&detail);
+        for text in [
+            "✓ Background command cmd-52 completed",
+            "/tmp/cmd-52.log",
+            "→ To supervisor",
+            "● Passed cargo test",
+            "✓ Result",
+            "● Summary",
+            "← From supervisor",
+            "› Check fixture.txt",
+            "! Background command cmd-62 failed",
+            "/tmp/cmd-62.log",
+        ] {
+            assert!(plain.contains(text), "{text}: {plain}");
+        }
+        assert!(detail.contains("\x1b[32mcargo test") && detail.contains("\x1b[1;35mVerified"));
+        assert!(!plain.contains("Tool ·") && !plain.contains('`') && !plain.contains("##"));
     }
 
     #[test]
@@ -922,62 +826,40 @@ mod tests {
             assert!(unique.insert(style), "duplicate style for {status:?}");
         }
         assert_eq!(unique.len(), 5);
+        let stopped = "From supervisor/halt · Stopped by user";
         assert_eq!(
-            format_log_entry("supervisor", "From supervisor/halt · Stopped by user"),
+            transcript::message("supervisor", stopped),
+            (Some(('×', "Stopped supervisor/halt".into())), '·', "")
+        );
+        let detail = "From supervisor/halt · Stopped by user\n\nFor full details, see: /p/a.json";
+        assert_eq!(
+            transcript::message("supervisor", detail),
             (
-                "Stopped supervisor/halt".to_owned(),
-                0,
-                BASE,
-                status_style(Status::Stopped)
-            )
-        );
-        let detail_entry =
-            "From supervisor/halt · Stopped by user\n\nFor full details, see: /p/a.json";
-        assert_eq!(
-            format_log_entry("supervisor", detail_entry),
-            (
-                "Stopped supervisor/halt\nFor full details, see: /p/a.json".to_owned(),
-                "Stopped supervisor/halt".len(),
-                status_style(Status::Stopped),
-                BASE
-            )
-        );
-        let mut wrapped = Vec::new();
-        wrap_log_entry("supervisor", detail_entry, 80, &mut wrapped);
-        assert_eq!(wrapped.len(), 2);
-        assert_eq!(
-            format_styled_line(&wrapped[0], 80),
-            format!(
-                "{}Stopped supervisor/halt{RESET}",
-                status_style(Status::Stopped)
+                Some(('×', "Stopped supervisor/halt".into())),
+                '·',
+                "For full details, see: /p/a.json"
             )
         );
         assert_eq!(
-            format_styled_line(&wrapped[1], 80),
-            format!("{BASE}For full details, see: /p/a.json{RESET}")
-        );
-        assert_eq!(
-            format_log_entry(
+            transcript::message(
                 "supervisor/lead",
                 "From supervisor/lead/w · Stopped by supervisor/lead"
             ),
             (
-                "Stopped supervisor/lead/w · Stopped by supervisor/lead".to_owned(),
-                0,
-                BASE,
-                status_style(Status::Stopped)
+                Some((
+                    '×',
+                    "Stopped supervisor/lead/w · Stopped by supervisor/lead".into()
+                )),
+                '·',
+                ""
             )
         );
-        for spoof in [
-            "From supervisor/halt · Stopped by user extra",
-            "From supervisor/halt · Stopped by user\nspoof",
-        ] {
+        for spoof in ["Stopped by user extra", "Stopped by user\nspoof"] {
             assert_eq!(
-                format_log_entry("supervisor", spoof),
-                (spoof.to_owned(), 0, BASE, ACCENT)
+                transcript::message("supervisor", &format!("From supervisor/halt · {spoof}")),
+                (Some(('←', "From supervisor/halt".into())), '›', spoof)
             );
         }
-
         let preview = "p".repeat(80);
         let make_agent =
             |name: &str, path: &str, parent: Option<usize>, status: Status| AgentView {
@@ -1038,7 +920,15 @@ mod tests {
             let selections: &[usize] = if cols == 20 { &[1, 3, 5] } else { &[1] };
             for &selected in selections {
                 chat.panel.as_mut().unwrap().selected = selected;
-                let frame = draw_snapshot(&mut chat, agents.clone(), cols, rows).chrome;
+                let frame = draw_snapshot(
+                    &mut chat,
+                    agents.clone(),
+                    cols,
+                    rows,
+                    &mut Transcript::default(),
+                    Default::default(),
+                )
+                .chrome;
                 let roster = chat.panel.as_ref().unwrap().roster;
                 assert_eq!(roster.left, left, "{cols}x{rows}");
                 assert_eq!(roster.stride, stride, "{cols}x{rows}");

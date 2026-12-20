@@ -1,6 +1,7 @@
 //! Session-scoped mailboxes. A single lock makes delivery and going idle atomic.
 //! Never hold it while calling a provider or executing a workspace tool.
 use crate::{
+    chat::{Action, ActionState, is_mcp_tool},
     config::{Config, Effort, RegisteredModel, SubagentDefaults},
     llm::{
         Llm, Message, Progress,
@@ -10,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Condvar, Mutex},
     thread,
@@ -22,6 +23,7 @@ pub(crate) const NO_MAIL_UPDATES: &str = "No active children or pending messages
 const MAX_SUMMARY_SENDERS: usize = 3;
 const DETAIL_NOTE_PREFIX: &str = "For full details, see: ";
 const AGENTS_DIR: &str = "agents";
+const MAX_RETAINED_AGENT_ACTIONS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mail {
@@ -413,6 +415,8 @@ struct Agent {
     #[serde(default, skip_serializing)]
     log: Vec<String>,
     #[serde(skip)]
+    actions: BTreeMap<usize, Action>,
+    #[serde(skip)]
     saved_lines: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detail: Option<(usize, PathBuf)>,
@@ -441,6 +445,7 @@ impl Agent {
             model: None,
             effort: None,
             log: vec![],
+            actions: BTreeMap::new(),
             saved_lines: 0,
             detail: None,
             log_bytes: None,
@@ -450,6 +455,15 @@ impl Agent {
             draft: String::new(),
             cancel: Default::default(),
             steers: Default::default(),
+        }
+    }
+    fn running_action(&mut self) -> Option<&mut Action> {
+        let action = self.actions.last_entry()?.into_mut();
+        (action.state == ActionState::Running).then_some(action)
+    }
+    fn interrupt_action(&mut self, reason: &str) {
+        if let Some(action) = self.running_action() {
+            action.finish(Some(reason), None, None);
         }
     }
     fn receive_with_kind(&mut self, line: String, kind: MailKind) {
@@ -881,10 +895,11 @@ impl Team {
     pub fn close(&self) {
         let mut state = self.0.state.lock().unwrap();
         state.closed = true;
-        for agent in &state.agents {
+        for agent in &mut state.agents {
             agent
                 .cancel
                 .store(true, std::sync::atomic::Ordering::Release);
+            agent.interrupt_action("Interrupted");
         }
         self.0.changed.notify_all();
     }
@@ -939,6 +954,13 @@ impl Team {
                 },
             })
             .collect()
+    }
+    /// Session-local tool details keyed by zero-based row in the selected agent's full log.
+    pub fn agent_actions(&self, id: usize) -> BTreeMap<usize, Action> {
+        let s = self.0.state.lock().unwrap();
+        s.agents
+            .get(id)
+            .map_or_else(BTreeMap::new, |agent| agent.actions.clone())
     }
     fn prepare_client(
         &self,
@@ -1204,6 +1226,7 @@ impl Team {
                 node.cancel
                     .store(true, std::sync::atomic::Ordering::Release);
                 node.draft.clear();
+                node.interrupt_action(&reason);
                 node.log.push(reason.clone());
                 node.status = Status::Stopped;
             }
@@ -1302,6 +1325,11 @@ impl Team {
                 a.cancel.store(true, std::sync::atomic::Ordering::Release);
             }
             a.draft.clear();
+            a.interrupt_action(if matches!(status, Status::Stopped | Status::Failed) {
+                &line
+            } else {
+                "Interrupted"
+            });
             a.log.push(line.clone());
             a.status = if status == Status::Idle && !a.inbox.is_empty() {
                 Status::Running
@@ -1503,20 +1531,6 @@ impl Member {
         );
         Ok(())
     }
-    fn log(&self, line: String) -> Result<()> {
-        let mut s = self.team.0.state.lock().unwrap();
-        ensure!(
-            !s.closed && s.agents[self.id].status != Status::Stopped,
-            "Agent stopped"
-        );
-        s.agents[self.id].draft.clear();
-        if !line.is_empty() {
-            s.agents[self.id].log.push(line);
-        }
-        s.save = true;
-        s.dirty = true;
-        Ok(())
-    }
     fn work(&self, tools: Tools) {
         if let Err(err) = self.run(tools) {
             self.team
@@ -1593,27 +1607,93 @@ impl Member {
         }
     }
     fn record_progress(&self, progress: Progress) -> Result<()> {
-        self.log(match progress {
+        let mut s = self.team.0.state.lock().unwrap();
+        ensure!(
+            !s.closed && s.agents[self.id].status != Status::Stopped,
+            "Agent stopped"
+        );
+        let agent = &mut s.agents[self.id];
+        let line = match progress {
             Progress::Compacting => "Compacting context…".to_owned(),
             Progress::Compacted { before, after, .. } => {
                 format!("Compacted context · {before} → ~{after} tokens")
             }
             Progress::CompactionRolledBack => "Context compaction rolled back".to_owned(),
             Progress::CompactionFailed(error) => format!("Compaction failed · {error}"),
-            Progress::Superseded => String::new(),
+            Progress::Superseded => {
+                agent.interrupt_action("Interrupted");
+                String::new()
+            }
             Progress::AnswerReady { .. }
             | Progress::Calling(_)
-            | Progress::ExecOutput(_)
-            | Progress::EditDiff(_)
-            | Progress::McpDetail(_)
             | Progress::Steered { .. }
             | Progress::Received(_)
-            | Progress::Completed(_)
-            | Progress::Finished { error: None, .. } => return self.check(),
-            Progress::Commentary(t) | Progress::Retrying(t) => t,
-            Progress::Started { name, target, .. } => format!("Tool · {name} {target}"),
-            Progress::Finished { error: Some(e), .. } => format!("Error · {e}"),
-        })
+            | Progress::Completed(_) => return Ok(()),
+            Progress::Commentary(t) => t,
+            Progress::Retrying(t) => {
+                agent.interrupt_action("Interrupted");
+                t
+            }
+            Progress::Started {
+                edit_ops,
+                name,
+                target,
+            } => {
+                let line = format!("Tool · {name} {target}");
+                agent.interrupt_action("Interrupted");
+                agent
+                    .actions
+                    .insert(agent.log.len(), Action::started(name, target, edit_ops));
+                if agent.actions.len() > MAX_RETAINED_AGENT_ACTIONS {
+                    agent.actions.pop_first();
+                }
+                line
+            }
+            Progress::Finished {
+                error,
+                name,
+                target,
+            } => {
+                let action = agent.running_action();
+                let changed = action.is_some();
+                if let Some(action) = action {
+                    action.finish(error.as_deref(), name, target.as_deref());
+                }
+                let Some(error) = error else {
+                    s.dirty |= changed;
+                    return Ok(());
+                };
+                format!("Error · {error}")
+            }
+            Progress::ExecOutput(output) => {
+                if let Some(exec) = agent.running_action().and_then(|a| a.exec.as_mut()) {
+                    exec.output = output;
+                    s.dirty = true;
+                }
+                return Ok(());
+            }
+            Progress::EditDiff(diff) => {
+                if let Some(action) = agent.running_action().filter(|a| a.name == "edit") {
+                    action.diff = Some(diff);
+                    s.dirty = true;
+                }
+                return Ok(());
+            }
+            Progress::McpDetail(detail) => {
+                if let Some(action) = agent.running_action().filter(|a| is_mcp_tool(&a.name)) {
+                    action.mcp = Some(detail);
+                    s.dirty = true;
+                }
+                return Ok(());
+            }
+        };
+        agent.draft.clear();
+        if !line.is_empty() {
+            agent.log.push(line);
+        }
+        s.save = true;
+        s.dirty = true;
+        Ok(())
     }
     fn run(&self, mut tools: Tools) -> Result<()> {
         let shared = &self.team.0;
@@ -1981,6 +2061,99 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
+    #[test]
+    fn agent_actions_follow_tool_log_rows_without_persisting_details() {
+        let f = Fixture::new(false);
+        let mut child = Agent::new("child".into(), Some(0));
+        child.log.push("Earlier log".into());
+        f.team.0.state.lock().unwrap().agents.push(child);
+        let member = Member {
+            team: f.team.clone(),
+            id: 1,
+        };
+        let record = |event| member.record_progress(event).unwrap();
+        let start = |name: &str, target: &str| {
+            record(Progress::Started {
+                name: name.into(),
+                target: target.into(),
+                edit_ops: (name == "edit").then(|| "1 replace".into()),
+            })
+        };
+        let finish = |error: Option<&str>| {
+            record(Progress::Finished {
+                error: error.map(str::to_owned),
+                name: None,
+                target: None,
+            })
+        };
+        start("edit", "a.txt");
+        assert!(matches!(
+            f.team.agent_actions(1)[&1].state,
+            ActionState::Running
+        ));
+        f.team.0.state.lock().unwrap().agents[1]
+            .receive_with_kind("While editing".into(), MailKind::Message);
+        f.team.0.state.lock().unwrap().save = false;
+        record(Progress::EditDiff("private diff".into()));
+        finish(None);
+        assert!(!f.team.0.state.lock().unwrap().save);
+        start("exec", "echo");
+        record(Progress::ExecOutput("private output".into()));
+        finish(Some("failed"));
+        start("toolbox", "run docs/test");
+        record(Progress::McpDetail(crate::llm::McpDetail {
+            label: None,
+            params: "private params".into(),
+            output: "private MCP output".into(),
+        }));
+        finish(None);
+        let actions = f.team.agent_actions(1);
+        assert_eq!(actions.keys().copied().collect::<Vec<_>>(), [1, 3, 5]);
+        assert_eq!(actions[&1].edit_ops.as_deref(), Some("1 replace"));
+        assert_eq!(actions[&1].diff.as_deref(), Some("private diff"));
+        assert!(matches!(actions[&1].state, ActionState::Succeeded));
+        assert_eq!(actions[&3].exec.as_ref().unwrap().output, "private output");
+        assert!(matches!(&actions[&3].state, ActionState::Failed(error) if error == "failed"));
+        assert_eq!(actions[&5].mcp.as_ref().unwrap().params, "private params");
+        assert_eq!(
+            f.team.snapshot(1)[1].log,
+            [
+                "Earlier log",
+                "Tool · edit a.txt",
+                "While editing",
+                "Tool · exec echo",
+                "Error · failed",
+                "Tool · toolbox run docs/test"
+            ]
+        );
+        assert!(f.team.agent_actions(0).is_empty());
+        assert!(f.team.agent_actions(2).is_empty());
+        let serialized = serde_json::to_string(&f.team.0.state.lock().unwrap().agents[1]).unwrap();
+        assert!(!serialized.contains("actions"));
+        assert!(!serialized.contains("private"));
+        let restored: Agent = serde_json::from_str(&serialized).unwrap();
+        assert!(restored.actions.is_empty());
+        for _ in 0..MAX_RETAINED_AGENT_ACTIONS {
+            start("read", "a.txt");
+            finish(None);
+        }
+        let actions = f.team.agent_actions(1);
+        assert_eq!(actions.len(), MAX_RETAINED_AGENT_ACTIONS);
+        assert_eq!(actions.first_key_value().map(|(&index, _)| index), Some(6));
+
+        start("read", "a.txt");
+        record(Progress::Superseded);
+        let actions = f.team.agent_actions(1);
+        assert!(
+            matches!(&actions.last_key_value().unwrap().1.state, ActionState::Failed(error) if error == "Interrupted")
+        );
+        start("edit", "a.txt");
+        f.team.stop(1);
+        let actions = f.team.agent_actions(1);
+        assert!(
+            matches!(&actions.last_key_value().unwrap().1.state, ActionState::Failed(error) if error == "Stopped by user")
+        );
+    }
     #[test]
     fn only_the_root_member_is_root() {
         let f = Fixture::new(false);
@@ -2949,11 +3122,12 @@ mod tests {
             chat.input(b"\r");
             for size in [(100, 20), (40, 15), (20, 7), (9, 3), (82, 22)] {
                 let frame = renderer.render(&mut chat, size);
-                assert!(!frame.contains("Probe\x1b"));
+                assert!(!frame.contains("Probe\x1b[2J"));
                 assert!(!frame.contains("› #2"));
                 assert!(!frame.contains("From Main"));
                 if size.0 >= 40 {
-                    assert!(frame.contains("From User · Hai 界"));
+                    assert!(frame.contains("From User"));
+                    assert!(frame.contains("Hai 界"));
                     assert!(frame.contains("From supervisor"));
                     assert!(frame.contains("supervisor/qa · From supervisor"));
                     assert!(frame.contains("› qa"));

@@ -1,4 +1,4 @@
-use super::{Chat, Command, Scroll};
+use super::{Chat, Command, ExecKey, Scroll};
 use crate::team::{Status, Team, tree_order};
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -35,6 +35,9 @@ pub struct Panel {
     pub cursor: usize,
     pub error: String,
     pub(crate) roster: RosterLayout,
+    pub(crate) transcript_key: Option<ExecKey>,
+    pub(crate) transcript_copy: bool,
+    pub(crate) transcript_scroll: Vec<Scroll>,
     team: Option<Team>,
 }
 
@@ -65,10 +68,28 @@ impl Panel {
     pub fn scroll(&mut self, delta: isize) {
         self.offset = self.offset.saturating_add_signed(-delta);
     }
+    pub(crate) fn apply_transcript_scroll(&mut self, event: Scroll) {
+        match event {
+            Scroll::Wheel { delta, .. } | Scroll::Lines(delta) => self.scroll(delta),
+            Scroll::PanelPage(n) | Scroll::Page(n) => self.scroll(n * self.page as isize),
+            _ => {}
+        }
+    }
+    pub(crate) fn flush_transcript_scroll(&mut self) {
+        for event in std::mem::take(&mut self.transcript_scroll) {
+            self.apply_transcript_scroll(event);
+        }
+    }
+    fn reset_transcript_input(&mut self) {
+        self.transcript_key = None;
+        self.transcript_copy = false;
+        self.transcript_scroll.clear();
+    }
     fn move_selection(&mut self, delta: isize, order: &[(usize, usize)]) {
         if order.is_empty() {
             self.selected = 1;
             self.offset = 0;
+            self.reset_transcript_input();
             return;
         }
         let prev = self.selected;
@@ -85,11 +106,18 @@ impl Panel {
         self.selected = next;
         if next != prev {
             self.offset = 0;
+            self.reset_transcript_input();
         }
     }
     pub(super) fn navigate(&mut self, key: Command, count: usize) {
         match key {
-            Command::Page(n) | Command::HistoryPage(n) => self.scroll(n * self.page as isize),
+            Command::Page(n) if self.mode == Mode::Browse => {
+                self.transcript_scroll.push(Scroll::PanelPage(n));
+            }
+            Command::Page(n) | Command::HistoryPage(n) => {
+                self.flush_transcript_scroll();
+                self.scroll(n * self.page as isize);
+            }
             Command::Vertical(n) if self.mode == Mode::Browse => {
                 if count > 0
                     && let Some(team) = self.team.clone()
@@ -108,11 +136,18 @@ impl Panel {
                     };
                     if self.selected != prev {
                         self.offset = 0;
+                        self.reset_transcript_input();
                     }
                 }
             }
-            Command::Home if self.mode == Mode::Browse => self.offset = usize::MAX,
-            Command::End if self.mode == Mode::Browse => self.offset = 0,
+            Command::Home | Command::End if self.mode == Mode::Browse => {
+                self.flush_transcript_scroll();
+                self.offset = if matches!(key, Command::Home) {
+                    usize::MAX
+                } else {
+                    0
+                };
+            }
             Command::Left => self.cursor = self.left(),
             Command::Right => self.cursor = self.right(),
             Command::Home => self.cursor = 0,
@@ -140,6 +175,9 @@ impl Chat {
             cursor: 0,
             error: String::new(),
             roster: RosterLayout::default(),
+            transcript_key: None,
+            transcript_copy: false,
+            transcript_scroll: Vec::new(),
             team: self.team.clone(),
         });
     }
@@ -177,6 +215,9 @@ impl Chat {
         let Some(p) = &mut self.panel else { return };
         p.sync_team(self.team.as_ref());
         match action {
+            Some(event @ Scroll::Wheel { .. }) if p.mode == Mode::Browse => {
+                p.transcript_scroll.push(event);
+            }
             Some(Scroll::Wheel { delta, .. }) => p.scroll(delta),
             Some(Scroll::Press {
                 col,
@@ -204,8 +245,12 @@ impl Chat {
                     {
                         p.selected = slot_id;
                         p.offset = 0;
+                        p.reset_transcript_input();
                     }
                 }
+            }
+            Some(event @ Scroll::Press { ctrl: false, .. }) if p.mode == Mode::Browse => {
+                p.transcript_scroll.push(event);
             }
             _ => {}
         }
@@ -228,6 +273,23 @@ impl Chat {
         if key == 20 {
             self.panel_escape();
             return true;
+        }
+        if p.mode == Mode::Browse {
+            let exec = match key {
+                7 => {
+                    p.transcript_copy = true;
+                    return true;
+                }
+                15 => Some(ExecKey::Toggle),
+                21 => Some(ExecKey::Older),
+                14 => Some(ExecKey::Newer),
+                18 => Some(ExecKey::Output),
+                _ => None,
+            };
+            if exec.is_some() {
+                p.transcript_key = exec;
+                return true;
+            }
         }
         p.sync_team(self.team.as_ref());
         let Some(team) = &self.team else { return true };
@@ -274,6 +336,7 @@ impl Chat {
                     if resolved != p.selected {
                         p.selected = resolved;
                         p.offset = 0;
+                        p.reset_transcript_input();
                     }
                     if !order.is_empty()
                         && p.selected > 0
@@ -281,6 +344,8 @@ impl Chat {
                             .get(p.selected)
                             .is_some_and(|a| !matches!(a.status, Status::Stopped | Status::Failed))
                     {
+                        p.flush_transcript_scroll();
+                        p.reset_transcript_input();
                         p.mode = if key == b'x' {
                             Mode::Stop
                         } else {
@@ -314,6 +379,9 @@ mod tests {
             cursor: 0,
             error: String::new(),
             roster: RosterLayout::default(),
+            transcript_key: None,
+            transcript_copy: false,
+            transcript_scroll: Vec::new(),
             team: None,
         }
     }

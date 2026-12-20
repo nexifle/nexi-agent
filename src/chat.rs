@@ -512,14 +512,14 @@ fn parse_osc_rgb(reply: &[u8], prefix: &[u8]) -> Option<[u8; 3]> {
     components.next().is_none().then_some(color)
 }
 
-#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub enum ActionState {
     Running,
     Succeeded,
     Failed(String),
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct ExecDetail {
     pub command: String,
     pub output: String,
@@ -532,7 +532,7 @@ pub(crate) fn is_mcp_tool(name: &str) -> bool {
     name == "toolbox" || name.starts_with("mcp__")
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_ops: Option<String>,
@@ -551,6 +551,36 @@ pub struct Action {
     pub state: ActionState,
 }
 
+impl Action {
+    pub(crate) fn started(name: String, target: String, edit_ops: Option<String>) -> Self {
+        Self {
+            edit_ops,
+            at_ms: Some(chrono::Utc::now().timestamp_millis()),
+            name: clean(&crate::team::strip_ansi(&name)).replace('\n', " "),
+            target: first_line_clean(&target),
+            exec: (name == "exec").then_some(ExecDetail {
+                command: target,
+                output: String::new(),
+            }),
+            mcp: None,
+            diff: None,
+            state: ActionState::Running,
+        }
+    }
+
+    pub(crate) fn finish(&mut self, error: Option<&str>, name: Option<&str>, target: Option<&str>) {
+        if let Some(name) = name {
+            self.name = name.to_owned();
+        }
+        if let Some(target) = target {
+            self.target = sanitize_action_target(target);
+        }
+        self.state = error.map_or(ActionState::Succeeded, |error| {
+            ActionState::Failed(error.into())
+        });
+        self.at_ms = Some(chrono::Utc::now().timestamp_millis());
+    }
+}
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Activity {
     pub actions: Vec<Action>,
@@ -1299,6 +1329,7 @@ impl Chat {
             }
             Progress::Superseded | Progress::Retrying(_) => {
                 self.clear_pending_calls();
+                self.finish_action(Some("Interrupted"), None, None);
                 // Only the live tail can be discarded: attachments and activities
                 // refer to earlier messages by index.
                 if let Some(id) = self.streaming.take()
@@ -1352,19 +1383,7 @@ impl Chat {
                     self.pending_epoch = self.pending_epoch.wrapping_add(1);
                 }
                 let group = self.activity_in_progress();
-                group.actions.push(Action {
-                    edit_ops,
-                    at_ms: Some(chrono::Utc::now().timestamp_millis()),
-                    name: clean(&crate::team::strip_ansi(&name)).replace('\n', " "),
-                    target: first_line_clean(&target),
-                    exec: (name == "exec").then_some(ExecDetail {
-                        command: target,
-                        output: String::new(),
-                    }),
-                    mcp: None,
-                    diff: None,
-                    state: ActionState::Running,
-                });
+                group.actions.push(Action::started(name, target, edit_ops));
             }
             Progress::ExecOutput(output) => {
                 if let Some(&id) = self.activities.keys().next_back() {
@@ -1475,14 +1494,7 @@ impl Chat {
             && action.state == ActionState::Running
         {
             self.journal.changed(id);
-            if let Some(name) = name {
-                action.name = name.to_owned();
-            }
-            if let Some(target) = target {
-                action.target = sanitize_action_target(target);
-            }
-            action.state = error.map_or(ActionState::Succeeded, |e| ActionState::Failed(e.into()));
-            action.at_ms = Some(chrono::Utc::now().timestamp_millis());
+            action.finish(error, name, target);
             group.failures += usize::from(error.is_some());
         }
     }
@@ -2119,11 +2131,16 @@ impl Chat {
                         continue;
                     }
                     if self.picker.is_none()
-                        && self.panel.is_none()
-                        && !self.workspace_focused()
+                        && (self.panel.is_some() || !self.workspace_focused())
                         && let Some(key) = activity_key(seq)
                     {
-                        self.exec_key = Some(key);
+                        if let Some(panel) = &mut self.panel {
+                            if panel.mode == agents::Mode::Browse {
+                                panel.transcript_key = Some(key);
+                            }
+                        } else {
+                            self.exec_key = Some(key);
+                        }
                         self.pending.clear();
                         continue;
                     }

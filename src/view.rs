@@ -1523,16 +1523,8 @@ impl Viewport {
                     }
                     continue;
                 }
-                let (mark, text) = history.line(chat, index);
-                let text = text.trim_end_matches(' ');
                 let (id, start) = history.start(index);
-                let doc = history.documents.get(&id);
-                let offset = start.saturating_sub(usize::from(history.padded));
-                let indent = doc
-                    .and_then(|d| d.indents.get(&offset))
-                    .copied()
-                    .unwrap_or(0);
-                let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
+                let user = chat.messages[id].0 == '›' && start != usize::MAX;
                 paint_inset_row(
                     frame,
                     row + 1,
@@ -1540,88 +1532,21 @@ impl Viewport {
                     gutter,
                     if user { surface } else { BASE },
                 );
-                if let Some(group) = chat.activities.get(&id) {
-                    if mark == '◆' {
-                        let pending = if merged_id == Some(id) {
-                            pending_buf
-                                .get_or_insert_with(|| pending_actions(&chat.pending_calls))
-                                .as_slice()
-                        } else {
-                            &[]
-                        };
-                        let layout = &history.activity[&id];
-                        match layout.rows[offset] {
-                            activity::Row::Panel(line) => history.inspector.draw(
-                                frame,
-                                line,
-                                shimmer.style,
-                                layout.has_later_action(offset),
-                            ),
-                            activity::Row::Action(index) => {
-                                let action = group.actions.get(index);
-                                let key = (id, index);
-                                let width = history.width;
-                                let arrow = action
-                                    .and_then(|action| history.inspector.arrow(key, action, width));
-                                activity::draw(
-                                    frame,
-                                    group,
-                                    pending,
-                                    (layout, offset),
-                                    width,
-                                    arrow,
-                                    shimmer,
-                                );
-                                if let Some(action) = action {
-                                    history.inspector.icon(frame, key, action, copy_col);
-                                }
-                            }
-                            _ => activity::draw(
-                                frame,
-                                group,
-                                pending,
-                                (layout, offset),
-                                history.width,
-                                None,
-                                shimmer,
-                            ),
-                        }
-                    }
-                } else if user {
-                    if mark == '›' {
-                        prompt(frame, surface);
-                    } else {
-                        frame.push_str("   ");
-                    }
-
-                    frame.extend(std::iter::repeat_n(' ', indent));
-                    linked_text(
-                        frame,
-                        links,
-                        (row, gutter + TEXT_COL + indent, surface),
-                        text,
-                        offset,
-                        chat.images(Some(id)),
-                        doc,
-                    );
-                    frame.push_str(RESET);
+                let pending = if merged_id == Some(id) {
+                    pending_buf
+                        .get_or_insert_with(|| pending_actions(&chat.pending_calls))
+                        .as_slice()
                 } else {
-                    let commentary = chat.activities.contains_key(&(id + 1));
-                    let (mark, color) = match mark {
-                        '!' => ('!', "\x1b[31m"),
-                        '●' if commentary => ('◦', MUTED),
-                        _ => (mark, ACCENT),
-                    };
-                    write!(frame, " {color}{mark}{BASE} ").unwrap();
-                    frame.extend(std::iter::repeat_n(' ', indent));
-                    if let Some(doc) = doc {
-                        let start = gutter + TEXT_COL + indent;
-                        doc.draw(frame, text, offset, BASE);
-                        push_document_links(links, doc, row, start, text, offset);
-                    } else {
-                        frame.push_str(text)
-                    }
-                }
+                    &[]
+                };
+                history.draw_entry(
+                    chat,
+                    index,
+                    (frame, links),
+                    (row, gutter, copy_col),
+                    pending,
+                    shimmer,
+                );
                 if let Some(col) = copy_col
                     && history.copy_row(chat, id, start, row)
                 {
@@ -1640,6 +1565,107 @@ impl Viewport {
             }
             frame.push_str(BASE);
             frame.push_str(bar_glyph(bar.contains(&row)));
+        }
+    }
+}
+
+impl History {
+    /// Paint one transcript row, independent of the surrounding pane and its scroll region.
+    fn draw_entry(
+        &self,
+        chat: &Chat,
+        index: usize,
+        (frame, links): (&mut String, &mut Vec<LinkHit>),
+        (row, gutter, copy_col): (usize, usize, Option<usize>),
+        pending: &[crate::chat::Action],
+        shimmer: shimmer::ShimmerFrame,
+    ) {
+        let history = self;
+        let surface = self.surface.as_deref().unwrap_or(BASE);
+        let (mark, text) = history.line(chat, index);
+        let text = text.trim_end_matches(' ');
+        let (id, start) = history.start(index);
+        let doc = history.documents.get(&id);
+        let offset = start.saturating_sub(usize::from(history.padded));
+        let indent = doc
+            .and_then(|d| d.indents.get(&offset))
+            .copied()
+            .unwrap_or(0);
+        let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
+        if let Some(group) = chat.activities.get(&id) {
+            if mark == '◆' {
+                let layout = &history.activity[&id];
+                match layout.rows[offset] {
+                    activity::Row::Panel(line) => history.inspector.draw(
+                        frame,
+                        line,
+                        shimmer.style,
+                        layout.has_later_action(offset),
+                    ),
+                    activity::Row::Action(index) => {
+                        let action = group.actions.get(index);
+                        let key = (id, index);
+                        let width = history.width;
+                        let arrow =
+                            action.and_then(|action| history.inspector.arrow(key, action, width));
+                        activity::draw(
+                            frame,
+                            group,
+                            pending,
+                            (layout, offset),
+                            width,
+                            arrow,
+                            shimmer,
+                        );
+                        if let Some(action) = action {
+                            history.inspector.icon(frame, key, action, copy_col);
+                        }
+                    }
+                    _ => activity::draw(
+                        frame,
+                        group,
+                        pending,
+                        (layout, offset),
+                        history.width,
+                        None,
+                        shimmer,
+                    ),
+                }
+            }
+        } else if user {
+            if mark == '›' {
+                prompt(frame, surface);
+            } else {
+                frame.push_str("   ");
+            }
+
+            frame.extend(std::iter::repeat_n(' ', indent));
+            linked_text(
+                frame,
+                links,
+                (row, gutter + TEXT_COL + indent, surface),
+                text,
+                offset,
+                chat.images(Some(id)),
+                doc,
+            );
+            frame.push_str(RESET);
+        } else {
+            let commentary = chat.activities.contains_key(&(id + 1));
+            let (mark, color) = match mark {
+                '!' => ('!', "\x1b[31m"),
+                '●' if commentary => ('◦', MUTED),
+                _ => (mark, ACCENT),
+            };
+            write!(frame, " {color}{mark}{BASE} ").unwrap();
+            frame.extend(std::iter::repeat_n(' ', indent));
+            if let Some(doc) = doc {
+                let start = gutter + TEXT_COL + indent;
+                doc.draw(frame, text, offset, BASE);
+                push_document_links(links, doc, row, start, text, offset);
+            } else {
+                frame.push_str(text)
+            }
         }
     }
 }
@@ -1712,6 +1738,7 @@ pub struct Renderer {
     frame: String,
     welcome_tip: usize,
     agents_frame: Option<agents::PanelFrame>,
+    agent_transcript: Option<Box<agents::Transcript>>,
     resume_frame: Option<String>,
     shimmer_style: shimmer::ShimmerStyle,
     shimmer_tick: u64,
@@ -2115,11 +2142,27 @@ impl Renderer {
             self.chrome = None;
             self.links.clear();
             frame.push_str("\x1b[?25l");
-            let next = agents::draw(chat, cols, rows);
+            let transcript = self.agent_transcript.get_or_insert_with(Default::default);
+            transcript
+                .renderer
+                .history
+                .surface
+                .clone_from(&self.history.surface);
+            let next = agents::draw(
+                chat,
+                cols,
+                rows,
+                transcript,
+                shimmer::ShimmerFrame {
+                    tick: self.shimmer_tick,
+                    style: self.shimmer_style,
+                },
+            );
             next.paint(frame, self.agents_frame.as_ref().filter(|_| !resized));
             self.agents_frame = Some(next);
             return frame;
         }
+        self.agent_transcript = None;
         if !too_small && fullscreen_picker {
             self.agents_frame = None;
             self.chrome = None;
