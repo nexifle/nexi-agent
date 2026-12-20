@@ -672,6 +672,7 @@ mod tests {
             state: ActionState::Succeeded,
             exec: None,
             mcp: None,
+            diff: None,
             at_ms: None,
         };
         chat.activities.insert(

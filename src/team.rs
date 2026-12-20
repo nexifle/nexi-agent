@@ -1604,6 +1604,7 @@ impl Member {
             Progress::AnswerReady { .. }
             | Progress::Calling(_)
             | Progress::ExecOutput(_)
+            | Progress::EditDiff(_)
             | Progress::McpDetail(_)
             | Progress::Steered { .. }
             | Progress::Received(_)

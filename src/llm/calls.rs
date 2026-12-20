@@ -68,6 +68,7 @@ pub enum Progress {
         target: String,
     },
     ExecOutput(String),
+    EditDiff(String),
     McpDetail(McpDetail),
     Finished {
         error: Option<String>,
@@ -830,6 +831,7 @@ impl Calls {
                         output: tools.finish_read(&call.id, args.clone(), source),
                         exit: None,
                         mail: None,
+                        edit_diff: None,
                         attempted: false,
                     },
                     None => tools.execute(&call.id, &call.name, &call.arguments, index),
@@ -905,6 +907,9 @@ impl Calls {
                     params: format_mcp_params(&call.arguments),
                     output: format_mcp_output(result.content()),
                 }))?;
+            }
+            if let Some(diff) = executed.edit_diff {
+                notify(Progress::EditDiff(diff))?;
             }
             notify(Progress::Finished {
                 error,
@@ -1218,6 +1223,98 @@ mod tests {
         assert_eq!(joined, raw.content());
     }
 
+    #[test]
+    fn edit_diff_progress_is_independent_of_model_output() {
+        for include_diff in [
+            None,
+            Some(json!(false)),
+            Some(json!(true)),
+            Some(Value::Null),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+            let tools = Tools::new(dir.path()).unwrap();
+            let read = tools.call("read", "read", r#"{"path":"a.txt"}"#);
+            let rev = read
+                .content()
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("Revision: ")
+                .unwrap();
+            let mut args = json!({"path":"a.txt","rev":rev,"edits":[{"op":"replace","range":[1,1],"text":"new"}]});
+            if let Some(value) = &include_diff {
+                args["include_diff"] = value.clone();
+            }
+            let mut calls = Calls::default();
+            calls.finished_item(&json!({"type":"function_call","call_id":"edit-id","name":"edit","arguments":args.to_string()}));
+            let mut events = Vec::new();
+            let mut body = json!({"input":[]});
+            calls
+                .run(Api::Responses, &tools, &mut body, "", false, |event| {
+                    events.push(event);
+                    Ok(())
+                })
+                .unwrap();
+            let output: Value =
+                serde_json::from_str(body["input"][1]["output"].as_str().unwrap()).unwrap();
+            if include_diff == Some(Value::Null) {
+                assert!(matches!(
+                    events.as_slice(),
+                    [
+                        Progress::Started { .. },
+                        Progress::Finished { error: Some(_), .. }
+                    ]
+                ));
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+                    "old\n"
+                );
+                continue;
+            }
+            let [
+                Progress::Started { .. },
+                Progress::EditDiff(diff),
+                Progress::Finished { error: None, .. },
+            ] = events.as_slice()
+            else {
+                panic!("unexpected events: {events:?}");
+            };
+            assert_eq!(diff, "--- a.txt\n+++ a.txt\n@@ -1 +1 @@\n-old\n+new\n");
+            assert_eq!(output["status"], "ok");
+            if include_diff == Some(json!(true)) {
+                assert_eq!(output["diff"], diff.as_str());
+            } else {
+                assert!(output.get("diff").is_none());
+                assert!(output.get("diff_notice").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn edit_diff_notice_stays_out_of_unrequested_model_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.txt");
+        std::fs::write(&path, format!("{}\n", "x".repeat(256 << 10))).unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let read = tools.call("read", "read", r#"{"path":"large.txt"}"#);
+        let rev = read
+            .content()
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("Revision: ")
+            .unwrap();
+        let args = json!({"path":"large.txt","rev":rev,"edits":[{"op":"replace","range":[1,1],"text":"new"}]});
+        let result = tools.execute("edit", "edit", &args.to_string(), 0);
+        assert_eq!(
+            result.edit_diff.as_deref(),
+            Some("Diff exceeds 262144 bytes. Before: 262145 bytes. After: 4 bytes.")
+        );
+        assert!(!result.output.is_error(), "{}", result.output.content());
+        assert!(!result.output.content().contains("diff"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "new\n");
+    }
     #[test]
     fn writes_separate_read_batches_and_parallel_revisions_support_edits() {
         let dir = tempfile::tempdir().unwrap();

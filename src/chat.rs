@@ -526,6 +526,7 @@ pub struct ExecDetail {
 }
 
 const MAX_RETAINED_MCP_DETAILS: usize = 64;
+const MAX_RETAINED_EDIT_DIFFS: usize = 64;
 
 pub(crate) fn is_mcp_tool(name: &str) -> bool {
     name == "toolbox" || name.starts_with("mcp__")
@@ -535,6 +536,9 @@ pub(crate) fn is_mcp_tool(name: &str) -> bool {
 pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_ops: Option<String>,
+    /// Session-local edit details, not written to the journal.
+    #[serde(skip)]
+    pub diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<ExecDetail>,
     #[serde(skip)]
@@ -651,6 +655,7 @@ pub struct Chat {
     pub running_agents: usize,
     pub activities: BTreeMap<usize, Activity>,
     mcp_details: VecDeque<(usize, usize)>,
+    pub(crate) edit_diffs: VecDeque<(usize, usize)>,
     pub pending_calls: Vec<crate::llm::StreamingCall>,
     pub pending_epoch: u64,
     pub messages: Vec<(char, String)>,
@@ -1357,6 +1362,7 @@ impl Chat {
                         output: String::new(),
                     }),
                     mcp: None,
+                    diff: None,
                     state: ActionState::Running,
                 });
             }
@@ -1372,6 +1378,27 @@ impl Chat {
                     .and_then(|action| action.exec.as_mut())
                 {
                     exec.output = output;
+                }
+            }
+            Progress::EditDiff(diff) => {
+                if let Some((&id, group)) = self.activities.iter_mut().next_back()
+                    && let Some(index) = group.actions.len().checked_sub(1)
+                    && group.actions[index].name == "edit"
+                    && matches!(group.actions[index].state, ActionState::Running)
+                {
+                    let had = group.actions[index].diff.replace(diff).is_some();
+                    if !had {
+                        self.edit_diffs.push_back((id, index));
+                        if self.edit_diffs.len() > MAX_RETAINED_EDIT_DIFFS
+                            && let Some((old_id, old_index)) = self.edit_diffs.pop_front()
+                            && let Some(action) = self
+                                .activities
+                                .get_mut(&old_id)
+                                .and_then(|g| g.actions.get_mut(old_index))
+                        {
+                            action.diff = None;
+                        }
+                    }
                 }
             }
             Progress::McpDetail(detail) => {
@@ -1419,6 +1446,7 @@ impl Chat {
             edit_ops: None,
             exec: None,
             mcp: None,
+            diff: None,
             at_ms: Some(chrono::Utc::now().timestamp_millis()),
             name: name.to_owned(),
             target: sanitize_action_target(target),
@@ -4434,6 +4462,51 @@ models = [{ id = "m", context_window = 200000 }]
         assert!(trimmed.pending_calls.is_empty());
     }
 
+    #[test]
+    fn edit_diffs_are_ephemeral_and_evict_oldest_entries() {
+        use crate::llm::Progress;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::pending(temp.path(), chrono::Local::now().date_naive());
+        let mut chat = Chat {
+            directory: Some(dir.clone()),
+            ..Default::default()
+        };
+        chat.messages.push(('›', "hi".into()));
+        let start = |name: &str| Progress::Started {
+            edit_ops: None,
+            name: name.into(),
+            target: "a.txt".into(),
+        };
+        chat.progress(start("read"));
+        chat.progress(Progress::EditDiff("ignored".into()));
+        assert!(chat.activities[&1].actions[0].diff.is_none());
+        let finish = || Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        };
+        chat.progress(finish());
+        for n in 0..=MAX_RETAINED_EDIT_DIFFS {
+            chat.progress(start("edit"));
+            chat.progress(Progress::EditDiff(format!("private diff {n}")));
+            chat.progress(finish());
+        }
+        let actions = &chat.activities[&1].actions;
+        assert!(actions[1].diff.is_none());
+        assert_eq!(actions[2].diff.as_deref(), Some("private diff 1"));
+        assert_eq!(chat.edit_diffs.len(), MAX_RETAINED_EDIT_DIFFS);
+        chat.save_chat().unwrap();
+        let journal = std::fs::read_to_string(dir.path().join("chat.jsonl")).unwrap();
+        assert!(!journal.contains("private diff"));
+        chat.restore_chat(dir).unwrap();
+        assert!(chat.edit_diffs.is_empty());
+        assert!(
+            chat.activities[&1]
+                .actions
+                .iter()
+                .all(|action| action.diff.is_none())
+        );
+    }
     #[test]
     fn mcp_detail_attaches_without_dirtying_journal_or_serializing() {
         use crate::llm::Progress;

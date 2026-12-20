@@ -838,6 +838,7 @@ impl Tools {
                     output,
                     exit,
                     mail: None,
+                    edit_diff: None,
                     attempted: false,
                 },
                 Err(error) => Executed::error(error.to_string()),
@@ -851,6 +852,7 @@ impl Tools {
                     .unwrap_or_else(|e| ToolOutput::error_text(e.to_string())),
                 exit: None,
                 mail: None,
+                edit_diff: None,
                 attempted: false,
             };
         }
@@ -859,6 +861,7 @@ impl Tools {
                 output: self.results.read(&input),
                 exit: None,
                 mail: None,
+                edit_diff: None,
                 attempted: false,
             };
         }
@@ -875,6 +878,7 @@ impl Tools {
                             output: ToolOutput::text(mail.text),
                             exit: None,
                             mail: Some(outcome),
+                            edit_diff: None,
                             attempted: false,
                         }
                     }
@@ -882,6 +886,7 @@ impl Tools {
                         output: ToolOutput::text(crate::team::NO_MAIL_UPDATES),
                         exit: None,
                         mail: Some(MailOutcome::Empty),
+                        edit_diff: None,
                         attempted: false,
                     },
                     Err(err) => Executed::error(err.to_string()),
@@ -905,7 +910,7 @@ impl Tools {
         self.execute(id, name, args, 0).output
     }
 
-    fn workspace_call(&self, id: &str, name: &str, input: serde_json::Value) -> Executed {
+    fn workspace_call(&self, id: &str, name: &str, mut input: serde_json::Value) -> Executed {
         if name == "read"
             && let Some(source) = Self::prepare_read(&self.root, &input)
         {
@@ -913,6 +918,7 @@ impl Tools {
                 output: self.finish_read(id, input, source),
                 exit: None,
                 mail: None,
+                edit_diff: None,
                 attempted: false,
             };
         }
@@ -928,11 +934,30 @@ impl Tools {
                 output,
                 exit: None,
                 mail: None,
+                edit_diff: None,
                 attempted: false,
             };
         };
+        // Request a UI-only diff without changing how invalid arguments are validated.
+        let ui_only_diff = name == "edit"
+            && input.as_object_mut().is_some_and(|args| {
+                if matches!(
+                    args.get("include_diff"),
+                    None | Some(serde_json::Value::Bool(false))
+                ) {
+                    args.insert("include_diff".into(), true.into());
+                    true
+                } else {
+                    false
+                }
+            });
         let output = futures_executor::block_on(tool.call(&CallContext::with_call_id(id), input))
             .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()));
+        let (output, edit_diff) = if name == "edit" {
+            edit_output(output, ui_only_diff)
+        } else {
+            (output, None)
+        };
         // Only `read` returns images, so only its output needs the attach check.
         Executed {
             output: if name == "read" {
@@ -942,6 +967,7 @@ impl Tools {
             },
             exit: None,
             mail: None,
+            edit_diff,
             attempted: false,
         }
     }
@@ -995,6 +1021,7 @@ impl Tools {
                     output: ToolOutput::text(text),
                     exit: None,
                     mail: None,
+                    edit_diff: None,
                     attempted: false,
                 },
                 Err(error) => Executed::error(error),
@@ -1009,6 +1036,7 @@ impl Tools {
                     output: ToolOutput::text(text),
                     exit: None,
                     mail: None,
+                    edit_diff: None,
                     attempted: false,
                 },
                 Err(error) => Executed::error(error),
@@ -1092,6 +1120,32 @@ fn check_read_images(output: ToolOutput) -> ToolOutput {
     ToolOutput::text(refused.join("\n"))
 }
 
+// Split before result capping so a UI-only diff never enters model output or the result store.
+fn edit_output(output: ToolOutput, ui_only: bool) -> (ToolOutput, Option<String>) {
+    if output.is_error() {
+        return (output, None);
+    }
+    let Ok(mut fields) =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(output.content())
+    else {
+        return (output, None);
+    };
+    let diff = fields
+        .get("diff")
+        .or_else(|| fields.get("diff_notice"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    if ui_only && (fields.remove("diff").is_some() | fields.remove("diff_notice").is_some()) {
+        (
+            ToolOutput::text(serde_json::Value::Object(fields).to_string()),
+            diff,
+        )
+    } else {
+        (output, diff)
+    }
+}
+
 fn executed_from_outcome(outcome: Outcome) -> Executed {
     let output = match &outcome {
         Outcome::Completed {
@@ -1109,6 +1163,7 @@ fn executed_from_outcome(outcome: Outcome) -> Executed {
         output,
         exit: None,
         mail: None,
+        edit_diff: None,
         attempted: !matches!(outcome, Outcome::Denied { .. }),
     }
 }
@@ -1149,6 +1204,7 @@ pub(super) struct Executed {
     pub(super) output: ToolOutput,
     pub(super) exit: Option<i32>,
     pub(super) mail: Option<MailOutcome>,
+    pub(super) edit_diff: Option<String>,
     /// True when a remote execution may have reached its peer.
     pub(super) attempted: bool,
 }
@@ -1159,6 +1215,7 @@ impl Executed {
             output: ToolOutput::text(message),
             exit: None,
             mail: None,
+            edit_diff: None,
             attempted: false,
         }
     }
@@ -1168,6 +1225,7 @@ impl Executed {
             output: ToolOutput::error_text(message),
             exit: None,
             mail: None,
+            edit_diff: None,
             attempted: false,
         }
     }

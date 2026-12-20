@@ -8,6 +8,7 @@ pub(super) enum Row {
     Header,
     Earlier(usize),
     Action(usize),
+    Preview(usize, usize),
     Panel(usize),
 }
 
@@ -39,6 +40,9 @@ impl Rows {
         let tree = count > 1;
         let expanded = inspected.is_some() || pref.expanded.unwrap_or(active || pref.earlier);
         let recent = count.saturating_sub(RECENT_ACTIONS);
+        let latest_edit = (!expanded && pref.expanded.is_none())
+            .then(|| group.actions.iter().rposition(|a| a.diff.is_some()))
+            .flatten();
         let hidden = recent
             - group
                 .actions
@@ -62,12 +66,18 @@ impl Rows {
             let inspected = inspected.filter(|&(action, _)| action == index);
             if !tree
                 || requires_attention
+                || latest_edit == Some(index)
                 || inspected.is_some()
                 || expanded && (pref.earlier || index >= recent)
             {
                 rows.push(Row::Action(index));
                 if let Some((_, lines)) = inspected {
                     rows.extend((0..lines).map(Row::Panel));
+                } else if let Some(diff) = group.actions.get(index).and_then(|a| a.diff.as_deref())
+                {
+                    rows.extend(
+                        (0..diff::preview_height(diff)).map(|line| Row::Preview(index, line)),
+                    );
                 }
             }
         }
@@ -208,6 +218,20 @@ pub(super) fn draw(
             }
         }
         Row::Panel(_) => {}
+        Row::Preview(index, line) => {
+            write_gutter(
+                frame,
+                MUTED,
+                if layout.has_later_action(offset) {
+                    "│"
+                } else {
+                    " "
+                },
+            );
+            if let Some(diff) = group.actions[index].diff.as_deref() {
+                diff::preview(frame, diff, line, width, shimmer.style);
+            }
+        }
         Row::Action(index) => {
             let (action, is_pending) = if let Some(action) = group.actions.get(index) {
                 (action, false)
@@ -318,6 +342,7 @@ mod tests {
             edit_ops: None,
             exec: None,
             mcp: None,
+            diff: None,
             at_ms: None,
             name: name.into(),
             target: target.into(),

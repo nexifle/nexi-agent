@@ -107,12 +107,14 @@ pub(super) struct Inspector {
 enum Kind {
     Exec,
     Mcp,
+    Edit,
 }
 
 #[derive(Clone, Copy)]
 enum Detail<'a> {
     Exec(&'a ExecDetail),
     Mcp(&'a McpDetail),
+    Edit(&'a str),
 }
 
 impl<'a> Detail<'a> {
@@ -120,6 +122,7 @@ impl<'a> Detail<'a> {
         match self {
             Self::Exec(_) => Kind::Exec,
             Self::Mcp(_) => Kind::Mcp,
+            Self::Edit(_) => Kind::Edit,
         }
     }
 
@@ -127,6 +130,7 @@ impl<'a> Detail<'a> {
         match self {
             Self::Exec(exec) => &exec.command,
             Self::Mcp(mcp) => &mcp.params,
+            Self::Edit(_) => "",
         }
     }
 
@@ -134,6 +138,7 @@ impl<'a> Detail<'a> {
         match self {
             Self::Exec(exec) => &exec.output,
             Self::Mcp(mcp) => &mcp.output,
+            Self::Edit(diff) => diff,
         }
     }
 
@@ -148,7 +153,7 @@ impl<'a> Detail<'a> {
     fn expandable(self, action: &Action, width: usize) -> bool {
         match self {
             Self::Exec(exec) => !exec.output.is_empty() || clipped(action, exec, width),
-            Self::Mcp(_) => true,
+            Self::Mcp(_) | Self::Edit(_) => true,
         }
     }
 }
@@ -156,6 +161,8 @@ impl<'a> Detail<'a> {
 enum Line {
     Text(String),
     Muted(String),
+    Added(String),
+    Removed(String),
     Divider(&'static str),
 }
 
@@ -176,6 +183,9 @@ fn detail(action: &Action) -> Option<Detail<'_>> {
     }
     if action.name == "exec" {
         return action.exec.as_ref().map(Detail::Exec);
+    }
+    if action.name == "edit" {
+        return action.diff.as_deref().map(Detail::Edit);
     }
     if is_mcp_tool(&action.name) {
         return action
@@ -233,6 +243,18 @@ impl Panel {
                         lines.push(Line::Divider(" Output "));
                     }
                     add_lines(&mut lines, &exec.output, body_width, Line::Text);
+                }
+            }
+            Detail::Edit(diff) => {
+                let safe = clean(&crate::team::strip_ansi(diff));
+                for (index, line) in safe.lines().enumerate() {
+                    let make = match line.as_bytes().first() {
+                        Some(b'+') if index >= 2 => Line::Added,
+                        Some(b'-') if index >= 2 => Line::Removed,
+                        Some(b' ') => Line::Text,
+                        _ => Line::Muted,
+                    };
+                    push_wrapped(&mut lines, line, body_width, make);
                 }
             }
             Detail::Mcp(mcp) => {
@@ -302,6 +324,7 @@ impl Panel {
             Kind::Mcp if self.cols >= 35 => ("Params", "Output"),
             Kind::Mcp if self.cols >= 25 => ("Args", "Out"),
             Kind::Mcp => ("P", "O"),
+            Kind::Edit => ("", "Diff"),
         };
         let right = self.cols - 3;
         let out_start = right - secondary.len() - 2;
@@ -419,6 +442,17 @@ impl Panel {
                     let text = prefix(line, inner - 2);
                     let gap = " ".repeat(inner - 1 - text.width());
                     write!(frame, "│ {RESET}{muted}{text}{RESET}{gap}").unwrap();
+                    false
+                }
+                Line::Added(line) | Line::Removed(line) => {
+                    frame.push('│');
+                    diff::draw(
+                        frame,
+                        line,
+                        matches!(self.lines[index], Line::Added(_)),
+                        inner,
+                        style,
+                    );
                     false
                 }
                 Line::Text(line) => {
@@ -842,7 +876,9 @@ impl Renderer {
                     }
                     false
                 }
-                activity::Row::Action(index) if wheel.is_none() => {
+                activity::Row::Action(index) | activity::Row::Preview(index, _)
+                    if wheel.is_none() =>
+                {
                     let Some(action) = chat_ref
                         .activities
                         .get(&id)
@@ -956,6 +992,44 @@ mod tests {
             name: None,
             target: None,
         });
+    }
+    #[test]
+    fn edit_preview_opens_full_colored_diff_and_collapses_again() {
+        let mut chat = Chat::default();
+        action(&mut chat, "read", "demo", None, None);
+        let diff = "--- demo\n+++ demo\n@@ -1,2 +1,4 @@\n context\n-old\n+new\n+more\n+last\n";
+        chat.progress(Progress::Started {
+            name: "edit".into(),
+            target: "demo".into(),
+            edit_ops: None,
+        });
+        chat.progress(Progress::EditDiff(diff.into()));
+        chat.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+        let mut r = Renderer::default();
+        r.set_color_level(shimmer::ColorLevel::TrueColor);
+        let size = (72, 30);
+        let frame = r.render(&mut chat, size);
+        assert!(frame.contains("48;2;78;32;39m-old") && frame.contains("48;2;21;65;45m+new"));
+        assert!(frame.contains("… more changes") && !frame.contains("+last"));
+        let row = find_row(&r, &chat, activity::Row::Preview(1, 0));
+        press(&mut r, &mut chat, 8, row);
+        let frame = r.render(&mut chat, size);
+        assert!(frame.contains("48;2;21;65;45m+last"));
+        let plain = crate::team::strip_ansi(frame);
+        assert!(
+            plain.contains("--- demo")
+                && plain.contains("@@ -1,2 +1,4 @@")
+                && plain.contains(" context")
+        );
+        assert!(!plain.contains("… more changes"));
+        chat.input(b"\x0f");
+        r.exec_input(&mut chat);
+        let frame = r.render(&mut chat, size);
+        assert!(frame.contains("… more changes") && !frame.contains("+last"));
     }
 
     #[test]

@@ -396,6 +396,7 @@ impl Chat {
             self.messages = messages;
             self.activities = activities;
             self.mcp_details.clear();
+            self.edit_diffs.clear();
             self.message_attachments = attachments;
             self.usage = usage;
             self.estimate = estimate;

@@ -4,6 +4,8 @@ mod activity;
 mod agents;
 #[path = "view/choices.rs"]
 mod choices;
+#[path = "view/diff.rs"]
+mod diff;
 #[path = "view/exec.rs"]
 mod exec;
 #[path = "view/logo.rs"]
@@ -612,6 +614,7 @@ fn pending_actions(calls: &[crate::llm::StreamingCall]) -> Vec<crate::chat::Acti
                 at_ms: None,
                 exec: None,
                 mcp: None,
+                diff: None,
                 name: if call.name_ready {
                     call.name.clone()
                 } else {
@@ -630,6 +633,7 @@ struct History {
     activity: BTreeMap<usize, activity::Rows>,
     activity_preferences: BTreeMap<usize, activity::Preference>,
     active_activity: Option<usize>,
+    oldest_diff: Option<(usize, usize)>,
     pending_activity: activity::Rows,
     activity_dirty: Option<usize>,
     activity_epoch: u64,
@@ -673,12 +677,17 @@ impl History {
 
     fn update(&mut self, chat: &Chat, width: usize, padded: bool) {
         let active = activity::active_id(chat);
+        // Evicting an old diff also removes its preview rows from cached history.
+        let oldest_diff = chat.edit_diffs.front().copied();
+        let evicted = self.oldest_diff.filter(|&key| Some(key) != oldest_diff);
+        self.oldest_diff = oldest_diff;
         let dirty = self
             .inspector
             .dirty_from
             .take()
             .into_iter()
             .chain(self.activity_dirty.take())
+            .chain(evicted.map(|(id, _)| id))
             .chain(
                 (self.active_activity != active)
                     .then_some(self.active_activity)
@@ -5287,6 +5296,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "send_message".into(),
                     target: "supervisor/rani".into(),
                     state: ActionState::Succeeded,
@@ -5296,6 +5306,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "receive_mail".into(),
                     target: "supervisor/rani".into(),
                     state: ActionState::Succeeded,
@@ -5325,6 +5336,7 @@ mod tests {
                 at_ms: None,
                 exec: None,
                 mcp: None,
+                diff: None,
                 name: "wait_agent".into(),
                 target: "team · no updates".into(),
                 state: ActionState::Succeeded,
@@ -5344,6 +5356,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "stop_agent".into(),
                     target: "supervisor/worker".into(),
                     state: ActionState::Running,
@@ -5353,6 +5366,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "stop_agent".into(),
                     target: "supervisor/worker".into(),
                     state: ActionState::Succeeded,
@@ -5378,6 +5392,7 @@ mod tests {
                 at_ms: None,
                 exec: None,
                 mcp: None,
+                diff: None,
                 name: "receive_mail".into(),
                 target: "supervisor/long_worker_name (failed)".into(),
                 state: ActionState::Succeeded,
@@ -5396,6 +5411,7 @@ mod tests {
                 at_ms: None,
                 exec: None,
                 mcp: None,
+                diff: None,
                 name: "receive_mail".into(),
                 target: "supervisor/a, supervisor/b, supervisor/c +2".into(),
                 state: ActionState::Succeeded,
@@ -5468,6 +5484,7 @@ mod tests {
                         at_ms: None,
                         exec: None,
                         mcp: None,
+                        diff: None,
                         name: "wait_agent".into(),
                         target: "team".into(),
                         state: ActionState::Succeeded,
@@ -5477,6 +5494,7 @@ mod tests {
                         at_ms: None,
                         exec: None,
                         mcp: None,
+                        diff: None,
                         name: "receive_mail".into(),
                         target: "supervisor/rani (failed)".into(),
                         state: ActionState::Succeeded,
@@ -5486,6 +5504,7 @@ mod tests {
                         at_ms: None,
                         exec: None,
                         mcp: None,
+                        diff: None,
                         name: "complete_agent".into(),
                         target: "supervisor/bima".into(),
                         state: ActionState::Succeeded,
@@ -5495,6 +5514,7 @@ mod tests {
                         at_ms: None,
                         exec: None,
                         mcp: None,
+                        diff: None,
                         name: "receive_mail".into(),
                         target: "supervisor/rani, supervisor/bima (completed)".into(),
                         state: ActionState::Succeeded,
@@ -5520,6 +5540,7 @@ mod tests {
                 at_ms: None,
                 exec: None,
                 mcp: None,
+                diff: None,
                 name: restored_group.actions[0].name.clone(),
                 target: restored_group.actions[0].target.clone(),
                 state: ActionState::Succeeded,
@@ -5598,6 +5619,7 @@ mod tests {
                 at_ms: None,
                 exec: None,
                 mcp: None,
+                diff: None,
                 name: "exec".into(),
                 target: "cargo test".into(),
                 state: ActionState::Running,
@@ -5631,6 +5653,7 @@ mod tests {
                 at_ms: None,
                 exec: None,
                 mcp: None,
+                diff: None,
                 name: "context_recall".into(),
                 target: String::new(),
                 state: ActionState::Running,
@@ -5651,6 +5674,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "read".into(),
                     target: "a.rs".into(),
                     state: ActionState::Succeeded,
@@ -5660,6 +5684,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "wait_agent".into(),
                     target: "team".into(),
                     state: ActionState::Running,
@@ -5669,6 +5694,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "edit".into(),
                     target: "b.rs".into(),
                     state: ActionState::Failed("Failed".into()),
@@ -5709,6 +5735,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "read".into(),
                     target: "a.rs".into(),
                     state: ActionState::Succeeded,
@@ -5718,6 +5745,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "exec".into(),
                     target: "exit 1".into(),
                     state: ActionState::Failed("Failed".into()),
@@ -5727,6 +5755,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "edit".into(),
                     target: "b.rs".into(),
                     state: ActionState::Running,
@@ -5767,6 +5796,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "read".into(),
                     target: "a.rs".into(),
                     state: ActionState::Succeeded,
@@ -5776,6 +5806,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "read".into(),
                     target: "b.rs".into(),
                     state: ActionState::Succeeded,
@@ -5808,6 +5839,7 @@ mod tests {
                     at_ms: None,
                     exec: None,
                     mcp: None,
+                    diff: None,
                     name: "wait_agent".into(),
                     target: "team".into(),
                     state: ActionState::Running,
@@ -5826,6 +5858,7 @@ mod tests {
                 at_ms: None,
                 exec: None,
                 mcp: None,
+                diff: None,
                 name: "exec".into(),
                 target: "ok".into(),
                 state: ActionState::Failed("éé".into()),
@@ -5991,6 +6024,7 @@ mod tests {
                         at_ms: None,
                         exec: None,
                         mcp: None,
+                        diff: None,
                         name: "stop_agent".into(),
                         target: "worker-a".into(),
                         state: ActionState::Running,
@@ -6000,6 +6034,7 @@ mod tests {
                         at_ms: None,
                         exec: None,
                         mcp: None,
+                        diff: None,
                         name: "stop_agent".into(),
                         target: "worker-b".into(),
                         state: ActionState::Succeeded,
