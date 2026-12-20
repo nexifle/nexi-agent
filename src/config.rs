@@ -38,6 +38,25 @@ impl AutoCompactScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Notifications {
+    Off,
+    #[default]
+    Unfocused,
+    Always,
+}
+
+impl Notifications {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Unfocused => "unfocused",
+            Self::Always => "always",
+        }
+    }
+}
+
 /// Visual section used to group flat top-level global settings in `/config`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingSection {
@@ -73,6 +92,7 @@ pub enum SettingId {
     PostTurnCompactThresholdPercent,
     ScrollLines,
     PasteCollapseLines,
+    Notifications,
     RequestTimeoutSecs,
     MaxRetries,
     SubagentModel,
@@ -187,6 +207,24 @@ const AUTO_COMPACT_SCOPE_OPTIONS: &[EnumOption] = &[
     },
 ];
 
+const NOTIFICATION_OPTIONS: &[EnumOption] = &[
+    EnumOption {
+        value: Notifications::Off.as_str(),
+        label: "Off",
+        description: "Disable notifications and the terminal bell.",
+    },
+    EnumOption {
+        value: Notifications::Unfocused.as_str(),
+        label: "Unfocused",
+        description: "Notify only when the terminal reports that the tab lost focus.",
+    },
+    EnumOption {
+        value: Notifications::Always.as_str(),
+        label: "Always",
+        description: "Notify even while this tab has focus.",
+    },
+];
+
 const LINES_UNIT: IntegerUnit = IntegerUnit {
     singular: "line",
     plural: "lines",
@@ -289,6 +327,19 @@ pub const SETTINGS: &[SettingSpec] = &[
         effect: SettingEffect::Immediate,
     },
     SettingSpec {
+        id: SettingId::Notifications,
+        key: "notifications",
+        section: SettingSection::Interface,
+        label: "Notifications",
+        description: "When to notify you after a reply or request failure.",
+        keywords: &["bell", "alert", "desktop", "focus"],
+        placeholder: "",
+        input_hint: "Press Space, Enter, or ←/→ to switch.",
+        default_display: "Unfocused",
+        kind: SettingKind::Enum(NOTIFICATION_OPTIONS),
+        effect: SettingEffect::Immediate,
+    },
+    SettingSpec {
         id: SettingId::RequestTimeoutSecs,
         key: "request_timeout_secs",
         section: SettingSection::Requests,
@@ -388,6 +439,7 @@ pub enum SettingPatch {
     AutoCompactTokenLimit(Option<NonZeroU64>),
     AutoCompactScope(AutoCompactScope),
     PostTurnCompactThresholdPercent(u8),
+    Notifications(Notifications),
     ScrollLines(u8),
     PasteCollapseLines(u32),
     RequestTimeoutSecs(u64),
@@ -414,6 +466,7 @@ impl SettingId {
             Self::PostTurnCompactThresholdPercent => {
                 SettingPatch::PostTurnCompactThresholdPercent(0)
             }
+            Self::Notifications => SettingPatch::Notifications(Notifications::default()),
             Self::ScrollLines => SettingPatch::ScrollLines(DEFAULT_SCROLL_LINES),
             Self::PasteCollapseLines => {
                 SettingPatch::PasteCollapseLines(DEFAULT_PASTE_COLLAPSE_LINES)
@@ -430,6 +483,12 @@ impl SettingId {
     fn parse_enum_value(self, value: &str) -> std::result::Result<SettingPatch, String> {
         let spec = self.spec();
         match self {
+            Self::Notifications => match value {
+                "off" => Ok(SettingPatch::Notifications(Notifications::Off)),
+                "unfocused" => Ok(SettingPatch::Notifications(Notifications::Unfocused)),
+                "always" => Ok(SettingPatch::Notifications(Notifications::Always)),
+                _ => Err(enum_options_error(spec)),
+            },
             Self::AutoCompactScope => match value {
                 "total" => Ok(SettingPatch::AutoCompactScope(AutoCompactScope::Total)),
                 "body_after_prefix" => Ok(SettingPatch::AutoCompactScope(
@@ -465,7 +524,8 @@ impl SettingId {
                     Self::AutoCompactTokenLimit => {
                         Ok(SettingPatch::AutoCompactTokenLimit(NonZeroU64::new(tokens)))
                     }
-                    Self::AutoCompactScope
+                    Self::Notifications
+                    | Self::AutoCompactScope
                     | Self::PostTurnCompactThresholdPercent
                     | Self::ScrollLines
                     | Self::PasteCollapseLines
@@ -501,6 +561,7 @@ impl SettingId {
                         Ok(SettingPatch::PostTurnCompactThresholdPercent(percent))
                     }
                     Self::AutoCompactTokenLimit
+                    | Self::Notifications
                     | Self::AutoCompactScope
                     | Self::ScrollLines
                     | Self::PasteCollapseLines
@@ -540,6 +601,7 @@ impl SettingId {
                         u32::try_from(value).map_err(|_| overflow_err())?,
                     )),
                     Self::AutoCompactTokenLimit
+                    | Self::Notifications
                     | Self::AutoCompactScope
                     | Self::PostTurnCompactThresholdPercent
                     | Self::SubagentModel
@@ -599,12 +661,32 @@ impl SettingId {
 }
 
 impl SettingPatch {
+    fn enum_value_str(&self) -> Option<&'static str> {
+        match self {
+            Self::AutoCompactScope(scope) => Some(scope.as_str()),
+            Self::Notifications(mode) => Some(mode.as_str()),
+            _ => None,
+        }
+    }
+
+    fn enum_label(&self) -> Option<&'static str> {
+        let SettingKind::Enum(options) = self.id().spec().kind else {
+            return None;
+        };
+        let value = self.enum_value_str()?;
+        options
+            .iter()
+            .find(|option| option.value == value)
+            .map(|option| option.label)
+    }
+
     /// Returns the identifier of the setting carried by this patch.
     pub fn id(&self) -> SettingId {
         match self {
             Self::AutoCompactTokenLimit(_) => SettingId::AutoCompactTokenLimit,
             Self::AutoCompactScope(_) => SettingId::AutoCompactScope,
             Self::PostTurnCompactThresholdPercent(_) => SettingId::PostTurnCompactThresholdPercent,
+            Self::Notifications(_) => SettingId::Notifications,
             Self::ScrollLines(_) => SettingId::ScrollLines,
             Self::PasteCollapseLines(_) => SettingId::PasteCollapseLines,
             Self::RequestTimeoutSecs(_) => SettingId::RequestTimeoutSecs,
@@ -627,7 +709,9 @@ impl SettingPatch {
         let spec = self.id().spec();
         match self {
             Self::AutoCompactTokenLimit(Some(limit)) => validate_setting_value(spec, limit.get()),
-            Self::AutoCompactTokenLimit(None) | Self::AutoCompactScope(_) => Ok(()),
+            Self::AutoCompactTokenLimit(None)
+            | Self::AutoCompactScope(_)
+            | Self::Notifications(_) => Ok(()),
             Self::PostTurnCompactThresholdPercent(percent) => {
                 validate_setting_value(spec, u64::from(*percent))
             }
@@ -662,6 +746,7 @@ impl SettingPatch {
         let value = match self {
             Self::AutoCompactTokenLimit(Some(limit)) => u64_to_i64(limit.get())?.into(),
             Self::AutoCompactTokenLimit(None) => unreachable!("default handled above"),
+            Self::Notifications(mode) => toml_edit::Value::from(mode.as_str()),
             Self::AutoCompactScope(scope) => toml_edit::Value::from(scope.as_str()),
             Self::PostTurnCompactThresholdPercent(percent) => i64::from(*percent).into(),
             Self::ScrollLines(lines) => i64::from(*lines).into(),
@@ -1129,6 +1214,8 @@ pub struct Config {
     pub model_auto_compact_token_limit_scope: AutoCompactScope,
     #[serde(default, skip_serializing_if = "is_default")]
     pub model_post_turn_compact_threshold_percent: u8,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub notifications: Notifications,
     #[serde(
         default = "default_scroll_lines",
         skip_serializing_if = "is_default_scroll_lines"
@@ -1216,6 +1303,7 @@ impl Default for Config {
             model_auto_compact_token_limit: None,
             model_auto_compact_token_limit_scope: AutoCompactScope::default(),
             model_post_turn_compact_threshold_percent: 0,
+            notifications: Notifications::default(),
             scroll_lines: DEFAULT_SCROLL_LINES,
             paste_collapse_lines: DEFAULT_PASTE_COLLAPSE_LINES,
             command_output_limit_bytes: default_command_output_limit_bytes(),
@@ -1246,6 +1334,7 @@ impl PartialEq for Config {
                 == other.model_auto_compact_token_limit_scope
             && self.model_post_turn_compact_threshold_percent
                 == other.model_post_turn_compact_threshold_percent
+            && self.notifications == other.notifications
             && self.scroll_lines == other.scroll_lines
             && self.paste_collapse_lines == other.paste_collapse_lines
             && self.command_output_limit_bytes == other.command_output_limit_bytes
@@ -1389,6 +1478,7 @@ impl Config {
                     self.model_post_turn_compact_threshold_percent,
                 )
             }
+            SettingId::Notifications => SettingPatch::Notifications(self.notifications),
             SettingId::ScrollLines => SettingPatch::ScrollLines(self.scroll_lines),
             SettingId::PasteCollapseLines => {
                 SettingPatch::PasteCollapseLines(self.paste_collapse_lines)
@@ -1432,26 +1522,12 @@ impl Config {
         SettingContext { context_window }
     }
 
-    fn enum_value_str(&self, id: SettingId) -> Option<&'static str> {
-        match id {
-            SettingId::AutoCompactScope => Some(self.model_auto_compact_token_limit_scope.as_str()),
-            SettingId::AutoCompactTokenLimit
-            | SettingId::PostTurnCompactThresholdPercent
-            | SettingId::ScrollLines
-            | SettingId::PasteCollapseLines
-            | SettingId::RequestTimeoutSecs
-            | SettingId::MaxRetries
-            | SettingId::SubagentModel
-            | SettingId::SubagentEffort => None,
-        }
-    }
-
     /// Returns the selected option index for an enum setting, or `None` otherwise.
     pub fn selected_enum_index(&self, id: SettingId) -> Option<usize> {
         let SettingKind::Enum(options) = id.spec().kind else {
             return None;
         };
-        let current = self.enum_value_str(id)?;
+        let current = self.setting_value(id).enum_value_str()?;
         options.iter().position(|option| option.value == current)
     }
 
@@ -1488,10 +1564,9 @@ impl Config {
                     format!("{} tokens", format_grouped(n))
                 }
             }
-            (SettingPatch::AutoCompactScope(scope), SettingKind::Enum(options)) => options
-                .iter()
-                .find(|option| option.value == scope.as_str())
-                .map_or(scope.as_str(), |option| option.label)
+            (patch, SettingKind::Enum(_)) => patch
+                .enum_label()
+                .expect("registered enum value")
                 .to_owned(),
             (SettingPatch::PostTurnCompactThresholdPercent(0), _) => "off".to_owned(),
             (SettingPatch::PostTurnCompactThresholdPercent(percent), _) => format!("{percent}%"),
@@ -1556,7 +1631,8 @@ impl Config {
                     format_grouped(trigger)
                 )
             }
-            SettingPatch::ScrollLines(_)
+            SettingPatch::Notifications(_)
+            | SettingPatch::ScrollLines(_)
             | SettingPatch::PasteCollapseLines(_)
             | SettingPatch::RequestTimeoutSecs(_)
             | SettingPatch::MaxRetries(_) => {
@@ -1629,14 +1705,8 @@ impl Config {
                     }
                 }
             }
-            SettingPatch::AutoCompactScope(scope) => {
-                let label = match id.spec().kind {
-                    SettingKind::Enum(options) => options
-                        .iter()
-                        .find(|option| option.value == scope.as_str())
-                        .map_or(scope.as_str(), |option| option.label),
-                    _ => scope.as_str(),
-                };
+            SettingPatch::AutoCompactScope(_) | SettingPatch::Notifications(_) => {
+                let label = patch.enum_label()?;
                 SettingPreview {
                     text: format!("→ {label}"),
                     clamped: false,
@@ -1701,6 +1771,7 @@ impl Config {
         match self.setting_value(id) {
             SettingPatch::AutoCompactTokenLimit(None) => String::new(),
             SettingPatch::AutoCompactTokenLimit(Some(tokens)) => tokens.get().to_string(),
+            SettingPatch::Notifications(mode) => mode.as_str().to_owned(),
             SettingPatch::AutoCompactScope(scope) => scope.as_str().to_owned(),
             SettingPatch::PostTurnCompactThresholdPercent(percent) => percent.to_string(),
             SettingPatch::ScrollLines(lines) => lines.to_string(),
@@ -3602,6 +3673,8 @@ struct RawConfig {
     model_auto_compact_token_limit_scope: AutoCompactScope,
     #[serde(default)]
     model_post_turn_compact_threshold_percent: u8,
+    #[serde(default)]
+    notifications: Notifications,
     #[serde(default = "default_scroll_lines")]
     scroll_lines: u8,
     #[serde(default = "default_paste_collapse_lines")]
@@ -3938,6 +4011,7 @@ impl TryFrom<RawConfig> for Config {
             model_auto_compact_token_limit_scope: raw.model_auto_compact_token_limit_scope,
             model_post_turn_compact_threshold_percent: raw
                 .model_post_turn_compact_threshold_percent,
+            notifications: raw.notifications,
             scroll_lines: raw.scroll_lines,
             paste_collapse_lines: raw.paste_collapse_lines,
             command_output_limit_bytes: raw.command_output_limit_bytes,
@@ -7828,12 +7902,13 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
 
     #[test]
     fn settings_registry_is_exhaustive_unique_and_round_trips() {
-        const ALL: [SettingId; 9] = [
+        const ALL: [SettingId; 10] = [
             SettingId::AutoCompactTokenLimit,
             SettingId::AutoCompactScope,
             SettingId::PostTurnCompactThresholdPercent,
             SettingId::ScrollLines,
             SettingId::PasteCollapseLines,
+            SettingId::Notifications,
             SettingId::RequestTimeoutSecs,
             SettingId::MaxRetries,
             SettingId::SubagentModel,
@@ -7847,6 +7922,7 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
                 | SettingId::PostTurnCompactThresholdPercent
                 | SettingId::ScrollLines
                 | SettingId::PasteCollapseLines
+                | SettingId::Notifications
                 | SettingId::RequestTimeoutSecs
                 | SettingId::MaxRetries
                 | SettingId::SubagentModel
@@ -8691,7 +8767,11 @@ models = ["shared", "unique"]
         );
         assert_eq!(
             matched("interface"),
-            vec![SettingId::ScrollLines, SettingId::PasteCollapseLines]
+            vec![
+                SettingId::ScrollLines,
+                SettingId::PasteCollapseLines,
+                SettingId::Notifications
+            ]
         );
         assert_eq!(
             matched("headroom"),

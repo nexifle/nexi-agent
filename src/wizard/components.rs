@@ -54,6 +54,7 @@ const MAX_OSC_LEN: usize = 512;
 /// (leaving an active bracketed paste intact), so nothing can get stuck.
 #[derive(Clone, Debug, Default)]
 pub struct KeyParser {
+    pub(super) unfocused: Option<bool>,
     partial: Vec<u8>,
     paste: Option<Vec<u8>>,
     backspace_is_bs: bool,
@@ -130,6 +131,9 @@ impl KeyParser {
                     self.paste = Some(Vec::new());
                 }
                 Step::Skip(used) => {
+                    if matches!(self.partial.get(..used), Some(b"\x1b[I" | b"\x1b[O")) {
+                        self.unfocused = Some(self.partial[2] == b'O');
+                    }
                     if used == 0 || used > self.partial.len() {
                         self.partial.clear();
                     } else {

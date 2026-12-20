@@ -12,6 +12,10 @@ Without a configuration file, Nexi runs locally and saves messages without sendi
 
 The chat header groups the project, Git branch, and session title in a breadcrumb. Turn status and elapsed time appear in the Workspace title row while the sidebar is open. At 120 columns or wider, the workspace sidebar opens beside the chat. In a narrower terminal it opens across the full width on demand.
 
+The terminal tab shows the session title and project, with a spinner while Nexi is working. The title can include text from your first prompt. Use `/name` to give the session a different title.
+
+Open `/config notifications` to choose when Nexi signals a completed reply or a failed request. Notifications contain only the status. Desktop alerts depend on terminal support and system permissions. Nexi uses the terminal bell in tmux and on unrecognized terminals. In tmux, enable `set -g focus-events on` for focus detection. To forward the pane title to the outer terminal, use `set -g set-titles on` and `set -g set-titles-string '#T'`.
+
 Press **Ctrl+X** to open or focus the workspace. Press it again while focused to hide the workspace. Use **Tab** or **←/→** to switch tabs, **↑/↓** or **Page Up/Down** to navigate, and **Esc** to return to chat. Click the turn status to close the workspace. Click the status in a wide terminal or the **[|]** icon in a narrow terminal to reopen it. You can also click tabs or rows to select them.
 
 - **Activity** shows live and recent tool actions with their status glyphs and, when available, the local time of the latest status change.
@@ -410,6 +414,7 @@ Settings are grouped visually under **Compaction**, **Interface**, **Requests**,
 | Post-turn compact threshold | `model_post_turn_compact_threshold_percent` | `off` (`0`) | `0`–`100%` (optional `%`, `off`, or `none`); empty or `default` resets to `off`. Applies next turn. |
 | Scroll lines | `scroll_lines` | `3 lines` | `1`–`100` rows per mouse wheel step. Applies immediately. |
 | Paste collapse lines | `paste_collapse_lines` | `30 lines` | Collapse pastes longer than this many lines; `0`, `off`, or `none` disables line-count collapsing while keeping the 4,000-character limit. Applies immediately. |
+| Notifications | `notifications` | `"unfocused"` | Use `"off"` to disable alerts, `"unfocused"` to require a reported loss of focus, or `"always"` to include the active tab. Applies immediately. |
 | Request timeout | `request_timeout_secs` | `120s` | Default HTTP timeout in seconds (optional `s`/`sec`/`seconds`); per-model `advanced.request_timeout_secs` overrides it. Applies next turn. |
 | Max retries | `max_retries` | `3 retries` | Default retry attempts (`0`, `off`, or `none` disables retries); per-model `advanced.max_retries` overrides it. Applies next turn. |
 | Subagent model | `subagent_model` | `Inherit current model` | Model (`provider/model` or a unique bare ID) that `spawn_agent` uses when `model` is omitted. **Enter** opens the `/models` selector itself (same rows, search field, hints, and ✓ on the value in effect) with `Inherit current model` added on top, and **←**/**→** and **Space** cycle that same list. The row takes no typed input; a model ID must be free of whitespace and control characters. An unregistered or disabled model also inherits, and a model whose API key environment variable is missing shows that reason in its detail line. Applies next turn. |

@@ -157,7 +157,7 @@ impl Chrome {
 
 /// Interactive `/config` composer-swapping panel.
 pub struct ConfigPanel {
-    parser: KeyParser,
+    pub(super) parser: KeyParser,
     config: Config,
     path: PathBuf,
     context: SettingContext,
@@ -1617,7 +1617,7 @@ mod tests {
         let plain = strip_sgr(&raw);
 
         assert!(plain.contains("Config"));
-        assert!(plain.contains("1/9"));
+        assert!(plain.contains("1/10"));
         for section in ["Compaction", "Interface", "Requests", "Subagents"] {
             assert!(plain.contains(section), "missing section {section}");
         }
@@ -1687,7 +1687,7 @@ mod tests {
     }
 
     #[test]
-    fn all_nine_settings_edit_toggle_reset_and_persist_cleanly() {
+    fn all_settings_edit_toggle_reset_and_persist_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let (mut panel, path) = panel_in(&dir);
         assert!(!path.exists(), "starts without config.toml (local mode)");
@@ -1800,7 +1800,22 @@ mod tests {
         panel.input_deferred(b"\r\x03\r");
         assert_eq!(panel.take_saved().unwrap().config.paste_collapse_lines, 30);
 
-        // 5: Request timeout -> 45s (client-affecting), then reset -> 120.
+        // 5: Notifications cycle immediately and survive a reload.
+        use crate::config::Notifications;
+        panel.input_deferred(b"\x1b[B");
+        for mode in [
+            Notifications::Always,
+            Notifications::Off,
+            Notifications::Unfocused,
+        ] {
+            panel.input_deferred(b" ");
+            let save = panel.take_saved().unwrap();
+            assert!(!save.affects_client);
+            assert_eq!(save.config.notifications, mode);
+            assert_eq!(Config::load(&path).unwrap().unwrap().notifications, mode);
+        }
+
+        // 6: Request timeout -> 45s (client-affecting), then reset -> 120.
         panel.input_deferred(b"\x1b[B\r45s\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
@@ -1808,7 +1823,7 @@ mod tests {
         panel.input_deferred(b"\r\x03\r");
         assert_eq!(panel.take_saved().unwrap().config.request_timeout_secs, 120);
 
-        // 6: Max retries -> 0 (off, client-affecting), then reset -> 3.
+        // 7: Max retries -> 0 (off, client-affecting), then reset -> 3.
         panel.input_deferred(b"\x1b[B\r0\r");
         let save = panel.take_saved().unwrap();
         assert!(save.affects_client);
@@ -1823,7 +1838,7 @@ mod tests {
         panel.input_deferred(b"\r\x03\r");
         assert_eq!(panel.take_saved().unwrap().config.max_retries, 3);
 
-        // 7: Subagent model -> Enter hands the row to the shared `/models`
+        // 8: Subagent model -> Enter hands the row to the shared `/models`
         // selector; applying the inherit row keeps the default and saves nothing.
         panel.input_deferred(b"\x1b[B\r");
         assert_eq!(
@@ -1838,7 +1853,7 @@ mod tests {
         panel.apply_pick(SettingPatch::SubagentModel(None));
         assert!(panel.take_saved().is_none());
 
-        // 8: Subagent effort -> same selector request; the model default keeps
+        // 9: Subagent effort -> same selector request; the model default keeps
         // the default and saves nothing.
         panel.input_deferred(b"\x1b[B\r");
         assert_eq!(panel.take_pick_request(), Some(SettingId::SubagentEffort));
@@ -2098,7 +2113,7 @@ mod tests {
         panel.set_rows(24);
         panel.set_max_height(14);
         let standard = joined_plain(&panel, 76);
-        assert!(standard.contains("1/9"));
+        assert!(standard.contains("1/10"));
         assert!(standard.contains("───"), "80x24 shows hairline divider");
         assert!(standard.contains("● Full request  ○ After initial input"));
         assert!(!standard.contains("  default"));
@@ -2483,7 +2498,7 @@ mod tests {
             sb,
             PanelScrollbar {
                 top: 0,
-                total: 13,
+                total: 14,
                 start_row: 1,
                 visible: 9,
             }
@@ -2495,7 +2510,7 @@ mod tests {
             sb_search,
             PanelScrollbar {
                 top: 0,
-                total: 13,
+                total: 14,
                 start_row: 2,
                 visible: 8,
             }
@@ -2586,15 +2601,15 @@ mod tests {
         panel.set_max_height(14);
         panel.set_bounds(0, 14, 0, 76);
         panel.set_query("network");
-        assert_eq!(panel.selected, 5);
-        panel.input_deferred(b"\x1b[6~");
         assert_eq!(panel.selected, 6);
         panel.input_deferred(b"\x1b[6~");
+        assert_eq!(panel.selected, 7);
+        panel.input_deferred(b"\x1b[6~");
+        assert_eq!(panel.selected, 7);
+        panel.input_deferred(b"\x1b[5~");
         assert_eq!(panel.selected, 6);
         panel.input_deferred(b"\x1b[5~");
-        assert_eq!(panel.selected, 5);
-        panel.input_deferred(b"\x1b[5~");
-        assert_eq!(panel.selected, 5);
+        assert_eq!(panel.selected, 6);
     }
 
     #[test]
@@ -2645,7 +2660,7 @@ mod tests {
         assert_eq!(panel.mode, Mode::Search);
         assert_eq!(panel.search.value(), "rto");
         assert_eq!(panel.status, None);
-        assert_eq!(panel.selected, 5);
+        assert_eq!(panel.selected, 6);
         assert!(joined_plain(&panel, 76).contains("/ rto█"));
 
         // Backspace on active filter in Browse re-enters Search and deletes last char.
@@ -2699,13 +2714,13 @@ mod tests {
         assert_eq!(panel.filtered_indices(), vec![0, 1, 2]);
 
         let plain = joined_plain(&panel, 76);
-        assert!(plain.contains("2/3 of 9"), "{plain}");
+        assert!(plain.contains("2/3 of 10"), "{plain}");
         assert!(plain.contains("Compaction"));
         assert!(!plain.contains("Interface"));
         assert!(!plain.contains("Requests"));
         // Narrow header drops ` of 8`.
         assert!(joined_plain(&panel, 28).contains("2/3"));
-        assert!(!joined_plain(&panel, 28).contains("of 9"));
+        assert!(!joined_plain(&panel, 28).contains("of 10"));
 
         // Up/Down/Wheel navigate live while staying in Search.
         panel.input_deferred(b"\x1b[B");
@@ -2765,13 +2780,13 @@ mod tests {
 
         // Narrowing out the selected item falls back to first match; clearing preserves it.
         panel.input_deferred(b"\x06\x03rto");
-        assert_eq!(panel.selected, 5);
+        assert_eq!(panel.selected, 6);
         panel.input_deferred(b"\r");
-        // 1st Esc clears filter, keeping Request timeout (5) selected.
+        // 1st Esc clears filter, keeping Request timeout (6) selected.
         panel.input_deferred(b"\x1b");
         assert_eq!(panel.expire_escape(), (PanelOutcome::Open, true));
         assert!(panel.search.is_empty());
-        assert_eq!(panel.selected, 5);
+        assert_eq!(panel.selected, 6);
         // 2nd Esc closes panel.
         panel.input_deferred(b"\x1b");
         assert_eq!(panel.expire_escape(), (PanelOutcome::Close, true));
@@ -2798,7 +2813,7 @@ mod tests {
         let raw_lines = panel.lines(76);
         let raw = raw_lines.join("\n");
         let plain = strip_sgr(&raw);
-        assert!(plain.contains("0/9"), "{plain}");
+        assert!(plain.contains("0/10"), "{plain}");
         assert!(plain.contains("No settings match \"nomatch\""), "{plain}");
         assert!(plain.contains(EMPTY_SEARCH_DETAIL), "{plain}");
         for spec in SETTINGS {

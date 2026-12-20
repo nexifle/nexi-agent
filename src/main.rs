@@ -12,6 +12,7 @@ mod markdown;
 mod mcp;
 mod session;
 mod storage;
+mod tab;
 mod team;
 mod usage;
 mod view;
@@ -37,6 +38,7 @@ impl Terminal {
         raw.special_codes[SpecialCodeIndex::VTIME] = 2;
         termios::tcsetattr(stdin(), OptionalActions::Now, &raw)?;
         let terminal = Self(original);
+        stdout().write_all(tab::ENTER)?;
         // Request distinct modified Enter keys via xterm modifyOtherKeys and Kitty.
         stdout().write_all(b"\x1b[?1049h\x1b[?2004h\x1b[>4;1m\x1b[>1u\x1b[?1006h\x1b[?1002h")?;
         // Query background (OSC 11) and ANSI yellow/accent (OSC 4;3) only when
@@ -56,6 +58,7 @@ impl Drop for Terminal {
         let _ = stdout().write_all(
             b"\x1b[0m\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[<u\x1b[>4m\x1b[?1049l",
         );
+        let _ = stdout().write_all(tab::LEAVE);
         let _ = stdout().flush();
     }
 }
@@ -356,6 +359,7 @@ fn main() -> anyhow::Result<()> {
     let mut command_revision = 0;
     let mut buffer = [0u8; 4096];
     let mut frame_packet = Vec::new();
+    let mut tab = tab::Tab::default();
     loop {
         if let Some(pane) = &mut chat.workspace
             && pane.tick(std::time::Instant::now(), chat.waiting)
@@ -454,6 +458,7 @@ fn main() -> anyhow::Result<()> {
         if let Some(session) = &session {
             // Batch queued deltas into one frame while keeping input responsive.
             let mut save = false;
+            let mut notification = None;
             for _ in 0..512 {
                 let Some(event) = session.poll()? else { break };
                 match event {
@@ -478,6 +483,7 @@ fn main() -> anyhow::Result<()> {
                         chat.commit_request_usage(kind, usage, estimate);
                     }
                     session::Event::Finished(reply) => {
+                        notification = chat.should_notify().then_some(reply.is_ok());
                         chat.finish(reply);
                         if let Some(prompt) = chat.submission.take() {
                             session.send(prompt)?;
@@ -494,6 +500,11 @@ fn main() -> anyhow::Result<()> {
                 session.wake_for_commands()?;
                 chat.waiting = true;
                 previous_size = None;
+            }
+            if !chat.waiting
+                && let Some(success) = notification
+            {
+                tab::notify(success)?;
             }
             if save {
                 chat.save_chat()?;
@@ -524,6 +535,9 @@ fn main() -> anyhow::Result<()> {
         }
         let size = termios::tcgetwinsize(stdout())?;
         let dimensions = (size.ws_col as usize, size.ws_row as usize);
+        if chat.waiting || previous_size != Some(dimensions) {
+            tab.update(&chat, std::time::Instant::now(), &mut stdout())?;
+        }
         if previous_size != Some(dimensions) {
             let frame = renderer.render(&mut chat, dimensions);
             let track = chat

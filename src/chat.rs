@@ -677,6 +677,7 @@ pub struct Chat {
     pub waiting: bool,
     pub stop_requested: bool,
     stopping: bool,
+    unfocused: bool,
     pub steers: Vec<PendingSteer>,
     next_steer_id: u64,
     pub cancel_steer_requested: usize,
@@ -1472,6 +1473,17 @@ impl Chat {
         self.streaming.take()
     }
 
+    pub(crate) fn should_notify(&self) -> bool {
+        use crate::config::Notifications;
+        self.waiting
+            && !self.stopping
+            && match self.config.notifications {
+                Notifications::Off => false,
+                Notifications::Unfocused => self.unfocused,
+                Notifications::Always => true,
+            }
+    }
+
     pub fn finish(&mut self, result: anyhow::Result<Reply>) {
         self.waiting = false;
         self.stopping = false;
@@ -1918,6 +1930,9 @@ impl Chat {
             if let Some(mut panel) = self.composer_panel.take() {
                 panel.set_backspace_is_bs(self.backspace_is_bs);
                 let (outcome, consumed) = panel.input_bytes(bytes);
+                if let Some(unfocused) = panel.take_unfocused() {
+                    self.unfocused = unfocused;
+                }
                 if panel.take_mcp_change() {
                     self.mcp_change = Some(mcp::McpChange::Reload);
                 }
@@ -2034,6 +2049,11 @@ impl Chat {
                         }
                     }
                     let seq = self.pending.as_slice();
+                    if matches!(seq, b"\x1b[I" | b"\x1b[O") {
+                        self.unfocused = byte == b'O';
+                        self.pending.clear();
+                        continue;
+                    }
                     // Alt+B doubles as word-left when there is no command to move.
                     if (seq == b"\x1bb" || matches!(modified_key(seq), Some((b'b' | b'B', 2))))
                         && self.picker.is_none()
@@ -3863,6 +3883,45 @@ mod tests {
     }
 
     #[test]
+    fn notification_policy_respects_focus_and_cancellation() {
+        let mut chat = Chat {
+            waiting: true,
+            ..Chat::default()
+        };
+        assert!(!chat.should_notify());
+        chat.config.notifications = crate::config::Notifications::Always;
+        assert!(chat.should_notify());
+        chat.config.notifications = crate::config::Notifications::Unfocused;
+        chat.input(b"\x1b[O");
+        assert!(chat.should_notify());
+        chat.config.notifications = crate::config::Notifications::Off;
+        assert!(!chat.should_notify());
+        chat.config.notifications = crate::config::Notifications::Always;
+        chat.stopping = true;
+        assert!(!chat.should_notify());
+    }
+
+    #[test]
+    fn focus_reports_do_not_edit_the_draft_or_dismiss_panels() {
+        let mut chat = wizard_chat();
+        chat.input(b"ab\x1b[");
+        chat.input(b"Ocd");
+        assert!(chat.unfocused);
+        assert_eq!(chat.draft, "abcd");
+        chat.input(b"\x1b[200~\x1b[I\x1b[201~");
+        assert!(chat.unfocused);
+        chat.input(b"\x1b[I\x03");
+        assert!(!chat.unfocused);
+        chat.input(b"/provider\r");
+        chat.input(b"\x1b[");
+        chat.input(b"O");
+        assert!(chat.unfocused);
+        chat.input(b"\x1b[I");
+        assert!(!chat.unfocused);
+        assert!(chat.composer_panel.is_some());
+    }
+
+    #[test]
     fn split_escape_sequence_does_not_close_composer_panel() {
         let mut chat = wizard_chat();
         chat.input(b"/provider\r");
@@ -3906,7 +3965,12 @@ mod tests {
         assert_eq!(chat.config.paste_collapse_lines, 0);
         assert!(chat.take_config_change().is_none());
 
-        // Request timeout (index 5) -> 45: triggers client reconfigure.
+        // Notifications apply to the current turn without rebuilding the client.
+        assert!(chat.input(b"\x1b[B "));
+        assert!(chat.should_notify());
+        assert!(chat.take_config_change().is_none());
+
+        // Request timeout (index 6) -> 45: triggers client reconfigure.
         assert!(chat.input(b"\x1b[B\r45\r"));
         assert_eq!(chat.config.request_timeout_secs, 45);
         assert!(chat.take_config_change().is_some());

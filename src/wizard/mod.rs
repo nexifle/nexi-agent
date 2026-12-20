@@ -824,6 +824,14 @@ impl ComposerPanel {
         }
     }
 
+    pub(crate) fn take_unfocused(&mut self) -> Option<bool> {
+        match self {
+            Self::Provider(wizard) => wizard.parser.unfocused.take(),
+            Self::Config(panel) => panel.parser.unfocused.take(),
+            Self::Mcp(panel) => panel.parser.unfocused.take(),
+        }
+    }
+
     pub(crate) fn input_bytes(&mut self, bytes: &[u8]) -> (PanelOutcome, usize) {
         match self {
             Self::Provider(wizard) => {

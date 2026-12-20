@@ -259,6 +259,7 @@ impl Chat {
         next.history = std::mem::take(&mut self.history);
         next.backspace_is_bs = self.backspace_is_bs;
         next.background = self.background;
+        next.unfocused = self.unfocused;
         next.workspace = self.workspace.take();
         next.mention = std::mem::take(&mut self.mention);
         next.mention.reset_editor();

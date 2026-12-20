@@ -288,7 +288,7 @@ impl fmt::Debug for LoginPage {
 /// Interactive `/mcp` composer panel.
 pub struct McpPanel {
     backend: McpHandle,
-    parser: KeyParser,
+    pub(super) parser: KeyParser,
     pages: Vec<Page>,
     servers: Vec<ServerSummary>,
     revision: u64,

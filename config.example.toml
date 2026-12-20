@@ -16,6 +16,8 @@ default_model = "openai/gpt-4.1-mini"
 # scroll_lines = 3
 # Collapse pasted text exceeding this many lines (0 disables line-count collapse; default 30).
 # paste_collapse_lines = 30
+# Reply and error notifications support "off", "unfocused" (default), or "always".
+# notifications = "unfocused"
 
 # Byte cap for one command result the model receives (`exec` and one
 # `command_output` page; minimum 4096, maximum 262144; default 16384).
