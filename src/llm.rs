@@ -3662,11 +3662,6 @@ thinking.mapping = {{ off = "omit", high = "deep" }}
         assert!(rendered.contains("- alpha: Alpha one"), "{first}");
         assert!(rendered.contains("ALPHA-ONE"), "{first}");
         assert!(rendered.contains("Loaded skill guidance"), "{first}");
-        request
-            .respond(Response::from_string(
-                final_reply(Api::ChatCompletions, "one").to_string(),
-            ))
-            .unwrap();
 
         // Change priority, body, catalog and manual visibility while the turn is
         // in flight; the next turn must re-discover without clearing the cache.
@@ -3687,6 +3682,11 @@ thinking.mapping = {{ off = "omit", high = "deep" }}
             "manual",
             "---\ndescription: Manual\ndisable-model-invocation: true\n---\nMANUAL-BODY\n",
         );
+        request
+            .respond(Response::from_string(
+                final_reply(Api::ChatCompletions, "one").to_string(),
+            ))
+            .unwrap();
 
         let (request, second) = receive_request(&server);
         let tools_text = second["tools"].to_string();
