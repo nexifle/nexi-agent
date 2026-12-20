@@ -2856,7 +2856,7 @@ mod tests {
             for row in 9..=11 {
                 assert!(frame.contains(&inset_field(row, 60, user)), "{frame:?}");
             }
-            assert!(frame.contains(&format!(" {ACCENT}●{BASE} \x1b[1;32manswer")));
+            assert!(frame.contains(&format!(" {ACCENT}●{BASE} \x1b[32manswer")));
             assert!(frame.contains(&format!("\x1b[15;1H{BASE}\x1b[K{RESET}")));
             for row in 16..=18 {
                 assert!(frame.contains(&inset_field(row, 60, composer)), "{frame:?}");
@@ -2987,7 +2987,7 @@ mod tests {
         chat.waiting = false;
         chat.messages.push(('●', "*answer*".into()));
         let frame = r.render(&mut chat, (60, 24));
-        assert!(frame.contains(&format!("\x1b[1mhello{RESET}{SURFACE}")));
+        assert!(frame.contains(&format!("\x1b[1;35mhello{RESET}{SURFACE}")));
         assert!(frame.contains(&format!("\x1b[3manswer{RESET}{BASE}")));
         assert_eq!(chat.messages[1].1, "*answer*");
     }
@@ -3298,8 +3298,8 @@ mod tests {
         r.render(&mut chat, (12, 20));
         chat.messages.push(('●', "**abcdefghij**".into()));
         let frame = r.render(&mut chat, (12, 20));
-        assert!(frame.contains("\x1b[1mabcdefgh\x1b[0m"));
-        assert!(frame.contains("\x1b[1mij\x1b[0m"));
+        assert!(frame.contains("\x1b[1;35mabcdefgh\x1b[0m"));
+        assert!(frame.contains("\x1b[1;35mij\x1b[0m"));
         let lines = (0..r.viewport.total)
             .map(|row| r.history.line(&chat, row))
             .collect::<Vec<_>>();
@@ -4466,7 +4466,7 @@ mod tests {
         assert_eq!(chat.draft, "next");
         chat.append_delta("lo** 🌎");
         let frame = renderer.render(&mut chat, (60, 20));
-        assert!(frame.contains("\x1b[1mHello"));
+        assert!(frame.contains("\x1b[1;35mHello"));
         assert!(frame.contains("🌎"));
         chat.append_delta("\nmore text that wraps");
         renderer.render(&mut chat, (10, 8));

@@ -1,6 +1,6 @@
 //! Reflow tables when the terminal width changes. Layout sees only visible text, never ANSI bytes.
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
-use std::{collections::BTreeMap, ops::Range};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use unicode_width::UnicodeWidthStr;
 
 const BOLD: u8 = 1;
@@ -8,8 +8,22 @@ const ITALIC: u8 = 2;
 const STRIKE: u8 = 4;
 const ACCENT: u8 = 8;
 const CODE: u8 = 16;
-const INLINE: u8 = 64;
 const UNDERLINE: u8 = 32;
+
+struct Span {
+    range: Range<usize>,
+    style: u8,
+    link: Option<Arc<str>>,
+}
+
+// Only emit serialized web and email URLs inside terminal control sequences.
+fn hyperlink(destination: &str) -> Option<Arc<str>> {
+    if destination.chars().any(char::is_control) {
+        return None;
+    }
+    let url = reqwest::Url::parse(destination).ok()?;
+    matches!(url.scheme(), "http" | "https" | "mailto").then(|| Arc::from(url.as_str()))
+}
 
 #[derive(Default)]
 pub struct Document {
@@ -18,7 +32,7 @@ pub struct Document {
     // Byte offsets into visible text. Indents are measured in terminal cells.
     markers: BTreeMap<usize, usize>,
     pub indents: BTreeMap<usize, usize>,
-    spans: Vec<(Range<usize>, u8)>,
+    spans: Vec<Span>,
     pub images: Vec<Range<usize>>,
 }
 
@@ -55,21 +69,32 @@ impl Document {
         let start = self.text.len();
         self.text.push_str(text);
         if style != 0 {
-            self.spans.push((start..self.text.len(), style));
+            self.spans.push(Span {
+                range: start..self.text.len(),
+                style,
+                link: None,
+            });
         }
     }
 
     fn append_slice(&mut self, cell: &Document, range: Range<usize>) {
         let offset = self.text.len();
         self.text.push_str(&cell.text[range.clone()]);
-        let first = cell.spans.partition_point(|(s, _)| s.end <= range.start);
-        for (s, style) in &cell.spans[first..] {
+        let first = cell
+            .spans
+            .partition_point(|span| span.range.end <= range.start);
+        for span in &cell.spans[first..] {
+            let s = &span.range;
             if s.start >= range.end {
                 break;
             }
             let start = offset + s.start.saturating_sub(range.start);
             let end = offset + (s.end.min(range.end) - range.start);
-            self.spans.push((start..end, *style));
+            self.spans.push(Span {
+                range: start..end,
+                style: span.style,
+                link: span.link.clone(),
+            });
         }
     }
 
@@ -89,8 +114,8 @@ impl Document {
 
     pub fn draw(&self, frame: &mut String, text: &str, offset: usize, base: &str) {
         let mut written = 0;
-        let first = self.spans.partition_point(|(r, _)| r.end <= offset);
-        for (range, style) in &self.spans[first..] {
+        let first = self.spans.partition_point(|span| span.range.end <= offset);
+        for Span { range, style, link } in &self.spans[first..] {
             if range.start >= offset + text.len() {
                 break;
             }
@@ -98,19 +123,26 @@ impl Document {
             let end = (range.end - offset).min(text.len());
             frame.push_str(&text[written..start]);
             for (flag, ansi) in [
-                (BOLD, "\x1b[1m"),
+                (BOLD, "\x1b[1;35m"),
                 (ITALIC, "\x1b[3m"),
                 (STRIKE, "\x1b[9m"),
-                (UNDERLINE, "\x1b[4m"),
+                (UNDERLINE, "\x1b[4;36m"),
                 (ACCENT, "\x1b[33m"),
-                (INLINE, "\x1b[1;32m"),
                 (CODE, "\x1b[32m"),
             ] {
                 if style & flag != 0 {
                     frame.push_str(ansi);
                 }
             }
+            if let Some(url) = link {
+                frame.push_str("\x1b]8;;");
+                frame.push_str(url);
+                frame.push_str("\x1b\\");
+            }
             frame.push_str(&text[start..end]);
+            if link.is_some() {
+                frame.push_str("\x1b]8;;\x1b\\");
+            }
             frame.push_str("\x1b[0m");
             frame.push_str(base);
             written = end;
@@ -327,8 +359,21 @@ pub fn parse<'a>(
                         doc.markers.insert(start, doc.text.len() - start);
                         item_indents.push(doc.text[start..].width());
                     }
-                    Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                        links.push((doc.text.len(), dest_url));
+                    Tag::Link {
+                        dest_url,
+                        link_type,
+                        ..
+                    } => {
+                        let target = if link_type == pulldown_cmark::LinkType::Email {
+                            hyperlink(&format!("mailto:{dest_url}"))
+                        } else {
+                            hyperlink(&dest_url)
+                        };
+                        links.push((doc.text.len(), doc.spans.len(), dest_url, target));
+                        style = (style & !ACCENT) | UNDERLINE;
+                    }
+                    Tag::Image { dest_url, .. } => {
+                        links.push((doc.text.len(), doc.spans.len(), dest_url, None));
                         style |= UNDERLINE | ACCENT;
                     }
                     Tag::Table(align) => {
@@ -347,17 +392,29 @@ pub fn parse<'a>(
                 style = stack.pop().unwrap_or_default();
                 match tag {
                     TagEnd::Link | TagEnd::Image => {
-                        if let Some((start, url)) = links.pop()
-                            && !url.is_empty()
-                            && &doc.text[start..] != url.as_ref()
-                        {
+                        let (start, first_span, url, target) = links.pop()?;
+                        if !url.is_empty() && &doc.text[start..] != url.as_ref() {
                             let has_label = start != doc.text.len();
                             if has_label {
                                 doc.push(" (", style);
                             }
-                            doc.push(&url, UNDERLINE | ACCENT);
+                            doc.push(
+                                &url,
+                                if tag == TagEnd::Image {
+                                    UNDERLINE | ACCENT
+                                } else {
+                                    UNDERLINE
+                                },
+                            );
                             if has_label {
                                 doc.push(")", style);
+                            }
+                        }
+                        if let Some(target) = target {
+                            for span in &mut doc.spans[first_span..] {
+                                if span.style & UNDERLINE != 0 {
+                                    span.link = Some(target.clone());
+                                }
                             }
                         }
                     }
@@ -386,7 +443,7 @@ pub fn parse<'a>(
                 }
             }
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => doc.push(&s, style),
-            Event::Code(s) => doc.push(&s, style | INLINE),
+            Event::Code(s) => doc.push(&s, (style & !(BOLD | ACCENT)) | CODE),
             Event::SoftBreak | Event::HardBreak => {
                 doc.text.push('\n');
                 if let Some(&indent) = item_indents.last() {
@@ -445,6 +502,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn links_keep_visible_destinations_and_close_before_plain_text() {
+        let doc = parse("[Guide](https://example.org/a) end", 80, std::iter::empty()).unwrap();
+        assert_eq!(doc.text, "Guide (https://example.org/a) end");
+        let mut frame = String::new();
+        doc.draw(&mut frame, &doc.text, 0, "");
+        let open = "\x1b[4;36m\x1b]8;;https://example.org/a\x1b\\";
+        let close = "\x1b]8;;\x1b\\\x1b[0m";
+        assert_eq!(
+            frame,
+            format!("{open}Guide{close} ({open}https://example.org/a{close}) end")
+        );
+    }
+
+    #[test]
+    fn wrapped_table_links_reopen_on_each_visible_slice() {
+        let doc = parse(
+            "A | B\n---|---\nx | [abcdefghij](https://example.org)",
+            12,
+            std::iter::empty(),
+        )
+        .unwrap();
+        for text in ["abc", "ij"] {
+            let mut frame = String::new();
+            doc.draw(&mut frame, text, doc.text.find(text).unwrap(), "base");
+            assert_eq!(
+                frame,
+                format!(
+                    "\x1b[4;36m\x1b]8;;https://example.org/\x1b\\{text}\x1b]8;;\x1b\\\x1b[0mbase"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn autolinks_and_email_use_safe_targets_only() {
+        let doc = parse(
+            "<https://example.org> <a@example.org> [local](file:///tmp/a) [ref](./ref)",
+            80,
+            std::iter::empty(),
+        )
+        .unwrap();
+        let mut frame = String::new();
+        doc.draw(&mut frame, &doc.text, 0, "");
+        assert!(frame.contains("\x1b]8;;https://example.org/\x1b\\https://example.org"));
+        assert!(frame.contains("\x1b]8;;mailto:a@example.org\x1b\\a@example.org"));
+        assert_eq!(frame.matches("\x1b]8;;").count(), 4);
+        assert!(doc.text.contains("local (file:///tmp/a) ref (./ref)"));
+        assert!(hyperlink("https://example.org/\x1b\\").is_none());
+        assert!(hyperlink("javascript:alert(1)").is_none());
+    }
+
+    #[test]
+    fn inline_code_stays_green_without_inheriting_bold() {
+        let doc = parse("**before `code` after** plain", 80, std::iter::empty()).unwrap();
+        let mut frame = String::new();
+        doc.draw(&mut frame, &doc.text, 0, "");
+        assert_eq!(
+            frame,
+            "\x1b[1;35mbefore \x1b[0m\x1b[32mcode\x1b[0m\x1b[1;35m after\x1b[0m plain"
+        );
+    }
+
+    #[test]
     fn blocks_and_inline_styles() {
         let doc = parse("# Title\n\n> **bold *italic***\n\n- [x] ~~old~~\n- [new](https://example.org)\n\n3. three",80,std::iter::empty()).unwrap();
         assert_eq!(
@@ -452,12 +572,11 @@ mod tests {
             "Title\n\n│ bold italic\n\n• [x] old\n• new (https://example.org)\n\n3. three"
         );
         assert!(
-            doc.spans
-                .iter()
-                .any(|(range, style)| &doc.text[range.clone()] == "italic"
-                    && *style == BOLD | ITALIC)
+            doc.spans.iter().any(
+                |span| &doc.text[span.range.clone()] == "italic" && span.style == BOLD | ITALIC
+            )
         );
-        assert!(doc.spans.iter().any(|(_, style)| *style == STRIKE));
+        assert!(doc.spans.iter().any(|span| span.style == STRIKE));
     }
 
     #[test]
@@ -540,13 +659,13 @@ mod tests {
         let segments: Vec<_> = doc
             .spans
             .iter()
-            .filter(|(_, style)| *style == INLINE)
-            .map(|(s, _)| &doc.text[s.clone()])
+            .filter(|span| span.style == CODE)
+            .map(|span| &doc.text[span.range.clone()])
             .collect();
         assert_eq!(segments, ["abcdefghij", "k"]);
         let mut frame = String::new();
         doc.draw(&mut frame, "k", doc.text.rfind('k').unwrap(), "base");
-        assert!(frame.contains("\x1b[1;32mk\x1b[0mbase"));
+        assert!(frame.contains("\x1b[32mk\x1b[0mbase"));
     }
 
     #[test]
