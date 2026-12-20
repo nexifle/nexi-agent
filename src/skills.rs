@@ -67,6 +67,81 @@ impl Skill {
     }
 }
 
+/// Skill additions and removals between two discovery snapshots.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SkillChanges {
+    pub(crate) added: Vec<String>,
+    pub(crate) removed: Vec<String>,
+}
+
+impl SkillChanges {
+    /// Compare effective skill names. `model_only` excludes manual-only skills;
+    /// same-name priority fallbacks are not reported because only names count.
+    pub(crate) fn between(
+        before: &BTreeMap<String, Skill>,
+        after: &BTreeMap<String, Skill>,
+        model_only: bool,
+    ) -> Self {
+        let names = |skills: &BTreeMap<String, Skill>| -> BTreeSet<String> {
+            skills
+                .iter()
+                .filter(|(_, skill)| !model_only || !skill.manual_only)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        let before = names(before);
+        let after = names(after);
+        Self {
+            added: after.difference(&before).cloned().collect(),
+            removed: before.difference(&after).cloned().collect(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+
+    fn list(names: &[String]) -> String {
+        names
+            .iter()
+            .map(|name| format!("/{name}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub(crate) fn chat_text(&self) -> String {
+        let mut lines = Vec::new();
+        if !self.added.is_empty() {
+            let label = if self.added.len() == 1 {
+                "Skill added"
+            } else {
+                "Skills added"
+            };
+            lines.push(format!("{label}: {}", Self::list(&self.added)));
+        }
+        if !self.removed.is_empty() {
+            let label = if self.removed.len() == 1 {
+                "Skill removed"
+            } else {
+                "Skills removed"
+            };
+            lines.push(format!("{label}: {}", Self::list(&self.removed)));
+        }
+        lines.join("\n")
+    }
+
+    pub(crate) fn model_text(&self) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let payload = serde_json::json!({
+            "added": &self.added,
+            "removed": &self.removed,
+        });
+        format!("<skill_catalog_update>\n{payload}\n</skill_catalog_update>")
+    }
+}
+
 /// Discover skills in the project root and the current user's home directory.
 pub(crate) fn discover(root: &Path) -> BTreeMap<String, Skill> {
     let home = std::env::home_dir();
@@ -911,5 +986,99 @@ mod tests {
         assert_eq!(found.len(), MAX_SKILLS);
         assert!(found.contains_key("skill-000"));
         assert!(!found.contains_key(&format!("skill-{MAX_SKILLS:03}")));
+    }
+
+    #[test]
+    fn skill_changes_report_sorted_names_and_format_notices() {
+        let file = |name: &str, manual_only: bool| Skill {
+            description: format!("secret instructions for {name}"),
+            path: PathBuf::from(format!("/tmp/{name}/SKILL.md")),
+            manual_only,
+        };
+        let map = |entries: &[(&str, Skill)]| -> BTreeMap<String, Skill> {
+            entries
+                .iter()
+                .map(|(name, skill)| ((*name).to_owned(), skill.clone()))
+                .collect()
+        };
+        let before = map(&[
+            ("gone", file("gone", false)),
+            ("keep", file("keep", false)),
+            ("moved", file("moved", false)),
+        ]);
+        let after = map(&[
+            ("alpha", file("alpha", false)),
+            ("beta", file("beta", false)),
+            ("keep", file("keep", false)),
+            (
+                "moved",
+                Skill {
+                    path: PathBuf::from("/tmp/promoted/moved/SKILL.md"),
+                    ..file("moved", false)
+                },
+            ),
+        ]);
+        let changes = SkillChanges::between(&before, &after, false);
+        assert_eq!(changes.added, ["alpha", "beta"]);
+        assert_eq!(changes.removed, ["gone"]);
+        assert!(!changes.is_empty());
+        assert_eq!(
+            changes.chat_text(),
+            "Skills added: /alpha, /beta\nSkill removed: /gone"
+        );
+        let model = changes.model_text();
+        assert_eq!(
+            model,
+            "<skill_catalog_update>\n{\"added\":[\"alpha\",\"beta\"],\"removed\":[\"gone\"]}\n</skill_catalog_update>"
+        );
+        assert!(!model.contains("secret"));
+        assert!(!model.contains("/alpha"));
+
+        let single = SkillChanges {
+            added: vec!["foo".to_owned()],
+            removed: Vec::new(),
+        };
+        assert_eq!(single.chat_text(), "Skill added: /foo");
+        assert_eq!(
+            single.model_text(),
+            "<skill_catalog_update>\n{\"added\":[\"foo\"],\"removed\":[]}\n</skill_catalog_update>"
+        );
+        let empty = SkillChanges::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.chat_text(), "");
+        assert_eq!(empty.model_text(), "");
+    }
+
+    #[test]
+    fn skill_changes_model_only_filters_manual_skills() {
+        let skill = |manual_only: bool| Skill {
+            description: String::new(),
+            path: PathBuf::from("/tmp/SKILL.md"),
+            manual_only,
+        };
+        let map = |entries: &[(&str, bool)]| -> BTreeMap<String, Skill> {
+            entries
+                .iter()
+                .map(|(name, manual)| ((*name).to_owned(), skill(*manual)))
+                .collect()
+        };
+        let before = map(&[("visible", false), ("turned", true), ("hidden-old", true)]);
+        let after = map(&[
+            ("visible", false),
+            ("turned", false),
+            ("hidden-new", true),
+            ("public-new", false),
+        ]);
+        let all = SkillChanges::between(&before, &after, false);
+        assert_eq!(all.added, ["hidden-new", "public-new"]);
+        assert_eq!(all.removed, ["hidden-old"]);
+        let model = SkillChanges::between(&before, &after, true);
+        assert_eq!(model.added, ["public-new", "turned"]);
+        assert!(model.removed.is_empty());
+        assert_eq!(model.chat_text(), "Skills added: /public-new, /turned");
+        assert_eq!(
+            model.model_text(),
+            "<skill_catalog_update>\n{\"added\":[\"public-new\",\"turned\"],\"removed\":[]}\n</skill_catalog_update>"
+        );
     }
 }

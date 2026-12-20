@@ -8,22 +8,26 @@ use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
 const SKILL_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+const SKILL_IDLE_INTERVAL: Duration = Duration::from_secs(1);
 
 struct Entry {
     description: String,
     run: Option<fn(&mut Chat)>,
 }
 
+type SkillScan = (PathBuf, BTreeMap<String, crate::skills::Skill>);
+
 #[derive(Default)]
 pub(super) struct SkillRefresh {
-    job: Option<Receiver<BTreeMap<String, crate::skills::Skill>>>,
+    job: Option<Receiver<SkillScan>>,
     next_scan: Option<Instant>,
-    open: bool,
+    slash_open: bool,
 }
 
 pub struct Registry {
     entries: BTreeMap<String, Entry>,
     skill_root: Option<PathBuf>,
+    skills_snapshot: Option<BTreeMap<String, crate::skills::Skill>>,
     refresh: SkillRefresh,
 }
 
@@ -32,6 +36,7 @@ impl Default for Registry {
         let mut commands = Self {
             entries: BTreeMap::new(),
             skill_root: None,
+            skills_snapshot: None,
             refresh: SkillRefresh::default(),
         };
         commands.register(
@@ -162,14 +167,19 @@ pub(super) struct Menu {
 }
 impl Chat {
     /// Discovers the project skills available to this session and remembers
-    /// `root` for background refreshes. Tests and hosts without a workspace
+    /// `root` for background refreshes. This initial snapshot stays silent;
+    /// later discoveries queue notices. Tests and hosts without a workspace
     /// never call this, so a test process does not pick up the repository's own
     /// `.agents` skills.
     pub fn attach_skill_root(&mut self, root: &Path) {
         self.commands.skill_root = Some(root.to_path_buf());
-        self.commands.refresh.open = false;
+        let discovered = crate::skills::discover(root);
+        self.apply_discovered_skills(&discovered);
+        self.commands.skills_snapshot = Some(discovered);
+        self.commands.refresh.slash_open = self.slash_menu_active();
         self.commands.refresh.next_scan = None;
-        self.apply_discovered_skills(crate::skills::discover(root));
+        self.skill_chat_notices.clear();
+        self.skill_model_notices.clear();
     }
 
     /// Whether the slash popup owns the draft right now, including when no
@@ -183,15 +193,34 @@ impl Chat {
             && !prefix.chars().any(char::is_whitespace)
     }
 
-    /// Whether the host loop must keep waking while skills refresh in the
-    /// background. Only the open slash menu asks for it.
-    pub fn skills_busy(&self) -> bool {
-        self.slash_menu_active() && self.commands.skill_root.is_some()
+    fn skill_refresh_interval(&self) -> Duration {
+        if self.slash_menu_active() {
+            SKILL_REFRESH_INTERVAL
+        } else {
+            SKILL_IDLE_INTERVAL
+        }
+    }
+
+    /// How long the host loop may wait for input without missing the next
+    /// background skill scan. `None` means no refresh is installed and the
+    /// host can block indefinitely.
+    pub fn skill_refresh_wait(&self) -> Option<Duration> {
+        self.commands.skill_root.as_ref()?;
+        if self.commands.refresh.job.is_some() {
+            return Some(Duration::from_millis(50));
+        }
+        let Some(due) = self.commands.refresh.next_scan else {
+            return Some(self.skill_refresh_interval());
+        };
+        Some(
+            due.saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1)),
+        )
     }
 
     fn desired_skills(
         &self,
-        discovered: BTreeMap<String, crate::skills::Skill>,
+        discovered: &BTreeMap<String, crate::skills::Skill>,
     ) -> BTreeMap<String, String> {
         let mut desired = BTreeMap::new();
         for (name, skill) in discovered {
@@ -212,7 +241,7 @@ impl Chat {
 
     fn apply_discovered_skills(
         &mut self,
-        discovered: BTreeMap<String, crate::skills::Skill>,
+        discovered: &BTreeMap<String, crate::skills::Skill>,
     ) -> bool {
         let desired = self.desired_skills(discovered);
         if self
@@ -254,6 +283,53 @@ impl Chat {
         true
     }
 
+    fn notice_skill_token(&self, name: &str) -> String {
+        if self.commands.has_command(&format!("/{name}")) {
+            format!("skill:{name}")
+        } else {
+            name.to_owned()
+        }
+    }
+
+    fn handle_skill_scan(&mut self, discovered: BTreeMap<String, crate::skills::Skill>) -> bool {
+        if self.commands.skills_snapshot.as_ref() == Some(&discovered) {
+            return false;
+        }
+        let (chat_notice, model_notice) = match self.commands.skills_snapshot.as_ref() {
+            Some(previous) => {
+                let ui = crate::skills::SkillChanges::between(previous, &discovered, false);
+                let chat = (!ui.is_empty()).then(|| {
+                    crate::skills::SkillChanges {
+                        added: ui
+                            .added
+                            .iter()
+                            .map(|name| self.notice_skill_token(name))
+                            .collect(),
+                        removed: ui
+                            .removed
+                            .iter()
+                            .map(|name| self.notice_skill_token(name))
+                            .collect(),
+                    }
+                    .chat_text()
+                });
+                let model = crate::skills::SkillChanges::between(previous, &discovered, true);
+                let model = (!model.is_empty()).then(|| model.model_text());
+                (chat, model)
+            }
+            None => (None, None),
+        };
+        let redraw = self.apply_discovered_skills(&discovered);
+        self.commands.skills_snapshot = Some(discovered);
+        if let Some(text) = chat_notice {
+            self.skill_chat_notices.push_back(text);
+        }
+        if let Some(text) = model_notice {
+            self.skill_model_notices.push_back(text);
+        }
+        redraw
+    }
+
     /// Starts at most one background discovery scan. Calling it while a scan is
     /// outstanding is a no-op; the result is applied on the UI thread.
     fn start_skill_scan(&mut self) {
@@ -266,7 +342,7 @@ impl Chat {
             .name("nexi-skills".into())
             .spawn(move || {
                 let discovered = crate::skills::discover(&root);
-                let _ = sender.send(discovered);
+                let _ = sender.send((root, discovered));
             });
         match spawned {
             Ok(_) => {
@@ -274,7 +350,8 @@ impl Chat {
                 self.commands.refresh.next_scan = None;
             }
             Err(_) => {
-                self.commands.refresh.next_scan = Some(Instant::now() + SKILL_REFRESH_INTERVAL);
+                let interval = self.skill_refresh_interval();
+                self.commands.refresh.next_scan = Some(Instant::now() + interval);
             }
         }
     }
@@ -284,52 +361,72 @@ impl Chat {
     }
 
     pub(super) fn tick_skills_at(&mut self, now: Instant) -> bool {
-        let active = self.skills_busy();
-        if active != self.commands.refresh.open {
-            self.commands.refresh.open = active;
-            if active {
-                // A completed scan from a previous open is stale: discard it
-                // and scan immediately. A still-running scan remains the one
-                // outstanding scan.
-                if let Some(job) = self.commands.refresh.job.take()
-                    && let Err(TryRecvError::Empty) = job.try_recv()
-                {
-                    self.commands.refresh.job = Some(job);
-                }
-                self.commands.refresh.next_scan =
-                    self.commands.refresh.job.is_none().then_some(now);
-            } else {
-                self.commands.refresh.next_scan = None;
-            }
-        }
-        if !active {
+        if self.commands.skill_root.is_none() {
             return false;
         }
+        let slash_open = self.slash_menu_active();
         let mut redraw = false;
+        if slash_open != self.commands.refresh.slash_open {
+            self.commands.refresh.slash_open = slash_open;
+            if slash_open {
+                if self.commands.refresh.job.is_none() {
+                    self.commands.refresh.next_scan = Some(now);
+                }
+            } else {
+                self.commands.refresh.next_scan = Some(now + SKILL_IDLE_INTERVAL);
+            }
+        }
         if let Some(job) = self.commands.refresh.job.take() {
             match job.try_recv() {
-                Ok(discovered) => {
-                    redraw |= self.apply_discovered_skills(discovered);
-                    self.commands.refresh.next_scan = Some(now + SKILL_REFRESH_INTERVAL);
+                Ok((root, discovered)) => {
+                    if self.commands.skill_root.as_deref() == Some(root.as_path()) {
+                        redraw |= self.handle_skill_scan(discovered);
+                        self.commands.refresh.next_scan = Some(now + self.skill_refresh_interval());
+                    } else {
+                        self.commands.refresh.next_scan = Some(now);
+                    }
                 }
                 Err(TryRecvError::Empty) => {
                     self.commands.refresh.job = Some(job);
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.commands.refresh.next_scan = Some(now + SKILL_REFRESH_INTERVAL);
+                    self.commands.refresh.next_scan = Some(now + self.skill_refresh_interval());
                 }
             }
         }
-        if self.commands.refresh.job.is_none()
-            && self
+        if self.commands.refresh.job.is_none() {
+            if self.commands.refresh.next_scan.is_none() {
+                self.commands.refresh.next_scan = Some(now + self.skill_refresh_interval());
+            }
+            if self
                 .commands
                 .refresh
                 .next_scan
                 .is_some_and(|due| now >= due)
-        {
-            self.start_skill_scan();
+            {
+                self.start_skill_scan();
+            }
         }
         redraw
+    }
+
+    fn skill_notice_safe(&self) -> bool {
+        !self.waiting && !self.has_animated_indicator() && self.streaming.is_none()
+    }
+
+    /// Drains queued skill notices. Model notices are returned for the host to
+    /// forward to an active session; neutral chat notices are appended only at
+    /// a safe point so a streaming answer and its message ids stay intact.
+    pub fn drain_skill_notices(&mut self) -> (bool, Vec<String>) {
+        let model = self.skill_model_notices.drain(..).collect();
+        let mut changed = false;
+        if self.skill_notice_safe() {
+            while let Some(text) = self.skill_chat_notices.pop_front() {
+                self.messages.push(('·', super::clean(&text)));
+                changed = true;
+            }
+        }
+        (changed, model)
     }
 
     /// Whether `text` starts with the token of a discovered skill. Only the
@@ -927,6 +1024,18 @@ mod tests {
         .unwrap();
     }
 
+    fn write_manual_skill(root: &Path, name: &str, description: &str) {
+        let dir = root.join(".agents").join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!(
+                "---\ndescription: {description}\ndisable-model-invocation: true\n---\n\nManual.\n"
+            ),
+        )
+        .unwrap();
+    }
+
     fn finish_reply(chat: &mut Chat) {
         chat.finish(Ok(crate::usage::Reply {
             estimate: Default::default(),
@@ -1237,44 +1346,56 @@ mod tests {
     }
 
     #[test]
-    fn skills_refresh_immediately_on_open_and_stop_when_closed() {
+    fn skills_refresh_runs_while_idle_and_immediately_on_open() {
         let root = tempfile::tempdir().unwrap();
         let mut chat = Chat::default();
         chat.attach_skill_root(root.path());
         let now = Instant::now();
         chat.input(b"hello");
-        assert!(!chat.skills_busy());
-        assert!(!chat.tick_skills_at(now + Duration::from_secs(5)));
-        assert!(chat.commands.refresh.job.is_none());
-        assert!(chat.commands.refresh.next_scan.is_none());
-
-        chat.input(&[3]);
-        chat.input(b"/nexi-refresh-late");
-        assert!(chat.skills_busy());
-        assert_eq!(chat.suggestions().count(), 0);
-        write_skill(
-            root.path(),
-            "nexi-refresh-late",
-            "Appears without a restart",
-        );
-        assert!(wait_for_skill_scan(&mut chat, now));
-        assert_eq!(chat.draft, "/nexi-refresh-late");
+        assert!(!chat.tick_skills_at(now));
         assert_eq!(
-            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
-            ["/nexi-refresh-late"]
+            chat.commands.refresh.next_scan,
+            Some(now + Duration::from_secs(1))
         );
-        assert_eq!(chat.command_range(), Some(0..chat.draft.len()));
-        assert!(chat.commands.has_command("/name"));
+        assert!(chat.commands.refresh.job.is_none());
+        let wait = chat.skill_refresh_wait().unwrap();
+        assert!(wait > Duration::from_millis(900) && wait <= Duration::from_secs(1));
+
+        write_skill(root.path(), "nexi-passive-alpha", "Idle add");
+        let idle = now + Duration::from_secs(1);
+        assert!(wait_for_skill_scan(&mut chat, idle));
+        assert_eq!(
+            chat.commands.refresh.next_scan,
+            Some(idle + Duration::from_secs(1))
+        );
+        assert!(chat.messages.is_empty());
+        let (changed, model) = chat.drain_skill_notices();
+        assert!(changed);
+        assert_eq!(
+            chat.messages,
+            [('·', "Skill added: /nexi-passive-alpha".into())]
+        );
+        assert_eq!(
+            model,
+            [
+                "<skill_catalog_update>\n{\"added\":[\"nexi-passive-alpha\"],\"removed\":[]}\n</skill_catalog_update>"
+            ]
+        );
+        assert_eq!(chat.draft, "hello");
 
         chat.input(&[3]);
-        assert!(!chat.skills_busy());
-        assert!(!chat.tick_skills_at(now + Duration::from_secs(10)));
-        assert!(chat.commands.refresh.job.is_none());
-        assert!(chat.commands.refresh.next_scan.is_none());
+        chat.input(b"/nexi-");
+        let opened = idle + Duration::from_millis(100);
+        assert!(!wait_for_skill_scan(&mut chat, opened));
+        assert_eq!(
+            chat.commands.refresh.next_scan,
+            Some(opened + Duration::from_millis(500))
+        );
+        assert_eq!(chat.draft, "/nexi-");
     }
 
     #[test]
-    fn skills_refresh_every_half_second_only_while_menu_is_open() {
+    fn skills_refresh_uses_half_second_slash_and_one_second_idle_cadence() {
         let root = tempfile::tempdir().unwrap();
         write_skill(root.path(), "nexi-refresh-alpha", "Alpha");
         let mut chat = Chat::default();
@@ -1283,27 +1404,31 @@ mod tests {
         let now = Instant::now();
         assert!(!wait_for_skill_scan(&mut chat, now));
         assert_eq!(
-            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
-            ["/nexi-refresh-alpha"]
-        );
-        assert_eq!(
             chat.commands.refresh.next_scan,
             Some(now + Duration::from_millis(500))
         );
         assert!(!chat.tick_skills_at(now + Duration::from_millis(100)));
         assert!(chat.commands.refresh.job.is_none());
 
-        let next = now + Duration::from_millis(500);
+        chat.input(&[3]);
+        let closed = now + Duration::from_millis(100);
+        assert!(!chat.tick_skills_at(closed));
+        assert_eq!(
+            chat.commands.refresh.next_scan,
+            Some(closed + Duration::from_secs(1))
+        );
         remove_skill(root.path(), "nexi-refresh-alpha");
         write_skill(root.path(), "nexi-refresh-beta", "Beta");
-        assert!(wait_for_skill_scan(&mut chat, next));
+        let idle_due = closed + Duration::from_secs(1);
+        assert!(wait_for_skill_scan(&mut chat, idle_due));
+        assert!(chat.commands.entries.contains_key("/nexi-refresh-beta"));
+        assert!(!chat.commands.entries.contains_key("/nexi-refresh-alpha"));
         assert_eq!(
-            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
-            ["/nexi-refresh-beta"]
+            chat.commands.refresh.next_scan,
+            Some(idle_due + Duration::from_secs(1))
         );
-        let later = next + Duration::from_millis(500);
-        assert!(!wait_for_skill_scan(&mut chat, later));
-        assert_eq!(chat.draft, "/nexi-refresh-");
+        assert!(!chat.tick_skills_at(idle_due + Duration::from_millis(500)));
+        assert!(chat.commands.refresh.job.is_none());
     }
 
     #[test]
@@ -1372,22 +1497,42 @@ mod tests {
     }
 
     #[test]
-    fn skills_refresh_stops_when_the_menu_is_dismissed() {
+    fn skills_refresh_continues_passively_when_menu_is_dismissed() {
         let root = tempfile::tempdir().unwrap();
         let mut chat = Chat::default();
         chat.attach_skill_root(root.path());
         chat.input(b"/");
         let now = Instant::now();
         assert!(!wait_for_skill_scan(&mut chat, now));
-        assert!(chat.skills_busy());
         chat.input(b"\x1b");
         chat.expire_escape();
         assert!(chat.menu.dismissed);
-        assert!(!chat.skills_busy());
         assert_eq!(chat.draft, "/");
-        assert!(!chat.tick_skills_at(now + Duration::from_secs(2)));
-        assert!(chat.commands.refresh.job.is_none());
-        assert!(chat.commands.refresh.next_scan.is_none());
+        let closed = now + Duration::from_millis(100);
+        assert!(!chat.tick_skills_at(closed));
+        assert_eq!(
+            chat.commands.refresh.next_scan,
+            Some(closed + Duration::from_secs(1))
+        );
+        write_skill(root.path(), "nexi-passive-beta", "Passive");
+        let due = closed + Duration::from_secs(1);
+        assert!(wait_for_skill_scan(&mut chat, due));
+        let (changed, model) = chat.drain_skill_notices();
+        assert!(changed);
+        assert_eq!(
+            chat.messages,
+            [('·', "Skill added: /nexi-passive-beta".into())]
+        );
+        assert_eq!(
+            model,
+            [
+                "<skill_catalog_update>\n{\"added\":[\"nexi-passive-beta\"],\"removed\":[]}\n</skill_catalog_update>"
+            ]
+        );
+        assert_eq!(chat.draft, "/");
+        assert!(chat.history.is_empty());
+        assert!(chat.submission.is_none());
+        assert!(!chat.waiting);
     }
 
     #[test]
@@ -1410,27 +1555,131 @@ mod tests {
     }
 
     #[test]
-    fn skills_refresh_stops_once_arguments_follow_the_token() {
+    fn skills_refresh_uses_idle_cadence_when_arguments_follow_the_token() {
         let root = tempfile::tempdir().unwrap();
         let mut chat = Chat::default();
         chat.attach_skill_root(root.path());
         chat.input(b"/demo lengthy arguments that stay in the draft");
-        assert!(!chat.skills_busy());
         let now = Instant::now();
-        assert!(!chat.tick_skills_at(now + Duration::from_secs(5)));
-        assert!(chat.commands.refresh.job.is_none());
-        assert!(chat.commands.refresh.next_scan.is_none());
-        chat.input(&[3]);
-        chat.input(b"/demo");
-        write_skill(root.path(), "demo", "Demo");
-        assert!(wait_for_skill_scan(&mut chat, now));
-        assert_eq!(chat.draft, "/demo");
+        assert!(!chat.tick_skills_at(now));
         assert_eq!(
-            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
-            ["/demo"]
+            chat.commands.refresh.next_scan,
+            Some(now + Duration::from_secs(1))
         );
+        write_skill(root.path(), "demo", "Demo");
+        let due = now + Duration::from_secs(1);
+        assert!(wait_for_skill_scan(&mut chat, due));
+        assert_eq!(chat.draft, "/demo lengthy arguments that stay in the draft");
+        assert!(chat.commands.entries.contains_key("/demo"));
+        assert_eq!(chat.suggestions().count(), 0);
     }
 
+    #[test]
+    fn passive_skill_notices_filter_manual_only_and_leave_chat_input_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = Chat::default();
+        chat.attach_skill_root(root.path());
+        let (changed, model) = chat.drain_skill_notices();
+        assert!(!changed && model.is_empty());
+        assert!(chat.messages.is_empty());
+        let now = Instant::now();
+        assert!(!chat.tick_skills_at(now));
+        write_skill(root.path(), "nexi-passive-public", "Public");
+        write_manual_skill(root.path(), "nexi-passive-manual", "Manual");
+        let due = now + Duration::from_secs(1);
+        assert!(wait_for_skill_scan(&mut chat, due));
+        let (changed, model) = chat.drain_skill_notices();
+        assert!(changed);
+        assert_eq!(
+            chat.messages,
+            [(
+                '·',
+                "Skills added: /nexi-passive-manual, /nexi-passive-public".into()
+            )]
+        );
+        assert_eq!(
+            model,
+            [
+                "<skill_catalog_update>\n{\"added\":[\"nexi-passive-public\"],\"removed\":[]}\n</skill_catalog_update>"
+            ]
+        );
+        assert!(!model[0].contains("manual"));
+        assert!(chat.draft.is_empty());
+        assert!(chat.history.is_empty());
+        assert!(chat.submission.is_none());
+        assert!(!chat.waiting);
+    }
+
+    #[test]
+    fn passive_skill_removals_map_builtin_collisions_to_the_skill_slash_token() {
+        let root = tempfile::tempdir().unwrap();
+        write_skill(root.path(), "name", "Collides");
+        write_skill(root.path(), "nexi-passive-remove", "Remove me");
+        let mut chat = Chat::default();
+        chat.attach_skill_root(root.path());
+        let (changed, model) = chat.drain_skill_notices();
+        assert!(!changed && model.is_empty());
+        assert!(chat.commands.entries.contains_key("/skill:name"));
+        assert!(chat.commands.has_command("/name"));
+        let now = Instant::now();
+        assert!(!chat.tick_skills_at(now));
+        remove_skill(root.path(), "name");
+        remove_skill(root.path(), "nexi-passive-remove");
+        let due = now + Duration::from_secs(1);
+        assert!(wait_for_skill_scan(&mut chat, due));
+        let (changed, model) = chat.drain_skill_notices();
+        assert!(changed);
+        assert_eq!(
+            chat.messages,
+            [(
+                '·',
+                "Skills removed: /skill:name, /nexi-passive-remove".into()
+            )]
+        );
+        assert_eq!(
+            model,
+            [
+                "<skill_catalog_update>\n{\"added\":[],\"removed\":[\"name\",\"nexi-passive-remove\"]}\n</skill_catalog_update>"
+            ]
+        );
+        assert!(chat.commands.has_command("/name"));
+        assert!(!chat.commands.entries.contains_key("/skill:name"));
+    }
+
+    #[test]
+    fn passive_chat_notices_defer_while_streaming_and_flush_at_safe_point() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = Chat {
+            status: Some("model".into()),
+            ..Default::default()
+        };
+        chat.attach_skill_root(root.path());
+        let now = Instant::now();
+        assert!(!chat.tick_skills_at(now));
+        write_skill(root.path(), "nexi-passive-stream", "Stream");
+        let due = now + Duration::from_secs(1);
+        assert!(wait_for_skill_scan(&mut chat, due));
+        chat.input(b"hi\r");
+        chat.submission.take();
+        chat.scroll.clear();
+        chat.append_delta("partial");
+        assert_eq!(chat.streaming, Some(1));
+        let (changed, model) = chat.drain_skill_notices();
+        assert!(!changed);
+        assert_eq!(model.len(), 1);
+        assert_eq!(chat.messages.len(), 2);
+        assert_eq!(chat.streaming, Some(1));
+        assert!(chat.scroll.is_empty());
+        finish_reply(&mut chat);
+        assert_eq!(chat.messages, [('›', "hi".into()), ('●', "done".into())]);
+        let (changed, model) = chat.drain_skill_notices();
+        assert!(changed && model.is_empty());
+        assert_eq!(
+            chat.messages.last(),
+            Some(&('·', "Skill added: /nexi-passive-stream".into()))
+        );
+        assert!(chat.scroll.is_empty());
+    }
     #[test]
     fn exact_typed_skill_wins_over_a_longer_highlighted_completion() {
         let root = tempfile::tempdir().unwrap();

@@ -24,6 +24,8 @@ use std::{
 enum Command {
     Compact(Sender<Result<bool>>),
     Prompt(u64, Option<Prompt>),
+    /// Drain queued root notifications while no turn is active.
+    Notify,
     /// Replace only the client, preserving history, tools and pending images.
     Client(Box<Llm>),
 }
@@ -66,6 +68,8 @@ pub struct Session {
     generation: std::sync::Arc<std::sync::Mutex<u64>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     steers: std::sync::Arc<std::sync::Mutex<crate::llm::tools::SteerQueue>>,
+    notifications: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    notice_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// The session's own MCP manager handle, kept for the UI and for shutdown.
     mcp: Option<crate::mcp::manager::Handle>,
     stopping: std::cell::Cell<bool>,
@@ -369,6 +373,7 @@ impl Session {
             .set_output_limit(config.command_output_limit_bytes as usize);
         if let Some(directory) = directory {
             tools.commands.attach(directory)?;
+            tools.session_dir = Some(directory.path().to_path_buf());
         }
         team.configure_runtime(Arc::new(runtime), active_canonical, client.clone());
         if let Some(directory) = directory
@@ -435,6 +440,10 @@ impl Session {
         tools.member = Some(team.root());
         let cancel = tools.cancel.clone();
         let steers = tools.steers.clone();
+        let notifications = tools.notifications.clone();
+        let session_dir = tools.session_dir.clone();
+        let notice_error = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let worker_error = notice_error.clone();
         let generation = std::sync::Arc::new(std::sync::Mutex::new(0));
         let current = generation.clone();
         thread::spawn(move || {
@@ -444,6 +453,22 @@ impl Session {
                 let (id, prompt) = match command {
                     Command::Compact(reply) => {
                         let _ = reply.send(tools.context.get_mut().compact());
+                        continue;
+                    }
+                    Command::Notify => {
+                        let ready = session_dir
+                            .as_ref()
+                            .is_none_or(|path| path.try_exists().unwrap_or(false));
+                        if ready {
+                            let pending = tools.take_notifications();
+                            if !pending.is_empty()
+                                && let Err(error) = tools.context.get_mut().ingest_notices(pending)
+                            {
+                                *worker_error.lock().unwrap() = Some(format!(
+                                    "Failed to persist skill notification: {error:#}"
+                                ));
+                            }
+                        }
                         continue;
                     }
                     Command::Client(next) => {
@@ -463,6 +488,27 @@ impl Session {
                     }
                 }
                 let publish = |event| responses.send((id, event)).map_err(|_| ());
+                // Materialized session directories flush queued notices before
+                // the incoming prompt so they persist and stay ordered first.
+                let ready = session_dir
+                    .as_ref()
+                    .is_none_or(|path| path.try_exists().unwrap_or(false));
+                if ready {
+                    let pending = tools.take_notifications();
+                    if !pending.is_empty()
+                        && let Err(error) = tools.context.get_mut().ingest_notices(pending)
+                    {
+                        tools.end_turn(id);
+                        if publish(Event::Finished(Err(anyhow::anyhow!(
+                            "Failed to persist skill notification: {error:#}"
+                        ))))
+                        .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 // A completion wakes the model through team mail, not a fabricated
                 // user message. Do not consume attachments intended for the user.
                 let wake = prompt.is_none();
@@ -596,6 +642,8 @@ impl Session {
             generation,
             cancel,
             steers,
+            notifications,
+            notice_error,
             mcp,
             stopping: Default::default(),
             live: RefCell::new(live),
@@ -692,6 +740,18 @@ impl Session {
         self.start_turn(None)
     }
 
+    /// Queue an already-formatted root notice for the next prompt or safe
+    /// request boundary. This never starts a turn or changes steering state.
+    pub fn notify_skills(&self, text: String) -> Result<()> {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        self.notifications.lock().unwrap().push(text);
+        self.commands
+            .send(Command::Notify)
+            .context("Lost connection to the LLM")
+    }
+
     fn start_turn(&self, prompt: Option<Prompt>) -> Result<()> {
         let mut generation = self.generation.lock().unwrap();
         *generation += 1;
@@ -757,6 +817,9 @@ impl Session {
     }
 
     pub fn poll(&self) -> Result<Option<Event>> {
+        if let Some(error) = self.notice_error.lock().unwrap().take() {
+            bail!("{error}");
+        }
         let generation = *self.generation.lock().unwrap();
         loop {
             match self.replies.try_recv() {
@@ -2454,6 +2517,453 @@ data: [DONE]
                 ("acme/m3".into(), true, Some("high".into())),
             ]
         );
+    }
+
+    fn model_notice(added: &[&str], removed: &[&str]) -> String {
+        format!(
+            "<skill_catalog_update>\n{}\n</skill_catalog_update>",
+            serde_json::json!({"added": added, "removed": removed})
+        )
+    }
+
+    fn finish_turn(session: &Session) -> Result<Reply> {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(Event::Finished(result)) = session.poll()? {
+                return result;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for turn finish"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn idle_notify_skills_waits_for_prompt_and_keeps_ordered_notices() {
+        use std::time::Duration;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let session = Session::from_parts(
+            http_config(&format!("http://{}/v1", server.server_addr())),
+            None,
+        )
+        .unwrap();
+        let generation = *session.generation.lock().unwrap();
+        let added = model_notice(&["alpha"], &[]);
+        session.notify_skills(added.clone()).unwrap();
+        session.notify_skills(" \n".into()).unwrap();
+        session.notify_skills(String::new()).unwrap();
+        assert_eq!(*session.generation.lock().unwrap(), generation);
+        assert!(!session.steers.lock().unwrap().busy);
+        assert!(!matches!(
+            server.recv_timeout(Duration::from_millis(100)),
+            Ok(Some(_))
+        ));
+
+        session
+            .send(Prompt {
+                text: "hello".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut request = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let notices: Vec<_> = messages
+            .iter()
+            .filter(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("skill_catalog_update"))
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{body}");
+        assert_eq!(notices[0]["content"].as_str(), Some(added.as_str()));
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message["content"] == "hello")
+                .count(),
+            1,
+            "{body}"
+        );
+        request
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+            ))
+            .unwrap();
+        finish_turn(&session).unwrap();
+
+        let removed = model_notice(&[], &["alpha"]);
+        let generation = *session.generation.lock().unwrap();
+        session.notify_skills(removed.clone()).unwrap();
+        assert_eq!(*session.generation.lock().unwrap(), generation);
+        assert!(!matches!(
+            server.recv_timeout(Duration::from_millis(100)),
+            Ok(Some(_))
+        ));
+        session
+            .send(Prompt {
+                text: "second".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut request = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
+        let notices: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("skill_catalog_update"))
+            })
+            .map(|message| message["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(notices, [added.as_str(), removed.as_str()], "{body}");
+        assert_eq!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["content"] == "second")
+                .count(),
+            1,
+            "{body}"
+        );
+        request
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+            ))
+            .unwrap();
+        finish_turn(&session).unwrap();
+    }
+
+    #[test]
+    fn notify_skills_during_active_turn_reaches_next_request_boundary() {
+        use crate::llm::Progress;
+        use std::time::{Duration, Instant};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let session = Session::from_parts(
+            http_config(&format!("http://{}/v1", server.server_addr())),
+            None,
+        )
+        .unwrap();
+        session
+            .send(Prompt {
+                text: "start".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut first = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let _first_body: serde_json::Value = serde_json::from_reader(first.as_reader()).unwrap();
+        let generation = *session.generation.lock().unwrap();
+        let notice = model_notice(&["gamma"], &[]);
+        session.notify_skills(notice.clone()).unwrap();
+        assert_eq!(*session.generation.lock().unwrap(), generation);
+
+        first
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"list_agents","arguments":"{}"}}]}}]}"#,
+            ))
+            .unwrap();
+        let mut second = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_reader(second.as_reader()).unwrap();
+        let notices: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("skill_catalog_update"))
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{body}");
+        assert_eq!(notices[0]["content"], notice);
+        assert_eq!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["content"] == "start")
+                .count(),
+            1,
+            "{body}"
+        );
+        second
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"done"}}]}"#,
+            ))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_steered = false;
+        loop {
+            if let Some(event) = session.poll().unwrap() {
+                match event {
+                    Event::Progress(Progress::Steered { .. }) => saw_steered = true,
+                    Event::Finished(result) => {
+                        result.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for turn finish"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!saw_steered);
+    }
+
+    #[test]
+    fn notify_skills_during_final_reply_waits_for_next_user_turn() {
+        use std::time::Duration;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let session = Session::from_parts(
+            http_config(&format!("http://{}/v1", server.server_addr())),
+            None,
+        )
+        .unwrap();
+        session
+            .send(Prompt {
+                text: "first".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut first = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let _: serde_json::Value = serde_json::from_reader(first.as_reader()).unwrap();
+        session
+            .notify_skills(model_notice(&["delta"], &[]))
+            .unwrap();
+        first
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"one"}}]}"#,
+            ))
+            .unwrap();
+        finish_turn(&session).unwrap();
+        assert!(!matches!(
+            server.recv_timeout(Duration::from_millis(100)),
+            Ok(Some(_))
+        ));
+
+        session
+            .send(Prompt {
+                text: "second".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut second = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_reader(second.as_reader()).unwrap();
+        let notices: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("skill_catalog_update"))
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{body}");
+        assert_eq!(
+            notices[0]["content"],
+            "<skill_catalog_update>\n{\"added\":[\"delta\"],\"removed\":[]}\n</skill_catalog_update>"
+        );
+        second
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"two"}}]}"#,
+            ))
+            .unwrap();
+        finish_turn(&session).unwrap();
+    }
+
+    #[test]
+    fn idle_notification_survives_session_resume_once() {
+        use std::time::Duration;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let config = http_config(&format!("http://{}/v1", server.server_addr()));
+        let root = tempfile::tempdir().unwrap();
+        let dir =
+            crate::storage::SessionDir::pending(root.path(), chrono::Local::now().date_naive());
+        dir.writable_path().unwrap();
+        let started =
+            Session::start_in(config.clone(), PathBuf::new(), None, Vec::new(), Some(&dir))
+                .unwrap();
+        let session = started.session.unwrap();
+        let notice = model_notice(&["epsilon"], &[]);
+        session.notify_skills(notice.clone()).unwrap();
+        // One recent entry makes compact a FIFO barrier without compacting it.
+        assert!(!session.compact().unwrap());
+        drop(session);
+
+        let started =
+            Session::start_in(config, PathBuf::new(), None, Vec::new(), Some(&dir)).unwrap();
+        let session = started.session.unwrap();
+        session
+            .send(Prompt {
+                text: "next".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut request = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
+        let notices: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("skill_catalog_update"))
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{body}");
+        assert_eq!(notices[0]["content"], notice);
+        request
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+            ))
+            .unwrap();
+        finish_turn(&session).unwrap();
+    }
+
+    #[test]
+    fn pending_idle_notification_defers_until_session_materializes() {
+        use std::time::Duration;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let config = http_config(&format!("http://{}/v1", server.server_addr()));
+        let root = tempfile::tempdir().unwrap();
+        let dir =
+            crate::storage::SessionDir::pending(root.path(), chrono::Local::now().date_naive());
+        assert!(!dir.path().try_exists().unwrap());
+        let started =
+            Session::start_in(config, PathBuf::new(), None, Vec::new(), Some(&dir)).unwrap();
+        let session = started.session.unwrap();
+        let notice = model_notice(&["pending"], &[]);
+        session.notify_skills(notice.clone()).unwrap();
+        // FIFO barrier: the idle notification was handled without creating the
+        // pending session directory.
+        assert!(!session.compact().unwrap());
+        assert!(
+            !dir.path().try_exists().unwrap(),
+            "idle notification must not materialize the pending session"
+        );
+
+        // chat.save_chat materializes the directory before submitting. The
+        // deferred notice must flush before the incoming prompt and persist.
+        dir.writable_path().unwrap();
+        session
+            .send(Prompt {
+                text: "hello".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut request = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let notice_pos = messages
+            .iter()
+            .position(|message| message["role"] == "user" && message["content"] == notice)
+            .expect("deferred notice in request");
+        let prompt_pos = messages
+            .iter()
+            .position(|message| message["role"] == "user" && message["content"] == "hello")
+            .expect("prompt in request");
+        assert!(notice_pos < prompt_pos, "{body}");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message["content"] == notice)
+                .count(),
+            1,
+            "{body}"
+        );
+        let saved = std::fs::read_to_string(dir.path().join("context-0.jsonl")).unwrap();
+        assert!(
+            saved.contains("skill_catalog_update") && saved.contains("pending"),
+            "{saved}"
+        );
+        request
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+            ))
+            .unwrap();
+        finish_turn(&session).unwrap();
+    }
+
+    #[test]
+    fn idle_notification_journal_failure_surfaces_through_poll() {
+        use std::time::{Duration, Instant};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let config = http_config(&format!("http://{}/v1", server.server_addr()));
+        let root = tempfile::tempdir().unwrap();
+        let dir =
+            crate::storage::SessionDir::pending(root.path(), chrono::Local::now().date_naive());
+        dir.writable_path().unwrap();
+        let started =
+            Session::start_in(config, PathBuf::new(), None, Vec::new(), Some(&dir)).unwrap();
+        let session = started.session.unwrap();
+        std::fs::create_dir(dir.path().join("context-0.jsonl")).unwrap();
+        session
+            .notify_skills(model_notice(&["blocked"], &[]))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match session.poll() {
+                Ok(Some(_)) => panic!("unexpected event before journal failure"),
+                Ok(None) => {}
+                Err(error) => {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("Failed to persist skill notification"),
+                        "{error}"
+                    );
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for journal failure"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 

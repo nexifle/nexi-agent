@@ -303,6 +303,10 @@ pub struct Tools {
     pub(crate) commands: crate::commands::Registry,
     pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) steers: Arc<std::sync::Mutex<SteerQueue>>,
+    /// Pending host notices, shared with the session so each is consumed once.
+    pub(crate) notifications: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Session directory path, when attached, used to defer pending notices.
+    pub(crate) session_dir: Option<PathBuf>,
     guide: std::cell::OnceCell<String>,
     /// Guide text last delivered to the model, so a mid-session edit is sent once.
     guide_seen: std::cell::RefCell<Option<String>>,
@@ -366,6 +370,8 @@ impl Tools {
             commands: Default::default(),
             cancel: Default::default(),
             steers: Default::default(),
+            notifications: Default::default(),
+            session_dir: None,
             guide: Default::default(),
             guide_seen: Default::default(),
             revision: Default::default(),
@@ -523,6 +529,10 @@ impl Tools {
             return Vec::new();
         }
         std::mem::take(&mut state.pending)
+    }
+
+    pub(crate) fn take_notifications(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notifications.lock().unwrap())
     }
 
     pub(crate) fn finish_if_idle(&self) -> Vec<Steer> {

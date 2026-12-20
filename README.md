@@ -22,6 +22,8 @@ Run `nexi` in your project directory. Until you configure a provider, Nexi saves
 
 Type `@` to reference a file or press **Ctrl+X** to open the workspace. Press **Ctrl+D** to exit. To continue your last session, run `nexi --resume` in the same directory.
 
+Skills in `.nexi-agent/skills` or `.agents/skills` (and their home equivalents) are discovered at startup and checked live in the background about once per second. Added or removed skills show a plain chat notice and are reported to the model at its next request as a `<skill_catalog_update>` JSON name list (availability only, not automatic load or unload), without starting a turn; manual-only skills appear in chat notices but stay hidden from the model. See the [user guide](docs/guide.md#skills).
+
 ## Documentation
 
 [User guide](docs/guide.md) · [Example configuration](config.example.toml) · [MCP server configuration](mcp.example.toml)

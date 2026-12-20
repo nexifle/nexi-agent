@@ -106,6 +106,8 @@ pub enum Message {
         text: String,
         images: Vec<Image>,
     },
+    /// Harness notification rendered as a separate root user-role message.
+    Notice(String),
     Assistant(String),
     Checkpoint {
         endpoint: String,
@@ -119,6 +121,24 @@ pub enum Message {
         model: String,
         items: Vec<Value>,
     },
+}
+
+/// Move queued notices into root context without touching pending tool state.
+/// Returns whether any pending notice was ingested.
+fn ingest_notifications(tools: &Tools) -> Result<bool> {
+    let pending: Vec<_> = tools
+        .take_notifications()
+        .into_iter()
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let mut context = tools.context.borrow_mut();
+    for text in pending {
+        context.ingest_notice(text)?;
+    }
+    Ok(true)
 }
 
 impl Api {
@@ -716,7 +736,7 @@ impl Llm {
             .unwrap_or(Tristate::Auto);
         // Fresh discovery runs on the worker thread before every user turn; the
         // removed names let a stale slash invocation fail closed.
-        let removed_skills = tools.refresh_skills()?;
+        let mut removed_skills = tools.refresh_skills()?;
         let mut body = self.request(tools)?;
         self.api.thinking(&mut body, &self.settings);
         self.api.output_limit(&mut body, &self.settings);
@@ -868,12 +888,13 @@ impl Llm {
         let deliver_steers = |steers: Vec<tools::Steer>,
                               reply: Option<&Reply>,
                               keep_pending: bool,
+                              removed_skills: &mut Vec<String>,
                               progress: &mut dyn FnMut(Progress) -> Result<()>|
          -> Result<()> {
             ensure!(!tools.cancelled(), "Stopped by user");
             // A steer is user input too: discover again before its slash token
             // or skill body is resolved, and fail closed for just-removed names.
-            let removed_skills = tools.refresh_skills()?;
+            removed_skills.extend(tools.refresh_skills()?);
             let mut ids = Vec::with_capacity(steers.len());
             let mut prompts = Vec::with_capacity(steers.len());
             for steer in steers {
@@ -909,7 +930,9 @@ impl Llm {
             };
             let mut outcomes = Vec::with_capacity(skill_names.len());
             for name in skill_names {
-                if let Some(outcome) = self.apply_slash_skill(tools, &name, &removed_skills)? {
+                if let Some(outcome) =
+                    self.apply_slash_skill(tools, &name, removed_skills.as_slice())?
+                {
                     outcomes.push((name, outcome));
                 }
             }
@@ -962,7 +985,17 @@ impl Llm {
             continuation = true;
             let initial_steers = tools.take_steers();
             if !initial_steers.is_empty() {
-                deliver_steers(initial_steers, None, false, &mut progress)?;
+                deliver_steers(
+                    initial_steers,
+                    None,
+                    false,
+                    &mut removed_skills,
+                    &mut progress,
+                )?;
+                refresh_catalog(&mut body)?;
+            }
+            if ingest_notifications(tools)? {
+                removed_skills.extend(tools.refresh_skills()?);
                 refresh_catalog(&mut body)?;
             }
             tools.context.borrow_mut().project(self, tools, &mut body)?;
@@ -1052,7 +1085,7 @@ impl Llm {
                 }
                 steered.extend(tools.take_steers());
                 if !steered.is_empty() {
-                    deliver_steers(steered, None, true, &mut progress)?;
+                    deliver_steers(steered, None, true, &mut removed_skills, &mut progress)?;
                     refresh_catalog(&mut body)?;
                 }
                 continue;
@@ -1090,7 +1123,7 @@ impl Llm {
                 mail_event(mail, &mut progress)?;
                 steered.extend(tools.take_steers());
                 if !steered.is_empty() {
-                    deliver_steers(steered, None, false, &mut progress)?;
+                    deliver_steers(steered, None, false, &mut removed_skills, &mut progress)?;
                     refresh_catalog(&mut body)?;
                 }
             } else {
@@ -1106,7 +1139,13 @@ impl Llm {
                         reply.usage,
                         reply.estimated_output(),
                     )?;
-                    deliver_steers(steered, Some(&reply), false, &mut progress)?;
+                    deliver_steers(
+                        steered,
+                        Some(&reply),
+                        false,
+                        &mut removed_skills,
+                        &mut progress,
+                    )?;
                     refresh_catalog(&mut body)?;
                 } else {
                     ensure!(!tools.cancelled(), "Stopped by user");

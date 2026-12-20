@@ -129,10 +129,14 @@ fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> 
 // While a response or wizard task is in flight the loop must not block on
 // stdin: wait briefly, then return to the top so `chat.tick()` can drain the
 // async reply and repaint. `None` means "nothing readable yet".
-fn wait_input(input: &impl std::os::fd::AsFd, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+fn wait_input(
+    input: &impl std::os::fd::AsFd,
+    buffer: &mut [u8],
+    timeout: std::time::Duration,
+) -> io::Result<Option<usize>> {
     let timeout = Timespec {
-        tv_sec: 0,
-        tv_nsec: 50_000_000,
+        tv_sec: timeout.as_secs().min(i64::MAX as u64) as _,
+        tv_nsec: timeout.subsec_nanos() as _,
     };
     let mut fds = [PollFd::new(input, PollFlags::IN)];
     if poll(&mut fds, Some(&timeout))? == 0 {
@@ -512,6 +516,16 @@ fn main() -> anyhow::Result<()> {
                 chat.save_chat()?;
             }
         }
+        let (skill_chat_changed, skill_notices) = chat.drain_skill_notices();
+        if skill_chat_changed {
+            chat.save_chat()?;
+            previous_size = None;
+        }
+        for notice in skill_notices {
+            if let Some(active) = &session {
+                active.notify_skills(notice)?;
+            }
+        }
         if feedback_until.is_some_and(|end| std::time::Instant::now() >= end) {
             feedback_until = None;
             renderer.feedback = None;
@@ -562,16 +576,22 @@ fn main() -> anyhow::Result<()> {
             }
             previous_size = Some(dimensions);
         }
-        let count = if feedback_until.is_some()
+        let busy = feedback_until.is_some()
             || chat.waiting
             || chat.escape_pending()
             || chat.composer_panel_busy()
             || chat.mcp_busy()
             || chat.mention_busy()
-            || chat.skills_busy()
-            || animate_shimmer
-        {
-            wait_input(&stdin(), &mut buffer[..])?.unwrap_or_default()
+            || animate_shimmer;
+        let count = if busy {
+            wait_input(
+                &stdin(),
+                &mut buffer[..],
+                std::time::Duration::from_millis(50),
+            )?
+            .unwrap_or_default()
+        } else if let Some(timeout) = chat.skill_refresh_wait() {
+            wait_input(&stdin(), &mut buffer[..], timeout)?.unwrap_or_default()
         } else {
             rustix::io::read(stdin(), &mut buffer[..])?
         };

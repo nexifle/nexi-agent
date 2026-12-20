@@ -700,6 +700,10 @@ pub struct Chat {
     pub commands: slash::Registry,
     pub(crate) command_registry: crate::commands::Registry,
     menu: slash::Menu,
+    /// Neutral background skill notices waiting for a safe transcript point.
+    skill_chat_notices: VecDeque<String>,
+    /// Model-facing skill catalog updates drained by `main` every tick.
+    skill_model_notices: VecDeque<String>,
     /// Live configuration; replaced when the wizard saves a new one.
     pub config: Config,
     /// Configuration the wizard saved and the host has not picked up yet.

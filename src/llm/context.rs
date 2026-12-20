@@ -695,7 +695,8 @@ struct Entry {
     scope: Option<Scope>,
     aborted: bool,
     compact_before: bool,
-    // User messages are always required and their rendering depends on the API.
+    notice: bool,
+    // User messages and notices are always required and their rendering depends on the API.
     optional_cost: u64,
 }
 
@@ -719,6 +720,7 @@ pub(crate) struct Engine {
     scopes: HashMap<Scope, Index>,
     scope: Scope,
     checkpoint_at: Id,
+    notices: Vec<Id>,
     pins: Vec<Id>,
     task: String,
     recent: VecDeque<Id>,
@@ -737,6 +739,7 @@ impl Engine {
             scope: Default::default(),
             checkpoint_at: 0,
             pins: vec![],
+            notices: vec![],
             task: String::new(),
             recent: VecDeque::new(),
             pending: None,
@@ -974,8 +977,9 @@ impl Engine {
             scope,
             aborted,
             compact_before,
+            notice: matches!(message, Message::Notice(_)),
             optional_cost: match message {
-                Message::User { .. } => 0,
+                Message::User { .. } | Message::Notice(_) => 0,
                 Message::Assistant(text) => {
                     items_cost(&[json!({"role":"assistant","content":text})])
                 }
@@ -1024,6 +1028,7 @@ impl Engine {
                 self.start_checkpoint(id);
                 self.window = Default::default();
             }
+            Message::Notice(_) => self.notices.push(id),
             Message::Assistant(_) => {}
         }
         if self.entries[id - 1].compact_before {
@@ -1057,15 +1062,20 @@ impl Engine {
     // Failed turns do not enter the next prompt. Keep their IDs reserved.
     pub(super) fn abort(&mut self, start: usize) -> Result<()> {
         for entry in &mut self.entries[start..] {
-            entry.aborted = true;
+            // Notices are independent root history, not part of the failed turn.
+            if !entry.notice {
+                entry.aborted = true;
+            }
         }
         self.acknowledge();
         self.scopes.clear();
         self.checkpoint_at = 0;
         self.pins.clear();
+        self.notices.clear();
         self.recent.clear();
         self.task.clear();
-        for id in 1..=start {
+        let end = self.len();
+        for id in 1..=end {
             if !self.entries[id - 1].aborted {
                 let (message, obs) = self.read(id)?;
                 self.reduce(id, &message, &obs);
@@ -1188,6 +1198,7 @@ impl Engine {
         let (message, _) = self.read(id)?;
         Ok(match message {
             Message::User { text, images } => vec![client.api.user_message(&text, &images)],
+            Message::Notice(text) => vec![client.api.user_message(&text, &[])],
             Message::Assistant(text) => vec![json!({"role":"assistant","content":text})],
             Message::Checkpoint {
                 endpoint,
@@ -1231,6 +1242,7 @@ impl Engine {
     }
 
     fn start_checkpoint(&mut self, id: Id) {
+        self.notices.clear();
         self.recent.clear();
         self.checkpoint_at = id;
         for index in self.scopes.values_mut() {
@@ -1271,6 +1283,21 @@ impl Engine {
         self.archive_records(message, observations, false, false)
     }
 
+    /// Archive one harness notice as a root user-role message without
+    /// acknowledging pending tool calls or changing the submitted task.
+    pub(super) fn ingest_notice(&mut self, text: String) -> Result<Id> {
+        self.archive(&Message::Notice(text), &[], false, false)
+    }
+
+    /// Append idle notices and commit just them to the journal.
+    pub(crate) fn ingest_notices(&mut self, texts: impl IntoIterator<Item = String>) -> Result<()> {
+        let start = self.len();
+        for text in texts {
+            self.ingest_notice(text)?;
+        }
+        self.persist(start)
+    }
+
     pub(super) fn project(&mut self, client: &Llm, tools: &Tools, body: &mut Value) -> Result<()> {
         self.scope = (client.endpoint.to_string(), client.model.clone());
         let revision = tools.revision().load(Ordering::SeqCst);
@@ -1289,6 +1316,7 @@ impl Engine {
             .entry(self.scope.clone())
             .or_insert_with(|| Index::at_checkpoint(checkpoint_at));
         let mut roots = self.pins.clone();
+        roots.extend(self.notices.iter().copied());
         let mut prefetch = Vec::new();
         roots.extend(&index.mail);
         // Loaded skill instructions stay in the active request until the next
@@ -1668,14 +1696,14 @@ mod tests {
         )
     }
 
-    fn user(text: &str) -> Message {
+    pub(super) fn user(text: &str) -> Message {
         Message::User {
             text: text.into(),
             images: vec![],
         }
     }
 
-    fn frame(client: &Llm, tools: &Tools) -> Value {
+    pub(super) fn frame(client: &Llm, tools: &Tools) -> Value {
         let mut body = client.request(tools).unwrap();
         tools
             .context
@@ -3729,7 +3757,7 @@ mod tests {
 
 #[cfg(test)]
 mod mcp_tests {
-    use super::tests::fixture;
+    use super::tests::{fixture, frame, user};
     use super::*;
 
     const ALIAS: &str = "mcp__docs__0123456789abcdef01234567";
@@ -3843,5 +3871,109 @@ mod mcp_tests {
         let after =
             Observation::capture(&tools, ALIAS, &json!({}), false, None, 0, "call-2", false);
         assert_eq!(after.entity, ALIAS);
+    }
+
+    fn skill_notice(added: &[&str], removed: &[&str]) -> String {
+        let payload = json!({"added": added, "removed": removed});
+        format!("<skill_catalog_update>\n{payload}\n</skill_catalog_update>")
+    }
+
+    #[test]
+    fn skill_notices_render_as_separate_ordered_user_messages_without_becoming_tasks() {
+        for api in [
+            super::super::Api::ChatCompletions,
+            super::super::Api::Responses,
+        ] {
+            let (mut client, tools, _dir) = fixture();
+            client.api = api;
+            let first = skill_notice(&["alpha"], &[]);
+            let second = skill_notice(&["beta"], &["alpha"]);
+            {
+                let mut context = tools.context.borrow_mut();
+                context.ingest_notice(first.clone()).unwrap();
+                context.ingest_notice(second.clone()).unwrap();
+            }
+            let body = frame(&client, &tools);
+            let items = match api {
+                super::super::Api::ChatCompletions => body["messages"].as_array().unwrap(),
+                super::super::Api::Responses => body["input"].as_array().unwrap(),
+            };
+            let notices: Vec<_> = items
+                .iter()
+                .filter(|item| {
+                    item["role"] == "user"
+                        && item["content"]
+                            .as_str()
+                            .is_some_and(|content| content.contains("skill_catalog_update"))
+                })
+                .collect();
+            assert_eq!(notices.len(), 2, "{body}");
+            assert_eq!(notices[0]["content"].as_str(), Some(first.as_str()));
+            assert_eq!(notices[1]["content"].as_str(), Some(second.as_str()));
+            let context = tools.context.borrow();
+            assert!(context.task.is_empty());
+            assert!(context.pins.is_empty());
+            assert!(context.user_texts().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn skill_notices_survive_abort_and_resume_until_compaction() {
+        let (client, tools, dir) = fixture();
+        let path = dir.path().join("context-0.jsonl");
+        let first = skill_notice(&["alpha"], &[]);
+        let second = skill_notice(&["beta"], &["alpha"]);
+        let mut engine = Engine::new().unwrap();
+        engine.attach(&path).unwrap();
+        engine.ingest_notice(first.clone()).unwrap();
+        engine.persist(0).unwrap();
+
+        let stitched = |engine: &mut Engine| {
+            let mut body = client.request(&tools).unwrap();
+            engine.project(&client, &tools, &mut body).unwrap();
+            body
+        };
+        let body = stitched(&mut engine);
+        assert_eq!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| {
+                    message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("skill_catalog_update"))
+                })
+                .count(),
+            1,
+            "{body}"
+        );
+
+        let start = engine.len();
+        engine.ingest(&user("failed-task"), &[]).unwrap();
+        engine.ingest_notice(second.clone()).unwrap();
+        engine.abort(start).unwrap();
+        engine.persist(start).unwrap();
+        assert!(engine.task.is_empty());
+
+        let mut restored = Engine::new().unwrap();
+        restored.attach(&path).unwrap();
+        assert!(restored.task.is_empty());
+        let body = stitched(&mut restored);
+        let notices: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str())
+            .filter(|content| content.contains("skill_catalog_update"))
+            .collect();
+        assert_eq!(notices, [first.as_str(), second.as_str()], "{body}");
+        assert!(!body.to_string().contains("failed-task"), "{body}");
+        assert!(restored.user_texts().unwrap().is_empty());
+
+        restored.start_checkpoint(restored.len());
+        let body = stitched(&mut restored);
+        assert!(!body.to_string().contains("skill_catalog_update"), "{body}");
     }
 }
