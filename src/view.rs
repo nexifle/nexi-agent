@@ -5709,6 +5709,26 @@ mod tests {
             "{fb:?}"
         );
 
+        // Background shell follow-ups name their own verb and keep the command id.
+        let shell = Activity {
+            actions: vec![Action {
+                edit_ops: None,
+                at_ms: None,
+                exec: None,
+                mcp: None,
+                diff: None,
+                name: "command_output".into(),
+                target: "cmd-3".into(),
+                state: ActionState::Running,
+            }],
+            failures: 0,
+        };
+        let waiting = render_row(&shell, 0, 40, 0, ColorLevel::NoColor);
+        assert_eq!(
+            crate::team::strip_ansi(&waiting),
+            " \u{280b} Reading output cmd-3"
+        );
+
         // Grouped activity with non-tail Running action: header and succeeded/failed siblings stay static.
         let grouped = Activity {
             actions: vec![

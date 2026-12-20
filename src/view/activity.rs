@@ -310,18 +310,26 @@ fn stays_visible(action: &Action) -> bool {
 pub(super) fn action_label(action: &Action) -> &str {
     let (active, done) = match action.name.as_str() {
         "read" => ("Reading", "Read"),
+        "read_result" => ("Paging result", "Paged result"),
         "exec" => ("Running", "Ran"),
+        "command_output" => ("Reading output", "Read output"),
+        "wait_command" => ("Waiting for", "Waited for"),
+        "stop_command" => ("Stopping command", "Stopped command"),
         "write" => ("Writing", "Wrote"),
         "edit" => ("Editing", "Edited"),
+        "context_recall" => ("Recalling", "Recalled"),
+        "context_record" => ("Recording", "Recorded"),
         "spawn_agent" => ("Starting", "Started"),
         "send_message" => ("Messaging", "Messaged"),
         "stop_agent" => ("Stopping", "Stopped"),
-        "list_agents" | "list_models" => ("Listing", "Listed"),
+        "list_agents" | "list_models" | "list_commands" => ("Listing", "Listed"),
         "wait_agent" => ("Waiting for", "Checked"),
         "receive_mail" => ("Receiving", "Received"),
         "complete_agent" => ("Completing", "Completed"),
         "load_skill" => ("Loading skill", "Loaded skill"),
         "skill_cached" => ("Skill already loaded", "Skill already loaded"),
+        // MCP aliases and `toolbox` carry their own name as the target, so the
+        // generic verb is all the label needs.
         _ => ("Calling", "Called"),
     };
     match &action.state {
@@ -360,6 +368,74 @@ mod tests {
         assert_eq!(action_label(&cached), "Skill already loaded");
         let failed = action("load_skill", "demo", ActionState::Failed("Failed".into()));
         assert_eq!(action_label(&failed), "Failed");
+    }
+
+    #[test]
+    fn every_builtin_tool_reads_as_its_own_verb() {
+        // Advertised built-ins must never fall back to the generic verb that
+        // only MCP aliases and `toolbox` are supposed to use.
+        let builtin = [
+            "read",
+            "read_result",
+            "exec",
+            "list_commands",
+            "command_output",
+            "stop_command",
+            "wait_command",
+            "write",
+            "edit",
+            "context_recall",
+            "context_record",
+            "load_skill",
+            "spawn_agent",
+            "list_agents",
+            "send_message",
+            "wait_agent",
+            "list_models",
+            "stop_agent",
+        ];
+        for name in builtin {
+            let running = action(name, "target", ActionState::Running);
+            assert_ne!(action_label(&running), "Calling", "{name}");
+            let done = action(name, "target", ActionState::Succeeded);
+            assert_ne!(action_label(&done), "Called", "{name}");
+        }
+    }
+
+    #[test]
+    fn background_shell_followups_are_labelled() {
+        let labels = |name: &str, target: &str| {
+            (
+                action_label(&action(name, target, ActionState::Running)).to_owned(),
+                action_label(&action(name, target, ActionState::Succeeded)).to_owned(),
+            )
+        };
+        assert_eq!(
+            labels("list_commands", "commands"),
+            ("Listing".to_owned(), "Listed".to_owned())
+        );
+        assert_eq!(
+            labels("command_output", "cmd-3"),
+            ("Reading output".to_owned(), "Read output".to_owned())
+        );
+        assert_eq!(
+            labels("wait_command", "cmd-3"),
+            ("Waiting for".to_owned(), "Waited for".to_owned())
+        );
+        assert_eq!(
+            labels("stop_command", "cmd-3"),
+            ("Stopping command".to_owned(), "Stopped command".to_owned())
+        );
+    }
+
+    #[test]
+    fn unknown_tools_keep_the_generic_verb() {
+        for name in ["toolbox", "mcp__docs__search"] {
+            let running = action(name, "target", ActionState::Running);
+            assert_eq!(action_label(&running), "Calling", "{name}");
+            let done = action(name, "target", ActionState::Succeeded);
+            assert_eq!(action_label(&done), "Called", "{name}");
+        }
     }
 
     #[test]
