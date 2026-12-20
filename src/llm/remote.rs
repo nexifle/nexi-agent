@@ -174,6 +174,17 @@ fn collect(
     ))
 }
 
+// Slash-loaded skill guidance carries the explicit input message type and the
+// skill tag as its first bytes. Only that shape is dropped from carryover.
+fn is_skill_message(item: &Value) -> bool {
+    if item["type"] != "message" {
+        return false;
+    }
+    item["content"].as_str().is_some_and(|content| {
+        content.starts_with(&format!("<{} name=\"", super::tools::SKILL_TAG))
+    })
+}
+
 // Spend the carryover budget newest first, then restore chronological order.
 fn retain(input: impl DoubleEndedIterator<Item = Value>, mut remaining: usize) -> Vec<Value> {
     let mut items = Vec::new();
@@ -181,7 +192,10 @@ fn retain(input: impl DoubleEndedIterator<Item = Value>, mut remaining: usize) -
         if remaining == 0 {
             break;
         }
-        if item["role"] != "user" {
+        // An explicit input message is slash-loaded skill guidance. It is not
+        // carried over: the skill cache clears at the checkpoint and a later
+        // invocation reloads it once instead of duplicating the body.
+        if item["role"] != "user" || is_skill_message(&item) {
             continue;
         }
         let before = remaining;
@@ -316,6 +330,33 @@ mod tests {
         assert_eq!(
             retain(history.into_iter(), 3),
             vec![user("midd…1 tokens truncated…xxxx"), user("new")]
+        );
+    }
+
+    #[test]
+    fn skips_slash_skill_messages_without_dropping_user_text() {
+        let user = |text: &str| json!({"role":"user","content":text});
+        let skill = |name: &str| {
+            json!({
+                "type":"message",
+                "role":"user",
+                "content":format!("<skill name=\"{name}\">\nbody\n</skill>")
+            })
+        };
+        // A skill body is never retained, even when it is the newest item and
+        // the budget could keep every ordinary user message.
+        let history = [user("first"), skill("alpha"), user("middle"), skill("beta")];
+        assert_eq!(
+            retain(history.into_iter(), 1024),
+            vec![user("first"), user("middle")]
+        );
+        // Ordinary user text that merely contains a skill tag, or an explicit
+        // input message without the tag, stays intact.
+        let literal = user("<skill name=\"alpha\">\nuser text\n</skill>");
+        let explicit = json!({"type":"message","role":"user","content":"ordinary text"});
+        assert_eq!(
+            retain([literal.clone(), explicit.clone()].into_iter(), 1024),
+            vec![literal, explicit]
         );
     }
 

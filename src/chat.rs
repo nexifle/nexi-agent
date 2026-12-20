@@ -12,6 +12,7 @@ pub mod picker;
 pub mod resume;
 #[path = "chat/slash.rs"]
 mod slash;
+pub(crate) use self::slash::skill_name;
 #[path = "chat/workspace.rs"]
 pub(crate) mod workspace;
 use crate::config::Config;
@@ -1505,7 +1506,22 @@ impl Chat {
                     .map(|level| level.as_str().to_owned())
                     .or(reply.effort);
                 if !self.steers.is_empty() && self.status.is_some() {
-                    let pending = std::mem::take(&mut self.steers);
+                    let mut pending = std::mem::take(&mut self.steers);
+                    // A combined prompt exposes only its first slash token to
+                    // the backend. Keep any later skill invocation, and every
+                    // steer after it, queued for the next delivery so the
+                    // skill stays at the start of its own prompt.
+                    let split = pending
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .find(|(_, steer)| self.is_skill_invocation(&steer.draft))
+                        .map_or(pending.len(), |(index, _)| index);
+                    let mut delayed = pending.split_off(split);
+                    for steer in &mut delayed {
+                        steer.dispatched = false;
+                    }
+                    self.steers = delayed;
                     let mut prompts = Vec::with_capacity(pending.len());
                     for steer in pending {
                         prompts.push(build_prompt(&steer.draft, &steer.attachments));
@@ -1679,26 +1695,32 @@ impl Chat {
     fn submit(&mut self) {
         if self.draft.trim_start().starts_with('/') {
             if self.waiting {
-                let command = self
+                let suggestion = self
                     .suggestions()
                     .nth(self.selected_suggestion())
-                    .map_or(self.draft.trim(), |(name, _)| name);
+                    .map(|(name, _)| name);
+                let command = suggestion.unwrap_or(self.draft.trim());
+                let skill = self.is_skill_invocation(command);
                 // `/mcp` and its deep links stay available while a turn
                 // runs; everything else about the draft is validated locally
-                // by the command, so it never becomes a steer.
+                // by the command, so it never becomes a steer. Skill
+                // invocations are ordinary prompts and may steer.
                 let mcp = command == "/mcp" || self.slash_token() == Some("/mcp");
-                if !matches!(command, "/agents" | "/config" | "/exit" | "/new" | "/clear")
+                if !skill
+                    && !matches!(command, "/agents" | "/config" | "/exit" | "/new" | "/clear")
                     && self.slash_token() != Some("/config")
                     && !mcp
                 {
                     return;
                 }
             }
-            // Slash commands are not prompts: they end the browse without
-            // entering the history.
+            // Built-in commands are not prompts: they end the browse without
+            // entering the history. Skill invocations fall through and submit
+            // the draft unchanged like any other prompt.
             self.browse = None;
-            self.slash();
-            return;
+            if self.slash() {
+                return;
+            }
         }
         if self.waiting {
             if self.stopping {
@@ -1777,8 +1799,8 @@ impl Chat {
         self.sync_mention();
     }
 
-    /// Poll the active composer panel and MCP management state. Returns `true`
-    /// when the frame must be redrawn.
+    /// Poll the active composer panel, MCP management and background skill
+    /// discovery. Returns `true` when the frame must be redrawn.
     pub fn tick(&mut self) -> bool {
         let mut redraw = false;
         let mut save = None;
@@ -1804,6 +1826,7 @@ impl Chat {
             }
         }
         redraw |= self.tick_mention();
+        redraw |= self.tick_skills();
         redraw
     }
 

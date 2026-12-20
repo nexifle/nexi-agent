@@ -1435,6 +1435,11 @@ pub fn instructions_for(defaults: Option<&SubagentDefaults>) -> String {
 }
 
 impl Member {
+    /// The root conversation is the only one a user types into directly.
+    pub(crate) fn is_root(&self) -> bool {
+        self.id == 0
+    }
+
     pub(crate) fn command_owner(&self) -> String {
         self.team.0.state.lock().unwrap().path_of(self.id)
     }
@@ -1973,6 +1978,18 @@ mod tests {
         server: Server,
         chat: bool,
         _dir: tempfile::TempDir,
+    }
+
+    #[test]
+    fn only_the_root_member_is_root() {
+        let f = Fixture::new(false);
+        assert!(f.team.root().is_root());
+        let child = Member {
+            team: f.team.clone(),
+            id: 1,
+        };
+        assert!(!child.is_root());
+        f.team.close();
     }
 
     #[test]

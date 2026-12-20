@@ -139,7 +139,7 @@ Nexi automatically selects context before each request. User prompts and their i
 
 ### Agent tools
 
-Run `nexi` in the project directory with a model that supports function calls. Every model session automatically offers three [rust-agent-tool](https://crates.io/crates/rust-agent-tool) file tools, five command tools, one stored-result pager, two context tools and six team tools, including after a model switch. This works with Chat Completions and Responses, including streaming. The model decides when to call a tool. Trusted MCP servers add their own tools to the same list ([MCP tool servers](#mcp-tool-servers)); the counts above describe the built-in tools only.
+Run `nexi` in the project directory with a model that supports function calls. Every model session automatically offers three [rust-agent-tool](https://crates.io/crates/rust-agent-tool) file tools, five command tools, one stored-result pager, two context tools, a skill loader when model-visible skills are installed, and six team tools, including after a model switch. This works with Chat Completions and Responses, including streaming. The model decides when to call a tool. Trusted MCP servers add their own tools to the same list ([MCP tool servers](#mcp-tool-servers)); the counts above describe the built-in tools only.
 
 | Tool | Behavior |
 | --- | --- |
@@ -154,6 +154,7 @@ Run `nexi` in the project directory with a model that supports function calls. E
 | `read_result` | Page or search a stored tool result by `handle`. `offset` and `limit` are in bytes and pages stay on UTF-8 boundaries; `query` lists the lines that contain that literal text instead, each with the byte offset of its line, up to `max_matches` (default 50, maximum 200). The first line of every result is a JSON metadata object. |
 | `context_recall` | Retrieve an original event or a page of it by reference or indexed entity. |
 | `context_record` | Record, replace or retire an agent decision or task status with explicit evidence dependencies. |
+| `load_skill` | Load one model-visible skill's instructions by exact name, once per endpoint/model context. Repeated loads return a cached notice; manual-only skills are rejected. The tagged result includes the skill's base directory. |
 | `spawn_agent` | Start a child subagent with a short lowercase name, a task, and optional `model` and `effort` overrides (only when explicitly instructed by the user). |
 | `list_agents` | List all agents in the session with their canonical path, name, parent path, status, effective model, and effective thinking effort. |
 | `send_message` | Send a message to another agent by its canonical path (`to`). |
@@ -398,9 +399,40 @@ models = ["model-a", "model-b"]
 
 Start with `--model local/model-a` or change `default_model` at the top of the file. `models` preserves order and can also mix bare IDs with single-line inline tables for short per-model settings (see [Model settings](#model-settings)). Nexi appends `/chat/completions` to `base_url` for `chat-completions` and `/responses` for `responses`. For Bearer authentication, set `api_key_env` to the name of the environment variable holding the key. Use HTTPS for remote servers.
 
+## Skills
+
+Skills add reusable procedures to a session as `name/SKILL.md` files. `SKILL.md` is Markdown with an optional YAML frontmatter block: `description` supplies the summary shown in menus and the model catalog, and `disable-model-invocation: true` makes the skill manual-only.
+
+Nexi scans these locations in order and keeps the first match for duplicate names:
+
+1. `<project>/.nexi-agent/skills/<name>/SKILL.md`, then `<project>/.nexi-agent/<name>/SKILL.md`
+2. `<project>/.agents/skills/<name>/SKILL.md`, then `<project>/.agents/<name>/SKILL.md`
+3. `~/.nexi-agent/skills/<name>/SKILL.md`
+4. `~/.agents/skills/<name>/SKILL.md`
+5. `~/.nexi-agent/builtin-skills/<name>/SKILL.md`
+
+A minimal skill looks like this:
+
+```markdown
+---
+name: release-check
+description: Run the repository release checks.
+disable-model-invocation: true
+---
+Run `cargo test` and report any failures.
+```
+
+`name` is the conventional matching frontmatter field; discovery keys skills by directory name. `disable-model-invocation: true` makes the skill manual-only: it stays available from slash commands, is hidden from the model catalog, and `load_skill` rejects it. Omit the key or set it to `false` to let the model load it.
+
+Only direct `name/SKILL.md` entries are considered. Discovery skips symbolic links, non-regular files, hard links, empty files, metadata-only files with no instructions, binary or non-UTF-8 content, and files above 64 KiB. Each scanned directory is capped at 4096 entries, discovery returns at most 256 skills, and descriptions are whitespace-normalized and capped at 1024 characters; when metadata has no `description`, the first meaningful body line is used. Skills are discovered at startup and refreshed asynchronously (about every 0.5 seconds) while a `/` prefix is typed or the command menu is open, so new or edited skills appear without restarting. The model catalog refreshes on the next user turn, and changed files do not reset loaded skill instructions; the loaded cache clears only at compaction.
+
+Type `/name arguments` at the start of a message to invoke a skill, for example `/my-skill fix the failing test`. The skill appears in the `/` menu with its description. Its instructions are loaded once for the context as tagged guidance, while the rest of the message is sent as the prompt; only the first slash token counts, and a skill invocation is an ordinary prompt that enters history and can steer a running turn. If a skill name collides with a built-in command (for example `/name`), Nexi lists it as `/skill:name`: `/skill:name arguments` always selects the skill, while the built-in keeps its direct token. Manual-only skills remain available from slash commands.
+
+Models see every skill except manual-only ones in the `load_skill` catalog and call `load_skill` with `{"name": "<skill>"}` to load instructions on demand. The result is tagged as untrusted skill guidance and includes the skill's base directory so relative paths in the instructions resolve correctly. Within one endpoint/model context, a skill's instructions are inserted at most once: repeated `load_skill` calls and slash invocations return a short cached notice instead of duplicating the text. Compaction clears that cache and drops previously loaded skill bodies, so a skill can be loaded again once after compaction; loaded skill instructions are not carried over the boundary. Provider tool calls reject manual-only skills. `load_skill` is advertised only when at least one model-visible skill exists, while the skill guidance note in the shared instructions is omitted only when no skills are installed at all, so manual-only skills still work through slash invocations.
+
 ## Slash commands
 
-Type `/` at the start of a message to open **Commands** above the composer. Keep typing to filter the list. Use ↑ and ↓ to select, Tab to complete, Enter to run, or Esc to close the list without changing the draft. Recognized commands appear in bold green. Arguments keep the terminal text color.
+Type `/` at the start of a message to open **Commands** above the composer. Keep typing to filter the list. Use ↑ and ↓ to select, Tab to complete, Enter to run, or Esc to close the list without changing the draft. Recognized commands appear in bold green. Arguments keep the terminal text color. Discovered skills also appear here as `/name` or `/skill:name`; see [Skills](#skills).
 
 ## Settings (`/config`)
 

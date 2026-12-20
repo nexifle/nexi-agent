@@ -11,6 +11,7 @@ mod llm;
 mod markdown;
 mod mcp;
 mod session;
+mod skills;
 mod storage;
 mod tab;
 mod team;
@@ -325,6 +326,7 @@ fn main() -> anyhow::Result<()> {
     chat.model_override = start.pinned;
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
     let cwd = std::env::current_dir()?;
+    chat.attach_skill_root(&cwd);
     let mention_cache =
         std::env::home_dir().map(|home| home.join(storage::ROOT).join("file-index"));
     chat.attach_mention_workspace(&cwd, mention_cache.as_deref());
@@ -566,6 +568,7 @@ fn main() -> anyhow::Result<()> {
             || chat.composer_panel_busy()
             || chat.mcp_busy()
             || chat.mention_busy()
+            || chat.skills_busy()
             || animate_shimmer
         {
             wait_input(&stdin(), &mut buffer[..])?.unwrap_or_default()

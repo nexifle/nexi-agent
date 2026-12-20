@@ -391,6 +391,37 @@ fn set_path(body: &mut Value, path: &str, value: Value) {
     }
 }
 
+/// Outcome of one slash skill invocation before it is reported to the UI.
+enum SlashSkill {
+    Loaded,
+    Cached,
+    Failed(String),
+}
+
+/// Report one slash skill attempt: Started always precedes Finished, and a
+/// repeated load renames the finished row to `skill_cached`.
+fn emit_slash_skill(
+    progress: &mut dyn FnMut(Progress) -> Result<()>,
+    name: &str,
+    outcome: &SlashSkill,
+) -> Result<()> {
+    progress(Progress::Started {
+        edit_ops: None,
+        name: "load_skill".into(),
+        target: name.to_owned(),
+    })?;
+    let (error, name) = match outcome {
+        SlashSkill::Loaded => (None, None),
+        SlashSkill::Cached => (None, Some("skill_cached")),
+        SlashSkill::Failed(error) => (Some(error.clone()), None),
+    };
+    progress(Progress::Finished {
+        error,
+        name,
+        target: None,
+    })
+}
+
 #[derive(Clone)]
 pub struct Llm {
     http: Client,
@@ -596,6 +627,79 @@ impl Llm {
         result
     }
 
+    /// Load one slash-selected skill and archive its tagged instructions as a
+    /// scoped exchange. Only the root conversation accepts slash invocations,
+    /// so subagent mail cannot bypass manual-only loading.
+    fn apply_slash_skill(
+        &self,
+        tools: &Tools,
+        name: &str,
+        removed: &[String],
+    ) -> Result<Option<SlashSkill>> {
+        if tools
+            .member
+            .as_ref()
+            .is_some_and(|member| !member.is_root())
+        {
+            return Ok(None);
+        }
+        if !tools.has_skill(name) {
+            // A name removed by this refresh was known a moment ago: fail closed
+            // instead of sending the raw slash prompt without its skill.
+            if removed.iter().any(|gone| gone == name) {
+                let name = crate::mcp::protocol::sanitize_line(name, 64);
+                return Ok(Some(SlashSkill::Failed(format!("Unknown skill: {name}"))));
+            }
+            return Ok(None);
+        }
+        // The skill cache is per endpoint and model, so select the current
+        // scope before the context answers whether the skill is already loaded.
+        tools
+            .context
+            .borrow_mut()
+            .set_scope(self.endpoint.as_str(), &self.model);
+        match tools.load_skill(name, &[]) {
+            Ok(Some(instructions)) => {
+                let observation = context::Observation::capture(
+                    tools,
+                    "load_skill",
+                    &json!({"name": name}),
+                    false,
+                    None,
+                    tools.revision().load(std::sync::atomic::Ordering::SeqCst),
+                    "",
+                    false,
+                );
+                // Responses marks this guidance with an explicit input message
+                // type so remote compaction keeps ordinary user text but drops
+                // the body: the cache clears at the same boundary and a later
+                // invocation reloads the skill once. Chat Completions compacts
+                // locally, so the plain user item is enough.
+                let item = match self.api {
+                    Api::Responses => json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": instructions
+                    }),
+                    Api::ChatCompletions => json!({"role": "user", "content": instructions}),
+                };
+                tools.context.borrow_mut().ingest_passive(
+                    &Message::Exchange {
+                        endpoint: self.endpoint.to_string(),
+                        model: self.model.clone(),
+                        items: vec![item],
+                    },
+                    std::slice::from_ref(&observation),
+                )?;
+                Ok(Some(SlashSkill::Loaded))
+            }
+            Ok(None) => Ok(Some(SlashSkill::Cached)),
+            Err(error) => Ok(Some(SlashSkill::Failed(
+                crate::mcp::protocol::sanitize_line(&error, 200),
+            ))),
+        }
+    }
+
     fn run_turn(
         &self,
         incoming: &[Message],
@@ -610,6 +714,9 @@ impl Llm {
             .as_ref()
             .and_then(|c| c.streaming)
             .unwrap_or(Tristate::Auto);
+        // Fresh discovery runs on the worker thread before every user turn; the
+        // removed names let a stale slash invocation fail closed.
+        let removed_skills = tools.refresh_skills()?;
         let mut body = self.request(tools)?;
         self.api.thinking(&mut body, &self.settings);
         self.api.output_limit(&mut body, &self.settings);
@@ -623,7 +730,6 @@ impl Llm {
             body.as_object_mut().unwrap().remove("stream_options");
         }
         let caps = self.settings.capabilities.as_ref();
-        let prompt = tools.instructions();
         // Freeze the MCP catalog once per turn: descriptors, dispatch and
         // observations read the same snapshot, including across retries.
         tools.freeze_mcp();
@@ -637,21 +743,43 @@ impl Llm {
                 json!(tools.mcp_identity().unwrap_or_else(|| "nexi-v1".to_owned()));
         }
         let system = caps.and_then(|c| c.system_message) != Some(Tristate::Disabled);
-        if system {
-            match self.api {
-                Api::ChatCompletions => body["messages"]
-                    .as_array_mut()
-                    .context("Expected messages")?
-                    .insert(0, json!({"role":"system","content":prompt})),
-                Api::Responses => {
-                    body["instructions"] = match body.get("instructions").and_then(Value::as_str) {
-                        Some(existing) => json!(format!("{prompt}\n\n{existing}")),
-                        None => json!(prompt),
-                    };
+        let extra_instructions = body
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        // Set instructions and tool definitions once initially and again after a
+        // steer refreshes the catalog (byte-identical when unchanged).
+        let refresh_catalog = |body: &mut Value| -> Result<()> {
+            let prompt = tools.instructions();
+            if system {
+                match self.api {
+                    Api::ChatCompletions => {
+                        let messages = body["messages"]
+                            .as_array_mut()
+                            .context("Expected messages")?;
+                        if messages
+                            .first()
+                            .is_some_and(|message| message["role"] == "system")
+                        {
+                            messages[0]["content"] = json!(prompt);
+                        } else {
+                            messages.insert(0, json!({"role":"system","content":prompt}));
+                        }
+                    }
+                    Api::Responses => {
+                        let rendered = match &extra_instructions {
+                            Some(extra) => format!("{prompt}\n\n{extra}"),
+                            None => prompt.clone(),
+                        };
+                        body["instructions"] = json!(rendered);
+                    }
                 }
             }
-        }
-        body["tools"] = calls::definitions(self.api, tools, (!system).then_some(prompt.as_str()));
+            body["tools"] =
+                calls::definitions(self.api, tools, (!system).then_some(prompt.as_str()));
+            Ok(())
+        };
+        refresh_catalog(&mut body)?;
         if body["tool_choice"] == "none" {
             body["tool_choice"] = json!("auto");
         }
@@ -710,6 +838,15 @@ impl Llm {
             archive(vec![json!({"role":"user","content":update})], &[])?;
         }
         for message in incoming {
+            if let Message::User { text, .. } = message
+                && let Some(name) = crate::chat::skill_name(text)
+                && let Some(outcome) = self.apply_slash_skill(tools, name, &removed_skills)?
+            {
+                emit_slash_skill(&mut progress, name, &outcome)?;
+                if let SlashSkill::Failed(error) = outcome {
+                    bail!("Failed to load skill {name}: {error}");
+                }
+            }
             tools.context.borrow_mut().ingest(message, &[])?;
         }
         let mail_event = |mail: crate::team::Mail,
@@ -734,38 +871,73 @@ impl Llm {
                               progress: &mut dyn FnMut(Progress) -> Result<()>|
          -> Result<()> {
             ensure!(!tools.cancelled(), "Stopped by user");
+            // A steer is user input too: discover again before its slash token
+            // or skill body is resolved, and fail closed for just-removed names.
+            let removed_skills = tools.refresh_skills()?;
             let mut ids = Vec::with_capacity(steers.len());
             let mut prompts = Vec::with_capacity(steers.len());
             for steer in steers {
                 ids.push(steer.id);
                 prompts.push(steer.prompt);
             }
-            let combined = crate::chat::Prompt::combine(prompts);
-            let mut images = Vec::with_capacity(combined.images.len());
-            for path in &combined.images {
-                images.push(
-                    Image::from_bytes(&std::fs::read(path)?)
-                        .with_context(|| format!("Failed to load {}", path.display()))?,
-                );
+            let mut images = Vec::new();
+            for prompt in &prompts {
+                for path in &prompt.images {
+                    images.push(
+                        Image::from_bytes(&std::fs::read(path)?)
+                            .with_context(|| format!("Failed to load {}", path.display()))?,
+                    );
+                }
             }
+            // Inspect each steer before combining so only a prompt that opens
+            // with a skill name loads, never a later line or concatenation.
+            let skill_names: Vec<String> = prompts
+                .iter()
+                .filter_map(|prompt| crate::chat::skill_name(&prompt.text))
+                .map(str::to_owned)
+                .collect();
+            let combined = crate::chat::Prompt::combine(prompts);
             ensure!(!tools.cancelled(), "Stopped by user");
-            let mut context = tools.context.borrow_mut();
-            let ui_reply = if let Some(reply) = reply {
-                context.ingest(&Message::Assistant(reply.text.clone()), &[])?;
-                (!reply.text.is_empty()).then(|| reply.text.clone())
-            } else {
-                None
+            let ui_reply = {
+                let mut context = tools.context.borrow_mut();
+                if let Some(reply) = reply {
+                    context.ingest(&Message::Assistant(reply.text.clone()), &[])?;
+                    (!reply.text.is_empty()).then(|| reply.text.clone())
+                } else {
+                    None
+                }
             };
-            let message = Message::User {
-                text: combined.text,
-                images,
-            };
-            context.ingest_with(&message, &[], keep_pending)?;
-            drop(context);
+            let mut outcomes = Vec::with_capacity(skill_names.len());
+            for name in skill_names {
+                if let Some(outcome) = self.apply_slash_skill(tools, &name, &removed_skills)? {
+                    outcomes.push((name, outcome));
+                }
+            }
+            // An unreadable skill fails the turn before the steer is committed,
+            // so the raw slash prompt never reaches the provider alone.
+            for (name, outcome) in &outcomes {
+                if let SlashSkill::Failed(error) = outcome {
+                    emit_slash_skill(&mut *progress, name, outcome)?;
+                    bail!("Failed to load skill {name}: {error}");
+                }
+            }
+            tools.context.borrow_mut().ingest_with(
+                &Message::User {
+                    text: combined.text,
+                    images,
+                },
+                &[],
+                keep_pending,
+            )?;
             progress(Progress::Steered {
                 reply: ui_reply,
                 ids,
-            })
+            })?;
+            // Report after Steered so a finished answer is never re-committed.
+            for (name, outcome) in &outcomes {
+                emit_slash_skill(&mut *progress, name, outcome)?;
+            }
+            Ok(())
         };
         if let Some(member) = &tools.member
             && let Some(mail) = member.mail(false, false)?
@@ -791,6 +963,7 @@ impl Llm {
             let initial_steers = tools.take_steers();
             if !initial_steers.is_empty() {
                 deliver_steers(initial_steers, None, false, &mut progress)?;
+                refresh_catalog(&mut body)?;
             }
             tools.context.borrow_mut().project(self, tools, &mut body)?;
             let mut retries = 0;
@@ -880,6 +1053,7 @@ impl Llm {
                 steered.extend(tools.take_steers());
                 if !steered.is_empty() {
                     deliver_steers(steered, None, true, &mut progress)?;
+                    refresh_catalog(&mut body)?;
                 }
                 continue;
             }
@@ -917,6 +1091,7 @@ impl Llm {
                 steered.extend(tools.take_steers());
                 if !steered.is_empty() {
                     deliver_steers(steered, None, false, &mut progress)?;
+                    refresh_catalog(&mut body)?;
                 }
             } else {
                 if steered.is_empty() {
@@ -932,6 +1107,7 @@ impl Llm {
                         reply.estimated_output(),
                     )?;
                     deliver_steers(steered, Some(&reply), false, &mut progress)?;
+                    refresh_catalog(&mut body)?;
                 } else {
                     ensure!(!tools.cancelled(), "Stopped by user");
                     tools
@@ -3032,6 +3208,672 @@ thinking.mapping = {{ off = "omit", high = "deep" }}
         for secret in ["SECRET_START", "SECRET_TOOL", "SECRET_END"] {
             assert!(!rendered_events.contains(secret), "{rendered_events}");
         }
+    }
+
+    fn write_skill(root: &std::path::Path, name: &str, content: &str) {
+        let dir = root.join(".agents/skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), content).unwrap();
+    }
+
+    fn skill_client(server: &Server, api: Api) -> Llm {
+        let mut provider = bare_provider();
+        provider.api = api;
+        provider.base_url = format!("http://{}/v1", server.server_addr());
+        provider.settings.insert(
+            "test".into(),
+            crate::config::ModelSettings {
+                capabilities: Some(crate::config::Capabilities {
+                    streaming: Some(Tristate::Disabled),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        Llm::new(&provider, "test").unwrap()
+    }
+
+    fn final_reply(api: Api, text: &str) -> Value {
+        match api {
+            Api::ChatCompletions => json!({"choices":[{"message":{"content":text}}]}),
+            Api::Responses => json!({"output":[{"type":"message","content":[
+                {"type":"output_text","text":text}
+            ]}]}),
+        }
+    }
+
+    fn receive_request(server: &Server) -> (tiny_http::Request, Value) {
+        let mut request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+        (request, body)
+    }
+
+    fn user_message(text: &str) -> Message {
+        Message::User {
+            text: text.into(),
+            images: vec![],
+        }
+    }
+
+    fn steer(id: u64, text: &str) -> crate::llm::tools::Steer {
+        crate::llm::tools::Steer {
+            id,
+            prompt: crate::chat::Prompt {
+                text: text.into(),
+                images: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn slash_skill_loads_once_and_reports_duplicate_as_cached() {
+        for api in [Api::ChatCompletions, Api::Responses] {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let client = skill_client(&server, api);
+            let dir = tempfile::tempdir().unwrap();
+            write_skill(
+                dir.path(),
+                "demo",
+                "---\ndescription: Demo skill\n---\n# Demo\nDEMO-SKILL-BODY\n",
+            );
+            let mut tools = Tools::new(dir.path()).unwrap();
+            let team = crate::team::Team::new(client.clone(), dir.path().to_path_buf());
+            tools.member = Some(team.root());
+            let worker = std::thread::spawn(move || {
+                let mut events = Vec::new();
+                let mut progress = |event| {
+                    events.push(event);
+                    Ok(())
+                };
+                let first = client
+                    .turn(
+                        &[Message::User {
+                            text: "/demo first task".into(),
+                            images: vec![],
+                        }],
+                        &tools,
+                        |_, _| Ok(()),
+                        &mut progress,
+                    )
+                    .unwrap();
+                let second = client
+                    .turn(
+                        &[Message::User {
+                            text: "/demo second task".into(),
+                            images: vec![],
+                        }],
+                        &tools,
+                        |_, _| Ok(()),
+                        &mut progress,
+                    )
+                    .unwrap();
+                let loaded = tools.context.borrow().skill_loaded("demo");
+                (first.text, second.text, events, loaded)
+            });
+            let receive = || {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                (request, body)
+            };
+            let (request, first) = receive();
+            let items = match api {
+                Api::ChatCompletions => first["messages"].as_array().unwrap(),
+                Api::Responses => first["input"].as_array().unwrap(),
+            };
+            let skill_pos = items
+                .iter()
+                .position(|item| item.to_string().contains("DEMO-SKILL-BODY"))
+                .expect("skill instructions in request");
+            let prompt_pos = items
+                .iter()
+                .position(|item| item.to_string().contains("/demo first task"))
+                .expect("slash prompt in request");
+            assert!(skill_pos < prompt_pos, "{first}");
+            let skill_item = &items[skill_pos];
+            assert_eq!(skill_item["role"], "user");
+            assert!(
+                skill_item["content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("<skill name=\"demo\">")
+            );
+            match api {
+                Api::Responses => assert_eq!(skill_item["type"], "message"),
+                Api::ChatCompletions => assert!(skill_item.get("type").is_none()),
+            }
+            assert!(items[prompt_pos].get("type").is_none());
+            assert_eq!(items[prompt_pos]["content"], "/demo first task");
+            request
+                .respond(Response::from_string(final_reply(api, "one").to_string()))
+                .unwrap();
+
+            let (request, second) = receive();
+            let rendered = second.to_string();
+            assert_eq!(rendered.matches("DEMO-SKILL-BODY").count(), 1, "{second}");
+            assert!(rendered.contains("/demo second task"), "{second}");
+            request
+                .respond(Response::from_string(final_reply(api, "two").to_string()))
+                .unwrap();
+
+            let (first, second, events, loaded) = worker.join().unwrap();
+            assert_eq!((first.as_str(), second.as_str()), ("one", "two"));
+            assert!(loaded);
+            assert_eq!(events.len(), 4, "{events:?}");
+            assert!(matches!(
+                &events[0],
+                Progress::Started { name, target, .. }
+                    if name == "load_skill" && target == "demo"
+            ));
+            assert!(matches!(
+                &events[1],
+                Progress::Finished {
+                    error: None,
+                    name: None,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &events[2],
+                Progress::Started { name, target, .. }
+                    if name == "load_skill" && target == "demo"
+            ));
+            assert!(matches!(
+                &events[3],
+                Progress::Finished {
+                    error: None,
+                    name: Some("skill_cached"),
+                    ..
+                }
+            ));
+            team.close();
+        }
+    }
+
+    #[test]
+    fn embedded_or_later_line_skill_text_is_never_loaded() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let client = skill_client(&server, Api::ChatCompletions);
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(dir.path(), "demo", "# Demo\nDEMO-SKILL-BODY\n");
+        let tools = Tools::new(dir.path()).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let reply = client
+                .turn(
+                    &[
+                        Message::User {
+                            text: "please use /demo here".into(),
+                            images: vec![],
+                        },
+                        Message::User {
+                            text: "first line\n/demo later".into(),
+                            images: vec![],
+                        },
+                    ],
+                    &tools,
+                    |_, _| Ok(()),
+                    |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let loaded = tools.context.borrow().skill_loaded("demo");
+            (reply.text, events, loaded)
+        });
+        let mut request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+        let rendered = body.to_string();
+        assert!(!rendered.contains("DEMO-SKILL-BODY"), "{body}");
+        assert!(rendered.contains("please use /demo here"));
+        assert!(rendered.contains("first line\\n/demo later"));
+        request
+            .respond(Response::from_string(
+                final_reply(Api::ChatCompletions, "done").to_string(),
+            ))
+            .unwrap();
+        let (text, events, loaded) = worker.join().unwrap();
+        assert_eq!(text, "done");
+        assert!(events.is_empty(), "{events:?}");
+        assert!(!loaded);
+    }
+
+    #[test]
+    fn steer_skill_loads_before_prompt_and_reports_after_steered() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let client = skill_client(&server, Api::ChatCompletions);
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(dir.path(), "demo", "# Demo\nDEMO-SKILL-BODY\n");
+        let tools = Tools::new(dir.path()).unwrap();
+        {
+            let mut steers = tools.steers.lock().unwrap();
+            steers.pending.push(crate::llm::tools::Steer {
+                id: 7,
+                prompt: crate::chat::Prompt {
+                    text: "/demo via steer".into(),
+                    images: vec![],
+                },
+            });
+        }
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let reply = client
+                .turn(
+                    &[],
+                    &tools,
+                    |_, _| Ok(()),
+                    |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let loaded = tools.context.borrow().skill_loaded("demo");
+            (reply.text, events, loaded)
+        });
+        let mut request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+        let rendered = body.to_string();
+        assert_eq!(rendered.matches("DEMO-SKILL-BODY").count(), 1, "{body}");
+        assert!(rendered.contains("/demo via steer"), "{body}");
+        request
+            .respond(Response::from_string(
+                final_reply(Api::ChatCompletions, "done").to_string(),
+            ))
+            .unwrap();
+        let (text, events, loaded) = worker.join().unwrap();
+        assert_eq!(text, "done");
+        assert!(loaded);
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            Progress::Steered { reply: None, ids } if ids == &vec![7]
+        ));
+        assert!(matches!(
+            &events[1],
+            Progress::Started { name, target, .. }
+                if name == "load_skill" && target == "demo"
+        ));
+        assert!(matches!(
+            &events[2],
+            Progress::Finished {
+                error: None,
+                name: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn failed_slash_skill_surfaces_error_without_sending_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(dir.path(), "demo", "# Demo\nDEMO-SKILL-BODY\n");
+        let tools = Tools::new(dir.path()).unwrap();
+        std::fs::remove_file(dir.path().join(".agents/skills/demo/SKILL.md")).unwrap();
+        let client = Llm::new(&bare_provider(), "test").unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let result = client.turn(
+                &[Message::User {
+                    text: "/demo task".into(),
+                    images: vec![],
+                }],
+                &tools,
+                |_, _| Ok(()),
+                |event| {
+                    events.push(event);
+                    Ok(())
+                },
+            );
+            let loaded = tools.context.borrow().skill_loaded("demo");
+            let len = tools.context.borrow().len();
+            (
+                result.err().map(|error| error.to_string()),
+                events,
+                loaded,
+                len,
+            )
+        });
+        let (error, events, loaded, len) = worker.join().unwrap();
+        let error = error.expect("failed skill load fails the turn");
+        assert!(error.contains("Failed to load skill demo"), "{error}");
+        assert!(!error.contains('\n') && !error.chars().any(char::is_control));
+        assert!(!loaded);
+        assert_eq!(len, 0, "failed skill turn must not ingest the prompt");
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            Progress::Started { name, target, .. }
+                if name == "load_skill" && target == "demo"
+        ));
+        assert!(matches!(
+            &events[1],
+            Progress::Finished {
+                error: Some(_),
+                name: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn skills_refresh_between_turns_and_deleted_slash_fails_closed() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let client = skill_client(&server, Api::ChatCompletions);
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(
+            dir.path(),
+            "alpha",
+            "---\ndescription: Alpha one\n---\nALPHA-ONE\n",
+        );
+        let tools = Tools::new(dir.path()).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let mut progress = |event| {
+                events.push(event);
+                Ok(())
+            };
+            let first = client
+                .turn(
+                    &[user_message("/alpha first")],
+                    &tools,
+                    |_, _| Ok(()),
+                    &mut progress,
+                )
+                .unwrap();
+            let second = client
+                .turn(
+                    &[user_message("/beta second")],
+                    &tools,
+                    |_, _| Ok(()),
+                    &mut progress,
+                )
+                .unwrap();
+            let third = client.turn(
+                &[user_message("/beta third")],
+                &tools,
+                |_, _| Ok(()),
+                &mut progress,
+            );
+            let alpha_loaded = tools.context.borrow().skill_loaded("alpha");
+            let beta_loaded = tools.context.borrow().skill_loaded("beta");
+            (
+                first.text,
+                second.text,
+                third.err().map(|error| error.to_string()),
+                events,
+                alpha_loaded,
+                beta_loaded,
+            )
+        });
+        let (request, first) = receive_request(&server);
+        let rendered = first.to_string();
+        assert!(rendered.contains("- alpha: Alpha one"), "{first}");
+        assert!(rendered.contains("ALPHA-ONE"), "{first}");
+        assert!(rendered.contains("Loaded skill guidance"), "{first}");
+        request
+            .respond(Response::from_string(
+                final_reply(Api::ChatCompletions, "one").to_string(),
+            ))
+            .unwrap();
+
+        // Change priority, body, catalog and manual visibility while the turn is
+        // in flight; the next turn must re-discover without clearing the cache.
+        let priority = dir.path().join(".nexi-agent/skills/alpha");
+        std::fs::create_dir_all(&priority).unwrap();
+        std::fs::write(
+            priority.join("SKILL.md"),
+            "---\ndescription: Alpha nexi\n---\nALPHA-NEXI\n",
+        )
+        .unwrap();
+        write_skill(
+            dir.path(),
+            "beta",
+            "---\ndescription: Beta\n---\nBETA-BODY\n",
+        );
+        write_skill(
+            dir.path(),
+            "manual",
+            "---\ndescription: Manual\ndisable-model-invocation: true\n---\nMANUAL-BODY\n",
+        );
+
+        let (request, second) = receive_request(&server);
+        let tools_text = second["tools"].to_string();
+        assert!(tools_text.contains("- alpha: Alpha nexi"), "{second}");
+        assert!(tools_text.contains("- beta: Beta"), "{second}");
+        assert!(!tools_text.contains("- manual"), "{second}");
+        let rendered = second.to_string();
+        assert!(rendered.contains("Loaded skill guidance"), "{second}");
+        assert_eq!(rendered.matches("ALPHA-ONE").count(), 1, "{second}");
+        assert!(!rendered.contains("ALPHA-NEXI"), "{second}");
+        assert!(!rendered.contains("MANUAL-BODY"), "{second}");
+        assert_eq!(rendered.matches("BETA-BODY").count(), 1, "{second}");
+        assert!(rendered.contains("/beta second"), "{second}");
+        std::fs::remove_dir_all(dir.path().join(".agents/skills/beta")).unwrap();
+        request
+            .respond(Response::from_string(
+                final_reply(Api::ChatCompletions, "two").to_string(),
+            ))
+            .unwrap();
+
+        let (first, second, third, events, alpha_loaded, beta_loaded) = worker.join().unwrap();
+        assert_eq!((first.as_str(), second.as_str()), ("one", "two"));
+        let error = third.expect("deleted slash skill fails closed");
+        assert!(
+            error.contains("Failed to load skill beta") && error.contains("Unknown skill: beta"),
+            "{error}"
+        );
+        // Refresh never clears the skill cache, even after a skill is deleted.
+        assert!(alpha_loaded && beta_loaded);
+        assert_eq!(events.len(), 6, "{events:?}");
+        assert!(matches!(
+            &events[4],
+            Progress::Started { name, target, .. }
+                if name == "load_skill" && target == "beta"
+        ));
+        assert!(matches!(
+            &events[5],
+            Progress::Finished { error: Some(_), .. }
+        ));
+    }
+
+    #[test]
+    fn model_load_skill_uses_refreshed_catalog_after_turn_start() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let client = skill_client(&server, Api::ChatCompletions);
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let mut progress = |event| {
+                events.push(event);
+                Ok(())
+            };
+            let first = client
+                .turn(
+                    &[user_message("first")],
+                    &tools,
+                    |_, _| Ok(()),
+                    &mut progress,
+                )
+                .unwrap();
+            let second = client
+                .turn(
+                    &[user_message("second")],
+                    &tools,
+                    |_, _| Ok(()),
+                    &mut progress,
+                )
+                .unwrap();
+            let loaded = tools.context.borrow().skill_loaded("gamma");
+            (first.text, second.text, events, loaded)
+        });
+        let (request, first) = receive_request(&server);
+        assert!(
+            !first["tools"].to_string().contains("load_skill"),
+            "{first}"
+        );
+        assert!(
+            !first.to_string().contains("Loaded skill guidance"),
+            "{first}"
+        );
+        write_skill(
+            dir.path(),
+            "gamma",
+            "---\ndescription: Gamma\n---\nGAMMA-BODY\n",
+        );
+        write_skill(
+            dir.path(),
+            "manual",
+            "---\ndescription: Manual\ndisable-model-invocation: true\n---\nMANUAL-BODY\n",
+        );
+        request
+            .respond(Response::from_string(
+                final_reply(Api::ChatCompletions, "one").to_string(),
+            ))
+            .unwrap();
+
+        let (request, second) = receive_request(&server);
+        let tools_text = second["tools"].to_string();
+        assert!(tools_text.contains("- gamma: Gamma"), "{second}");
+        assert!(!tools_text.contains("- manual"), "{second}");
+        assert!(
+            second.to_string().contains("Loaded skill guidance"),
+            "{second}"
+        );
+        let calls = json!({"choices":[{"message":{"content":null,"tool_calls":[
+            {"id":"call-1","type":"function","function":{"name":"load_skill","arguments":r#"{"name":"gamma"}"#}},
+            {"id":"call-2","type":"function","function":{"name":"load_skill","arguments":r#"{"name":"manual"}"#}}
+        ]}}]});
+        request
+            .respond(Response::from_string(calls.to_string()))
+            .unwrap();
+
+        let (request, third) = receive_request(&server);
+        let rendered = third.to_string();
+        assert!(rendered.contains("GAMMA-BODY"), "{third}");
+        assert!(rendered.contains("manual-only"), "{third}");
+        assert!(!rendered.contains("MANUAL-BODY"), "{third}");
+        request
+            .respond(Response::from_string(
+                final_reply(Api::ChatCompletions, "two").to_string(),
+            ))
+            .unwrap();
+
+        let (first, second, events, loaded) = worker.join().unwrap();
+        assert_eq!((first.as_str(), second.as_str()), ("one", "two"));
+        assert!(loaded);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Progress::Started { name, target, .. }
+                    if name == "load_skill" && target == "gamma"
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Progress::Finished { error: Some(_), .. })),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn steer_refreshes_skills_mid_turn_and_deleted_slash_fails_closed() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let client = skill_client(&server, Api::ChatCompletions);
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let steers = tools.steers.clone();
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let result = client.turn(
+                &[user_message("start")],
+                &tools,
+                |_, _| Ok(()),
+                |event| {
+                    events.push(event);
+                    Ok(())
+                },
+            );
+            (result.err().map(|error| error.to_string()), events)
+        });
+        let (request, first) = receive_request(&server);
+        assert!(
+            !first["tools"].to_string().contains("load_skill"),
+            "{first}"
+        );
+        assert!(
+            !first.to_string().contains("Loaded skill guidance"),
+            "{first}"
+        );
+
+        write_skill(
+            dir.path(),
+            "beta",
+            "---\ndescription: Beta\n---\nBETA-BODY\n",
+        );
+        steers
+            .lock()
+            .unwrap()
+            .pending
+            .push(steer(7, "/beta via steer"));
+        request
+            .respond(Response::from_string(
+                final_reply(Api::ChatCompletions, "one").to_string(),
+            ))
+            .unwrap();
+
+        let (request, second) = receive_request(&server);
+        let tools_text = second["tools"].to_string();
+        assert!(tools_text.contains("load_skill"), "{second}");
+        assert!(tools_text.contains("- beta: Beta"), "{second}");
+        let rendered = second.to_string();
+        assert!(rendered.contains("Loaded skill guidance"), "{second}");
+        assert_eq!(rendered.matches("BETA-BODY").count(), 1, "{second}");
+        assert!(rendered.contains("/beta via steer"), "{second}");
+        std::fs::remove_dir_all(dir.path().join(".agents/skills/beta")).unwrap();
+        steers.lock().unwrap().pending.push(steer(8, "/beta late"));
+        request
+            .respond(Response::from_string(
+                final_reply(Api::ChatCompletions, "two").to_string(),
+            ))
+            .unwrap();
+
+        let (error, events) = worker.join().unwrap();
+        let error = error.expect("deleted mid-turn slash skill fails closed");
+        assert!(
+            error.contains("Failed to load skill beta") && error.contains("Unknown skill: beta"),
+            "{error}"
+        );
+        assert_eq!(events.len(), 5, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            Progress::Steered { reply: Some(text), ids }
+                if text == "one" && ids == &vec![7]
+        ));
+        assert!(matches!(
+            &events[3],
+            Progress::Started { name, target, .. }
+                if name == "load_skill" && target == "beta"
+        ));
+        assert!(matches!(
+            &events[4],
+            Progress::Finished { error: Some(_), .. }
+        ));
     }
 }
 

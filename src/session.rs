@@ -905,6 +905,7 @@ mod tests {
                         "stop_command",
                         "wait_command",
                         "read_result",
+                        "load_skill",
                         "context_recall",
                         "context_record",
                         "spawn_agent",

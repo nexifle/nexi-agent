@@ -44,7 +44,7 @@ impl Rows {
                 .actions
                 .iter()
                 .take(recent)
-                .filter(|action| action.state != ActionState::Succeeded)
+                .filter(|action| stays_visible(action))
                 .count();
         let earlier = expanded && hidden > 0;
         let mut rows = Vec::new();
@@ -58,9 +58,7 @@ impl Rows {
             let requires_attention = group
                 .actions
                 .get(index)
-                .map_or(!expanded && index + 1 == count, |action| {
-                    action.state != ActionState::Succeeded
-                });
+                .map_or(!expanded && index + 1 == count, stays_visible);
             let inspected = inspected.filter(|&(action, _)| action == index);
             if !tree
                 || requires_attention
@@ -278,6 +276,13 @@ pub(super) fn draw(
     }
 }
 
+/// Successful rows that still carry a status the user needs to see while the
+/// group is collapsed. Skill load results stay visible even when old.
+fn stays_visible(action: &Action) -> bool {
+    action.state != ActionState::Succeeded
+        || matches!(action.name.as_str(), "load_skill" | "skill_cached")
+}
+
 pub(super) fn action_label(action: &Action) -> &str {
     let (active, done) = match action.name.as_str() {
         "read" => ("Reading", "Read"),
@@ -291,6 +296,8 @@ pub(super) fn action_label(action: &Action) -> &str {
         "wait_agent" => ("Waiting for", "Checked"),
         "receive_mail" => ("Receiving", "Received"),
         "complete_agent" => ("Completing", "Completed"),
+        "load_skill" => ("Loading skill", "Loaded skill"),
+        "skill_cached" => ("Skill already loaded", "Skill already loaded"),
         _ => ("Calling", "Called"),
     };
     match &action.state {
@@ -298,5 +305,113 @@ pub(super) fn action_label(action: &Action) -> &str {
         ActionState::Failed(reason) if reason == "Interrupted" => "Stopped",
         ActionState::Failed(reason) => reason,
         ActionState::Succeeded => done,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{Action, ActionState, Activity};
+
+    fn action(name: &str, target: &str, state: ActionState) -> Action {
+        Action {
+            edit_ops: None,
+            exec: None,
+            mcp: None,
+            at_ms: None,
+            name: name.into(),
+            target: target.into(),
+            state,
+        }
+    }
+
+    #[test]
+    fn skill_labels_cover_running_loaded_and_cached_states() {
+        let mut load = action("load_skill", "demo", ActionState::Running);
+        assert_eq!(action_label(&load), "Loading skill");
+        load.state = ActionState::Succeeded;
+        assert_eq!(action_label(&load), "Loaded skill");
+        let cached = action("skill_cached", "demo", ActionState::Succeeded);
+        assert_eq!(action_label(&cached), "Skill already loaded");
+        let failed = action("load_skill", "demo", ActionState::Failed("Failed".into()));
+        assert_eq!(action_label(&failed), "Failed");
+    }
+
+    #[test]
+    fn loaded_skills_stay_visible_in_collapsed_groups() {
+        let mut actions = vec![
+            action("load_skill", "early", ActionState::Succeeded),
+            action("exec", "hidden one", ActionState::Succeeded),
+        ];
+        for i in 0..6 {
+            actions.push(action(
+                "exec",
+                &format!("later {i}"),
+                ActionState::Succeeded,
+            ));
+        }
+        actions.push(action("skill_cached", "cached", ActionState::Succeeded));
+        let group = Activity {
+            actions,
+            failures: 0,
+        };
+
+        let collapsed = Rows::new(&group, 0, false, Preference::default(), None);
+        assert!(!collapsed.expanded);
+        assert!(
+            collapsed.rows.contains(&Row::Action(0)),
+            "{:?}",
+            collapsed.rows
+        );
+        assert!(
+            collapsed.rows.contains(&Row::Action(8)),
+            "{:?}",
+            collapsed.rows
+        );
+        assert!(
+            !collapsed.rows.contains(&Row::Action(1)),
+            "{:?}",
+            collapsed.rows
+        );
+
+        // The earlier count excludes the skill rows that remain visible.
+        let expanded = Rows::new(
+            &group,
+            0,
+            false,
+            Preference {
+                expanded: Some(true),
+                earlier: false,
+            },
+            None,
+        );
+        assert!(
+            expanded.rows.contains(&Row::Earlier(3)),
+            "{:?}",
+            expanded.rows
+        );
+        assert!(expanded.rows.contains(&Row::Action(0)));
+        assert!(!expanded.rows.contains(&Row::Action(1)));
+    }
+
+    #[test]
+    fn cached_skill_row_renders_its_label() {
+        let group = Activity {
+            actions: vec![action("skill_cached", "demo", ActionState::Succeeded)],
+            failures: 0,
+        };
+        let layout = Rows::new(&group, 0, false, Preference::default(), None);
+        let mut frame = String::new();
+        draw(
+            &mut frame,
+            &group,
+            &[],
+            (&layout, 0),
+            80,
+            None,
+            shimmer::ShimmerFrame::default(),
+        );
+        let text = crate::team::strip_ansi(&frame);
+        assert!(text.contains("Skill already loaded demo"), "{text}");
     }
 }

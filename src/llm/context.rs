@@ -110,9 +110,9 @@ impl Observation {
                 "exec" if exit.is_none() => "exec",
                 "exec" => command_kind(command),
                 "context_record" => "decision",
-                "read" | "write" | "edit" | "context_recall" | "spawn_agent" | "send_message"
-                | "wait_agent" | "list_agents" | "list_models" | "stop_agent" | "list_commands"
-                | "command_output" | "stop_command" | "wait_command" => name,
+                "read" | "write" | "edit" | "context_recall" | "load_skill" | "spawn_agent"
+                | "send_message" | "wait_agent" | "list_agents" | "list_models" | "stop_agent"
+                | "list_commands" | "command_output" | "stop_command" | "wait_command" => name,
                 _ => "unknown",
             }
         };
@@ -138,6 +138,7 @@ impl Observation {
             let entity = match name {
                 "exec" => command,
                 "context_record" => args["entity"].as_str().unwrap_or_default(),
+                "load_skill" => args["name"].as_str().unwrap_or_default(),
                 _ => args["path"]
                     .as_str()
                     .or_else(|| args["command_id"].as_str())
@@ -196,6 +197,13 @@ impl Observation {
     }
 }
 
+impl Observation {
+    /// Whether this observation records a successful load of skill `name`.
+    pub(super) fn loads_skill(&self, name: &str) -> bool {
+        self.kind == "load_skill" && !self.failed && self.entity == name
+    }
+}
+
 /// Bounded single-line text for observation keys: peer-supplied names stay
 /// safe in a state row without carrying control characters.
 pub(super) fn clean_entity(raw: &str) -> String {
@@ -228,6 +236,9 @@ struct Index {
     files: HashMap<String, Id>,
     checks: HashMap<String, Vec<Id>>,
     checkpoint: std::cell::OnceCell<BTreeMap<(String, String), Value>>,
+    // First successful load per skill in this scope, cleared at every
+    // compaction boundary so a later slash invocation reloads it.
+    skills: BTreeMap<String, Id>,
     checkpoint_at: Id,
     checkpoint_revision: u64,
     changes: BTreeMap<(String, String), Option<(Id, Observation)>>,
@@ -263,10 +274,19 @@ impl Index {
         self.checkpoint_at = id;
         self.checkpoint_revision = self.revision;
         self.changes.clear();
+        self.skills.clear();
     }
 
     fn record(&mut self, id: Id, o: &Observation) {
         if o.kind == "context_recall" || (o.kind == "decision" && o.failed) {
+            return;
+        }
+        // A skill load is remembered only by its first successful event. It
+        // enters the request as a pinned event, never as a state row.
+        if o.kind == "load_skill" {
+            if !o.failed {
+                self.skills.entry(o.entity.clone()).or_insert(id);
+            }
             return;
         }
         // A workspace-wide check can be looked up for every file observed
@@ -1229,6 +1249,28 @@ impl Engine {
         }
     }
 
+    /// Select the scope whose skill cache and evidence are queried.
+    pub(crate) fn set_scope(&mut self, endpoint: &str, model: &str) {
+        self.scope = (endpoint.to_owned(), model.to_owned());
+    }
+
+    /// Whether a successful load of skill `name` is active in this scope.
+    pub(crate) fn skill_loaded(&self, name: &str) -> bool {
+        self.scopes
+            .get(&self.scope)
+            .is_some_and(|index| index.skills.contains_key(name))
+    }
+
+    /// Archive a harness exchange, such as slash-loaded skill instructions,
+    /// with its observation without disturbing a pending tool reply.
+    pub(super) fn ingest_passive(
+        &mut self,
+        message: &Message,
+        observations: &[Observation],
+    ) -> Result<Id> {
+        self.archive_records(message, observations, false, false)
+    }
+
     pub(super) fn project(&mut self, client: &Llm, tools: &Tools, body: &mut Value) -> Result<()> {
         self.scope = (client.endpoint.to_string(), client.model.clone());
         let revision = tools.revision().load(Ordering::SeqCst);
@@ -1249,6 +1291,9 @@ impl Engine {
         let mut roots = self.pins.clone();
         let mut prefetch = Vec::new();
         roots.extend(&index.mail);
+        // Loaded skill instructions stay in the active request until the next
+        // compaction boundary clears the cache.
+        roots.extend(index.skills.values().copied());
         for word in words(&self.task) {
             if let Some(id) = event_id(word) {
                 roots.push(id);
@@ -3405,6 +3450,280 @@ mod tests {
         );
         assert_eq!(stopped.kind, "stop_agent");
         assert_eq!(stopped.entity, "supervisor/lead/worker");
+    }
+
+    fn skill_exchange(client: &Llm, name: &str, body: &str) -> Message {
+        let content = format!("<skill name=\"{name}\">\n{body}\n</skill>");
+        let item = match super::super::Api::Responses {
+            _ if client.api == super::super::Api::Responses => {
+                json!({"type":"message","role":"user","content":content})
+            }
+            _ => json!({"role":"user","content":content}),
+        };
+        Message::Exchange {
+            endpoint: client.endpoint.to_string(),
+            model: client.model.clone(),
+            items: vec![item],
+        }
+    }
+
+    fn skill_observation(tools: &Tools, name: &str, failed: bool) -> Observation {
+        Observation::capture(
+            tools,
+            "load_skill",
+            &json!({"name": name}),
+            failed,
+            None,
+            tools.revision().load(Ordering::SeqCst),
+            "",
+            false,
+        )
+    }
+
+    #[test]
+    fn skill_observations_record_only_the_first_success_and_never_failures() {
+        let (_client, tools, _dir) = fixture();
+        let first = skill_observation(&tools, "alpha", false);
+        assert_eq!(first.kind, "load_skill");
+        assert_eq!(first.entity, "alpha");
+        assert!(first.loads_skill("alpha"));
+        assert!(!first.loads_skill("beta"));
+        // Only the skill name identifies the load, even with decoy fields.
+        let poisoned = Observation::capture(
+            &tools,
+            "load_skill",
+            &json!({"name":"alpha","path":"bar","to":"baz"}),
+            false,
+            None,
+            0,
+            "call-1",
+            false,
+        );
+        assert_eq!(poisoned.entity, "alpha");
+        assert!(poisoned.loads_skill("alpha"));
+        assert!(!poisoned.loads_skill("bar"));
+        let failed = skill_observation(&tools, "beta", true);
+        assert!(!failed.loads_skill("beta"));
+        let mut index = Index::default();
+        index.record(4, &first);
+        index.record(5, &skill_observation(&tools, "alpha", false));
+        index.record(6, &skill_observation(&tools, "beta", false));
+        index.record(7, &failed);
+        assert_eq!(index.skills.get("alpha"), Some(&4));
+        assert_eq!(index.skills.get("beta"), Some(&6));
+        assert!(index.live.is_empty());
+        assert!(index.versions.is_empty());
+        // A failed load never loads, even as the only evidence.
+        let mut failed_index = Index::default();
+        failed_index.record(1, &failed);
+        assert!(failed_index.skills.is_empty());
+    }
+
+    #[test]
+    fn skill_cache_is_scoped_and_pinned_during_projection() {
+        let (mut client, tools, _dir) = fixture();
+        let mut engine = tools.context.borrow_mut();
+        engine.set_scope(client.endpoint.as_str(), &client.model);
+        assert!(!engine.skill_loaded("alpha"));
+        let obs = skill_observation(&tools, "alpha", false);
+        let id = engine
+            .ingest_passive(
+                &skill_exchange(&client, "alpha", "SKILL-ALPHA-BODY"),
+                &[obs],
+            )
+            .unwrap();
+        assert!(engine.skill_loaded("alpha"));
+        let scope = (client.endpoint.to_string(), client.model.clone());
+        assert_eq!(engine.scopes[&scope].skills.get("alpha"), Some(&id));
+        engine.set_scope(client.endpoint.as_str(), "other");
+        assert!(!engine.skill_loaded("alpha"));
+        engine.set_scope(client.endpoint.as_str(), &client.model);
+        engine.ingest(&user("use the skill"), &[]).unwrap();
+        for n in 0..40 {
+            engine
+                .ingest(
+                    &Message::Assistant(format!("noise-{n:02} {}", "x".repeat(800))),
+                    &[],
+                )
+                .unwrap();
+        }
+        drop(engine);
+        client.settings.max_input_tokens = NonZeroU64::new(4000);
+        let projected = frame(&client, &tools).to_string();
+        assert_eq!(
+            projected.matches("SKILL-ALPHA-BODY").count(),
+            1,
+            "{projected}"
+        );
+        assert!(projected.contains("use the skill"));
+        assert!(projected.contains("noise-39"));
+        assert!(!projected.contains("noise-00"));
+        assert!(tools.context.borrow().skill_loaded("alpha"));
+    }
+
+    #[test]
+    fn skill_cache_clears_at_compaction_and_rolls_back_with_failed_turns() {
+        let (client, tools, dir) = fixture();
+        let path = dir.path().join("journal");
+        let mut engine = Engine::new().unwrap();
+        engine.attach(&path).unwrap();
+        engine.set_scope(client.endpoint.as_str(), &client.model);
+        let obs = skill_observation(&tools, "alpha", false);
+        let first = engine
+            .ingest_passive(
+                &skill_exchange(&client, "alpha", "SKILL-ALPHA-BODY"),
+                &[obs],
+            )
+            .unwrap();
+        assert_eq!(first, 1);
+        assert!(engine.skill_loaded("alpha"));
+        engine.ingest(&user("question"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("answer".into()), &[])
+            .unwrap();
+        engine.persist(0).unwrap();
+
+        // Resume replays the journal through reduce.
+        let mut restored = Engine::new().unwrap();
+        restored.attach(&path).unwrap();
+        restored.set_scope(client.endpoint.as_str(), &client.model);
+        assert!(restored.skill_loaded("alpha"));
+
+        // Rolling back a failed turn drops only that turn's skill.
+        let start = restored.len();
+        let beta = skill_observation(&tools, "beta", false);
+        restored
+            .ingest_passive(&skill_exchange(&client, "beta", "SKILL-BETA-BODY"), &[beta])
+            .unwrap();
+        assert!(restored.skill_loaded("beta"));
+        restored.abort(start).unwrap();
+        assert!(restored.skill_loaded("alpha"));
+        assert!(!restored.skill_loaded("beta"));
+
+        // Aborting to the visible end replays earlier loads.
+        let len = restored.len();
+        restored.abort(len).unwrap();
+        assert!(restored.skill_loaded("alpha"));
+
+        // Automatic compaction replaces history and clears the cache.
+        restored
+            .ingest(
+                &Message::Checkpoint {
+                    endpoint: client.endpoint.to_string(),
+                    model: client.model.clone(),
+                    items: vec![json!({"role":"user","content":"summary"})],
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(!restored.skill_loaded("alpha"));
+
+        // A later slash invocation records a fresh event.
+        let again = skill_observation(&tools, "alpha", false);
+        let reloaded = restored
+            .ingest_passive(
+                &skill_exchange(&client, "alpha", "SKILL-ALPHA-BODY"),
+                &[again],
+            )
+            .unwrap();
+        assert!(restored.skill_loaded("alpha"));
+        let scope = (client.endpoint.to_string(), client.model.clone());
+        assert_eq!(restored.scopes[&scope].skills.get("alpha"), Some(&reloaded));
+        assert!(reloaded > first);
+    }
+
+    #[test]
+    fn manual_compaction_boundary_clears_skill_on_restore_and_later_load_resumes() {
+        let (client, tools, dir) = fixture();
+        let path = dir.path().join("journal");
+        let mut engine = Engine::new().unwrap();
+        engine.attach(&path).unwrap();
+        engine.set_scope(client.endpoint.as_str(), &client.model);
+        let obs = skill_observation(&tools, "alpha", false);
+        engine
+            .ingest_passive(
+                &skill_exchange(&client, "alpha", "SKILL-ALPHA-BODY"),
+                &[obs],
+            )
+            .unwrap();
+        engine.ingest(&user("turn"), &[]).unwrap();
+        engine
+            .ingest(&Message::Assistant("answer".into()), &[])
+            .unwrap();
+        engine.persist(0).unwrap();
+        assert!(engine.skill_loaded("alpha"));
+        assert!(engine.compact().unwrap());
+        assert!(!engine.skill_loaded("alpha"));
+
+        // Restoring the manual boundary must not resurrect the old load.
+        let mut restored = Engine::new().unwrap();
+        restored.attach(&path).unwrap();
+        restored.set_scope(client.endpoint.as_str(), &client.model);
+        assert!(!restored.skill_loaded("alpha"));
+
+        // A reload after the boundary persists and survives the next resume.
+        let start = restored.len();
+        let again = skill_observation(&tools, "alpha", false);
+        restored
+            .ingest_passive(
+                &skill_exchange(&client, "alpha", "RELOADED-ALPHA"),
+                &[again],
+            )
+            .unwrap();
+        assert!(restored.skill_loaded("alpha"));
+        restored.persist(start).unwrap();
+
+        let mut latest = Engine::new().unwrap();
+        latest.attach(&path).unwrap();
+        latest.set_scope(client.endpoint.as_str(), &client.model);
+        assert!(latest.skill_loaded("alpha"));
+    }
+
+    #[test]
+    fn skill_exchange_does_not_disturb_pending_tool_calls() {
+        let (client, tools, _dir) = fixture();
+        let pending = Observation::capture(
+            &tools,
+            "read",
+            &json!({"path":"node"}),
+            false,
+            None,
+            0,
+            "call-1",
+            false,
+        );
+        let mut engine = tools.context.borrow_mut();
+        engine.set_scope(client.endpoint.as_str(), &client.model);
+        let id = engine
+            .ingest(
+                &Message::Exchange {
+                    endpoint: client.endpoint.to_string(),
+                    model: client.model.clone(),
+                    items: vec![
+                        json!({"role":"assistant","tool_calls":[{
+                            "id":"call-1","type":"function",
+                            "function":{"name":"read","arguments":"{}"}
+                        }]}),
+                        json!({"role":"tool","tool_call_id":"call-1","content":"NODE-DATA"}),
+                    ],
+                },
+                &[pending],
+            )
+            .unwrap();
+        assert_eq!(engine.pending, Some(id));
+        let skill = skill_observation(&tools, "alpha", false);
+        engine
+            .ingest_passive(
+                &skill_exchange(&client, "alpha", "SKILL-ALPHA-BODY"),
+                &[skill],
+            )
+            .unwrap();
+        assert!(engine.skill_loaded("alpha"));
+        assert_eq!(engine.pending, Some(id));
+        drop(engine);
+        let projected = frame(&client, &tools).to_string();
+        assert!(projected.contains("NODE-DATA"));
+        assert!(projected.contains("SKILL-ALPHA-BODY"));
     }
 }
 

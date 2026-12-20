@@ -1,10 +1,11 @@
 //! Assemble a complete provider turn before allowing any side effects.
 use super::{
     Api, context,
-    tools::{Executed, MailOutcome, Tools},
+    tools::{Executed, MailOutcome, Tools, skill_cached_message, skill_name_from_args},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use rust_agent_tool::ToolSpec;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
@@ -259,6 +260,7 @@ fn target_spec(name: &str) -> TargetSpec {
         "read_result" => TargetSpec::Field("handle"),
         "spawn_agent" => TargetSpec::Field("name"),
         "send_message" | "stop_agent" => TargetSpec::Field("to"),
+        "load_skill" => TargetSpec::Field("name"),
         "list_agents" | "wait_agent" => TargetSpec::Literal("team"),
         "list_models" => TargetSpec::Literal("models"),
         _ => TargetSpec::Field("path"),
@@ -809,14 +811,29 @@ impl Calls {
                 }
             }
             let mcp_started_at = mcp_call.then(std::time::Instant::now);
-            let executed = match prepared.next().flatten() {
-                Some(source) => Executed {
-                    output: tools.finish_read(&call.id, args.clone(), source),
-                    exit: None,
-                    mail: None,
-                    attempted: false,
-                },
-                None => tools.execute(&call.id, &call.name, &call.arguments, index),
+            let mut skill_cached = false;
+            let executed = if call.name == "load_skill" {
+                match skill_name_from_args(&args) {
+                    Ok(skill) => match tools.load_skill_model(skill, &observations) {
+                        Ok(Some(text)) => Executed::text(text),
+                        Ok(None) => {
+                            skill_cached = true;
+                            Executed::text(skill_cached_message(skill))
+                        }
+                        Err(error) => Executed::error(error),
+                    },
+                    Err(error) => Executed::error(error),
+                }
+            } else {
+                match prepared.next().flatten() {
+                    Some(source) => Executed {
+                        output: tools.finish_read(&call.id, args.clone(), source),
+                        exit: None,
+                        mail: None,
+                        attempted: false,
+                    },
+                    None => tools.execute(&call.id, &call.name, &call.arguments, index),
+                }
             };
             let (result, exit, mail) = (executed.output, executed.exit, executed.mail);
             // One central cap bounds every model-facing result before the
@@ -861,6 +878,8 @@ impl Calls {
             });
             let (name, target) = if error.is_some() {
                 (None, None)
+            } else if skill_cached {
+                (Some("skill_cached"), None)
             } else {
                 match mail {
                     Some(MailOutcome::Received(summary)) => (Some("receive_mail"), Some(summary)),
@@ -929,22 +948,26 @@ Choose the smallest operation:
 {"op":"compose","range":[2,5],"parts":[{"ref":[4,5]},{"text":"run();\n"},{"ref":[2,3]}]}
 Keep targets disjoint. Each insert/copy point must be unique and outside other targets including boundaries ([2,5] excludes after 1 through 5). Merge touching insertions using wrap or compose.
 Specify newline for mixed endings when wrapping. Nonconflicting edits rebase by default. On conflict reread and revise. Omit include_diff unless needed."#;
+fn spec_definition(spec: &ToolSpec) -> Value {
+    let description = if spec.name() == "edit" {
+        EDIT_DESCRIPTION
+    } else {
+        spec.description()
+    };
+    json!({
+        "name":spec.name(),
+        "description":description,
+        "parameters":spec.input_schema()
+    })
+}
+
 pub(super) fn definitions(api: Api, tools: &Tools, fallback: Option<&str>) -> Value {
+    let skill = tools.skill_spec();
     Value::Array(
         tools
             .specs()
-            .map(|spec| {
-                let description = if spec.name() == "edit" {
-                    EDIT_DESCRIPTION
-                } else {
-                    spec.description()
-                };
-                json!({
-                    "name":spec.name(),
-                    "description":description,
-                    "parameters":spec.input_schema()
-                })
-            })
+            .map(spec_definition)
+            .chain(skill.iter().map(spec_definition))
             .chain(context::definitions())
             .chain(tools.member.iter().flat_map(|member| {
                 let defaults = member.subagent_defaults();
@@ -2491,5 +2514,309 @@ mod mcp_tests {
             format_duration(std::time::Duration::from_millis(1500)),
             "1.5s"
         );
+    }
+}
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+
+    fn write_skill(root: &std::path::Path, name: &str, content: &str) {
+        let dir = root.join(".agents/skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), content).unwrap();
+    }
+
+    fn run_load_skill(
+        tools: &Tools,
+        calls_in: &[(&str, &str)],
+    ) -> (Vec<Progress>, Vec<context::Observation>, Value) {
+        let mut calls = Calls::default();
+        for (id, arguments) in calls_in {
+            calls.finished_item(&json!({
+                "type": "function_call",
+                "call_id": id,
+                "name": "load_skill",
+                "arguments": arguments
+            }));
+        }
+        let mut body = json!({"input": []});
+        let mut events = Vec::new();
+        let (observations, steered) = calls
+            .run(Api::Responses, tools, &mut body, "", false, |event| {
+                events.push(event);
+                Ok(())
+            })
+            .unwrap();
+        assert!(steered.is_empty());
+        (events, observations, body)
+    }
+
+    fn output_for<'a>(body: &'a Value, call_id: &str) -> &'a str {
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
+            .expect("tool output")["output"]
+            .as_str()
+            .unwrap()
+    }
+
+    #[test]
+    fn load_skill_progress_and_dedup_across_batch_and_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_skill(
+            &root,
+            "demo",
+            "---\ndescription: Demo skill\n---\n# Demo\n\nFollow these steps.\n",
+        );
+        write_skill(
+            &root,
+            "manual",
+            "---\ndescription: Manual skill\ndisable-model-invocation: true\n---\n# Manual\n",
+        );
+        let tools = Tools::new(&root).unwrap();
+        let (events, observations, body) = run_load_skill(
+            &tools,
+            &[
+                ("c1", r#"{"name":"demo"}"#),
+                ("c2", r#"{"name":"demo"}"#),
+                ("c3", r#"{"name":"manual"}"#),
+                ("c4", r#"{"name":"missing"}"#),
+            ],
+        );
+        assert_eq!(events.len(), 8);
+        assert_eq!(
+            events[0],
+            Progress::Started {
+                edit_ops: None,
+                name: "load_skill".into(),
+                target: "demo".into(),
+            }
+        );
+        assert_eq!(
+            events[1],
+            Progress::Finished {
+                error: None,
+                name: None,
+                target: None,
+            }
+        );
+        let first = output_for(&body, "c1");
+        assert!(first.starts_with("<skill name=\"demo\">\n"), "{first}");
+        assert!(first.contains("Base directory for this skill:"), "{first}");
+        assert!(first.contains("Follow these steps."), "{first}");
+        assert_eq!(
+            events[2],
+            Progress::Started {
+                edit_ops: None,
+                name: "load_skill".into(),
+                target: "demo".into(),
+            }
+        );
+        assert_eq!(
+            events[3],
+            Progress::Finished {
+                error: None,
+                name: Some("skill_cached"),
+                target: None,
+            }
+        );
+        let cached = output_for(&body, "c2");
+        assert!(cached.contains("already loaded"), "{cached}");
+        assert!(!cached.contains("<skill"), "{cached}");
+        assert_eq!(
+            events[5],
+            Progress::Finished {
+                error: Some("Failed".into()),
+                name: None,
+                target: None,
+            }
+        );
+        assert!(output_for(&body, "c3").contains("manual-only"));
+        assert_eq!(
+            events[7],
+            Progress::Finished {
+                error: Some("Failed".into()),
+                name: None,
+                target: None,
+            }
+        );
+        assert!(output_for(&body, "c4").contains("Unknown skill: missing"));
+
+        assert_eq!(observations.len(), 4);
+        let first_obs = serde_json::to_value(&observations[0]).unwrap();
+        assert_eq!(first_obs["kind"], "load_skill");
+        assert_eq!(first_obs["entity"], "demo");
+        assert_eq!(first_obs["failed"], false);
+        let cached_obs = serde_json::to_value(&observations[1]).unwrap();
+        assert_eq!(cached_obs["kind"], "load_skill");
+        assert_eq!(cached_obs["failed"], false);
+        assert!(!observations[2].loads_skill("manual"));
+
+        // Archive the batch so the context engine remembers the successful load;
+        // the next provider round must see a cached duplicate, not new instructions.
+        tools
+            .context
+            .borrow_mut()
+            .set_scope("http://example/v1", "m");
+        let exchange = crate::llm::Message::Exchange {
+            endpoint: "http://example/v1".into(),
+            model: "m".into(),
+            items: body["input"].as_array().unwrap().clone(),
+        };
+        tools
+            .context
+            .borrow_mut()
+            .ingest_passive(&exchange, &observations)
+            .unwrap();
+        let (events, observations, body) = run_load_skill(&tools, &[("c5", r#"{"name":"demo"}"#)]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1],
+            Progress::Finished {
+                error: None,
+                name: Some("skill_cached"),
+                target: None,
+            }
+        );
+        let cached = output_for(&body, "c5");
+        assert!(cached.contains("already loaded"), "{cached}");
+        assert!(!cached.contains("<skill"), "{cached}");
+        assert_eq!(observations.len(), 1);
+        assert!(observations[0].loads_skill("demo"));
+
+        // Duplicate observations are recorded without replacing the original load.
+        let duplicate = crate::llm::Message::Exchange {
+            endpoint: "http://example/v1".into(),
+            model: "m".into(),
+            items: body["input"].as_array().unwrap().clone(),
+        };
+        tools
+            .context
+            .borrow_mut()
+            .ingest_passive(&duplicate, &observations)
+            .unwrap();
+        assert!(tools.load_skill("demo", &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn load_skill_definition_advertises_the_catalog_for_both_apis() {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(
+            dir.path(),
+            "alpha",
+            "---\ndescription: Alpha helper\n---\nbody\n",
+        );
+        write_skill(
+            dir.path(),
+            "hidden",
+            "---\ndescription: Hidden helper\ndisable-model-invocation: true\n---\nbody\n",
+        );
+        let tools = Tools::new(dir.path()).unwrap();
+        for api in [Api::ChatCompletions, Api::Responses] {
+            let specs = definitions(api, &tools, None);
+            let found = specs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|spec| {
+                    let function = spec.get("function").unwrap_or(spec);
+                    function["name"] == "load_skill"
+                })
+                .expect("load_skill advertised");
+            let function = found.get("function").unwrap_or(found);
+            let description = function["description"].as_str().unwrap();
+            assert!(
+                description.contains("- alpha: Alpha helper"),
+                "{description}"
+            );
+            assert!(!description.contains("hidden"));
+            assert!(description.contains("untrusted"));
+            assert!(description.contains("subordinate"));
+            let schema = &function["parameters"];
+            assert_eq!(schema["required"], json!(["name"]));
+            assert_eq!(schema["properties"]["name"]["type"], "string");
+            assert_eq!(schema["additionalProperties"], false);
+        }
+    }
+
+    #[test]
+    fn load_skill_rejects_extra_arguments_and_spoofed_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(
+            dir.path(),
+            "demo",
+            "---\ndescription: Demo skill\n---\n# Demo\n",
+        );
+        let tools = Tools::new(dir.path()).unwrap();
+        let (events, observations, body) =
+            run_load_skill(&tools, &[("c1", r#"{"name":"demo","path":"spoof"}"#)]);
+        assert_eq!(
+            events[1],
+            Progress::Finished {
+                error: Some("Failed".into()),
+                name: None,
+                target: None,
+            }
+        );
+        assert!(output_for(&body, "c1").contains("Expected only a `name` argument"));
+        let observation = serde_json::to_value(&observations[0]).unwrap();
+        assert_eq!(observation["failed"], true);
+        assert!(!observations[0].loads_skill("spoof"));
+        assert!(!observations[0].loads_skill("demo"));
+        // The rejection did not consume the skill; a proper call still loads it.
+        let (_, _, body) = run_load_skill(&tools, &[("c2", r#"{"name":"demo"}"#)]);
+        assert!(output_for(&body, "c2").starts_with("<skill name=\"demo\">\n"));
+    }
+
+    #[test]
+    fn load_skill_results_use_the_central_cap_and_duplicates_stay_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let body = "Follow these detailed steps.\n".repeat(400);
+        write_skill(
+            &root,
+            "large",
+            &format!("---\ndescription: Large skill\n---\n{body}"),
+        );
+        let session =
+            crate::storage::SessionDir::pending(root.as_path(), chrono::Local::now().date_naive());
+        let tools = Tools::new(&root).unwrap();
+        tools.results.attach(&session).unwrap();
+        tools.results.set_limit(4096);
+        let (events, _, body) = run_load_skill(
+            &tools,
+            &[("c1", r#"{"name":"large"}"#), ("c2", r#"{"name":"large"}"#)],
+        );
+        assert_eq!(
+            events[3],
+            Progress::Finished {
+                error: None,
+                name: Some("skill_cached"),
+                target: None,
+            }
+        );
+        let first = output_for(&body, "c1");
+        assert!(first.len() <= 4096, "{}", first.len());
+        assert!(
+            first.contains("... [tool result truncated for load_skill: omitted "),
+            "{first}"
+        );
+        let handle = first
+            .rsplit_once("saved as handle \"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(handle, _)| handle.to_owned())
+            .expect("handle footer");
+        let stored = session.path().join("tool-results").join(&handle);
+        let full = std::fs::read_to_string(stored).unwrap();
+        assert!(full.starts_with("<skill name=\"large\">\n"), "{full}");
+        assert!(full.contains("Follow these detailed steps."));
+        let cached = output_for(&body, "c2");
+        assert!(cached.len() < 256, "{}", cached.len());
+        assert!(cached.contains("already loaded"), "{cached}");
+        assert!(!cached.contains("saved as handle"), "{cached}");
     }
 }

@@ -14,6 +14,8 @@ mod markdown;
 mod mcp;
 #[path = "../src/session.rs"]
 mod session;
+#[path = "../src/skills.rs"]
+mod skills;
 #[path = "../src/storage.rs"]
 mod storage;
 #[path = "../src/team.rs"]

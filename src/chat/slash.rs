@@ -1,18 +1,39 @@
 //! One registry for command discovery, completion, highlighting and dispatch.
 use super::{Chat, ComposerPanel, SessionAction};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+use std::time::{Duration, Instant};
+
+const SKILL_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 
 struct Entry {
     description: String,
-    run: fn(&mut Chat),
+    run: Option<fn(&mut Chat)>,
 }
 
-pub struct Registry(BTreeMap<String, Entry>);
+#[derive(Default)]
+pub(super) struct SkillRefresh {
+    job: Option<Receiver<BTreeMap<String, crate::skills::Skill>>>,
+    next_scan: Option<Instant>,
+    open: bool,
+}
+
+pub struct Registry {
+    entries: BTreeMap<String, Entry>,
+    skill_root: Option<PathBuf>,
+    refresh: SkillRefresh,
+}
 
 impl Default for Registry {
     fn default() -> Self {
-        let mut commands = Self(BTreeMap::new());
+        let mut commands = Self {
+            entries: BTreeMap::new(),
+            skill_root: None,
+            refresh: SkillRefresh::default(),
+        };
         commands.register(
             "/effort",
             "Adjust thinking effort for the active model",
@@ -83,20 +104,55 @@ impl Default for Registry {
     }
 }
 
+static BUILTINS: LazyLock<BTreeSet<String>> =
+    LazyLock::new(|| Registry::default().entries.into_keys().collect());
+
 impl Registry {
     // A new command cannot shadow an existing one or inject terminal escapes.
     pub fn register(&mut self, name: &str, description: &str, run: fn(&mut Chat)) -> bool {
+        self.insert(name, description, Some(run))
+    }
+
+    fn insert(&mut self, name: &str, description: &str, run: Option<fn(&mut Chat)>) -> bool {
         if !name.starts_with('/')
             || name.len() == 1
             || name.chars().any(|c| c.is_whitespace() || c.is_control())
-            || self.0.contains_key(name)
+            || self.entries.contains_key(name)
         {
             return false;
         }
         let description = super::clean(description).replace('\n', " ");
-        self.0.insert(name.to_owned(), Entry { description, run });
+        self.entries
+            .insert(name.to_owned(), Entry { description, run });
         true
     }
+
+    fn is_skill(&self, token: &str) -> bool {
+        self.entries
+            .get(token)
+            .is_some_and(|entry| entry.run.is_none())
+    }
+
+    fn has_command(&self, token: &str) -> bool {
+        self.entries
+            .get(token)
+            .is_some_and(|entry| entry.run.is_some())
+    }
+}
+
+/// The skill a slash input invokes, or `None` for text, empty input and
+/// built-in commands. A `/skill:name` fallback always names a skill, even when
+/// `/name` is a built-in command that shadows it.
+pub(crate) fn skill_name(text: &str) -> Option<&str> {
+    let token = text.split_whitespace().next()?;
+    let name = token.strip_prefix('/')?;
+    if let Some(name) = name.strip_prefix("skill:") {
+        return (!name.is_empty()).then_some(name);
+    }
+    if name.is_empty() || BUILTINS.contains(token) {
+        return None;
+    }
+    Some(name)
 }
 
 #[derive(Default)]
@@ -104,8 +160,186 @@ pub(super) struct Menu {
     pub(super) selected: usize,
     pub(super) dismissed: bool,
 }
-
 impl Chat {
+    /// Discovers the project skills available to this session and remembers
+    /// `root` for background refreshes. Tests and hosts without a workspace
+    /// never call this, so a test process does not pick up the repository's own
+    /// `.agents` skills.
+    pub fn attach_skill_root(&mut self, root: &Path) {
+        self.commands.skill_root = Some(root.to_path_buf());
+        self.commands.refresh.open = false;
+        self.commands.refresh.next_scan = None;
+        self.apply_discovered_skills(crate::skills::discover(root));
+    }
+
+    /// Whether the slash popup owns the draft right now, including when no
+    /// entry matches yet.
+    pub(super) fn slash_menu_active(&self) -> bool {
+        let prefix = self.draft.trim_start();
+        !self.menu.dismissed
+            && self.composer_panel.is_none()
+            && self.cursor == self.draft.len()
+            && prefix.starts_with('/')
+            && !prefix.chars().any(char::is_whitespace)
+    }
+
+    /// Whether the host loop must keep waking while skills refresh in the
+    /// background. Only the open slash menu asks for it.
+    pub fn skills_busy(&self) -> bool {
+        self.slash_menu_active() && self.commands.skill_root.is_some()
+    }
+
+    fn desired_skills(
+        &self,
+        discovered: BTreeMap<String, crate::skills::Skill>,
+    ) -> BTreeMap<String, String> {
+        let mut desired = BTreeMap::new();
+        for (name, skill) in discovered {
+            let direct = format!("/{name}");
+            let token = if self.commands.has_command(&direct) {
+                format!("/skill:{name}")
+            } else {
+                direct
+            };
+            if self.commands.has_command(&token) || desired.contains_key(&token) {
+                continue;
+            }
+            let description = super::clean(&skill.description).replace('\n', " ");
+            desired.insert(token, description);
+        }
+        desired
+    }
+
+    fn apply_discovered_skills(
+        &mut self,
+        discovered: BTreeMap<String, crate::skills::Skill>,
+    ) -> bool {
+        let desired = self.desired_skills(discovered);
+        if self
+            .commands
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.run.is_none())
+            .map(|(token, entry)| (token, &entry.description))
+            .eq(desired.iter())
+        {
+            return false;
+        }
+        let exact_before = self.commands.entries.contains_key(self.draft.trim_start());
+        let selected_token = self
+            .suggestions()
+            .nth(self.menu.selected)
+            .map(|(name, _)| name.to_owned());
+        let selected_index = self.menu.selected;
+        self.commands.entries.retain(|_, entry| entry.run.is_some());
+        for (token, description) in desired {
+            self.commands.insert(&token, &description, None);
+        }
+        let exact_appeared =
+            !exact_before && self.commands.entries.contains_key(self.draft.trim_start());
+        let names: Vec<&str> = self.suggestions().map(|(name, _)| name).collect();
+        let selected = if exact_appeared && selected_index == 0 {
+            0
+        } else {
+            selected_token
+                .as_deref()
+                .map_or(selected_index, |token| {
+                    names
+                        .binary_search_by(|name| (*name).cmp(token))
+                        .unwrap_or_else(|index| index)
+                })
+                .min(names.len().saturating_sub(1))
+        };
+        self.menu.selected = selected;
+        true
+    }
+
+    /// Starts at most one background discovery scan. Calling it while a scan is
+    /// outstanding is a no-op; the result is applied on the UI thread.
+    fn start_skill_scan(&mut self) {
+        let Some(root) = self.commands.skill_root.clone() else {
+            self.commands.refresh.next_scan = None;
+            return;
+        };
+        let (sender, receiver) = sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("nexi-skills".into())
+            .spawn(move || {
+                let discovered = crate::skills::discover(&root);
+                let _ = sender.send(discovered);
+            });
+        match spawned {
+            Ok(_) => {
+                self.commands.refresh.job = Some(receiver);
+                self.commands.refresh.next_scan = None;
+            }
+            Err(_) => {
+                self.commands.refresh.next_scan = Some(Instant::now() + SKILL_REFRESH_INTERVAL);
+            }
+        }
+    }
+
+    pub(super) fn tick_skills(&mut self) -> bool {
+        self.tick_skills_at(Instant::now())
+    }
+
+    pub(super) fn tick_skills_at(&mut self, now: Instant) -> bool {
+        let active = self.skills_busy();
+        if active != self.commands.refresh.open {
+            self.commands.refresh.open = active;
+            if active {
+                // A completed scan from a previous open is stale: discard it
+                // and scan immediately. A still-running scan remains the one
+                // outstanding scan.
+                if let Some(job) = self.commands.refresh.job.take()
+                    && let Err(TryRecvError::Empty) = job.try_recv()
+                {
+                    self.commands.refresh.job = Some(job);
+                }
+                self.commands.refresh.next_scan =
+                    self.commands.refresh.job.is_none().then_some(now);
+            } else {
+                self.commands.refresh.next_scan = None;
+            }
+        }
+        if !active {
+            return false;
+        }
+        let mut redraw = false;
+        if let Some(job) = self.commands.refresh.job.take() {
+            match job.try_recv() {
+                Ok(discovered) => {
+                    redraw |= self.apply_discovered_skills(discovered);
+                    self.commands.refresh.next_scan = Some(now + SKILL_REFRESH_INTERVAL);
+                }
+                Err(TryRecvError::Empty) => {
+                    self.commands.refresh.job = Some(job);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.commands.refresh.next_scan = Some(now + SKILL_REFRESH_INTERVAL);
+                }
+            }
+        }
+        if self.commands.refresh.job.is_none()
+            && self
+                .commands
+                .refresh
+                .next_scan
+                .is_some_and(|due| now >= due)
+        {
+            self.start_skill_scan();
+        }
+        redraw
+    }
+
+    /// Whether `text` starts with the token of a discovered skill. Only the
+    /// first slash token counts, so arbitrary multiline text never invokes one.
+    pub(super) fn is_skill_invocation(&self, text: &str) -> bool {
+        text.split_whitespace()
+            .next()
+            .is_some_and(|token| self.commands.is_skill(token))
+    }
+
     /// `/mcp` and its exact deep links. Management input is handled locally:
     /// it never becomes a prompt, steer or history entry.
     fn open_mcp(&mut self) {
@@ -191,19 +425,16 @@ impl Chat {
 
     pub fn command_range(&self) -> Option<Range<usize>> {
         let token = self.slash_token()?;
-        self.commands.0.get(token)?;
+        self.commands.entries.get(token)?;
         let start = self.draft.len() - self.draft.trim_start().len();
         Some(start..start + token.len())
     }
 
     pub fn suggestions(&self) -> impl Iterator<Item = (&str, &str)> {
         let prefix = self.draft.trim_start();
-        let active = !self.menu.dismissed
-            && self.composer_panel.is_none()
-            && self.cursor == self.draft.len()
-            && prefix.starts_with('/');
+        let active = self.slash_menu_active();
         self.commands
-            .0
+            .entries
             .iter()
             .filter(move |(name, _)| active && name.starts_with(prefix))
             .map(|(name, entry)| (name.as_str(), entry.description.as_str()))
@@ -224,6 +455,7 @@ impl Chat {
     }
 
     pub(super) fn complete_slash(&mut self) {
+        let prefix = self.draft.trim_start();
         let Some(name) = self
             .suggestions()
             .nth(self.menu.selected)
@@ -231,32 +463,40 @@ impl Chat {
         else {
             return;
         };
-        let prefix = self.draft.trim_start();
         if name != prefix {
-            self.edit(self.cursor..self.cursor, &name[prefix.len()..]);
+            let suffix = name[prefix.len()..].to_owned();
+            self.edit(self.cursor..self.cursor, &suffix);
         }
         self.menu.dismissed = true;
     }
 
-    pub(super) fn slash(&mut self) {
+    /// Dispatches a slash input. Returns `false` when the completed token names
+    /// a skill: the caller then submits the draft as a regular prompt.
+    pub(super) fn slash(&mut self) -> bool {
         self.complete_slash();
         let Some(token) = self.slash_token() else {
-            return;
+            return true;
         };
-        if let Some(entry) = self.commands.0.get(token) {
-            (entry.run)(self);
-        } else {
-            self.messages
-                .push(('!', format!("Unknown command: {token}")));
-            self.scroll.push(super::Scroll::Bottom);
-            self.draft.clear();
-            self.cursor = 0;
-            self.attachments.clear();
+        match self.commands.entries.get(token).map(|entry| entry.run) {
+            Some(Some(run)) => run(self),
+            Some(None) => {
+                self.menu.dismissed = true;
+                return false;
+            }
+            None => {
+                self.messages
+                    .push(('!', format!("Unknown command: {token}")));
+                self.scroll.push(super::Scroll::Bottom);
+                self.draft.clear();
+                self.cursor = 0;
+                self.attachments.clear();
+            }
         }
         self.menu.dismissed = true;
         self.undo = super::History::default();
         self.redo = super::History::default();
         self.typing = false;
+        true
     }
 }
 
@@ -671,5 +911,563 @@ mod tests {
         assert!(!chat.has_composer_panel());
         assert!(chat.messages.last().unwrap().1.contains("not available"));
         assert!(chat.submission.is_none());
+    }
+
+    fn add_skill(chat: &mut Chat, token: &str, description: &str) {
+        assert!(chat.commands.insert(token, description, None));
+    }
+
+    fn write_skill(root: &Path, name: &str, description: &str) {
+        let dir = root.join(".agents").join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\ndescription: {description}\n---\n\nFollow the skill.\n"),
+        )
+        .unwrap();
+    }
+
+    fn finish_reply(chat: &mut Chat) {
+        chat.finish(Ok(crate::usage::Reply {
+            estimate: Default::default(),
+            text: "done".into(),
+            usage: Default::default(),
+            effort: None,
+        }));
+    }
+
+    #[test]
+    fn skill_name_parses_the_first_slash_token_and_excludes_builtins() {
+        assert_eq!(skill_name("/example"), Some("example"));
+        assert_eq!(skill_name("  /example two\nlines"), Some("example"));
+        assert_eq!(skill_name("/example\nsecond"), Some("example"));
+        assert_eq!(skill_name("/skill:name args"), Some("name"));
+        assert_eq!(crate::chat::skill_name("/example args"), Some("example"));
+        for (command, _) in Registry::default().entries {
+            let name = command.trim_start_matches('/');
+            assert_eq!(skill_name(&command), None, "{command}");
+            assert_eq!(skill_name(&format!("{command} arg")), None, "{command}");
+            assert_eq!(skill_name(&format!("/skill:{name}")), Some(name));
+        }
+        for text in [
+            "",
+            " ",
+            "/",
+            "/ foo",
+            "use /example",
+            "hello\n/example",
+            "/skill:",
+            "/skill: ",
+        ] {
+            assert_eq!(skill_name(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn attach_skill_root_discovers_skills_and_builtin_fallbacks() {
+        let root = tempfile::tempdir().unwrap();
+        write_skill(root.path(), "nexi-composer-attach", "Attach this skill");
+        write_skill(root.path(), "name", "Collides with the built-in");
+        let mut chat = Chat::default();
+        add_skill(&mut chat, "/nexi-composer-stale", "stale");
+        chat.attach_skill_root(root.path());
+        assert!(!chat.commands.entries.contains_key("/nexi-composer-stale"));
+        assert!(matches!(
+            chat.commands.entries.get("/nexi-composer-attach"),
+            Some(Entry {
+                description,
+                run: None,
+            }) if description == "Attach this skill"
+        ));
+        assert!(matches!(
+            chat.commands.entries.get("/skill:name"),
+            Some(Entry {
+                description,
+                run: None,
+            }) if description == "Collides with the built-in"
+        ));
+        assert!(matches!(
+            chat.commands.entries.get("/name"),
+            Some(Entry { run: Some(_), .. })
+        ));
+        chat.input(b"/nexi-composer-at");
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["/nexi-composer-attach"]
+        );
+        chat.input(b"\t");
+        assert_eq!(chat.draft, "/nexi-composer-attach");
+        assert_eq!(chat.command_range(), Some(0..chat.draft.len()));
+        chat.input(&[3]);
+        chat.input(b"/skill:na");
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["/skill:name"]
+        );
+        chat.input(b"\t");
+        assert_eq!(chat.draft, "/skill:name");
+        assert_eq!(chat.command_range(), Some(0..chat.draft.len()));
+    }
+
+    #[test]
+    fn skills_complete_highlight_and_submit_unchanged_as_prompts() {
+        for enter in ["\r", "\x1b[13u", "\x1b[27;1;13~"] {
+            let mut chat = Chat {
+                status: Some("model".into()),
+                ..Default::default()
+            };
+            add_skill(&mut chat, "/nexi-composer-demo", "Demo skill");
+            chat.input(b"/nexi-composer-d");
+            assert_eq!(
+                chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+                ["/nexi-composer-demo"]
+            );
+            chat.input(b"\t");
+            assert_eq!(chat.draft, "/nexi-composer-demo");
+            assert_eq!(chat.command_range(), Some(0..chat.draft.len()));
+            chat.input(format!("  keep   spaces\nnext line{enter}").as_bytes());
+            let prompt = chat.submission.take().unwrap();
+            assert_eq!(prompt.text, "/nexi-composer-demo  keep   spaces\nnext line");
+            assert_eq!(chat.messages.last(), Some(&('›', prompt.text.clone())));
+            assert_eq!(chat.history.entry(0), Some(prompt.text.as_str()));
+            assert!(chat.draft.is_empty());
+            assert!(chat.messages.iter().all(|(role, _)| *role != '!'));
+        }
+        let mut chat = Chat {
+            status: Some("model".into()),
+            ..Default::default()
+        };
+        add_skill(&mut chat, "/skill:name", "Shadowed name");
+        chat.input(b"/skill:na\t");
+        assert_eq!(chat.draft, "/skill:name");
+        chat.input(b" args\r");
+        assert_eq!(chat.submission.unwrap().text, "/skill:name args");
+        // The built-in still owns its direct token.
+        let mut chat = Chat {
+            status: Some("model".into()),
+            ..Default::default()
+        };
+        add_skill(&mut chat, "/skill:name", "Shadowed name");
+        chat.input(b"/name Custom\r");
+        assert_eq!(chat.manual_title.as_deref(), Some("Custom"));
+        assert!(chat.submission.is_none());
+        // Unknown slash input keeps the existing local error.
+        let mut chat = Chat {
+            status: Some("model".into()),
+            ..Default::default()
+        };
+        chat.input(b"/unknown-skill arg\r");
+        assert!(chat.submission.is_none());
+        assert!(
+            chat.messages
+                .last()
+                .unwrap()
+                .1
+                .starts_with("Unknown command")
+        );
+        assert!(chat.draft.is_empty());
+    }
+
+    #[test]
+    fn skill_invocations_steer_while_a_turn_runs() {
+        for enter in ["\r", "\x1b[13u", "\x1b[27;1;13~"] {
+            let mut chat = Chat {
+                status: Some("model".into()),
+                waiting: true,
+                ..Default::default()
+            };
+            chat.composer.width = 80;
+            add_skill(&mut chat, "/nexi-composer-steer", "Steer skill");
+            chat.input(format!("/nexi-composer-steer  go\nnow{enter}").as_bytes());
+            assert_eq!(chat.steers.len(), 1);
+            assert_eq!(chat.steers[0].draft, "/nexi-composer-steer  go\nnow");
+            assert_eq!(chat.history.entry(0), Some("/nexi-composer-steer  go\nnow"));
+            assert!(chat.draft.is_empty());
+            assert!(chat.submission.is_none());
+            assert!(chat.messages.is_empty());
+            let dispatches = chat.pending_steer_dispatches();
+            assert_eq!(dispatches.len(), 1);
+            assert_eq!(dispatches[0].1.text, "/nexi-composer-steer  go\nnow");
+        }
+        let mut chat = Chat {
+            status: Some("model".into()),
+            waiting: true,
+            ..Default::default()
+        };
+        chat.input(b"/usage\r");
+        assert!(chat.steers.is_empty());
+        assert_eq!(chat.draft, "/usage");
+        let mut chat = Chat {
+            status: Some("model".into()),
+            waiting: true,
+            ..Default::default()
+        };
+        add_skill(&mut chat, "/nexi-composer-steer", "Steer skill");
+        chat.input(b"/nexi-composer-ste\t arg\r");
+        assert_eq!(chat.steers.len(), 1);
+        assert_eq!(chat.steers[0].draft, "/nexi-composer-steer arg");
+    }
+
+    #[test]
+    fn finish_keeps_late_skill_steers_out_of_a_combined_prompt() {
+        let mut chat = Chat {
+            status: Some("model".into()),
+            ..Default::default()
+        };
+        add_skill(&mut chat, "/nexi-composer-second", "Second skill");
+        add_skill(&mut chat, "/nexi-composer-third", "Third skill");
+        chat.input(b"start\r");
+        chat.submission.take();
+        chat.input(b"alpha\r/nexi-composer-second args\rbeta\r/nexi-composer-third tail\r");
+        assert_eq!(chat.steers.len(), 4);
+        for (id, _) in chat.pending_steer_dispatches() {
+            chat.mark_steer_dispatched(id);
+        }
+        assert!(chat.pending_steer_dispatches().is_empty());
+        finish_reply(&mut chat);
+        assert!(chat.waiting);
+        assert_eq!(chat.submission.take().unwrap().text, "alpha");
+        assert_eq!(
+            chat.steers
+                .iter()
+                .map(|steer| steer.draft.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/nexi-composer-second args",
+                "beta",
+                "/nexi-composer-third tail"
+            ]
+        );
+        assert!(chat.steers.iter().all(|steer| !steer.dispatched));
+        let pending = chat.pending_steer_dispatches();
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending[1].1.text, "beta");
+        assert_eq!(
+            chat.messages
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>(),
+            ["start", "done", "alpha"]
+        );
+    }
+
+    #[test]
+    fn finish_promotes_a_leading_skill_and_defers_the_next_one() {
+        let mut chat = Chat {
+            status: Some("model".into()),
+            ..Default::default()
+        };
+        add_skill(&mut chat, "/nexi-composer-first", "First skill");
+        add_skill(&mut chat, "/nexi-composer-second", "Second skill");
+        chat.input(b"start\r");
+        chat.submission.take();
+        chat.input(b"/nexi-composer-first one\r/nexi-composer-second two\r");
+        finish_reply(&mut chat);
+        assert_eq!(
+            chat.submission.take().unwrap().text,
+            "/nexi-composer-first one"
+        );
+        assert_eq!(chat.steers.len(), 1);
+        assert_eq!(chat.steers[0].draft, "/nexi-composer-second two");
+        assert!(!chat.steers[0].dispatched);
+        let mut chat = Chat {
+            status: Some("model".into()),
+            ..Default::default()
+        };
+        add_skill(&mut chat, "/nexi-composer-first", "First skill");
+        chat.input(b"start\r");
+        chat.submission.take();
+        chat.input(b"/nexi-composer-first one\rplain follow\r");
+        finish_reply(&mut chat);
+        assert_eq!(
+            chat.submission.take().unwrap().text,
+            "/nexi-composer-first one\n\nplain follow"
+        );
+        assert!(chat.steers.is_empty());
+        // Only the first token of a steer is inspected.
+        assert!(chat.is_skill_invocation("/nexi-composer-first args"));
+        assert!(chat.is_skill_invocation("/nexi-composer-first\nnext"));
+        assert!(!chat.is_skill_invocation("plain\n/nexi-composer-first"));
+    }
+
+    #[test]
+    fn waiting_skill_steer_check_uses_the_selected_completion() {
+        let mut chat = Chat {
+            status: Some("model".into()),
+            waiting: true,
+            ..Default::default()
+        };
+        add_skill(&mut chat, "/us", "Short skill");
+        chat.input(b"/us");
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["/us", "/usage"]
+        );
+        chat.input(b"\x1b[B");
+        assert_eq!(chat.selected_suggestion(), 1);
+        chat.input(b"\r");
+        assert!(chat.steers.is_empty());
+        assert_eq!(chat.draft, "/us");
+        assert!(chat.messages.is_empty());
+        assert!(chat.composer_panel.is_none());
+    }
+
+    fn remove_skill(root: &Path, name: &str) {
+        std::fs::remove_dir_all(root.join(".agents").join("skills").join(name)).unwrap();
+    }
+
+    fn selected_token(chat: &Chat) -> Option<String> {
+        chat.suggestions()
+            .nth(chat.selected_suggestion())
+            .map(|(name, _)| name.to_owned())
+    }
+
+    fn wait_for_skill_scan(chat: &mut Chat, now: Instant) -> bool {
+        let mut redraw = chat.tick_skills_at(now);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while chat.commands.refresh.job.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+            redraw |= chat.tick_skills_at(now);
+        }
+        assert!(
+            chat.commands.refresh.job.is_none(),
+            "background skill scan did not finish"
+        );
+        redraw
+    }
+
+    #[test]
+    fn skills_refresh_immediately_on_open_and_stop_when_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = Chat::default();
+        chat.attach_skill_root(root.path());
+        let now = Instant::now();
+        chat.input(b"hello");
+        assert!(!chat.skills_busy());
+        assert!(!chat.tick_skills_at(now + Duration::from_secs(5)));
+        assert!(chat.commands.refresh.job.is_none());
+        assert!(chat.commands.refresh.next_scan.is_none());
+
+        chat.input(&[3]);
+        chat.input(b"/nexi-refresh-late");
+        assert!(chat.skills_busy());
+        assert_eq!(chat.suggestions().count(), 0);
+        write_skill(
+            root.path(),
+            "nexi-refresh-late",
+            "Appears without a restart",
+        );
+        assert!(wait_for_skill_scan(&mut chat, now));
+        assert_eq!(chat.draft, "/nexi-refresh-late");
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["/nexi-refresh-late"]
+        );
+        assert_eq!(chat.command_range(), Some(0..chat.draft.len()));
+        assert!(chat.commands.has_command("/name"));
+
+        chat.input(&[3]);
+        assert!(!chat.skills_busy());
+        assert!(!chat.tick_skills_at(now + Duration::from_secs(10)));
+        assert!(chat.commands.refresh.job.is_none());
+        assert!(chat.commands.refresh.next_scan.is_none());
+    }
+
+    #[test]
+    fn skills_refresh_every_half_second_only_while_menu_is_open() {
+        let root = tempfile::tempdir().unwrap();
+        write_skill(root.path(), "nexi-refresh-alpha", "Alpha");
+        let mut chat = Chat::default();
+        chat.attach_skill_root(root.path());
+        chat.input(b"/nexi-refresh-");
+        let now = Instant::now();
+        assert!(!wait_for_skill_scan(&mut chat, now));
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["/nexi-refresh-alpha"]
+        );
+        assert_eq!(
+            chat.commands.refresh.next_scan,
+            Some(now + Duration::from_millis(500))
+        );
+        assert!(!chat.tick_skills_at(now + Duration::from_millis(100)));
+        assert!(chat.commands.refresh.job.is_none());
+
+        let next = now + Duration::from_millis(500);
+        remove_skill(root.path(), "nexi-refresh-alpha");
+        write_skill(root.path(), "nexi-refresh-beta", "Beta");
+        assert!(wait_for_skill_scan(&mut chat, next));
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["/nexi-refresh-beta"]
+        );
+        let later = next + Duration::from_millis(500);
+        assert!(!wait_for_skill_scan(&mut chat, later));
+        assert_eq!(chat.draft, "/nexi-refresh-");
+    }
+
+    #[test]
+    fn skill_refresh_preserves_selection_by_token_and_never_moves_the_draft() {
+        let root = tempfile::tempdir().unwrap();
+        for name in [
+            "nexi-refresh-alpha",
+            "nexi-refresh-beta",
+            "nexi-refresh-gamma",
+        ] {
+            write_skill(root.path(), name, name);
+        }
+        let mut chat = Chat::default();
+        chat.attach_skill_root(root.path());
+        chat.input(b"/nexi-refresh-");
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            [
+                "/nexi-refresh-alpha",
+                "/nexi-refresh-beta",
+                "/nexi-refresh-gamma"
+            ]
+        );
+        chat.input(b"\x1b[B");
+        assert_eq!(selected_token(&chat).as_deref(), Some("/nexi-refresh-beta"));
+
+        let mut now = Instant::now();
+        write_skill(root.path(), "nexi-refresh-aaa", "New first");
+        now += Duration::from_millis(500);
+        assert!(wait_for_skill_scan(&mut chat, now));
+        assert_eq!(chat.draft, "/nexi-refresh-");
+        assert_eq!(chat.selected_suggestion(), 2);
+        assert_eq!(selected_token(&chat).as_deref(), Some("/nexi-refresh-beta"));
+
+        remove_skill(root.path(), "nexi-refresh-beta");
+        now += Duration::from_millis(500);
+        assert!(wait_for_skill_scan(&mut chat, now));
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            [
+                "/nexi-refresh-aaa",
+                "/nexi-refresh-alpha",
+                "/nexi-refresh-gamma"
+            ]
+        );
+        assert_eq!(
+            selected_token(&chat).as_deref(),
+            Some("/nexi-refresh-gamma")
+        );
+        assert_eq!(chat.draft, "/nexi-refresh-");
+        assert!(chat.commands.has_command("/name"));
+
+        chat.input(&[3]);
+        chat.input(b"/");
+        let usage = chat
+            .suggestions()
+            .position(|(name, _)| name == "/usage")
+            .unwrap();
+        chat.menu.selected = usage;
+        write_skill(root.path(), "nexi-refresh-zeta", "Later");
+        now += Duration::from_millis(500);
+        assert!(wait_for_skill_scan(&mut chat, now));
+        assert_eq!(selected_token(&chat).as_deref(), Some("/usage"));
+        assert_eq!(chat.draft, "/");
+        assert!(chat.commands.has_command("/usage"));
+    }
+
+    #[test]
+    fn skills_refresh_stops_when_the_menu_is_dismissed() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = Chat::default();
+        chat.attach_skill_root(root.path());
+        chat.input(b"/");
+        let now = Instant::now();
+        assert!(!wait_for_skill_scan(&mut chat, now));
+        assert!(chat.skills_busy());
+        chat.input(b"\x1b");
+        chat.expire_escape();
+        assert!(chat.menu.dismissed);
+        assert!(!chat.skills_busy());
+        assert_eq!(chat.draft, "/");
+        assert!(!chat.tick_skills_at(now + Duration::from_secs(2)));
+        assert!(chat.commands.refresh.job.is_none());
+        assert!(chat.commands.refresh.next_scan.is_none());
+    }
+
+    #[test]
+    fn skills_refresh_runs_through_chat_tick() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = Chat::default();
+        chat.attach_skill_root(root.path());
+        chat.input(b"/nexi-refresh-tick");
+        write_skill(root.path(), "nexi-refresh-tick", "Tick");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && chat.suggestions().count() == 0 {
+            chat.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["/nexi-refresh-tick"]
+        );
+        assert_eq!(chat.draft, "/nexi-refresh-tick");
+    }
+
+    #[test]
+    fn skills_refresh_stops_once_arguments_follow_the_token() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = Chat::default();
+        chat.attach_skill_root(root.path());
+        chat.input(b"/demo lengthy arguments that stay in the draft");
+        assert!(!chat.skills_busy());
+        let now = Instant::now();
+        assert!(!chat.tick_skills_at(now + Duration::from_secs(5)));
+        assert!(chat.commands.refresh.job.is_none());
+        assert!(chat.commands.refresh.next_scan.is_none());
+        chat.input(&[3]);
+        chat.input(b"/demo");
+        write_skill(root.path(), "demo", "Demo");
+        assert!(wait_for_skill_scan(&mut chat, now));
+        assert_eq!(chat.draft, "/demo");
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["/demo"]
+        );
+    }
+
+    #[test]
+    fn exact_typed_skill_wins_over_a_longer_highlighted_completion() {
+        let root = tempfile::tempdir().unwrap();
+        write_skill(root.path(), "nexi-refresh-exact-longer", "Longer");
+        let mut chat = Chat::default();
+        chat.attach_skill_root(root.path());
+        chat.input(b"/nexi-refresh-exact");
+        assert_eq!(
+            chat.suggestions().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["/nexi-refresh-exact-longer"]
+        );
+        write_skill(root.path(), "nexi-refresh-exact", "Exact");
+        let now = Instant::now();
+        assert!(wait_for_skill_scan(&mut chat, now));
+        assert_eq!(chat.selected_suggestion(), 0);
+        assert_eq!(
+            selected_token(&chat).as_deref(),
+            Some("/nexi-refresh-exact")
+        );
+        // Intentional navigation to the longer completion still wins.
+        chat.input(b"\x1b[B");
+        assert_eq!(
+            selected_token(&chat).as_deref(),
+            Some("/nexi-refresh-exact-longer")
+        );
+        chat.input(b"\t");
+        assert_eq!(chat.draft, "/nexi-refresh-exact-longer");
+        chat.input(&[3]);
+        chat.input(b"/nexi-refresh-exact");
+        chat.input(b"\x1b[B");
+        assert_eq!(
+            selected_token(&chat).as_deref(),
+            Some("/nexi-refresh-exact-longer")
+        );
+        chat.status = Some("model".into());
+        chat.input(b"\r");
+        assert_eq!(chat.submission.unwrap().text, "/nexi-refresh-exact-longer");
+        assert_eq!(chat.messages.last().unwrap().0, '›');
     }
 }
