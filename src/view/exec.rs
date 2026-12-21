@@ -152,16 +152,8 @@ fn detail(action: &Action) -> Option<Detail<'_>> {
     if action.state == ActionState::Running {
         return None;
     }
-    inline_detail(action)
-}
-
-// A running command can be copied before its output is ready for inspection.
-fn inline_detail(action: &Action) -> Option<Detail<'_>> {
     if action.name == "exec" {
         return action.exec.as_ref().map(Detail::Exec);
-    }
-    if action.state == ActionState::Running {
-        return None;
     }
     if action.name == "edit" {
         return action.diff.as_deref().map(Detail::Edit);
@@ -174,6 +166,18 @@ fn inline_detail(action: &Action) -> Option<Detail<'_>> {
             .map(Detail::Mcp);
     }
     None
+}
+
+// Copy the original payload, not the text clipped to the terminal width.
+fn inline_text(action: &Action) -> Option<&str> {
+    let text = if action.name == "exec" {
+        &action.exec.as_ref()?.command
+    } else if is_mcp_tool(&action.name) {
+        detail(action)?.primary()
+    } else {
+        &action.target
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 fn clipped(action: &Action, exec: &ExecDetail, width: usize) -> bool {
@@ -485,8 +489,8 @@ impl Inspector {
             .draw(frame, row, feedback, style, continues);
     }
 
-    fn show_inline_copy(&self, key: Key, detail: Detail<'_>) -> bool {
-        detail.has_primary()
+    fn show_inline_copy(&self, key: Key, action: &Action) -> bool {
+        inline_text(action).is_some()
             && (self.selected != Some(key)
                 || self
                     .panel
@@ -507,10 +511,7 @@ impl Inspector {
 
     pub(super) fn icon(&self, frame: &mut String, key: Key, action: &Action, col: Option<usize>) {
         let Some(col) = col else { return };
-        let Some(detail) = inline_detail(action) else {
-            return;
-        };
-        if !self.show_inline_copy(key, detail) {
+        if !self.show_inline_copy(key, action) {
             return;
         }
         let icon = match self.feedback {
@@ -919,24 +920,26 @@ impl Renderer {
                     else {
                         return true;
                     };
-                    let Some(detail) = inline_detail(action) else {
-                        return true;
-                    };
                     let key = (id, index);
                     if copy_column(cols) == Some(col) {
-                        if inspector.show_inline_copy(key, detail) {
+                        if matches!(row, activity::Row::Action(_))
+                            && inspector.show_inline_copy(key, action)
+                        {
                             inline = Some(key);
                         }
                     } else if copy_column(cols).is_some_and(|x| col.abs_diff(x) == 1) {
                         return false;
-                    } else if action.state == ActionState::Running {
-                        return true;
-                    } else if selected == Some(key) {
-                        selected = None;
-                    } else if !detail.expandable(action, width) {
-                        inline = Some(key);
                     } else {
-                        selected = Some(key);
+                        let Some(detail) = detail(action) else {
+                            return true;
+                        };
+                        if selected == Some(key) {
+                            selected = None;
+                        } else if !detail.expandable(action, width) {
+                            inline = Some(key);
+                        } else {
+                            selected = Some(key);
+                        }
                     }
                     false
                 }
@@ -980,15 +983,17 @@ impl Renderer {
             panel.top = top;
             inspector.epoch = inspector.epoch.wrapping_add(1);
         }
-        let (key, part) = if let Some(key) = inline {
-            (key, Part::Command)
+        let (key, part, text) = if let Some(key) = inline {
+            let action = chat.activities.get(&key.0)?.actions.get(key.1)?;
+            (key, Part::Command, inline_text(action)?)
         } else {
-            (selected?, copy?)
-        };
-        let detail = inline_detail(chat.activities.get(&key.0)?.actions.get(key.1)?)?;
-        let text = match part {
-            Part::Command => detail.primary(),
-            Part::Output => detail.secondary(),
+            let (key, part) = (selected?, copy?);
+            let detail = detail(chat.activities.get(&key.0)?.actions.get(key.1)?)?;
+            let text = match part {
+                Part::Command => detail.primary(),
+                Part::Output => detail.secondary(),
+            };
+            (key, part, text)
         };
         (!text.is_empty()).then(|| CopyRequest {
             key,
@@ -1378,6 +1383,41 @@ mod tests {
         assert!(r.render(&mut chat, size).contains('⧉'));
         let col = copy_column(size.0 - 2 * r.viewport.gutter).unwrap() + r.viewport.gutter;
         assert_eq!(press(&mut r, &mut chat, col, row).as_deref(), Some(command));
+    }
+
+    #[test]
+    fn hover_copies_mixed_action_targets_with_workspace_sidebar() {
+        let mut chat = Chat::default();
+        chat.workspace = Some(crate::chat::workspace::Workspace::new("/work".into()));
+        chat.waiting = true;
+        let path = format!("src/{}transcript.rs", "agents/".repeat(20));
+        action(&mut chat, "read", &path, None, None);
+        command(&mut chat, "echo first\necho second", "first\nsecond");
+        action(&mut chat, "send_message", "supervisor/qa", None, None);
+        let mut r = Renderer::default();
+        let size = (180, 32);
+        r.render(&mut chat, size);
+        let layout = chat.workspace.as_ref().unwrap().layout;
+        assert!(layout.panel);
+        let col =
+            copy_column(layout.chat_cols - 2 * r.viewport.gutter).unwrap() + r.viewport.gutter;
+        for (action_index, expected) in [path.as_str(), "echo first\necho second", "supervisor/qa"]
+            .into_iter()
+            .enumerate()
+        {
+            let row = layout.header + find_row(&r, &chat, activity::Row::Action(action_index));
+            chat.motion(format!("\x1b[<35;12;{}M", row + 1).as_bytes());
+            assert!(r.action_hover_changed(&chat));
+            let frame = r.render(&mut chat, size);
+            assert_eq!(frame.matches('⧉').count(), 1, "action {action_index}");
+            assert_eq!(
+                press(&mut r, &mut chat, col, row).as_deref(),
+                Some(expected)
+            );
+        }
+        chat.motion(b"\x1b[<35;150;12M");
+        assert!(r.action_hover_changed(&chat));
+        assert!(!r.render(&mut chat, size).contains('⧉'));
     }
 
     #[test]
