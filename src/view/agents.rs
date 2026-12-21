@@ -297,14 +297,20 @@ fn draw_snapshot(
                 .map_or("unknown", |parent| parent.path.as_str()),
         };
         let w = cols - x;
+        let body_top = if bottom > top + 1 {
+            put(top + 1, x, MUTED, &"─".repeat(w));
+            top + 1
+        } else {
+            top
+        };
         p.flush_transcript_scroll();
-        p.page = bottom.saturating_sub(top).max(1);
+        p.page = bottom.saturating_sub(body_top).max(1);
         let actions = chat
             .team
             .as_ref()
             .map(|team| team.agent_actions(p.selected))
             .unwrap_or_default();
-        transcript.update(a, actions, p, (x, top, w));
+        transcript.update(a, actions, p, (x, body_top, w));
         transcript.renderer.viewport.hovered_action_index = transcript.hovered_action(chat.pointer);
         let total = transcript.renderer.viewport.total;
         let end = total - p.offset;
@@ -1033,5 +1039,376 @@ mod tests {
                 "{cols}x{rows} missed status: {seen:?}"
             );
         }
+    }
+
+    #[test]
+    fn tool_errors_are_absorbed_into_unified_activity_groups() {
+        use crate::chat::{Action, ActionState};
+
+        let make_agents = |log: Vec<String>| {
+            vec![
+                AgentView {
+                    name: ROOT_NAME.into(),
+                    path: ROOT_NAME.into(),
+                    parent: None,
+                    status: Status::Running,
+                    model: None,
+                    effort: None,
+                    log: vec![],
+                },
+                AgentView {
+                    name: "integration".into(),
+                    path: "supervisor/integration".into(),
+                    parent: Some(0),
+                    status: Status::Running,
+                    model: None,
+                    effort: None,
+                    log,
+                },
+            ]
+        };
+
+        let log = vec![
+            "Tool · exec npx tsc --noEmit".into(),
+            "Error · Command failed (exit code 2)".into(),
+            "Tool · read web/ai-settings.ts".into(),
+        ];
+        let agents = make_agents(log);
+
+        // Live actions with matching error still absorb the log line without duplicating it.
+        let mut live_failed = Action::started("exec".into(), "npx tsc --noEmit".into(), None);
+        live_failed.state = ActionState::Failed("Command failed (exit code 2)".into());
+        let mut live_read = Action::started("read".into(), "web/ai-settings.ts".into(), None);
+        live_read.state = ActionState::Succeeded;
+        let mut live_actions = BTreeMap::new();
+        live_actions.insert(0, live_failed);
+        live_actions.insert(2, live_read);
+
+        for (label, actions) in [("persisted", BTreeMap::new()), ("live", live_actions)] {
+            let mut chat = Chat::default();
+            chat.input(b"/agents\r");
+            let mut transcript = Transcript::default();
+            let p = chat.panel.as_mut().unwrap();
+            p.page = 30;
+            transcript.update(&agents[1], actions, p, (36, 4, 80));
+            assert_eq!(transcript.chat.activities.len(), 1, "{label}: split groups");
+            let group = transcript.chat.activities.values().next().unwrap();
+            assert_eq!(group.actions.len(), 2, "{label}: expected 2 actions");
+            assert_eq!(group.failures, 1, "{label}: expected exactly 1 failure");
+            assert!(
+                matches!(
+                    &group.actions[0].state,
+                    ActionState::Failed(err) if err == "Command failed (exit code 2)"
+                ),
+                "{label}: unexpected first action state"
+            );
+            let mut rows = Vec::new();
+            transcript.draw(&mut rows, Default::default());
+            let plain = crate::team::strip_ansi(&rows.join("\n"));
+            assert!(!plain.contains("! Error"), "{label}: {plain}");
+            assert!(plain.contains("1 read · 1 command"), "{label}: {plain}");
+            assert!(plain.contains("1 failed"), "{label}: {plain}");
+            assert!(plain.contains("web/ai-settings.ts"), "{label}: {plain}");
+            assert!(
+                plain.contains("Command failed (exit code 2)"),
+                "{label}: {plain}"
+            );
+        }
+
+        // Interleaved message between a live failed tool and its logged Error line.
+        let interleaved_agents = make_agents(vec![
+            "Tool · exec npm test".into(),
+            "From supervisor · Hold on".into(),
+            "Error · Command failed (exit code 1)".into(),
+        ]);
+        let mut failed_live = Action::started("exec".into(), "npm test".into(), None);
+        failed_live.state = ActionState::Failed("Command failed (exit code 1)".into());
+        let mut interleaved_actions = BTreeMap::new();
+        interleaved_actions.insert(0, failed_live);
+        let mut chat = Chat::default();
+        chat.input(b"/agents\r");
+        let mut transcript = Transcript::default();
+        let p = chat.panel.as_mut().unwrap();
+        p.page = 30;
+        transcript.update(&interleaved_agents[1], interleaved_actions, p, (36, 4, 80));
+        let mut rows = Vec::new();
+        transcript.draw(&mut rows, Default::default());
+        let plain = crate::team::strip_ansi(&rows.join("\n"));
+        assert!(!plain.contains("! Error"), "{plain}");
+        assert_eq!(
+            plain.matches("Command failed (exit code 1)").count(),
+            1,
+            "{plain}"
+        );
+
+        // Standalone Error with no preceding tool is still rendered.
+        let orphan_agents = make_agents(vec!["Error · standalone failure".into()]);
+        let mut chat = Chat::default();
+        chat.input(b"/agents\r");
+        let mut transcript = Transcript::default();
+        let p = chat.panel.as_mut().unwrap();
+        p.page = 30;
+        transcript.update(&orphan_agents[1], BTreeMap::new(), p, (36, 4, 80));
+        let mut rows = Vec::new();
+        transcript.draw(&mut rows, Default::default());
+        let plain = crate::team::strip_ansi(&rows.join("\n"));
+        assert!(plain.contains("! Error"), "{plain}");
+        assert!(plain.contains("! standalone failure"), "{plain}");
+    }
+
+    #[test]
+    fn block_spacing_and_commentary_distinguish_labeled_messages() {
+        let mut chat = Chat::default();
+        chat.input(b"/agents\r");
+        let agent = AgentView {
+            name: "integration".into(),
+            path: "supervisor/integration".into(),
+            parent: Some(0),
+            status: Status::Running,
+            model: None,
+            effort: None,
+            log: vec![
+                "To supervisor · Report body".into(),
+                "Tool · exec ls".into(),
+                "From supervisor · Follow up".into(),
+                "Tool · exec pwd".into(),
+                "Background command cmd-52 completed. Exit code: 0. Log: /tmp/cmd-52.log. Command: cargo test".into(),
+                "Tool · exec date".into(),
+                "Next I'll check the output.".into(),
+                "Tool · exec true".into(),
+            ],
+        };
+        let mut transcript = Transcript::default();
+        let p = chat.panel.as_mut().unwrap();
+        p.page = 40;
+        transcript.update(&agent, BTreeMap::new(), p, (36, 4, 100));
+        let mut rows = Vec::new();
+        transcript.draw(&mut rows, Default::default());
+        let plain_rows: Vec<String> = rows.iter().map(|r| crate::team::strip_ansi(r)).collect();
+        let row_of = |needle: &str| {
+            plain_rows
+                .iter()
+                .position(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?} in {plain_rows:#?}"))
+        };
+
+        // Labeled messages get a blank row before the following activity group, and `To` keeps `●`.
+        let to_body = row_of("Report body");
+        assert!(
+            plain_rows[to_body].contains("● Report body"),
+            "{:?}",
+            plain_rows[to_body]
+        );
+        assert!(
+            !plain_rows[to_body].contains('◦'),
+            "{:?}",
+            plain_rows[to_body]
+        );
+        assert!(plain_rows[to_body + 1].trim().is_empty(), "{plain_rows:#?}");
+        assert!(plain_rows[to_body + 2].contains("ls"), "{plain_rows:#?}");
+
+        let from_body = row_of("Follow up");
+        assert!(
+            plain_rows[from_body + 1].trim().is_empty(),
+            "{plain_rows:#?}"
+        );
+        assert!(plain_rows[from_body + 2].contains("pwd"), "{plain_rows:#?}");
+
+        let bg_log = row_of("/tmp/cmd-52.log");
+        assert!(plain_rows[bg_log + 1].trim().is_empty(), "{plain_rows:#?}");
+        assert!(plain_rows[bg_log + 2].contains("date"), "{plain_rows:#?}");
+
+        // Unlabeled commentary stays attached to its tool call and renders with `◦`.
+        let commentary = row_of("Next I'll check the output.");
+        assert!(
+            plain_rows[commentary].contains("◦ Next I'll check the output."),
+            "{:?}",
+            plain_rows[commentary]
+        );
+        assert!(
+            plain_rows[commentary + 1].contains("true"),
+            "{plain_rows:#?}"
+        );
+    }
+
+    #[test]
+    fn background_and_system_notices_use_distinct_icons_and_muted_style() {
+        let stopped = transcript::message(
+            "supervisor/integration",
+            "Background command cmd-2318 stopped. Exit code: none. Log: /tmp/cmd-2318.log. Command: npm run preview",
+        );
+        assert_eq!(
+            stopped,
+            (
+                Some((
+                    '×',
+                    "Background command cmd-2318 stopped · npm run preview".into()
+                )),
+                '·',
+                "/tmp/cmd-2318.log",
+            )
+        );
+        for word in ["cancelled", "interrupted"] {
+            let notice = format!(
+                "Background command cmd-9 {word}. Exit code: none. Log: /tmp/cmd-9.log. Command: sleep 5"
+            );
+            assert_eq!(
+                transcript::message("supervisor/a", &notice).0,
+                Some(('×', format!("Background command cmd-9 {word} · sleep 5")))
+            );
+        }
+        assert_eq!(
+            transcript::message(
+                "supervisor/a",
+                "Background command cmd-10 timed out. Exit code: none. Log: /tmp/cmd-10.log. Command: sleep 99"
+            )
+            .0,
+            Some(('!', "Background command cmd-10 timed out · sleep 99".into()))
+        );
+
+        for entry in [
+            "Compacted context · 400k → ~10k tokens",
+            "Compacted context · 400021 → ~10026 tokens",
+            "Compacting context…",
+            "Context compaction rolled back",
+            "Interrupted",
+            "Retry 1/3 · 2s delay · upstream busy",
+        ] {
+            assert_eq!(
+                transcript::message("supervisor/a", entry),
+                (None, '·', entry),
+                "{entry}"
+            );
+        }
+        assert_eq!(
+            transcript::message("supervisor/a", "Stopped by user"),
+            (Some(('×', "Stopped by user".into())), '·', "")
+        );
+
+        let mut chat = Chat::default();
+        chat.input(b"/agents\r");
+        let agent = AgentView {
+            name: "integration".into(),
+            path: "supervisor/integration".into(),
+            parent: Some(0),
+            status: Status::Idle,
+            model: None,
+            effort: None,
+            log: vec![
+                "Compacted context · 400k → ~10k tokens".into(),
+                "Background command cmd-2318 stopped. Exit code: none. Log: /tmp/cmd-2318.log. Command: npm run preview".into(),
+                "Stopped by user".into(),
+            ],
+        };
+        let mut transcript = Transcript::default();
+        let p = chat.panel.as_mut().unwrap();
+        p.page = 20;
+        transcript.update(&agent, BTreeMap::new(), p, (36, 4, 100));
+        let mut rows = Vec::new();
+        transcript.draw(&mut rows, Default::default());
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains(&format!("{MUTED}· Compacted context · 400k → ~10k tokens")),
+            "{joined:?}"
+        );
+        assert!(
+            joined.contains("\x1b[35m× Background command cmd-2318 stopped · npm run preview"),
+            "{joined:?}"
+        );
+        assert!(
+            joined.contains(&format!("{MUTED}· /tmp/cmd-2318.log")),
+            "{joined:?}"
+        );
+        assert!(joined.contains("\x1b[35m× Stopped by user"), "{joined:?}");
+        assert!(!joined.contains("(exit none)"), "{joined:?}");
+    }
+
+    #[test]
+    fn detail_header_divider_renders_and_shifts_transcript_top() {
+        let make_agents = || {
+            vec![
+                AgentView {
+                    name: ROOT_NAME.into(),
+                    path: ROOT_NAME.into(),
+                    parent: None,
+                    status: Status::Running,
+                    model: None,
+                    effort: None,
+                    log: vec![],
+                },
+                AgentView {
+                    name: "worker".into(),
+                    path: "supervisor/worker".into(),
+                    parent: Some(0),
+                    status: Status::Idle,
+                    model: None,
+                    effort: None,
+                    log: vec!["Result · ok".into()],
+                },
+            ]
+        };
+
+        // Wide layout: header at row 3 col 37, divider at row 4 col 37, transcript.top == 4.
+        let mut chat = Chat::default();
+        chat.input(b"/agents\r");
+        let mut transcript = Transcript::default();
+        let wide_panel = draw_snapshot(
+            &mut chat,
+            make_agents(),
+            100,
+            20,
+            &mut transcript,
+            Default::default(),
+        );
+        let expected_wide_rule = format!("\x1b[4;37H{MUTED}{}{RESET}", "─".repeat(63));
+        assert!(
+            wide_panel.chrome.contains(&expected_wide_rule),
+            "{:?}",
+            wide_panel.chrome
+        );
+        assert_eq!(transcript.top, 4);
+        assert!(wide_panel.detail[0].contains("\x1b[3;37H"));
+        assert!(wide_panel.detail[1].contains("\x1b[5;37H"));
+
+        // Narrow layout: header at row 4 col 2 (list_rows = 1), divider at row 5 col 2, transcript.top == 5.
+        let mut chat = Chat::default();
+        chat.input(b"/agents\r");
+        let mut transcript = Transcript::default();
+        let narrow_panel = draw_snapshot(
+            &mut chat,
+            make_agents(),
+            50,
+            15,
+            &mut transcript,
+            Default::default(),
+        );
+        let expected_narrow_rule = format!("\x1b[5;2H{MUTED}{}{RESET}", "─".repeat(48));
+        assert!(
+            narrow_panel.chrome.contains(&expected_narrow_rule),
+            "{:?}",
+            narrow_panel.chrome
+        );
+        assert_eq!(transcript.top, 5);
+        assert!(narrow_panel.detail[0].contains("\x1b[4;2H"));
+        assert!(narrow_panel.detail[1].contains("\x1b[6;2H"));
+
+        // Minimal height (rows = 7 -> bottom = 5, top = 4 in narrow -> bottom == top + 1): no divider.
+        let mut chat = Chat::default();
+        chat.input(b"/agents\r");
+        let mut transcript = Transcript::default();
+        let tiny_panel = draw_snapshot(
+            &mut chat,
+            make_agents(),
+            50,
+            7,
+            &mut transcript,
+            Default::default(),
+        );
+        assert_eq!(transcript.top, 4);
+        assert!(
+            !tiny_panel.chrome.contains("\x1b[5;2H"),
+            "{:?}",
+            tiny_panel.chrome
+        );
     }
 }

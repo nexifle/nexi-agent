@@ -1620,7 +1620,11 @@ impl Member {
         let line = match progress {
             Progress::Compacting => "Compacting context…".to_owned(),
             Progress::Compacted { before, after, .. } => {
-                format!("Compacted context · {before} → ~{after} tokens")
+                format!(
+                    "Compacted context · {} → ~{} tokens",
+                    crate::config::format_context(before),
+                    crate::config::format_context(after)
+                )
             }
             Progress::CompactionRolledBack => "Context compaction rolled back".to_owned(),
             Progress::CompactionFailed(error) => format!("Compaction failed · {error}"),
@@ -2131,9 +2135,9 @@ mod tests {
         );
         assert!(!next.contains("Agents") && !next.contains("echo first"));
 
-        // The group header occupies row 4, followed by the two commands.
+        // Row 4 is the header divider, row 5 is the group header, followed by the two commands.
         assert!(!first.contains('⧉'));
-        for (row, command) in [(5, "echo first"), (6, "sleep 5")] {
+        for (row, command) in [(6, "echo first"), (7, "sleep 5")] {
             chat.motion(format!("\x1b[<35;50;{row}M").as_bytes());
             assert!(renderer.action_hover_changed(&chat));
             let hovered = renderer.render(&mut chat, size);
@@ -2143,7 +2147,7 @@ mod tests {
             let request = renderer.exec_input(&mut chat).unwrap();
             assert_eq!(request.text, command);
         }
-        chat.motion(b"\x1b[<35;12;6M");
+        chat.motion(b"\x1b[<35;12;7M");
         assert!(renderer.action_hover_changed(&chat));
         assert!(!renderer.render(&mut chat, size).contains('⧉'));
         renderer.set_color_level(ColorLevel::NoColor);

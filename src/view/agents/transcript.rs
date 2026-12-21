@@ -11,6 +11,17 @@ pub(in crate::view) struct Transcript {
     pub(in crate::view) top: usize,
 }
 
+fn is_retry_label(label: &str) -> bool {
+    label.strip_prefix("Retry ").is_some_and(|s| {
+        s.split_once('/').is_some_and(|(a, b)| {
+            !a.is_empty()
+                && !b.is_empty()
+                && a.chars().all(|c| c.is_ascii_digit())
+                && b.chars().all(|c| c.is_ascii_digit())
+        })
+    })
+}
+
 // Keep delivery metadata outside Markdown: a leading heading, list or code fence
 // in the body must still start at the beginning of its own block.
 pub(super) fn message<'a>(path: &str, entry: &'a str) -> (Option<(char, String)>, char, &'a str) {
@@ -23,7 +34,7 @@ pub(super) fn message<'a>(path: &str, entry: &'a str) -> (Option<(char, String)>
             let (status, code) = head.split_once(". Exit code: ").unwrap_or((head, ""));
             let (log, command) = tail.split_once(". Command: ").unwrap_or((tail, ""));
             let mut title = status.to_owned();
-            if !code.is_empty() {
+            if !code.is_empty() && code != "none" {
                 write!(title, " (exit {code})").unwrap();
             }
             if !command.is_empty() {
@@ -32,14 +43,30 @@ pub(super) fn message<'a>(path: &str, entry: &'a str) -> (Option<(char, String)>
             }
             let icon = if status.ends_with(" completed") {
                 '✓'
+            } else if status.ends_with(" stopped")
+                || status.ends_with(" cancelled")
+                || status.ends_with(" interrupted")
+            {
+                '×'
             } else {
                 '!'
             };
             return (Some((icon, title)), '·', log);
         }
+        if matches!(
+            entry,
+            "Compacting context…" | "Context compaction rolled back" | "Interrupted"
+        ) {
+            return (None, '·', entry);
+        }
+        if !entry.contains('\n') && crate::team::is_stopped_body(entry) {
+            return (Some(('×', entry.into())), '·', "");
+        }
         return (None, '●', entry);
     };
     let (icon, role) = match label {
+        "Compacted context" => return (None, '·', entry),
+        _ if is_retry_label(label) => return (None, '·', entry),
         "Result" => ('✓', '●'),
         "Task" => ('←', '›'),
         "Failed" | "Error" | "Compaction failed" => ('!', '!'),
@@ -71,6 +98,9 @@ pub(super) fn message<'a>(path: &str, entry: &'a str) -> (Option<(char, String)>
 
 fn project(agent: &AgentView, mut actions: BTreeMap<usize, Action>) -> Chat {
     let mut chat = Chat::default();
+    let mut prev_was_commentary = false;
+    let mut prev_was_tool = false;
+    let mut pending_tool_error: Option<String> = None;
     for (index, raw) in agent.log.iter().enumerate() {
         if let Some(tool) = raw.strip_prefix("Tool · ") {
             // Older sessions only have the tool name and target in the persisted log.
@@ -82,24 +112,61 @@ fn project(agent: &AgentView, mut actions: BTreeMap<usize, Action>) -> Chat {
                     .log
                     .get(index + 1)
                     .and_then(|s| s.strip_prefix("Error · "))
-                    .map_or(ActionState::Succeeded, |e| ActionState::Failed(e.into()));
+                    .map_or(ActionState::Succeeded, |e| {
+                        ActionState::Failed(clean(&crate::team::strip_ansi(e)))
+                    });
                 action
             });
+            pending_tool_error = match &action.state {
+                ActionState::Failed(err) => Some(clean(&crate::team::strip_ansi(err))),
+                _ => None,
+            };
             if chat.last_activity().is_none() {
+                if !chat.messages.is_empty() && !prev_was_commentary {
+                    chat.messages.push((' ', String::new()));
+                }
                 chat.messages.push(('◆', String::new()));
             }
             let group = chat.activities.entry(chat.messages.len() - 1).or_default();
             group.failures += usize::from(matches!(action.state, ActionState::Failed(_)));
             group.actions.push(action);
+            prev_was_commentary = false;
+            prev_was_tool = true;
             continue;
         }
         let safe = clean(&crate::team::strip_ansi(raw));
+        if let Some(error) = safe.strip_prefix("Error · ") {
+            if prev_was_tool {
+                if let Some(id) = chat.messages.len().checked_sub(1)
+                    && let Some(group) = chat.activities.get_mut(&id)
+                    && let Some(action) = group.actions.last_mut()
+                    && !matches!(action.state, ActionState::Failed(_))
+                {
+                    action.state = ActionState::Failed(error.into());
+                    group.failures += 1;
+                }
+                pending_tool_error = None;
+                prev_was_tool = false;
+                continue;
+            }
+            if pending_tool_error.as_deref() == Some(error) {
+                pending_tool_error = None;
+                continue;
+            }
+        }
+        prev_was_tool = false;
         let (label, role, body) = message(&agent.path, &safe);
+        if label.is_none() && body.is_empty() {
+            continue;
+        }
         if !chat.messages.is_empty() {
             chat.messages.push((' ', String::new()));
         }
         if let Some((icon, title)) = label {
             chat.messages.push((icon, title));
+            prev_was_commentary = false;
+        } else {
+            prev_was_commentary = role == '●' && !body.is_empty();
         }
         if !body.is_empty() {
             chat.messages.push((role, body.into()));
@@ -194,12 +261,13 @@ impl Transcript {
             let x = self.x;
             let mut line = format!("\x1b[{};{x}H{RESET}\x1b[K", self.top + row + 1);
             let role = self.chat.messages[id].0;
-            if matches!(role, '←' | '→' | '✓' | '×' | '!') {
+            if matches!(role, '←' | '→' | '✓' | '×' | '!' | '·') {
                 let (mark, text) = history.line(&self.chat, index);
                 let color = match role {
                     '✓' => "\x1b[32m",
                     '×' => status_style(Status::Stopped),
                     '!' => "\x1b[31m",
+                    '·' => MUTED,
                     _ => ACCENT,
                 };
                 write!(line, " {color}{mark} {text}").unwrap();
