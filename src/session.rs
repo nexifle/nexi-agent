@@ -735,7 +735,7 @@ impl Session {
         self.start_turn(Some(prompt))
     }
 
-    pub fn wake_for_commands(&self) -> Result<()> {
+    pub fn wake_for_mail(&self) -> Result<()> {
         self.start_turn(None)
     }
 
@@ -1290,9 +1290,9 @@ mod tests {
             for (owner, text) in chat.command_registry.drain_completions() {
                 session.team.background_completed(&owner, text);
             }
-            session.team.pending_background()
+            session.team.pending_mail()
         });
-        session.wake_for_commands().unwrap();
+        session.wake_for_mail().unwrap();
         let (req, body) = receive();
         let messages = body["messages"].as_array().unwrap();
         assert!(
@@ -1301,14 +1301,14 @@ mod tests {
                 .unwrap()
                 .contains(&info.id)
         );
-        assert!(!session.team.pending_background());
+        assert!(!session.team.pending_mail());
         assert_eq!(chat.draft, "keep this draft");
         respond(req, json!({"content":"Stopped."}));
         until(&mut finished);
     }
 
     #[test]
-    fn steer_waits_for_tool_batches_consecutive_messages_and_skips_unstarted_tail() {
+    fn steer_waits_for_tool_batch_and_batches_consecutive_messages() {
         use crate::llm::Progress;
         use serde_json::{Value, json};
         use std::time::{Duration, Instant};
@@ -1345,7 +1345,7 @@ mod tests {
             session.send(prompt("initial task")).unwrap();
             let (req1, _) = receive();
             let first_cmd = "sleep 0.2 && printf done-first";
-            let second_cmd = "printf should-not-run";
+            let second_cmd = "printf done-second";
             let response1 = match api {
                 Api::ChatCompletions => json!({
                     "choices": [{"message": {"tool_calls": [
@@ -1372,6 +1372,12 @@ mod tests {
             assert!(session.cancel_steer(3));
             assert!(!session.cancel_steer(3));
 
+            until(&|event| {
+                matches!(
+                    event,
+                    Event::Progress(Progress::Finished { error: None, .. })
+                )
+            });
             until(&|event| {
                 matches!(
                     event,
@@ -1420,10 +1426,7 @@ mod tests {
                 .unwrap()
                 .as_str()
                 .unwrap();
-            assert_eq!(
-                second_out,
-                "Not executed: skipped due to user steering message"
-            );
+            assert!(second_out.contains("done-second"), "{second_out:?}");
             assert_eq!(items.last().unwrap()["role"], "user");
             assert_eq!(
                 items.last().unwrap()["content"],
@@ -1525,7 +1528,7 @@ mod tests {
                 .is_none()
         );
 
-        // 3. Steer arriving before a tool call starts skips that unstarted call and merges images.
+        // 3. Steer arriving before a tool call starts waits for that call to finish and merges images.
         let dir = tempfile::tempdir().unwrap();
         let img1 = dir.path().join("a.png");
         let img2 = dir.path().join("b.png");
@@ -1548,15 +1551,15 @@ mod tests {
             }
         ));
         req3.respond(tiny_http::Response::from_string(
-            json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":"c1","function":{"name":"exec","arguments":r#"{"command":"printf nope"}"#}}]}}]}).to_string(),
+            json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":"c1","function":{"name":"exec","arguments":r#"{"command":"printf ran-before-steer"}"#}}]}}]}).to_string(),
         ))
         .unwrap();
         let (req4, body4) = receive();
         let messages = body4["messages"].as_array().unwrap();
-        assert_eq!(
-            messages.iter().find(|m| m["tool_call_id"] == "c1").unwrap()["content"],
-            "Not executed: skipped due to user steering message"
-        );
+        let tool_out = messages.iter().find(|m| m["tool_call_id"] == "c1").unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(tool_out.contains("ran-before-steer"), "{tool_out:?}");
         let parts = messages.last().unwrap()["content"].as_array().unwrap();
         assert_eq!(parts[0]["text"], "use release");
         assert_eq!(parts.len(), 3);
@@ -1656,7 +1659,7 @@ mod tests {
     }
 
     #[test]
-    fn steer_wakes_root_waiting_for_running_subagent_and_forwards_steered_on_stop() {
+    fn root_finishes_turn_while_subagent_runs_and_wakes_on_updates_and_forwards_steered_on_stop() {
         use crate::llm::Progress;
         use serde_json::{Value, json};
         use std::time::{Duration, Instant};
@@ -1697,18 +1700,99 @@ mod tests {
                 r#"{"choices":[{"message":{"content":"waiting on worker"}}]}"#,
             ))
             .unwrap();
-        thread::sleep(Duration::from_millis(80));
-        // Parent is blocked waiting for the child to finish, so it has not finished yet.
-        while let Some(event) = session.poll().unwrap() {
-            assert!(!matches!(event, Event::Finished(_)));
+        // Root finishes its turn naturally while worker is still running.
+        let start = Instant::now();
+        loop {
+            if let Some(Event::Finished(Ok(reply))) = session.poll().unwrap() {
+                assert_eq!(reply.text, "waiting on worker");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
         }
+
+        // Complete the child and verify pending_mail + wake_for_mail delivers both messages.
+        child_req
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"child done"}}]}"#,
+            ))
+            .unwrap();
+        let start = Instant::now();
+        while !session.team.pending_mail() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+        session.wake_for_mail().unwrap();
+        let (woken_req, woken_body) = receive();
+        let woken_messages = woken_body["messages"].as_array().unwrap();
+        assert!(
+            woken_messages
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == "waiting on worker"),
+            "{woken_body}"
+        );
+        assert!(
+            woken_messages.iter().any(|m| m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("child done"))),
+            "{woken_body}"
+        );
+        woken_req
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"all done"}}]}"#,
+            ))
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            if let Some(Event::Finished(Ok(reply))) = session.poll().unwrap() {
+                assert_eq!(reply.text, "all done");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Verify send_message from a child also marks pending_mail for an idle root.
+        session
+            .team
+            .send(Some(1), 0, "intermediate update")
+            .unwrap();
+        assert!(session.team.pending_mail());
+        session.wake_for_mail().unwrap();
+        let (msg_req, msg_body) = receive();
+        assert!(
+            msg_body.to_string().contains("intermediate update"),
+            "{msg_body}"
+        );
+        msg_req
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"noted"}}]}"#,
+            ))
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            if let Some(Event::Finished(Ok(reply))) = session.poll().unwrap() {
+                assert_eq!(reply.text, "noted");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Verify Progress::Steered is still forwarded on session.stop() when emitted right before Esc.
+        session.send(prompt("first")).unwrap();
+        let (steer_req1, _) = receive();
         assert!(session.steer(1, prompt("summarize now")));
+        steer_req1
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"first reply"}}]}"#,
+            ))
+            .unwrap();
         let (steered_req, steered_body) = receive();
         assert_eq!(
             steered_body["messages"].as_array().unwrap().last().unwrap()["content"],
             "summarize now"
         );
-        // Stop right before polling so we also verify Progress::Steered stays visible before Finished(Err).
         session.stop();
         let start = Instant::now();
         let mut saw_steered = false;
@@ -1727,9 +1811,6 @@ mod tests {
         }
         assert!(saw_steered);
         drop(steered_req);
-        let _ = child_req.respond(tiny_http::Response::from_string(
-            r#"{"choices":[{"message":{"content":"child done"}}]}"#,
-        ));
     }
 
     #[test]

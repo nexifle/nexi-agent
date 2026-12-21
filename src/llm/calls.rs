@@ -689,7 +689,7 @@ impl Calls {
         text: &str,
         parallel: bool,
         mut notify: impl FnMut(Progress) -> Result<()>,
-    ) -> Result<(Vec<context::Observation>, Vec<super::tools::Steer>)> {
+    ) -> Result<Vec<context::Observation>> {
         let calls: Vec<Call> = match api {
             Api::ChatCompletions => self.chat.into_values().collect(),
             Api::Responses => self
@@ -748,7 +748,6 @@ impl Calls {
         }
         let mut images = Vec::new();
         let mut observations = Vec::new();
-        let mut steered = Vec::new();
         let mut prepared = Vec::new().into_iter();
         let mut batch_revision = 0;
         for (index, call) in calls.iter().enumerate() {
@@ -756,33 +755,21 @@ impl Calls {
                 member.check()?;
             }
             // Complete the wire batch without executing unstarted calls after
-            // cancellation or once the user has submitted a steering message.
-            let skip = if tools.cancelled() {
-                Some(("interrupted", "Not executed: interrupted by user", true))
-            } else {
-                if steered.is_empty() {
-                    steered = tools.take_steers();
-                }
-                (!steered.is_empty()).then_some((
-                    "skipped",
-                    "Not executed: skipped due to user steering message",
-                    false,
-                ))
-            };
-            if let Some((kind, message, failed)) = skip {
+            // cancellation. Pending steering messages wait until the batch finishes.
+            if tools.cancelled() {
                 messages.push(match api {
                     Api::ChatCompletions => {
-                        json!({"role":"tool","tool_call_id":call.id,"content":message})
+                        json!({"role":"tool","tool_call_id":call.id,"content":"Not executed: interrupted by user"})
                     }
                     Api::Responses => {
-                        json!({"type":"function_call_output","call_id":call.id,"output":message})
+                        json!({"type":"function_call_output","call_id":call.id,"output":"Not executed: interrupted by user"})
                     }
                 });
                 observations.push(context::Observation::capture(
                     tools,
-                    kind,
+                    "interrupted",
                     &Value::Null,
-                    failed,
+                    true,
                     None,
                     tools.revision().load(std::sync::atomic::Ordering::SeqCst),
                     &call.id,
@@ -936,7 +923,7 @@ impl Calls {
         if !images.is_empty() {
             messages.push(json!({"role":"user","content":images}))
         }
-        Ok((observations, steered))
+        Ok(observations)
     }
 }
 
@@ -1112,7 +1099,7 @@ mod tests {
             }
             let mut body = json!({"input":[]});
             let mut events = Vec::new();
-            let (_, steered) = calls
+            calls
                 .run(Api::Responses, &tools, &mut body, "", parallel, |event| {
                     events.push(event);
                     // Change the file between reporting the first and second calls.
@@ -1122,7 +1109,6 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            assert!(steered.is_empty());
             assert_eq!(events.len(), 10);
             for i in 0..5 {
                 assert!(matches!(events[2 * i], Progress::Started { .. }));
@@ -1167,7 +1153,7 @@ mod tests {
         calls.finished_item(&json!({"type":"function_call","call_id":"e1",
             "name":"exec","arguments":r#"{"command":"printf '%05000d' 0"}"#}));
         let mut body = json!({"input":[]});
-        let (observations, _) = calls
+        let observations = calls
             .run(Api::Responses, &tools, &mut body, "", false, |_| Ok(()))
             .unwrap();
         assert_eq!(observations.len(), 2);
@@ -1200,7 +1186,7 @@ mod tests {
                 "name":"read_result",
                 "arguments":json!({"handle":handle,"offset":offset,"limit":1000}).to_string()}));
             let mut body = json!({"input":[]});
-            let (observations, _) = calls
+            let observations = calls
                 .run(Api::Responses, &tools, &mut body, "", false, |_| Ok(()))
                 .unwrap();
             let observed = serde_json::to_value(&observations[0]).unwrap();
@@ -1335,7 +1321,7 @@ mod tests {
         }
         let mut body = json!({"input":[]});
         let mut errors = Vec::new();
-        let (observations, steered) = calls
+        let observations = calls
             .run(Api::Responses, &tools, &mut body, "", true, |event| {
                 if let Progress::Finished { error, .. } = event {
                     errors.push(error);
@@ -1343,7 +1329,6 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(steered.is_empty());
         assert_eq!(
             errors,
             [
@@ -2254,7 +2239,7 @@ mod mcp_tests {
             call("r3", "read", json!({"path":"a.txt"})),
         ]})));
         let mut body = json!({"messages":[]});
-        let (observations, steers) = calls
+        let observations = calls
             .run(
                 Api::ChatCompletions,
                 &tools,
@@ -2264,7 +2249,6 @@ mod mcp_tests {
                 |_| Ok(()),
             )
             .unwrap();
-        assert!(steers.is_empty());
         assert_eq!(observations.len(), 4);
         assert_eq!(
             tools.revision().load(std::sync::atomic::Ordering::SeqCst),
@@ -2377,7 +2361,7 @@ mod mcp_tests {
             {"id":"m2","type":"function","function":{"name":ALIAS,"arguments":"{}"}},
         ]})));
         let mut body = json!({"messages":[]});
-        let (observations, _) = calls
+        let observations = calls
             .run(Api::ChatCompletions, &tools, &mut body, "", false, |_| {
                 Ok(())
             })
@@ -2551,13 +2535,12 @@ mod skill_tests {
         }
         let mut body = json!({"input": []});
         let mut events = Vec::new();
-        let (observations, steered) = calls
+        let observations = calls
             .run(Api::Responses, tools, &mut body, "", false, |event| {
                 events.push(event);
                 Ok(())
             })
             .unwrap();
-        assert!(steered.is_empty());
         (events, observations, body)
     }
 

@@ -489,11 +489,11 @@ fn main() -> anyhow::Result<()> {
                 }
                 previous_size = None;
             }
-            // The worker consumes mail at protocol boundaries while busy. If
-            // completion raced with its final reply, start one idle turn for
-            // all remaining notices without interrupting the user's draft.
-            if !chat.waiting && session.team.pending_background() {
-                session.wake_for_commands()?;
+            // The worker consumes mail at protocol boundaries while busy. When
+            // idle, start one turn for any pending subagent updates or
+            // background command completions without interrupting the draft.
+            if !chat.waiting && session.team.pending_mail() {
+                session.wake_for_mail()?;
                 chat.waiting = true;
                 previous_size = None;
             }
@@ -570,6 +570,7 @@ fn main() -> anyhow::Result<()> {
         }
         let busy = feedback_until.is_some()
             || chat.waiting
+            || chat.running_agents > 0
             || chat.escape_pending()
             || chat.composer_panel_busy()
             || chat.mcp_busy()

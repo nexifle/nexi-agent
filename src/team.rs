@@ -877,9 +877,9 @@ impl Team {
         self.0.changed.notify_all();
     }
 
-    pub(crate) fn pending_background(&self) -> bool {
+    pub(crate) fn pending_mail(&self) -> bool {
         let s = self.0.state.lock().unwrap();
-        !s.closed && s.agents[0].inbox_kinds.contains(&MailKind::Background)
+        !s.closed && !s.agents[0].inbox_kinds.is_empty()
     }
 
     pub fn bind_root(&self, tools: &Tools) {
@@ -2931,7 +2931,7 @@ mod tests {
         assert_eq!(sender, owner);
         f.team.background_completed(&sender, message);
         let req = f.receive(&format!("Background command {} completed", command.id));
-        assert!(!f.team.pending_background());
+        assert!(!f.team.pending_mail());
         f.team
             .background_completed(owner, "Command C2 completed".into());
         f.answer(req, "Premature reply");
@@ -2947,10 +2947,10 @@ mod tests {
             .position(|line| line == "Result · Both done")
             .unwrap_or_else(|| panic!("missing final result in {worker_log:?}"));
         assert!(premature_pos < done_pos, "{worker_log:?}");
-        assert!(f.team.pending_background());
+        assert!(f.team.pending_mail());
         let mail = f.team.root().mail(false, false).unwrap().unwrap();
         assert!(mail.completed && mail.text.contains("Both done"));
-        assert!(!f.team.pending_background());
+        assert!(!f.team.pending_mail());
         f.team.stop(id);
         f.team.background_completed(owner, "Late completion".into());
         assert_eq!(f.team.snapshot(id)[id].status, Status::Stopped);
@@ -2978,7 +2978,7 @@ mod tests {
             assert_eq!(commands[0].owner, owner);
             assert_eq!(commands[0].status, crate::commands::Status::Running);
             assert!(notice.contains(&commands[0].id) && notice.contains("sleep 10"));
-            assert!(!f.team.pending_background());
+            assert!(!f.team.pending_mail());
             if subtree {
                 f.team.stop_subtree(0, owner).unwrap();
             } else {
@@ -2993,18 +2993,29 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_pending_background_tracks_only_unread_completions() {
+    fn supervisor_pending_mail_tracks_live_agent_and_background_updates() {
         let f = Fixture::new(false);
+        assert!(!f.team.pending_mail());
+
         f.team.send(None, 0, "Regular message").unwrap();
-        assert!(!f.team.pending_background());
-        f.team
-            .background_completed(ROOT_NAME, "Command C1 completed".into());
-        assert!(f.team.pending_background());
+        assert!(f.team.pending_mail());
         let mail = f.team.root().mail(false, false).unwrap().unwrap();
         assert!(mail.text.contains("Regular message"));
+        assert!(!f.team.pending_mail());
+
+        f.team
+            .background_completed(ROOT_NAME, "Command C1 completed".into());
+        assert!(f.team.pending_mail());
+        let mail = f.team.root().mail(false, false).unwrap().unwrap();
         assert!(mail.text.contains("Command C1 completed"));
         assert!(mail.summary.contains("background command"));
-        assert!(!f.team.pending_background());
+        assert!(!f.team.pending_mail());
+
+        // Resumed entries have empty inbox_kinds and must not trigger a spurious wake turn.
+        f.team.0.state.lock().unwrap().agents[0]
+            .inbox
+            .push("Resumed message".into());
+        assert!(!f.team.pending_mail());
     }
 
     #[test]
@@ -3220,6 +3231,432 @@ mod tests {
                 ('●', "Updated".into()),
                 ('●', "Recovered".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn subagent_auto_wait_commits_commentary_before_child_completion() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api": "chat-completions",
+            "models": ["test"],
+            "base_url": format!("http://{}/v1", server.server_addr())
+        }))
+        .unwrap();
+        let client = Llm::new(&provider, "test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let team = Team::new(client.clone(), dir.path().into());
+        {
+            let mut s = team.0.state.lock().unwrap();
+            s.agents.push(Agent::new("lead".into(), Some(0)));
+        }
+        let lead_member = Member {
+            team: team.clone(),
+            id: 1,
+        };
+        lead_member
+            .call("spawn_agent", &json!({"name": "worker", "task": "hold"}))
+            .unwrap();
+        let child_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("child request");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_dir = dir.path().to_path_buf();
+        let worker_member = lead_member.clone();
+        let worker = std::thread::spawn(move || {
+            let mut tools = Tools::new(&worker_dir).unwrap();
+            tools.member = Some(worker_member.clone());
+            let mut events = Vec::new();
+            let reply = client
+                .turn_with_usage(
+                    &[Message::User {
+                        text: "coordinate".into(),
+                        images: vec![],
+                    }],
+                    &tools,
+                    |_, _, _| Ok(()),
+                    |event| {
+                        let _ = tx.send(format!("{event:?}"));
+                        let _ = worker_member.record_progress(match &event {
+                            Progress::Commentary(t) => Progress::Commentary(t.clone()),
+                            _ => Progress::AnswerReady {
+                                text: String::new(),
+                                usage: crate::usage::Usage::default(),
+                                estimate: crate::usage::Estimate::default(),
+                            },
+                        });
+                        events.push(event);
+                        Ok(())
+                    },
+                    |_, _, _| Ok(()),
+                )
+                .unwrap();
+            (reply, events)
+        });
+
+        let receive = || {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .expect("lead request");
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            (req, body)
+        };
+
+        let (req1, _) = receive();
+        let status_text = "Waiting on child worker.";
+        let sse = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"content": status_text}}]})
+        );
+        req1.respond(Response::from_string(sse).with_header(
+            tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+        ))
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while team.snapshot(usize::MAX)[1].status != Status::Waiting {
+            assert!(std::time::Instant::now() < deadline, "expected auto-wait");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut seen = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            seen.push(item);
+        }
+        assert!(
+            seen.iter()
+                .any(|item| item == &format!("Commentary({status_text:?})")),
+            "{seen:?}"
+        );
+        assert_eq!(
+            team.snapshot(1)[1].log.last().map(String::as_str),
+            Some(status_text)
+        );
+
+        child_req
+            .respond(Response::from_string(
+                json!({"choices": [{"message": {"content": "worker finished"}}]}).to_string(),
+            ))
+            .unwrap();
+
+        let (req2, body2) = receive();
+        let messages2 = body2["messages"].as_array().unwrap();
+        let assistant_pos = messages2
+            .iter()
+            .position(|m| m["role"] == "assistant" && m["content"] == status_text)
+            .unwrap_or_else(|| panic!("missing committed commentary in {body2}"));
+        let mail_pos = messages2
+            .iter()
+            .position(|m| {
+                m["role"] == "user"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("worker finished"))
+            })
+            .unwrap_or_else(|| panic!("missing child mail in {body2}"));
+        assert!(assistant_pos < mail_pos, "{body2}");
+
+        req2.respond(Response::from_string(
+            json!({"choices": [{"message": {"content": "Lead done."}}]}).to_string(),
+        ))
+        .unwrap();
+
+        let (reply, events) = worker.join().unwrap();
+        team.close();
+        assert_eq!(reply.text, "Lead done.");
+        assert!(events.iter().any(|e| matches!(
+            e, Progress::Completed(s) if s == "supervisor/lead/worker"
+        )));
+    }
+
+    #[test]
+    fn steer_during_subagent_auto_wait_does_not_duplicate_committed_commentary() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api": "chat-completions",
+            "models": ["test"],
+            "base_url": format!("http://{}/v1", server.server_addr())
+        }))
+        .unwrap();
+        let client = Llm::new(&provider, "test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let team = Team::new(client.clone(), dir.path().into());
+        {
+            let mut s = team.0.state.lock().unwrap();
+            s.agents.push(Agent::new("lead".into(), Some(0)));
+        }
+        let lead_member = Member {
+            team: team.clone(),
+            id: 1,
+        };
+        lead_member
+            .call("spawn_agent", &json!({"name": "worker", "task": "hold"}))
+            .unwrap();
+        let child_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("child request");
+
+        let mut tools = Tools::new(dir.path()).unwrap();
+        tools.member = Some(lead_member.clone());
+        {
+            let mut s = team.0.state.lock().unwrap();
+            s.agents[1].cancel = tools.cancel.clone();
+            s.agents[1].steers = tools.steers.clone();
+        }
+        let steers = tools.steers.clone();
+        let intermediate_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = intermediate_calls.clone();
+
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let reply = client
+                .turn_with_usage(
+                    &[Message::User {
+                        text: "go".into(),
+                        images: vec![],
+                    }],
+                    &tools,
+                    |_, _, _| Ok(()),
+                    |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                    |kind, _, _| {
+                        if kind == crate::usage::RequestKind::Conversation {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            (reply, events)
+        });
+
+        let receive = || {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .expect("lead request");
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            (req, body)
+        };
+
+        let (req1, _) = receive();
+        req1.respond(Response::from_string(
+            json!({"choices": [{"message": {"content": "Waiting on worker."}}]}).to_string(),
+        ))
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while team.snapshot(usize::MAX)[1].status != Status::Waiting {
+            assert!(std::time::Instant::now() < deadline, "expected auto-wait");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        steers
+            .lock()
+            .unwrap()
+            .pending
+            .push(crate::llm::tools::Steer {
+                id: 42,
+                prompt: crate::chat::Prompt {
+                    text: "Also check docs".into(),
+                    images: vec![],
+                },
+            });
+        team.wake();
+
+        let (req2, body2) = receive();
+        let assistant_count = body2["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant" && m["content"] == "Waiting on worker.")
+            .count();
+        assert_eq!(assistant_count, 1, "{body2}");
+        assert!(
+            body2["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"] == "Also check docs"),
+            "{body2}"
+        );
+
+        child_req
+            .respond(Response::from_string(
+                json!({"choices": [{"message": {"content": "worker ok"}}]}).to_string(),
+            ))
+            .unwrap();
+        req2.respond(Response::from_string(
+            json!({"choices": [{"message": {"content": "Checked docs too."}}]}).to_string(),
+        ))
+        .unwrap();
+
+        let (req3, _) = receive();
+        req3.respond(Response::from_string(
+            json!({"choices": [{"message": {"content": "All set."}}]}).to_string(),
+        ))
+        .unwrap();
+
+        let (reply, events) = worker.join().unwrap();
+        team.close();
+        assert_eq!(reply.text, "All set.");
+        assert_eq!(
+            intermediate_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "{events:?}"
+        );
+        let commentary_count = events
+            .iter()
+            .filter(|e| matches!(e, Progress::Commentary(t) if t == "Waiting on worker."))
+            .count();
+        assert_eq!(commentary_count, 1, "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Progress::Steered { reply: None, ids } if ids == &[42])),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn cancel_during_subagent_auto_wait_keeps_committed_commentary_and_usage() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api": "chat-completions",
+            "models": ["test"],
+            "base_url": format!("http://{}/v1", server.server_addr())
+        }))
+        .unwrap();
+        let client = Llm::new(&provider, "test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let team = Team::new(client.clone(), dir.path().into());
+        {
+            let mut s = team.0.state.lock().unwrap();
+            s.agents.push(Agent::new("lead".into(), Some(0)));
+        }
+        let lead_member = Member {
+            team: team.clone(),
+            id: 1,
+        };
+        lead_member
+            .call("spawn_agent", &json!({"name": "worker", "task": "hold"}))
+            .unwrap();
+        let child_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("child request");
+
+        let mut tools = Tools::new(dir.path()).unwrap();
+        tools.member = Some(lead_member);
+        let cancel = tools.cancel.clone();
+        {
+            let mut s = team.0.state.lock().unwrap();
+            s.agents[1].cancel = cancel.clone();
+        }
+        let intermediate_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = intermediate_calls.clone();
+
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let worker_client = client.clone();
+        let worker = std::thread::spawn(move || {
+            let err = client
+                .turn_with_usage(
+                    &[Message::User {
+                        text: "start".into(),
+                        images: vec![],
+                    }],
+                    &tools,
+                    |_, _, _| Ok(()),
+                    |_| Ok(()),
+                    |kind, _, _| {
+                        if kind == crate::usage::RequestKind::Conversation {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Ok(())
+                    },
+                )
+                .err()
+                .unwrap();
+            resume_rx.recv().unwrap();
+            let follow_up = worker_client
+                .turn(
+                    &[Message::User {
+                        text: "continue".into(),
+                        images: vec![],
+                    }],
+                    &tools,
+                    |_, _| Ok(()),
+                    |_| Ok(()),
+                )
+                .unwrap();
+            (err, follow_up)
+        });
+
+        let mut req1 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("lead request");
+        let _ = serde_json::from_reader::<_, Value>(req1.as_reader()).unwrap();
+        req1.respond(Response::from_string(
+            json!({
+                "choices": [{"message": {"content": "Still waiting for worker."}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while team.snapshot(usize::MAX)[1].status != Status::Waiting {
+            assert!(std::time::Instant::now() < deadline, "expected auto-wait");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        team.wake();
+
+        // Finish the child and resume the same Tools context to confirm the
+        // committed commentary was not rolled back.
+        child_req
+            .respond(Response::from_string(
+                json!({"choices": [{"message": {"content": "child finished"}}]}).to_string(),
+            ))
+            .unwrap();
+        wait_until_idle(&team, &[2]);
+        cancel.store(false, std::sync::atomic::Ordering::Release);
+        resume_tx.send(()).unwrap();
+
+        let mut req2 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("follow-up request");
+        let body2: Value = serde_json::from_reader(req2.as_reader()).unwrap();
+        assert!(
+            body2["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == "Still waiting for worker."),
+            "{body2}"
+        );
+        req2.respond(Response::from_string(
+            json!({"choices": [{"message": {"content": "resumed"}}]}).to_string(),
+        ))
+        .unwrap();
+
+        let (err, follow_up) = worker.join().unwrap();
+        team.close();
+        assert_eq!(err.to_string(), "Stopped by user");
+        assert_eq!(follow_up.text, "resumed");
+        assert_eq!(
+            intermediate_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
     }
 
