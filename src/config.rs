@@ -5510,6 +5510,10 @@ fn patch_model_effort(
 }
 
 #[cfg(test)]
+#[path = "config/schema_tests.rs"]
+mod schema_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::num::NonZeroU64;

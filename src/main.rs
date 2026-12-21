@@ -1,9 +1,3 @@
-#[cfg(test)]
-mod cases_b1;
-#[cfg(test)]
-mod cases_b2;
-#[cfg(test)]
-mod cases_b3;
 mod chat;
 mod commands;
 mod config;

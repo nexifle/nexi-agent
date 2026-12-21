@@ -1007,4 +1007,8 @@ fn render_row(view: &RowView, width: usize, column: Option<usize>) -> String {
 }
 
 #[cfg(test)]
+mod detail_page_tests;
+#[cfg(test)]
+mod model_management_tests;
+#[cfg(test)]
 mod tests;

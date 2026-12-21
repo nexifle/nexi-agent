@@ -1,26 +1,6 @@
-//! Acceptance tests for behaviour B2 (`model_detail_pages`), ticket
-//! `/tmp/nexi-ticket-stages-3-6.md` §2.
-//!
-//! Delegation envelope:
-//! {
-//!   "from": "TEST_DESIGNER",
-//!   "to": "LEAD",
-//!   "action_type": "COMPLETION",
-//!   "signal": "cases_written",
-//!   "behaviour_scope": "B2 model_detail_pages",
-//!   "context_and_artifacts": "/tmp/nexi-artifacts/b2/test-designer.md",
-//!   "constraints": "owns src/cases_b2.rs and the cases_b2 include line only"
-//! }
-//!
-//! This module is included with `#[cfg(test)] mod cases_b2;`, so it holds plain
-//! `#[test]` functions. The tests are black box on purpose: they only touch the
-//! public [`Wizard`] API the host uses (`input`, `lines`, `breadcrumb`, `hints`,
-//! `status`, `set_rows`, `desired_height`) plus the configuration written to a
-//! `tempfile::tempdir()` and reloaded with `Config::load`. No test calls into
-//! `src/wizard/provider.rs`, so the pages may be added without changing them.
-//!
-//! Determinism: raw byte feeds, fixed strings, no wall clock, no randomness.
-//! Every fixture provider has no credentials at all, so no secret can leak.
+//! Model detail pages in the provider wizard: rows, hints and breadcrumbs, the
+//! token limit and thinking editors, modality lists, local mode, and config
+//! path resolution.
 
 use crate::config::{
     Budget, Config, Effort, EffortValue, Modality, ModelSettings, Provider, Tristate,
@@ -46,9 +26,9 @@ const SECOND: &str = "gpt-4.1-mini";
 const WIDTH: usize = 100;
 
 /// Hints of every edit page (model detail and the group editors), verbatim
-/// from the ticket.
+/// the wizard renders.
 const EDIT_HINTS: &str = "↑↓ select    enter edit    esc back";
-/// Hints of the delete confirmation page, verbatim from the ticket.
+/// Hints of the delete confirmation page.
 const CONFIRM_HINTS: &str = "↑↓ select    enter confirm    esc back";
 
 const DOWN: &[u8] = b"\x1b[B";
@@ -396,7 +376,7 @@ impl Session {
         );
     }
 
-    /// A rejection must show a message and must be English (the ticket allows
+    /// A rejection must show a message and must be English (the suite allows
     /// no Indonesian in new wizard strings).
     fn assert_rejection_status(&self, what: &str) {
         let status = self
@@ -451,13 +431,13 @@ impl Session {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b2_model_detail_rows_hints_and_read_only_id() {
+fn model_detail_rows_hints_and_read_only_id() {
     let mut session = Session::new();
     session.open_model(MODEL);
     session.assert_crumb(&detail_crumb(MODEL));
     session.assert_hints(EDIT_HINTS);
 
-    // Rows, in the ticket order.
+    // Rows, in page order.
     let order = [
         "Display name",
         "Model ID",
@@ -509,7 +489,7 @@ fn b2_model_detail_rows_hints_and_read_only_id() {
 }
 
 #[test]
-fn b2_api_protocol_row_shows_inherit_and_can_be_overridden() {
+fn api_protocol_row_shows_inherit_and_can_be_overridden() {
     let mut session = Session::new();
     session.detail();
     let row = session.row("API protocol");
@@ -537,7 +517,7 @@ fn b2_api_protocol_row_shows_inherit_and_can_be_overridden() {
 }
 
 #[test]
-fn b2_display_name_enabled_and_description_edits_persist() {
+fn display_name_enabled_and_description_edits_persist() {
     let mut session = Session::new();
     session.detail();
 
@@ -545,7 +525,7 @@ fn b2_display_name_enabled_and_description_edits_persist() {
     assert_eq!(session.settings().display_name.as_deref(), Some("GPT 4.1"));
     assert!(session.raw().contains("display_name = \"GPT 4.1\""));
 
-    // The crumb keeps the model id, not the display name (the ticket maps the
+    // The crumb keeps the model id, not the display name (the page maps the
     // page as `Providers / {provider} / {model}`).
     session.reopen();
     session.detail();
@@ -579,7 +559,7 @@ fn b2_display_name_enabled_and_description_edits_persist() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b2_every_page_breadcrumb_and_hints() {
+fn every_page_breadcrumb_and_hints() {
     let mut session = Session::new();
     session.detail();
     session.assert_crumb(&detail_crumb(MODEL));
@@ -608,7 +588,7 @@ fn b2_every_page_breadcrumb_and_hints() {
 
     session.open("Supported efforts");
     session.assert_crumb(&under(MODEL, " / Thinking / Efforts"));
-    // The ticket does not pin the exact multi-select hint string, only the
+    // The suite does not pin the exact multi-select hint string, only the
     // affordances; `enter save` may be spelled `enter add` as in the add flow.
     let hints = session.hints();
     for needle in ["↑↓ select", "space toggle", "esc back"] {
@@ -701,7 +681,7 @@ fn b2_every_page_breadcrumb_and_hints() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b2_token_limits_number_parsing_table() {
+fn token_limits_number_parsing_table() {
     // (input, expected `context_window`)
     let table: [(&str, Option<u64>); 7] = [
         ("128k", Some(131_072)),
@@ -750,7 +730,7 @@ fn b2_token_limits_number_parsing_table() {
 }
 
 #[test]
-fn b2_token_limits_display_uses_separators_and_unset_auto() {
+fn token_limits_display_uses_separators_and_unset_auto() {
     let mut session = Session::new();
     session.page("Token limits");
     assert!(
@@ -810,7 +790,7 @@ fn b2_token_limits_display_uses_separators_and_unset_auto() {
 }
 
 #[test]
-fn b2_token_limits_rejects_zero_negative_and_garbage() {
+fn token_limits_rejects_zero_negative_and_garbage() {
     for input in ["0", "-5", "abc"] {
         let mut session = Session::new();
         session.page("Token limits");
@@ -840,7 +820,7 @@ fn b2_token_limits_rejects_zero_negative_and_garbage() {
 }
 
 #[test]
-fn b2_token_limits_cross_field_rejection_never_writes() {
+fn token_limits_cross_field_rejection_never_writes() {
     let mut session = Session::new();
     session.page("Token limits");
     session.set_value("Max output tokens", "2048");
@@ -880,7 +860,7 @@ fn b2_token_limits_cross_field_rejection_never_writes() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b2_thinking_support_tristate_cycles() {
+fn thinking_support_tristate_cycles() {
     let mut session = Session::new();
     session.page("Thinking");
     session.assert_crumb(&under(MODEL, " / Thinking"));
@@ -935,7 +915,7 @@ fn b2_thinking_support_tristate_cycles() {
 }
 
 #[test]
-fn b2_thinking_default_effort_select_lists_seven_efforts() {
+fn thinking_default_effort_select_lists_seven_efforts() {
     let mut session = Session::new();
     session.page("Thinking");
     session.open("Default effort");
@@ -957,7 +937,7 @@ fn b2_thinking_default_effort_select_lists_seven_efforts() {
 }
 
 #[test]
-fn b2_thinking_supported_efforts_multi_select() {
+fn thinking_supported_efforts_multi_select() {
     let mut session = Session::new();
     session.page("Thinking");
     session.open("Supported efforts");
@@ -996,7 +976,7 @@ fn b2_thinking_supported_efforts_multi_select() {
 }
 
 #[test]
-fn b2_thinking_effort_mapping_rows_and_value_editor() {
+fn thinking_effort_mapping_rows_and_value_editor() {
     let mut session = Session::new();
     session.page("Thinking");
     session.open("Supported efforts");
@@ -1049,7 +1029,7 @@ fn b2_thinking_effort_mapping_rows_and_value_editor() {
 }
 
 #[test]
-fn b2_thinking_mapping_defaults_to_all_seven_efforts() {
+fn thinking_mapping_defaults_to_all_seven_efforts() {
     let mut session = Session::new();
     session.page("Thinking");
     session.open("Effort mapping");
@@ -1065,7 +1045,7 @@ fn b2_thinking_mapping_defaults_to_all_seven_efforts() {
 }
 
 #[test]
-fn b2_thinking_request_format_select_and_custom_path() {
+fn thinking_request_format_select_and_custom_path() {
     let mut session = Session::new();
     session.page("Thinking");
     session.open("Request format");
@@ -1112,7 +1092,7 @@ fn b2_thinking_request_format_select_and_custom_path() {
 }
 
 #[test]
-fn b2_thinking_budget_number_or_auto() {
+fn thinking_budget_number_or_auto() {
     let mut session = Session::new();
     session.page("Thinking");
     session.set_value("Thinking budget", "2048");
@@ -1142,7 +1122,7 @@ fn b2_thinking_budget_number_or_auto() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b2_modalities_empty_sections_store_none() {
+fn modalities_empty_sections_store_none() {
     let mut session = Session::new();
     session.page("Modalities");
     session.assert_crumb(&under(MODEL, " / Modalities"));
@@ -1169,7 +1149,7 @@ fn b2_modalities_empty_sections_store_none() {
 }
 
 #[test]
-fn b2_modalities_selection_stores_the_list() {
+fn modalities_selection_stores_the_list() {
     let mut session = Session::new();
     session.page("Modalities");
     session.select("Text");
@@ -1209,7 +1189,7 @@ fn capability_states(settings: &ModelSettings) -> Vec<Option<Tristate>> {
 }
 
 #[test]
-fn b2_capabilities_five_tristate_rows() {
+fn capabilities_five_tristate_rows() {
     let mut session = Session::new();
     session.page("Capabilities");
     session.assert_crumb(&under(MODEL, " / Capabilities"));
@@ -1248,7 +1228,7 @@ fn b2_capabilities_five_tristate_rows() {
 }
 
 #[test]
-fn b2_capabilities_cycle_writes_enabled_disabled_auto() {
+fn capabilities_cycle_writes_enabled_disabled_auto() {
     let mut session = Session::new();
     session.page("Capabilities");
 
@@ -1295,7 +1275,7 @@ fn b2_capabilities_cycle_writes_enabled_disabled_auto() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b2_pricing_title_entry_display_and_rejections() {
+fn pricing_title_entry_display_and_rejections() {
     let mut session = Session::new();
     session.page("Pricing");
     assert!(
@@ -1387,7 +1367,7 @@ fn b2_pricing_title_entry_display_and_rejections() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b2_advanced_rows_temperature_and_top_p_ranges() {
+fn advanced_rows_temperature_and_top_p_ranges() {
     let mut session = Session::new();
     session.page("Advanced");
     session.assert_crumb(&under(MODEL, " / Advanced"));
@@ -1439,7 +1419,7 @@ fn b2_advanced_rows_temperature_and_top_p_ranges() {
 }
 
 #[test]
-fn b2_advanced_retries_and_timeout() {
+fn advanced_retries_and_timeout() {
     let mut session = Session::new();
     session.page("Advanced");
     assert!(
@@ -1481,7 +1461,7 @@ fn b2_advanced_retries_and_timeout() {
 }
 
 #[test]
-fn b2_advanced_headers_editor() {
+fn advanced_headers_editor() {
     let mut session = Session::new();
     session.page("Advanced");
     session.open("Custom headers");
@@ -1516,7 +1496,7 @@ fn b2_advanced_headers_editor() {
 }
 
 #[test]
-fn b2_advanced_parameters_editor_parses_scalars() {
+fn advanced_parameters_editor_parses_scalars() {
     let mut session = Session::new();
     session.page("Advanced");
     session.open("Extra request parameters");
@@ -1552,7 +1532,7 @@ fn b2_advanced_parameters_editor_parses_scalars() {
 }
 
 #[test]
-fn b2_advanced_compatibility_tristate_rows() {
+fn advanced_compatibility_tristate_rows() {
     let mut session = Session::new();
     session.page("Advanced");
     session.open("Compatibility");
@@ -1602,7 +1582,7 @@ fn b2_advanced_compatibility_tristate_rows() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b2_set_as_default_writes_default_model() {
+fn set_as_default_writes_default_model() {
     let mut session = Session::new();
     session.detail();
     assert_eq!(
@@ -1627,7 +1607,7 @@ fn b2_set_as_default_writes_default_model() {
 }
 
 #[test]
-fn b2_duplicate_model_uses_unique_ids_and_copies_settings() {
+fn duplicate_model_uses_unique_ids_and_copies_settings() {
     let mut session = Session::new();
     session.page("Token limits");
     session.set_value("Max output tokens", "2048");
@@ -1683,7 +1663,7 @@ fn b2_duplicate_model_uses_unique_ids_and_copies_settings() {
 }
 
 #[test]
-fn b2_delete_model_confirm_defaults_to_cancel() {
+fn delete_model_confirm_defaults_to_cancel() {
     let mut session = Session::new();
     session.open_model(SECOND);
     session.open("Delete model");
@@ -1726,7 +1706,7 @@ fn b2_delete_model_confirm_defaults_to_cancel() {
 }
 
 #[test]
-fn b2_delete_default_model_repairs_default_model() {
+fn delete_default_model_repairs_default_model() {
     let mut session = Session::new();
     session.open_model(MODEL);
     session.open("Delete model");
@@ -1750,7 +1730,7 @@ fn b2_delete_default_model_repairs_default_model() {
 }
 
 #[test]
-fn b2_delete_last_model_clears_default_model() {
+fn delete_last_model_clears_default_model() {
     let mut session = Session::with(single_model_config());
     session.open_model(MODEL);
     session.open("Delete model");
@@ -1779,7 +1759,7 @@ fn b2_delete_last_model_clears_default_model() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b2_render_is_bounded_background_free_and_clamped() {
+fn render_is_bounded_background_free_and_clamped() {
     let mut session = Session::new();
     session.detail();
     session.check_render();
@@ -1892,7 +1872,7 @@ fn footer_text(chat: &crate::chat::Chat) -> String {
 }
 
 #[test]
-fn b2_local_mode_config_resolves_without_error_and_hints_once() {
+fn local_mode_config_resolves_without_error_and_hints_once() {
     let session = Session::with(skipped_models_config());
     let before = session.bytes();
     let config = session.config();
@@ -1938,7 +1918,7 @@ fn b2_local_mode_config_resolves_without_error_and_hints_once() {
 }
 
 #[test]
-fn b2_local_mode_with_a_valid_default_model_is_unchanged() {
+fn local_mode_with_a_valid_default_model_is_unchanged() {
     let session = Session::new();
     let config = session.config();
     let (_, id) = crate::session::resolve_selection(&config, None)
@@ -1961,7 +1941,7 @@ fn b2_local_mode_with_a_valid_default_model_is_unchanged() {
 }
 
 #[test]
-fn b2_local_mode_dangling_default_model_does_not_write() {
+fn local_mode_dangling_default_model_does_not_write() {
     let mut config = base_config();
     config.default_model = format!("{PROVIDER}/removed-model");
     let session = Session::with(config);
@@ -1986,7 +1966,7 @@ fn b2_local_mode_dangling_default_model_does_not_write() {
 }
 
 #[test]
-fn b2_startup_override_that_does_not_resolve_stays_a_hard_error() {
+fn startup_override_that_does_not_resolve_stays_a_hard_error() {
     let session = Session::new();
     let error = crate::session::resolve_selection(&session.config(), Some("nope/nothing"))
         .expect_err("an explicit --model override must stay an error");
@@ -2002,7 +1982,7 @@ fn b2_startup_override_that_does_not_resolve_stays_a_hard_error() {
 }
 
 #[test]
-fn b2_validate_table_for_local_mode() {
+fn validate_table_for_local_mode() {
     // Empty default_model with a configured provider and models is valid: it is
     // what the wizard writes when a provider is added before a model exists.
     let mut config = base_config();
@@ -2026,7 +2006,7 @@ fn b2_validate_table_for_local_mode() {
 }
 
 #[test]
-fn b2_deleting_the_last_model_leaves_the_app_usable() {
+fn deleting_the_last_model_leaves_the_app_usable() {
     let mut session = Session::with(single_model_config());
     session.open_model(MODEL);
     session.open("Delete model");
@@ -2102,7 +2082,7 @@ fn write_config(path: &Path, config: &Config) {
 }
 
 #[test]
-fn b2_config_path_resolution_table() {
+fn config_path_resolution_table() {
     let home = tempfile::tempdir().expect("home");
     let home = home.path();
     let fallback = home.join(".config").join("nexi-agent").join("config.toml");
@@ -2136,7 +2116,7 @@ fn b2_config_path_resolution_table() {
 }
 
 #[test]
-fn b2_config_path_migrates_legacy_file() {
+fn config_path_migrates_legacy_file() {
     let home = tempfile::tempdir().expect("home");
     let legacy = legacy_path(home.path());
     let mut config = base_config();
@@ -2178,7 +2158,7 @@ fn b2_config_path_migrates_legacy_file() {
 }
 
 #[test]
-fn b2_config_path_xdg_wins_over_legacy() {
+fn config_path_xdg_wins_over_legacy() {
     let home = tempfile::tempdir().expect("home");
     let base = home.path().join("xdg");
     let xdg = resolve_xdg(&base);
@@ -2211,7 +2191,7 @@ fn b2_config_path_xdg_wins_over_legacy() {
 }
 
 #[test]
-fn b2_config_path_unwritable_xdg_falls_back_to_legacy() {
+fn config_path_unwritable_xdg_falls_back_to_legacy() {
     let home = tempfile::tempdir().expect("home");
     let base = home.path().join("xdg");
     let xdg = resolve_xdg(&base);
@@ -2257,7 +2237,7 @@ fn b2_config_path_unwritable_xdg_falls_back_to_legacy() {
 }
 
 #[test]
-fn b2_config_path_missing_files_create_nothing() {
+fn config_path_missing_files_create_nothing() {
     let home = tempfile::tempdir().expect("home");
     let base = home.path().join("xdg");
     let expected = resolve_xdg(&base);
@@ -2279,7 +2259,7 @@ fn b2_config_path_missing_files_create_nothing() {
 }
 
 #[test]
-fn b2_config_path_wizard_save_uses_the_xdg_path() {
+fn config_path_wizard_save_uses_the_xdg_path() {
     let home = tempfile::tempdir().expect("home");
     let base = home.path().join("xdg");
     let path = resolve_xdg(&base);

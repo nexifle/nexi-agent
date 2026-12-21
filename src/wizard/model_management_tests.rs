@@ -1,32 +1,6 @@
-//! Acceptance tests for behaviour B3 (`model_management_live`), ticket
-//! `/tmp/nexi-ticket-stages-3-6.md` §2.
-//!
-//! Delegation envelope:
-//! {
-//!   "from": "TEST_DESIGNER",
-//!   "to": "LEAD",
-//!   "action_type": "COMPLETION",
-//!   "signal": "cases_written",
-//!   "behaviour_scope": "B3 model_management_live",
-//!   "context_and_artifacts": "/tmp/nexi-artifacts/b3/test-designer.md",
-//!   "constraints": "owns src/cases_b3.rs and the cases_b3 include line only"
-//! }
-//!
-//! This module is included with `#[cfg(test)] mod cases_b3;`, so it holds plain
-//! `#[test]` functions. Everything here is black box: the public [`Wizard`] API
-//! the host drives (`input`, `lines`, `breadcrumb`, `status`, `saved`,
-//! `take_saved`), the public [`Config`] API (`validate`, `select`,
-//! `repair_default_model`, `save`, `load`) and the crate-visible
-//! [`crate::session::resolve_selection`].
-//!
-//! Deliberately *not* tested here, because the seam is private to
-//! `src/wizard/provider.rs` (`mod provider;` is not re-exported by
-//! `src/wizard/mod.rs`, so `parse_models`, `parse_metadata`, `ModelEntry` and
-//! `ModelMetadata` are unreachable from this module): the `/models` parser
-//! table, the "fill only unset fields" metadata merge and the
-//! `Updated N models` status. `Session::reconfigure` and
-//! `Chat::take_config_change` do not exist yet at HEAD `cac7304`, so the live
-//! reload tests are also absent; see the artifact for the required seam.
+//! Live model management: `/models` submenu behaviour, default-model repair,
+//! metadata that survives save and load, and the selection the session
+//! resolves for a reload.
 
 use crate::config::{Config, Modality, ModelSettings, Provider};
 use crate::llm::Api;
@@ -199,7 +173,7 @@ impl Case {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b3_validate_accepts_the_fixture_configuration() {
+fn validate_accepts_the_fixture_configuration() {
     assert!(
         base_config().validate().is_ok(),
         "the fixture used by every other B3 test must be a valid configuration"
@@ -209,7 +183,7 @@ fn b3_validate_accepts_the_fixture_configuration() {
 }
 
 #[test]
-fn b3_validate_rejects_a_base_url_with_a_query() {
+fn validate_rejects_a_base_url_with_a_query() {
     let mut config = base_config();
     config
         .providers
@@ -224,7 +198,7 @@ fn b3_validate_rejects_a_base_url_with_a_query() {
 }
 
 #[test]
-fn b3_validate_rejects_two_credential_sources() {
+fn validate_rejects_two_credential_sources() {
     let mut config = base_config();
     let entry = config.providers.get_mut(PROVIDER).expect("provider exists");
     entry.api_key = Some("plain".to_owned());
@@ -243,7 +217,7 @@ fn b3_validate_rejects_two_credential_sources() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b3_repair_picks_a_remaining_model_after_the_default_is_removed() {
+fn repair_picks_a_remaining_model_after_the_default_is_removed() {
     let mut config = base_config();
     config
         .providers
@@ -264,7 +238,7 @@ fn b3_repair_picks_a_remaining_model_after_the_default_is_removed() {
 }
 
 #[test]
-fn b3_repair_clears_the_default_when_the_last_model_is_removed() {
+fn repair_clears_the_default_when_the_last_model_is_removed() {
     let mut config = base_config();
     config
         .providers
@@ -282,7 +256,7 @@ fn b3_repair_clears_the_default_when_the_last_model_is_removed() {
 }
 
 #[test]
-fn b3_repair_keeps_a_default_that_still_resolves() {
+fn repair_keeps_a_default_that_still_resolves() {
     let mut config = base_config();
     config.default_model = format!("{PROVIDER}/{SECOND}");
     let before = config.default_model.clone();
@@ -305,7 +279,7 @@ fn b3_repair_keeps_a_default_that_still_resolves() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b3_saved_config_is_taken_exactly_once() {
+fn saved_config_is_taken_exactly_once() {
     let mut case = Case::new(annotated_config());
     // Opening and closing a page saves nothing.
     case.open_models_submenu();
@@ -323,7 +297,7 @@ fn b3_saved_config_is_taken_exactly_once() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b3_user_set_metadata_survives_save_and_load() {
+fn user_set_metadata_survives_save_and_load() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let path = dir.path().join("config.toml");
     let config = annotated_config();
@@ -348,7 +322,7 @@ fn b3_user_set_metadata_survives_save_and_load() {
 }
 
 #[test]
-fn b3_model_settings_default_is_empty_so_refresh_can_fill_it() {
+fn model_settings_default_is_empty_so_refresh_can_fill_it() {
     // The merge rule (`fill only unset fields`) relies on `None` meaning
     // "unset"; a fresh entry must therefore carry no value at all.
     let settings = ModelSettings::default();
@@ -365,7 +339,7 @@ fn b3_model_settings_default_is_empty_so_refresh_can_fill_it() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b3_resolve_selection_reports_what_reconfigure_must_apply() {
+fn resolve_selection_reports_what_reconfigure_must_apply() {
     let config = annotated_config();
     let (provider, model) = resolve_selection(&config, None)
         .expect("the default resolves")
@@ -382,8 +356,8 @@ fn b3_resolve_selection_reports_what_reconfigure_must_apply() {
 }
 
 #[test]
-fn b3_disabled_model_still_resolves_so_reconfigure_must_reject_it() {
-    // `Config::select` knows nothing about `enabled`; the ticket puts the guard
+fn disabled_model_still_resolves_so_reconfigure_must_reject_it() {
+    // `Config::select` knows nothing about `enabled`; the guard lives in the
     // on `Session::reconfigure`, so this test pins the division of labour.
     let mut config = base_config();
     config
@@ -414,7 +388,7 @@ const SUBMENU_ACTIONS: [&str; 5] = [
 ];
 
 #[test]
-fn b3_models_submenu_lists_actions_and_annotated_rows() {
+fn models_submenu_lists_actions_and_annotated_rows() {
     let mut case = Case::new(annotated_config());
     case.open_models_submenu();
     let crumb = case.wizard.breadcrumb();
@@ -455,7 +429,7 @@ fn b3_models_submenu_lists_actions_and_annotated_rows() {
 }
 
 #[test]
-fn b3_manual_add_rejects_empty_duplicate_and_whitespace_ids() {
+fn manual_add_rejects_empty_duplicate_and_whitespace_ids() {
     let mut case = Case::new(base_config());
     case.open_models_submenu();
     case.open("Add model manually");
@@ -495,7 +469,7 @@ fn b3_manual_add_rejects_empty_duplicate_and_whitespace_ids() {
 }
 
 #[test]
-fn b3_remove_models_confirmation_defaults_to_cancel() {
+fn remove_models_confirmation_defaults_to_cancel() {
     let mut case = Case::new(base_config());
     case.open_models_submenu();
     case.open("Remove models");

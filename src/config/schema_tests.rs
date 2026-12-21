@@ -1,21 +1,6 @@
-// Acceptance tests for behaviour B1 (`model_config_schema`), ticket
-// `/tmp/nexi-ticket-stages-3-6.md` §2.
-//
-// Delegation envelope:
-// {
-//   "from": "TEST_DESIGNER",
-//   "to": "LEAD",
-//   "action_type": "COMPLETION",
-//   "signal": "cases_written",
-//   "behaviour_scope": "B1 model_config_schema",
-//   "context_and_artifacts": "/tmp/nexi-artifacts/b1/test-designer.md",
-//   "constraints": "owns src/cases_b1.rs and the cases_b1 include line in src/main.rs only"
-// }
-//
-// This module is included with `#[cfg(test)] mod cases_b1;`, so it holds plain
-// `#[test]` functions. Every filesystem test uses `tempfile::tempdir()`; the
-// request-wiring tests use a loopback `tiny_http` server, exactly like the
-// existing tests in `src/llm.rs`. No wall clock, no randomness, no network.
+//! Model config schema: TOML round trips, validation failures, effort and
+//! budget enums, model labels, private saves, and the request payload each
+//! protocol builds from the stored settings.
 
 use crate::config::{
     Advanced, Budget, Capabilities, Compatibility, Config, Effort, EffortValue, Modality,
@@ -223,7 +208,7 @@ fn draw_effort_value(value: &EffortValue) -> String {
 // C26 — B1.1/B1.2 · acceptance criteria: a TOML round-trip proves
 // serialize -> parse -> equal for a config using every new field.
 #[test]
-fn b1_full_config_round_trips_through_toml() {
+fn full_config_round_trips_through_toml() {
     let config = full_config();
     let text = toml::to_string(&config).expect("the full config serializes");
     let parsed: Config = toml::from_str(&text).expect("the full config parses back");
@@ -268,10 +253,10 @@ fn b1_full_config_round_trips_through_toml() {
 
 // C27 — B1.2 · EffortValue keeps its TOML type: bool, integer or string.
 #[test]
-fn b1_effort_value_serde_table_and_labels() {
+fn effort_value_serde_table_and_labels() {
     // `String("omit")` and `String("unsupported")` are not expressible: those
     // two spellings always come back as `Omit`/`Unsupported` (documented
-    // limitation in the ticket).
+    // documented limitation).
     let table: [(&str, EffortValue); 6] = [
         ("true", EffortValue::Bool(true)),
         ("false", EffortValue::Bool(false)),
@@ -301,7 +286,7 @@ fn b1_effort_value_serde_table_and_labels() {
 
 // C28 — B1.2 · Effort and Tristate enumerations.
 #[test]
-fn b1_effort_and_tristate_enumerations_follow_the_contract() {
+fn effort_and_tristate_enumerations_follow_the_contract() {
     let spellings: Vec<String> = Effort::ALL
         .iter()
         .map(|effort| effort.as_str().to_owned())
@@ -345,7 +330,7 @@ fn b1_effort_and_tristate_enumerations_follow_the_contract() {
 
 // C29 — B1.2 · RequestFormat spellings, including the custom dotted path.
 #[test]
-fn b1_request_format_spelling_and_custom_path_round_trip() {
+fn request_format_spelling_and_custom_path_round_trip() {
     // `Custom(path)` is written as the plain string `custom:<dotted.path>` so it
     // stays a scalar in TOML; the externally tagged `{ custom = "..." }` form is
     // also accepted for hand written configuration.
@@ -391,7 +376,7 @@ fn b1_request_format_spelling_and_custom_path_round_trip() {
 
 // C30 — B1.2 · Modality spellings and the Budget scalar shape.
 #[test]
-fn b1_modality_and_budget_serde() {
+fn modality_and_budget_serde() {
     for (modality, spelling) in [
         (Modality::Text, "text"),
         (Modality::Image, "image"),
@@ -443,8 +428,8 @@ fn b1_modality_and_budget_serde() {
 // C31 — acceptance criteria: the shipped example still parses, selects and
 // validates (back-compat with the pre-B1 schema).
 #[test]
-fn b1_example_config_parses_selects_and_validates() {
-    let config = config_from(include_str!("../config.example.toml"));
+fn example_config_parses_selects_and_validates() {
+    let config = config_from(include_str!("../../config.example.toml"));
     assert!(
         !config.default_model.trim().is_empty(),
         "the example needs a default model"
@@ -470,7 +455,7 @@ fn b1_example_config_parses_selects_and_validates() {
 
 // C32 — B1.3 · a plain config, an empty config and the full config are valid.
 #[test]
-fn b1_validate_accepts_minimal_and_complete_configs() {
+fn validate_accepts_minimal_and_complete_configs() {
     Config::default()
         .validate()
         .expect("an empty config is valid");
@@ -482,7 +467,7 @@ fn b1_validate_accepts_minimal_and_complete_configs() {
 
 // C33 — B1.3 · provider keys are lowercase slugs without edge dashes.
 #[test]
-fn b1_validate_rejects_bad_provider_keys() {
+fn validate_rejects_bad_provider_keys() {
     for key in ["Acme", "acme_eu", "-acme", "acme-"] {
         let text = format!(
             "default_model = \"{key}/m1\"\n\n[providers.\"{key}\"]\n\
@@ -501,7 +486,7 @@ fn b1_validate_rejects_bad_provider_keys() {
 
 // C34 — B1.3 · every base_url passes `validate_base_url`.
 #[test]
-fn b1_validate_rejects_invalid_base_url() {
+fn validate_rejects_invalid_base_url() {
     for url in [
         "ftp://example.com/v1",
         "not a url",
@@ -520,7 +505,7 @@ fn b1_validate_rejects_invalid_base_url() {
 
 // C35 — B1.3 · never both key sources, and api_key_env is a valid name.
 #[test]
-fn b1_validate_rejects_two_key_sources_and_bad_env_names() {
+fn validate_rejects_two_key_sources_and_bad_env_names() {
     let both = config_from(
         "default_model = \"acme/m1\"\n\n[providers.acme]\napi = \"chat-completions\"\n\
          base_url = \"https://api.example.com/v1\"\napi_key = \"sk-test-placeholder\"\n\
@@ -543,7 +528,7 @@ fn b1_validate_rejects_two_key_sources_and_bad_env_names() {
 
 // C36 — B1.3 · model ids are trimmed, non-empty, whitespace-free and unique.
 #[test]
-fn b1_validate_rejects_bad_model_ids() {
+fn validate_rejects_bad_model_ids() {
     for models in [
         "models = [\"m1\", \"\"]",
         "models = [\"m1\", \"   \"]",
@@ -566,7 +551,7 @@ fn b1_validate_rejects_bad_model_ids() {
 
 // C37 — B1.3 · settings keys are a subset of models.
 #[test]
-fn b1_validate_rejects_settings_for_unregistered_model() {
+fn validate_rejects_settings_for_unregistered_model() {
     let config = config_with("\n[providers.acme.settings.m3]\ncontext_window = 1000\n");
     let message = rejected(&config, &["m3"]);
     assert!(message.contains("acme"), "{message}");
@@ -574,7 +559,7 @@ fn b1_validate_rejects_settings_for_unregistered_model() {
 
 // C38 — B1.3 · token limits must not contradict each other.
 #[test]
-fn b1_validate_rejects_token_limit_contradictions() {
+fn validate_rejects_token_limit_contradictions() {
     for (fragment, needle) in [
         (
             "max_input_tokens = 200000\ncontext_window = 100000",
@@ -602,7 +587,7 @@ fn b1_validate_rejects_token_limit_contradictions() {
 
 // C39 — B1.3 · efforts and mapping keys stay inside `thinking.efforts`.
 #[test]
-fn b1_validate_rejects_effort_outside_supported_list() {
+fn validate_rejects_effort_outside_supported_list() {
     let bad_default = config_with(
         "\n[providers.acme.settings.m1.thinking]\ndefault_effort = \"max\"\n\
          efforts = [\"low\", \"medium\"]\n",
@@ -624,7 +609,7 @@ fn b1_validate_rejects_effort_outside_supported_list() {
 
 // C40 — B1.3 · temperature is 0.0..=2.0 and top_p is 0.0..=1.0.
 #[test]
-fn b1_validate_rejects_out_of_range_sampling() {
+fn validate_rejects_out_of_range_sampling() {
     for (fragment, needle) in [
         ("temperature = 2.5", "temperature"),
         ("temperature = -0.5", "temperature"),
@@ -643,7 +628,7 @@ fn b1_validate_rejects_out_of_range_sampling() {
 
 // C41 — B1.3 · prices are finite and non-negative.
 #[test]
-fn b1_validate_rejects_negative_or_non_finite_pricing() {
+fn validate_rejects_negative_or_non_finite_pricing() {
     let negative =
         config_with("\n[providers.acme.settings.m1.pricing]\ninput_per_million = -1.0\n");
     rejected(&negative, &["pricing", "input_per_million"]);
@@ -666,7 +651,7 @@ fn b1_validate_rejects_negative_or_non_finite_pricing() {
 // C42 — B1.3 · a non-empty default_model must resolve; an empty one means
 // local mode and is valid in every situation (HOST rule 3, B2).
 #[test]
-fn b1_validate_rejects_unresolvable_default_model() {
+fn validate_rejects_unresolvable_default_model() {
     let unresolved = config_from(
         "default_model = \"acme/missing\"\n\n[providers.acme]\n\
          api = \"chat-completions\"\nbase_url = \"https://api.example.com/v1\"\n\
@@ -701,7 +686,7 @@ fn b1_validate_rejects_unresolvable_default_model() {
 
 // C43 — B1.4 · model_settings reads and model_settings_mut inserts.
 #[test]
-fn b1_model_settings_helpers_report_absent_and_insert() {
+fn model_settings_helpers_report_absent_and_insert() {
     let mut config = config_with("\n[providers.acme.settings.m1]\ndisplay_name = \"Acme One\"\n");
     assert!(config.model_settings("acme", "m2").is_none());
     assert!(config.model_settings("ghost", "m1").is_none());
@@ -738,7 +723,7 @@ fn b1_model_settings_helpers_report_absent_and_insert() {
 // C44 — B1.4 · model_label prefers the display name, set_default_model formats
 // `provider/model`.
 #[test]
-fn b1_model_label_prefers_display_name_and_set_default_formats() {
+fn model_label_prefers_display_name_and_set_default_formats() {
     let mut config = config_with("\n[providers.acme.settings.m1]\ndisplay_name = \"Acme One\"\n");
     assert_eq!(config.model_label("acme", "m1"), "Acme One");
     assert_eq!(config.model_label("acme", "m2"), "m2");
@@ -765,7 +750,7 @@ fn b1_model_label_prefers_display_name_and_set_default_formats() {
 // C45 — B1.4 · remove_model drops models and settings, then repairs or clears
 // default_model with the provider-delete rule.
 #[test]
-fn b1_remove_model_repairs_or_keeps_the_default() {
+fn remove_model_repairs_or_keeps_the_default() {
     // The default is removed while another model remains: repaired to the first
     // remaining model.
     let mut config = config_with("\n[providers.acme.settings.m1]\ncontext_window = 1000\n");
@@ -802,7 +787,7 @@ fn b1_remove_model_repairs_or_keeps_the_default() {
 
 // C46 — B1 · save stays atomic and private, and never leaves a temp file.
 #[test]
-fn b1_save_writes_private_file_without_temp_leftovers() {
+fn save_writes_private_file_without_temp_leftovers() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join("config.toml");
     let config = full_config();
@@ -936,7 +921,7 @@ fn header_of<'a>(captured: &'a Captured, name: &str) -> Option<&'a str> {
 
 // C47 — B1.5 · without a `thinking` block the body is exactly the legacy shape.
 #[test]
-fn b1_legacy_reasoning_effort_body_stays_unchanged() {
+fn legacy_reasoning_effort_body_stays_unchanged() {
     let legacy = || ModelSettings {
         reasoning_effort: Some("medium".to_owned()),
         ..ModelSettings::default()
@@ -987,7 +972,7 @@ fn b1_legacy_reasoning_effort_body_stays_unchanged() {
 
 // C48 — B1.5 · ThinkingBudget, Custom(path), and the silent Omit/Unsupported.
 #[test]
-fn b1_thinking_budget_and_custom_path_payloads() {
+fn thinking_budget_and_custom_path_payloads() {
     let budget = ModelSettings {
         thinking: Some(Thinking {
             support: Some(Tristate::Enabled),
@@ -1064,7 +1049,7 @@ fn b1_thinking_budget_and_custom_path_payloads() {
 
 // C49 — B1.5 · default_output_tokens wins over max_output_tokens, per protocol.
 #[test]
-fn b1_output_limit_per_protocol() {
+fn output_limit_per_protocol() {
     let with_default = ModelSettings {
         default_output_tokens: Some(nz(256)),
         max_output_tokens: Some(nz(512)),
@@ -1139,7 +1124,7 @@ fn b1_output_limit_per_protocol() {
 // C50 — B1.5 · extra_params merge into the root but never touch the protocol
 // keys `model`, `messages` and `stream`.
 #[test]
-fn b1_extra_params_merge_but_never_override_protocol_keys() {
+fn extra_params_merge_but_never_override_protocol_keys() {
     let settings = ModelSettings {
         capabilities: Some(Capabilities {
             streaming: Some(Tristate::Disabled),
@@ -1187,7 +1172,7 @@ fn b1_extra_params_merge_but_never_override_protocol_keys() {
 // C51 — B1.5 · a per-model `api` override forces the other protocol for both the
 // endpoint and the body shape.
 #[test]
-fn b1_per_model_api_override_switches_endpoint_and_body() {
+fn per_model_api_override_switches_endpoint_and_body() {
     let to_responses = ModelSettings {
         api: Some(Api::Responses),
         ..ModelSettings::default()
@@ -1226,7 +1211,7 @@ fn b1_per_model_api_override_switches_endpoint_and_body() {
 // C52 — B1.5 · advanced.headers merge on top of the provider headers and win a
 // name conflict.
 #[test]
-fn b1_advanced_headers_win_over_provider_headers() {
+fn advanced_headers_win_over_provider_headers() {
     let mut provider = wiring_provider(
         Api::ChatCompletions,
         ModelSettings {
