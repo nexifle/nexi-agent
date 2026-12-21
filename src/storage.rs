@@ -254,6 +254,8 @@ pub struct Summary {
     pub messages: usize,
     pub agents: usize,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_model: Option<String>,
     #[serde(skip)]
     pub path: PathBuf,
 }
@@ -316,6 +318,22 @@ pub fn atomic_write(
 impl SessionDir {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn saved_model(&self) -> Option<String> {
+        use std::io::{BufRead, BufReader};
+        let metadata = self.path.join("metadata.json");
+        let path = if metadata.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            metadata
+        } else {
+            self.path.join("chat.jsonl")
+        };
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return None;
+        }
+        let file = fs::File::open(path).ok()?;
+        let line = BufReader::new(file).lines().next()?.ok()?;
+        serde_json::from_str::<Summary>(&line).ok()?.session_model
     }
 
     pub fn list(&self) -> Result<Vec<Summary>> {

@@ -44,7 +44,11 @@ impl Default for Registry {
             "Adjust thinking effort for the active model",
             Chat::open_effort,
         );
-        commands.register("/models", "Choose and remember a model", Chat::open_models);
+        commands.register(
+            "/models",
+            "Choose a model for this session",
+            Chat::open_models,
+        );
         commands.register("/name", "Set the current session name", Chat::name_session);
         commands.register("/new", "Start a new session", Chat::new_session);
         commands.register(
@@ -78,6 +82,7 @@ impl Default for Registry {
             Chat::show_usage,
         );
         commands.register("/config", "Edit global configuration settings", |chat| {
+            chat.reload_config_from_disk();
             let query = chat
                 .draft
                 .trim_start()
@@ -98,6 +103,7 @@ impl Default for Registry {
             chat.attachments.clear();
         });
         commands.register("/provider", "Manage providers and models", |chat| {
+            chat.reload_config_from_disk();
             let mut panel = ComposerPanel::provider(chat.config.clone(), chat.config_path.clone());
             panel.set_backspace_is_bs(chat.backspace_is_bs);
             chat.composer_panel = Some(panel);
@@ -1718,5 +1724,65 @@ mod tests {
         chat.input(b"\r");
         assert_eq!(chat.submission.unwrap().text, "/nexi-refresh-exact-longer");
         assert_eq!(chat.messages.last().unwrap().0, '›');
+    }
+
+    #[test]
+    fn models_and_provider_open_while_waiting_without_stopping_or_steering() {
+        let mut chat = Chat {
+            status: Some("model".into()),
+            waiting: true,
+            ..Default::default()
+        };
+        chat.input(b"/mo\t");
+        assert_eq!(chat.draft, "/models");
+        chat.input(b" query\r");
+        assert!(chat.picker.is_some());
+        assert_eq!(chat.picker.as_ref().unwrap().query, "query");
+        assert!(chat.waiting && !chat.stop_requested);
+        assert!(chat.steers.is_empty());
+        chat.input(b"\x1b");
+        assert!(chat.expire_escape());
+        assert!(chat.picker.is_none());
+        assert!(chat.waiting && !chat.stop_requested);
+
+        chat.input(b"/provider\r");
+        assert!(chat.composer_panel.is_some());
+        assert!(chat.waiting && !chat.stop_requested);
+        assert!(chat.steers.is_empty());
+        chat.input(b"\x1b");
+        assert!(chat.expire_escape());
+        assert!(chat.composer_panel.is_none());
+        assert_eq!(chat.draft, "/provider");
+        assert!(chat.waiting && !chat.stop_requested);
+    }
+
+    #[test]
+    fn escape_during_idle_compaction_requests_stop_and_finish_clears_state() {
+        let mut chat = Chat {
+            status: Some("model".into()),
+            waiting: false,
+            compacting: true,
+            ..Default::default()
+        };
+        chat.progress(crate::llm::Progress::Compacted {
+            before: 10_000,
+            after: 2_000,
+            post_turn: false,
+        });
+        chat.compacting = true;
+        chat.input(b"\x1b");
+        assert!(chat.expire_escape());
+        assert!(chat.stop_requested);
+        chat.finish_compaction(Err(anyhow::anyhow!("Stopped by user")));
+        assert!(!chat.compacting);
+        assert!(!chat.stopping);
+        assert_eq!(chat.messages.last().unwrap().1, "Stopped by user");
+        // A later failed turn must not roll back the cleared checkpoint notice.
+        chat.progress(crate::llm::Progress::CompactionRolledBack);
+        assert!(
+            chat.messages
+                .iter()
+                .any(|(_, text)| text.contains("compacted automatically"))
+        );
     }
 }

@@ -15,10 +15,12 @@ Be concise, structured, and focused on helping the next LLM seamlessly continue 
 pub(super) const SUMMARY_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:";
 const USER_MESSAGE_MAX_TOKENS: usize = 20_000;
 
+#[allow(clippy::too_many_arguments, reason = "compaction callbacks and prefix")]
 pub(super) fn summarize(
     client: &Llm,
     tools: &Tools,
     mut body: Value,
+    prefix: usize,
     mode: Tristate,
     users: Vec<String>,
     usage: &mut dyn FnMut(Usage, u64) -> Result<()>,
@@ -26,6 +28,11 @@ pub(super) fn summarize(
 ) -> Result<Vec<Value>> {
     let api = client.api;
     let key = api.input_key();
+    let mut prefix_only = body.clone();
+    if let Some(list) = prefix_only.get_mut(key).and_then(Value::as_array_mut) {
+        list.truncate(prefix);
+    }
+    let prefix_tokens = super::context::cost(&prefix_only).div_ceil(4);
     // Keep the same tool schemas as the original prefix (they may contain
     // instructions). Never execute calls from a checkpoint request.
     body[key]
@@ -81,12 +88,13 @@ pub(super) fn summarize(
             }
         }
     };
-    Ok(replacement(
-        api,
-        users,
-        &reply.text,
-        USER_MESSAGE_MAX_TOKENS,
-    ))
+    let input_limit = super::compact::effective_input_limit(&client.settings);
+    let summary_tokens = (reply.text.len() + SUMMARY_PREFIX.len() + 64).div_ceil(4) as u64;
+    let remaining_room = input_limit
+        .saturating_sub(prefix_tokens)
+        .saturating_sub(summary_tokens);
+    let max_user_tokens = (remaining_room / 2).min(USER_MESSAGE_MAX_TOKENS as u64) as usize;
+    Ok(replacement(api, users, &reply.text, max_user_tokens))
 }
 
 // Trim only the request copy. Keep the system instructions and final compaction
@@ -205,5 +213,61 @@ mod tests {
         ];
         assert!(remove_oldest(&mut items));
         assert_eq!(items, vec![call("b"), output("b"), prompt]);
+    }
+
+    #[test]
+    fn summarize_caps_retained_user_tokens_for_small_window() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api": "chat-completions",
+            "models": ["small"],
+            "base_url": format!("http://{}/v1", server.server_addr()),
+            "settings": { "small": { "context_window": 1000 } }
+        }))
+        .unwrap();
+        let client = Llm::new(&provider, "small").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let body = json!({"model": "small", "messages": [{"role": "system", "content": "sys"}]});
+        let users = vec!["u".repeat(10_000)];
+        let worker = std::thread::spawn(move || {
+            summarize(
+                &client,
+                &tools,
+                body,
+                1,
+                Tristate::Disabled,
+                users,
+                &mut |_, _| Ok(()),
+                &mut |_, _, _| Ok(()),
+            )
+        });
+        let req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req.respond(tiny_http::Response::from_string(
+            json!({
+                "choices": [{"message": {"content": "short summary"}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let items = worker.join().unwrap().unwrap();
+        let total_tokens: u64 = items
+            .iter()
+            .map(|item| super::context::cost(item).div_ceil(4))
+            .sum();
+        assert!(
+            total_tokens < 1_000,
+            "checkpoint exceeded 1000 tokens: {total_tokens}"
+        );
+        assert!(
+            items.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("short summary")
+        );
     }
 }

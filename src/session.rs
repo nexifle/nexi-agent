@@ -26,8 +26,8 @@ enum Command {
     Prompt(u64, Option<Prompt>),
     /// Drain queued root notifications while no turn is active.
     Notify,
-    /// Replace only the client, preserving history, tools and pending images.
-    Client(Box<Llm>),
+    /// Drain the latest queued client and compact immediately if idle and over budget.
+    SyncClient(u64),
 }
 
 /// Values the composer footer reads. Kept on the main thread and refreshed by
@@ -47,6 +47,7 @@ pub enum Event {
     Delta(String, Usage, Estimate),
     RequestUsage(RequestKind, Usage, Estimate),
     Finished(Result<Reply>),
+    CompactionFinished(Result<()>),
 }
 
 impl Drop for Session {
@@ -69,6 +70,7 @@ pub struct Session {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     steers: std::sync::Arc<std::sync::Mutex<crate::llm::tools::SteerQueue>>,
     notifications: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pending_client: std::sync::Arc<std::sync::Mutex<Option<Llm>>>,
     notice_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// The session's own MCP manager handle, kept for the UI and for shutdown.
     mcp: Option<crate::mcp::manager::Handle>,
@@ -206,6 +208,11 @@ fn build_client(config: &Config, pinned: Option<&str>) -> Result<Llm> {
     Llm::with_config(&provider, &model, config)
 }
 
+pub(crate) fn can_build_client(config: &Config, selection: &str) -> bool {
+    let runtime = config.with_efforts();
+    build_client(&runtime, Some(selection)).is_ok()
+}
+
 /// Build a client for an explicit `(provider_key, model_id)` pair.
 ///
 /// Expects `config` expanded via [`Config::with_efforts`], while still checking
@@ -307,6 +314,12 @@ impl Session {
             );
             return Ok(Start::local(None, Some(path)));
         };
+        if model.is_none()
+            && let Some(saved) = directory.saved_model()
+            && can_build_client(&config, &saved)
+        {
+            model = Some(saved);
+        }
         let mut images = Vec::new();
         for path in paths {
             let bytes = fs::read(&path).with_context(|| path.clone())?;
@@ -375,7 +388,7 @@ impl Session {
             tools.commands.attach(directory)?;
             tools.session_dir = Some(directory.path().to_path_buf());
         }
-        team.configure_runtime(Arc::new(runtime), active_canonical, client.clone());
+        team.configure_runtime(Arc::new(runtime), active_canonical.clone(), client.clone());
         if let Some(directory) = directory
             && let Err(e) = team.attach(directory, &mut tools)
         {
@@ -395,7 +408,7 @@ impl Session {
                 config: config.clone(),
             },
             path.clone(),
-            requested.clone(),
+            Some(active_canonical.clone()),
             client,
             tools,
             team,
@@ -405,7 +418,7 @@ impl Session {
             session: Some(session),
             config: Some(config),
             path: Some(path),
-            pinned: requested,
+            pinned: Some(active_canonical),
         })
     }
 
@@ -441,6 +454,7 @@ impl Session {
         let cancel = tools.cancel.clone();
         let steers = tools.steers.clone();
         let notifications = tools.notifications.clone();
+        let pending_client = tools.pending_client.clone();
         let session_dir = tools.session_dir.clone();
         let notice_error = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
         let worker_error = notice_error.clone();
@@ -471,11 +485,80 @@ impl Session {
                         }
                         continue;
                     }
-                    Command::Client(next) => {
-                        client = *next;
+                    Command::SyncClient(id) => {
+                        if let Some(next) = tools.take_pending_client() {
+                            client = next;
+                        }
+                        let is_current = *current.lock().unwrap() == id;
+                        if is_current {
+                            tools
+                                .cancel
+                                .store(false, std::sync::atomic::Ordering::Release);
+                            let publish = |event| responses.send((id, event)).map_err(|_| ());
+                            let context = &tools.context;
+                            let first = std::cell::Cell::new(None);
+                            let last_output = std::cell::Cell::new(0u64);
+                            let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+                            let outcome = client.compact_now(
+                                &tools,
+                                |delta, usage, output| {
+                                    if !delta.is_empty() || last_output.get() != output {
+                                        let now = std::time::Instant::now();
+                                        let start = first.get().unwrap_or(now);
+                                        first.set(Some(start));
+                                        elapsed.set(now.duration_since(start));
+                                        last_output.set(output);
+                                    }
+                                    let estimate =
+                                        Estimate::fallback(usage, None, output, elapsed.get());
+                                    publish(Event::Delta(delta.to_owned(), usage, estimate))
+                                        .map_err(|_| anyhow::anyhow!("Session closed"))
+                                },
+                                |progress| {
+                                    if matches!(progress, crate::llm::Progress::Compacting) {
+                                        first.set(None);
+                                        last_output.set(0);
+                                        elapsed.set(std::time::Duration::ZERO);
+                                    }
+                                    publish(Event::Progress(progress))
+                                        .map_err(|_| anyhow::anyhow!("Session closed"))
+                                },
+                                |kind, usage, output| {
+                                    let estimate = Estimate::fallback(
+                                        usage,
+                                        context.borrow().estimate,
+                                        output,
+                                        elapsed.get(),
+                                    );
+                                    first.set(None);
+                                    last_output.set(0);
+                                    elapsed.set(std::time::Duration::ZERO);
+                                    publish(Event::RequestUsage(kind, usage, estimate))
+                                        .map_err(|_| anyhow::anyhow!("Session closed"))
+                                },
+                            );
+                            match outcome {
+                                Ok(false) => {}
+                                Ok(true) => {
+                                    if publish(Event::CompactionFinished(Ok(()))).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(error) => {
+                                    if publish(Event::CompactionFinished(Err(error))).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         continue;
                     }
-                    Command::Prompt(id, prompt) => (id, prompt),
+                    Command::Prompt(id, prompt) => {
+                        if let Some(next) = tools.take_pending_client() {
+                            client = next;
+                        }
+                        (id, prompt)
+                    }
                 };
                 // Reset only for the newest submission, never over an Esc or a
                 // newer steer. Superseded prompts still enter the journal.
@@ -551,7 +634,7 @@ impl Session {
                 let last_output = std::cell::Cell::new(0u64);
                 let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
                 let mut answer_elapsed = None;
-                let mut result = client.turn_with_usage(
+                let mut result = client.turn_with_usage_mut(
                     if wake {
                         &[]
                     } else {
@@ -612,6 +695,9 @@ impl Session {
                     },
                 );
                 if let Ok(reply) = &mut result {
+                    if tools.has_pending_client() {
+                        reply.effort = None;
+                    }
                     // Buffered replies and final Responses events may have no text deltas.
                     reply.estimate = Estimate::fallback(
                         reply.usage,
@@ -642,6 +728,7 @@ impl Session {
             cancel,
             steers,
             notifications,
+            pending_client,
             notice_error,
             mcp,
             stopping: Default::default(),
@@ -707,8 +794,10 @@ impl Session {
             selection.unwrap_or(&config.default_model),
             &model,
         );
+        self.pending_client.lock().unwrap().replace(client.clone());
+        let id = *self.generation.lock().unwrap();
         self.commands
-            .send(Command::Client(Box::new(client.clone())))
+            .send(Command::SyncClient(id))
             .context("Lost connection to the LLM")?;
         self.team
             .configure_runtime(Arc::new(runtime), active_canonical, client);
@@ -839,6 +928,13 @@ impl Session {
                 }
                 Ok((id, Event::Finished(_))) if self.stopping.get() && id + 1 == generation => {
                     return Ok(Some(Event::Finished(Err(anyhow::anyhow!(
+                        "Stopped by user"
+                    )))));
+                }
+                Ok((id, Event::CompactionFinished(_)))
+                    if self.stopping.get() && id + 1 == generation =>
+                {
+                    return Ok(Some(Event::CompactionFinished(Err(anyhow::anyhow!(
                         "Stopped by user"
                     )))));
                 }
@@ -1885,6 +1981,7 @@ data: [DONE]
                     }
                 }
                 Event::Progress(event) => chat.progress(event),
+                Event::CompactionFinished(result) => chat.finish_compaction(result),
             }
         }
         assert_eq!(saw_request_usage, 1);
@@ -1927,6 +2024,9 @@ data: [DONE]
                             let ok = result.is_ok();
                             chat.finish(result);
                             return ok;
+                        }
+                        Event::CompactionFinished(result) => {
+                            chat.finish_compaction(result);
                         }
                     }
                 }
@@ -3087,5 +3187,316 @@ mod mcp_tests {
     fn local_mode_has_no_session_and_therefore_no_manager() {
         let start = Start::local(None, None);
         assert!(start.session.is_none());
+    }
+
+    #[test]
+    fn idle_reconfigure_shrinking_context_window_compacts_immediately() {
+        use crate::llm::Progress;
+        use std::num::NonZeroU64;
+        use std::time::{Duration, Instant};
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", server.server_addr());
+        let mut cfg = Config {
+            default_model: "acme/m1".into(),
+            providers: std::collections::BTreeMap::from([(
+                "acme".to_owned(),
+                Provider {
+                    name: Some("Acme".to_owned()),
+                    api: crate::llm::Api::ChatCompletions,
+                    base_url: base,
+                    api_key: Some("sk-test".to_owned()),
+                    api_key_env: None,
+                    models: vec!["m1".to_owned()],
+                    headers: std::collections::BTreeMap::new(),
+                    settings: std::collections::BTreeMap::new(),
+                },
+            )]),
+            ..Config::default()
+        };
+        let session = Session::from_parts(cfg.clone(), None).unwrap();
+
+        // First turn reports 30,500 active tokens (well under 128K default).
+        session
+            .send(Prompt {
+                text: "initial question".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let req1 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req1.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"initial reply"}}],"usage":{"prompt_tokens":30000,"completion_tokens":500,"total_tokens":30500}}"#,
+        ))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Finished(res)) = session.poll().unwrap() {
+                res.unwrap();
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Shrink context_window to 20,000 while idle -> triggers immediate compaction.
+        cfg.model_settings_mut("acme", "m1").context_window = NonZeroU64::new(20_000);
+        session.reconfigure(cfg.clone()).unwrap();
+
+        let mut compact_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_reader(compact_req.as_reader()).unwrap();
+        assert!(
+            body["messages"]
+                .to_string()
+                .contains("CONTEXT CHECKPOINT COMPACTION")
+        );
+        compact_req
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"idle summary"}}],"usage":{"prompt_tokens":1000,"completion_tokens":20,"total_tokens":1020}}"#,
+            ))
+            .unwrap();
+
+        let mut saw_compacting = false;
+        let mut saw_compacted = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(event) = session.poll().unwrap() {
+                match event {
+                    Event::Progress(Progress::Compacting) => saw_compacting = true,
+                    Event::Progress(Progress::Compacted { post_turn, .. }) => {
+                        assert!(!post_turn);
+                        saw_compacted = true;
+                    }
+                    Event::CompactionFinished(result) => {
+                        result.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_compacting && saw_compacted);
+
+        // Also verify shrinking via default_output_tokens triggers immediate compaction.
+        cfg.model_settings_mut("acme", "m1").context_window = NonZeroU64::new(45_000);
+        session.reconfigure(cfg.clone()).unwrap();
+        session
+            .send(Prompt {
+                text: "follow up".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let req2 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req2.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"follow up reply"}}],"usage":{"prompt_tokens":22000,"completion_tokens":500,"total_tokens":22500}}"#,
+        ))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Finished(res)) = session.poll().unwrap() {
+                res.unwrap();
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        cfg.model_settings_mut("acme", "m1").default_output_tokens = NonZeroU64::new(25_000);
+        session.reconfigure(cfg).unwrap();
+
+        let mut compact_req2 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body2: serde_json::Value = serde_json::from_reader(compact_req2.as_reader()).unwrap();
+        assert!(
+            body2["messages"]
+                .to_string()
+                .contains("CONTEXT CHECKPOINT COMPACTION")
+        );
+        compact_req2
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"output-reserved summary"}}],"usage":{"prompt_tokens":900,"completion_tokens":20,"total_tokens":920}}"#,
+            ))
+            .unwrap();
+
+        let mut saw_compacted2 = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(event) = session.poll().unwrap() {
+                match event {
+                    Event::Progress(Progress::Compacted { post_turn, .. }) => {
+                        assert!(!post_turn);
+                        saw_compacted2 = true;
+                    }
+                    Event::CompactionFinished(result) => {
+                        result.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_compacted2);
+    }
+
+    #[test]
+    fn two_sessions_isolate_model_selection_across_reconfigure() {
+        let mut cfg = Config {
+            default_model: "acme/m1".into(),
+            providers: std::collections::BTreeMap::from([(
+                "acme".to_owned(),
+                Provider {
+                    name: Some("Acme".to_owned()),
+                    api: crate::llm::Api::ChatCompletions,
+                    base_url: "http://127.0.0.1:1/v1".to_owned(),
+                    api_key: Some("sk-test".to_owned()),
+                    api_key_env: None,
+                    models: vec!["m1".to_owned(), "m2".to_owned()],
+                    headers: std::collections::BTreeMap::new(),
+                    settings: std::collections::BTreeMap::new(),
+                },
+            )]),
+            ..Config::default()
+        };
+        let mut session_a = Session::from_parts(cfg.clone(), None).unwrap();
+        let session_b = Session::from_parts(cfg.clone(), None).unwrap();
+        assert_eq!(session_a.status(), "(Acme) m1");
+        assert_eq!(session_b.status(), "(Acme) m1");
+
+        // Switching session A does not affect session B, even if default_model changes.
+        session_a.switch_model(cfg.clone(), "acme/m2").unwrap();
+        assert_eq!(session_a.status(), "(Acme) m2");
+        assert_eq!(session_b.status(), "(Acme) m1");
+
+        cfg.default_model = "acme/m2".into();
+        session_b.reconfigure(cfg).unwrap();
+        assert_eq!(session_b.status(), "(Acme) m1");
+    }
+
+    #[test]
+    fn mid_turn_switch_model_routes_next_tool_round_to_new_server() {
+        use crate::llm::Progress;
+        use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
+
+        let server_a = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server_b = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("switch-note.txt");
+        std::fs::write(&note, "session-mid-turn-42").unwrap();
+        let cfg = Config {
+            default_model: "a/m1".into(),
+            providers: std::collections::BTreeMap::from([
+                (
+                    "a".to_owned(),
+                    Provider {
+                        name: Some("A".to_owned()),
+                        api: crate::llm::Api::ChatCompletions,
+                        base_url: format!("http://{}/v1", server_a.server_addr()),
+                        api_key: Some("sk-a".to_owned()),
+                        api_key_env: None,
+                        models: vec!["m1".to_owned()],
+                        headers: std::collections::BTreeMap::new(),
+                        settings: std::collections::BTreeMap::new(),
+                    },
+                ),
+                (
+                    "b".to_owned(),
+                    Provider {
+                        name: Some("B".to_owned()),
+                        api: crate::llm::Api::ChatCompletions,
+                        base_url: format!("http://{}/v1", server_b.server_addr()),
+                        api_key: Some("sk-b".to_owned()),
+                        api_key_env: None,
+                        models: vec!["m2".to_owned()],
+                        headers: std::collections::BTreeMap::new(),
+                        settings: std::collections::BTreeMap::new(),
+                    },
+                ),
+            ]),
+            ..Config::default()
+        };
+        let mut session = Session::from_parts(cfg.clone(), None).unwrap();
+        session
+            .send(Prompt {
+                text: format!("read {}", note.display()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let req_a = server_a
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req_a
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "choices": [{
+                        "message": {
+                            "tool_calls": [{
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": "exec",
+                                    "arguments": json!({"command": "sleep 0.25 && echo ok"}).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Progress(Progress::Started { name, .. })) = session.poll().unwrap()
+                && name == "exec"
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Switch model mid-turn while the tool call is running.
+        session.switch_model(cfg, "b/m2").unwrap();
+
+        let mut req_b = server_b
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body_b: Value = serde_json::from_reader(req_b.as_reader()).unwrap();
+        assert_eq!(body_b["model"], "m2");
+        assert!(body_b["messages"].to_string().contains("turn_handoff"));
+        req_b
+            .respond(tiny_http::Response::from_string(
+                json!({"choices": [{"message": {"content": "done on b"}}]}).to_string(),
+            ))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Finished(result)) = session.poll().unwrap() {
+                assert_eq!(result.unwrap().text, "done on b");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(server_a.try_recv().unwrap().is_none());
     }
 }

@@ -601,6 +601,18 @@ impl Llm {
         &self,
         incoming: &[Message],
         tools: &Tools,
+        emit: impl FnMut(&str, Usage, u64) -> Result<()>,
+        progress: impl FnMut(Progress) -> Result<()>,
+        on_intermediate: impl FnMut(RequestKind, Usage, u64) -> Result<()>,
+    ) -> Result<Reply> {
+        let mut active = self.clone();
+        active.turn_with_usage_mut(incoming, tools, emit, progress, on_intermediate)
+    }
+
+    pub(crate) fn turn_with_usage_mut(
+        &mut self,
+        incoming: &[Message],
+        tools: &Tools,
         mut emit: impl FnMut(&str, Usage, u64) -> Result<()>,
         mut progress: impl FnMut(Progress) -> Result<()>,
         mut on_intermediate: impl FnMut(RequestKind, Usage, u64) -> Result<()>,
@@ -611,6 +623,7 @@ impl Llm {
         let result = self.run_turn(
             incoming,
             tools,
+            start,
             &mut emit,
             |event| {
                 match event {
@@ -646,6 +659,137 @@ impl Llm {
             progress(Progress::CompactionRolledBack)?;
         }
         persisted?;
+        result
+    }
+
+    fn prepare_request(&self, tools: &Tools) -> Result<PreparedTurn> {
+        let mode = self
+            .settings
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.streaming)
+            .unwrap_or(Tristate::Auto);
+        let mut body = self.request(tools)?;
+        self.api.thinking(&mut body, &self.settings);
+        self.api.output_limit(&mut body, &self.settings);
+        apply_advanced(&mut body, &self.settings);
+        if mode.resolve() {
+            body["stream"] = json!(true);
+            if self.api == Api::ChatCompletions && body.get("stream_options").is_none() {
+                body["stream_options"] = json!({"include_usage":true});
+            }
+        } else {
+            body.as_object_mut().unwrap().remove("stream_options");
+        }
+        let caps = self.settings.capabilities.as_ref();
+        if caps.and_then(|c| c.prompt_caching) == Some(Tristate::Enabled)
+            && body.get("prompt_cache_key").is_none()
+        {
+            // The shared hint stays when no MCP tool is advertised; a session
+            // whose prefix carries MCP descriptors routes to its own identity,
+            // so a supervisor and a child no longer claim the same prefix.
+            body["prompt_cache_key"] =
+                json!(tools.mcp_identity().unwrap_or_else(|| "nexi-v1".to_owned()));
+        }
+        let system = caps.and_then(|c| c.system_message) != Some(Tristate::Disabled);
+        let extra_instructions = body
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let key = self.api.input_key();
+        let mut prepared = PreparedTurn {
+            body,
+            mode,
+            system,
+            extra_instructions,
+            parallel: true,
+            limit: self.max_retries,
+            key,
+            prefix: 0,
+            scope_hash: compact::scope_hash(self.endpoint.as_str(), &self.model),
+        };
+        prepared.refresh_catalog(self.api, tools)?;
+        if prepared.body["tool_choice"] == "none" {
+            prepared.body["tool_choice"] = json!("auto");
+        }
+        if let Some(setting) = caps
+            .and_then(|c| c.parallel_tool_calls)
+            .filter(|s| *s != Tristate::Auto)
+        {
+            prepared.body["parallel_tool_calls"] = json!(setting.resolve());
+        }
+        // Auto leaves negotiation to the endpoint: a returned batch is enough
+        // evidence of support. Never relax a local opt-out on HTTP fallback.
+        prepared.parallel = prepared.body["parallel_tool_calls"] != false;
+        prepared.prefix = prepared.body[key]
+            .as_array()
+            .context("Expected a message list")?
+            .len();
+        Ok(prepared)
+    }
+
+    fn needs_compaction(&self, tools: &Tools, base_body: &Value) -> bool {
+        if !tools.context.borrow().has_compactable_history() {
+            return false;
+        }
+        let (window, estimate) = {
+            let context = tools.context.borrow();
+            (context.window, context.estimate)
+        };
+        if self.policy.due_with_estimate(window, estimate) {
+            return true;
+        }
+        tools
+            .context
+            .borrow_mut()
+            .exceeds_budget(self, tools, base_body)
+    }
+
+    /// Run immediate compaction while idle if the active context exceeds the
+    /// client's current compaction policy or shrunk input budget. Returns
+    /// `Ok(true)` when compaction ran, or `Ok(false)` when nothing needed to be
+    /// compacted.
+    pub(crate) fn compact_now(
+        &self,
+        tools: &Tools,
+        mut emit: impl FnMut(&str, Usage, u64) -> Result<()>,
+        mut progress: impl FnMut(Progress) -> Result<()>,
+        mut on_intermediate: impl FnMut(RequestKind, Usage, u64) -> Result<()>,
+    ) -> Result<bool> {
+        if !tools.context.borrow().has_compactable_history() {
+            return Ok(false);
+        }
+        tools.freeze_mcp();
+        let result = (|| -> Result<bool> {
+            let prepared = self.prepare_request(tools)?;
+            if !self.needs_compaction(tools, &prepared.body) {
+                return Ok(false);
+            }
+            let start = tools.context.borrow().len();
+            let window = tools.context.borrow().window;
+            let outcome = run_compact(
+                self,
+                tools,
+                &prepared,
+                false,
+                &mut progress,
+                &mut on_intermediate,
+                &mut emit,
+            );
+            match outcome {
+                Ok(()) => {
+                    tools.context.borrow_mut().persist(start)?;
+                    Ok(true)
+                }
+                Err(error) => {
+                    let _ = tools.context.borrow_mut().abort(start);
+                    tools.context.borrow_mut().window = window;
+                    let _ = tools.context.borrow_mut().persist(start);
+                    Err(error)
+                }
+            }
+        })();
+        tools.clear_mcp();
         result
     }
 
@@ -723,144 +867,48 @@ impl Llm {
     }
 
     fn run_turn(
-        &self,
+        &mut self,
         incoming: &[Message],
         tools: &Tools,
+        turn_start: usize,
         mut emit: impl FnMut(&str, Usage, u64) -> Result<()>,
         mut progress: impl FnMut(Progress) -> Result<()>,
         mut on_intermediate: impl FnMut(RequestKind, Usage, u64) -> Result<()>,
     ) -> Result<Reply> {
-        let mode = self
-            .settings
-            .capabilities
-            .as_ref()
-            .and_then(|c| c.streaming)
-            .unwrap_or(Tristate::Auto);
         // Fresh discovery runs on the worker thread before every user turn; the
         // removed names let a stale slash invocation fail closed.
         let mut removed_skills = tools.refresh_skills()?;
-        let mut body = self.request(tools)?;
-        self.api.thinking(&mut body, &self.settings);
-        self.api.output_limit(&mut body, &self.settings);
-        apply_advanced(&mut body, &self.settings);
-        if mode.resolve() {
-            body["stream"] = json!(true);
-            if self.api == Api::ChatCompletions && body.get("stream_options").is_none() {
-                body["stream_options"] = json!({"include_usage":true});
-            }
-        } else {
-            body.as_object_mut().unwrap().remove("stream_options");
-        }
-        let caps = self.settings.capabilities.as_ref();
         // Freeze the MCP catalog once per turn: descriptors, dispatch and
         // observations read the same snapshot, including across retries.
         tools.freeze_mcp();
-        if caps.and_then(|c| c.prompt_caching) == Some(Tristate::Enabled)
-            && body.get("prompt_cache_key").is_none()
-        {
-            // The shared hint stays when no MCP tool is advertised; a session
-            // whose prefix carries MCP descriptors routes to its own identity,
-            // so a supervisor and a child no longer claim the same prefix.
-            body["prompt_cache_key"] =
-                json!(tools.mcp_identity().unwrap_or_else(|| "nexi-v1".to_owned()));
-        }
-        let system = caps.and_then(|c| c.system_message) != Some(Tristate::Disabled);
-        let extra_instructions = body
-            .get("instructions")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        // Set instructions and tool definitions once initially and again after a
-        // steer refreshes the catalog (byte-identical when unchanged).
-        let refresh_catalog = |body: &mut Value| -> Result<()> {
-            let prompt = tools.instructions();
-            if system {
-                match self.api {
-                    Api::ChatCompletions => {
-                        let messages = body["messages"]
-                            .as_array_mut()
-                            .context("Expected messages")?;
-                        if messages
-                            .first()
-                            .is_some_and(|message| message["role"] == "system")
-                        {
-                            messages[0]["content"] = json!(prompt);
-                        } else {
-                            messages.insert(0, json!({"role":"system","content":prompt}));
-                        }
-                    }
-                    Api::Responses => {
-                        let rendered = match &extra_instructions {
-                            Some(extra) => format!("{prompt}\n\n{extra}"),
-                            None => prompt.clone(),
-                        };
-                        body["instructions"] = json!(rendered);
-                    }
-                }
-            }
-            body["tools"] =
-                calls::definitions(self.api, tools, (!system).then_some(prompt.as_str()));
-            Ok(())
-        };
-        refresh_catalog(&mut body)?;
-        if body["tool_choice"] == "none" {
-            body["tool_choice"] = json!("auto");
-        }
-        if let Some(setting) = caps
-            .and_then(|c| c.parallel_tool_calls)
-            .filter(|s| *s != Tristate::Auto)
-        {
-            body["parallel_tool_calls"] = json!(setting.resolve());
-        }
-        // Auto leaves negotiation to the endpoint: a returned batch is enough
-        // evidence of support. Never relax a local opt-out on HTTP fallback.
-        let parallel = body["parallel_tool_calls"] != false;
-        let limit = self.max_retries;
-        let key = self.api.input_key();
-        let prefix = body[key]
-            .as_array()
-            .context("Expected a message list")?
-            .len();
-        let compact = |body: &Value,
-                       post_turn: bool,
-                       progress: &mut dyn FnMut(Progress) -> Result<()>,
-                       usage: &mut dyn FnMut(RequestKind, Usage, u64) -> Result<()>,
-                       live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>| {
-            let target = compact::Rewrite {
-                base: body,
-                prefix,
-                mode,
-                post_turn,
-            };
-            self.auto_compact(
-                tools,
-                &target,
-                progress,
-                &mut |reported, output| usage(RequestKind::Compaction, reported, output),
-                live,
-            )
-        };
-        let scope_hash = compact::scope_hash(self.endpoint.as_str(), &self.model);
+        let mut prepared = self.prepare_request(tools)?;
+        let mut last_handoff = turn_start;
+        let initial_swap = apply_pending_client(self, tools, &mut prepared, &mut last_handoff)?;
         let mut pre_compacted = false;
-        if self.policy.due(tools.context.borrow().window) {
-            compact(&body, false, &mut progress, &mut on_intermediate, &mut emit).map_err(
-                |error| anyhow::anyhow!("Automatic context compaction failed: {error:#}"),
-            )?;
+        if (initial_swap && self.needs_compaction(tools, &prepared.body))
+            || self.policy.due(tools.context.borrow().window)
+        {
+            run_compact(
+                self,
+                tools,
+                &prepared,
+                false,
+                &mut progress,
+                &mut on_intermediate,
+                &mut emit,
+            )
+            .map_err(|error| anyhow::anyhow!("Automatic context compaction failed: {error:#}"))?;
             pre_compacted = true;
         }
-        let archive = |items: Vec<Value>, observations: &[context::Observation]| {
-            tools.context.borrow_mut().ingest(
-                &Message::Exchange {
-                    endpoint: self.endpoint.to_string(),
-                    model: self.model.clone(),
-                    items,
-                },
-                observations,
-            )
-        };
         // A guideline edited between turns replaces the copy from the initial
         // context. The prefix stays byte-identical, so prompt caching holds.
         if let Some(update) = tools.refresh_guide()? {
-            archive(vec![json!({"role":"user","content":update})], &[])?;
+            archive_exchange(
+                self,
+                tools,
+                vec![json!({"role":"user","content":update})],
+                &[],
+            )?;
         }
         for message in incoming {
             if let Message::User { text, .. } = message
@@ -874,103 +922,10 @@ impl Llm {
             }
             tools.context.borrow_mut().ingest(message, &[])?;
         }
-        let mail_event = |mail: crate::team::Mail,
-                          progress: &mut dyn FnMut(Progress) -> Result<()>|
-         -> Result<()> {
-            archive(
-                vec![
-                    json!({"role":"user","content":tools::tagged_block(tools::MAIL_TAG, &mail.text)}),
-                ],
-                &[],
-            )?;
-            let event = if mail.completed {
-                Progress::Completed(mail.summary)
-            } else {
-                Progress::Received(mail.summary)
-            };
-            progress(event)
-        };
-        let deliver_steers = |steers: Vec<tools::Steer>,
-                              reply: Option<&Reply>,
-                              keep_pending: bool,
-                              removed_skills: &mut Vec<String>,
-                              progress: &mut dyn FnMut(Progress) -> Result<()>|
-         -> Result<()> {
-            ensure!(!tools.cancelled(), "Stopped by user");
-            // A steer is user input too: discover again before its slash token
-            // or skill body is resolved, and fail closed for just-removed names.
-            removed_skills.extend(tools.refresh_skills()?);
-            let mut ids = Vec::with_capacity(steers.len());
-            let mut prompts = Vec::with_capacity(steers.len());
-            for steer in steers {
-                ids.push(steer.id);
-                prompts.push(steer.prompt);
-            }
-            let mut images = Vec::new();
-            for prompt in &prompts {
-                for path in &prompt.images {
-                    images.push(
-                        Image::from_bytes(&std::fs::read(path)?)
-                            .with_context(|| format!("Failed to load {}", path.display()))?,
-                    );
-                }
-            }
-            // Inspect each steer before combining so only a prompt that opens
-            // with a skill name loads, never a later line or concatenation.
-            let skill_names: Vec<String> = prompts
-                .iter()
-                .filter_map(|prompt| crate::chat::skill_name(&prompt.text))
-                .map(str::to_owned)
-                .collect();
-            let combined = crate::chat::Prompt::combine(prompts);
-            ensure!(!tools.cancelled(), "Stopped by user");
-            let ui_reply = {
-                let mut context = tools.context.borrow_mut();
-                if let Some(reply) = reply {
-                    context.ingest(&Message::Assistant(reply.text.clone()), &[])?;
-                    (!reply.text.is_empty()).then(|| reply.text.clone())
-                } else {
-                    None
-                }
-            };
-            let mut outcomes = Vec::with_capacity(skill_names.len());
-            for name in skill_names {
-                if let Some(outcome) =
-                    self.apply_slash_skill(tools, &name, removed_skills.as_slice())?
-                {
-                    outcomes.push((name, outcome));
-                }
-            }
-            // An unreadable skill fails the turn before the steer is committed,
-            // so the raw slash prompt never reaches the provider alone.
-            for (name, outcome) in &outcomes {
-                if let SlashSkill::Failed(error) = outcome {
-                    emit_slash_skill(&mut *progress, name, outcome)?;
-                    bail!("Failed to load skill {name}: {error}");
-                }
-            }
-            tools.context.borrow_mut().ingest_with(
-                &Message::User {
-                    text: combined.text,
-                    images,
-                },
-                &[],
-                keep_pending,
-            )?;
-            progress(Progress::Steered {
-                reply: ui_reply,
-                ids,
-            })?;
-            // Report after Steered so a finished answer is never re-committed.
-            for (name, outcome) in &outcomes {
-                emit_slash_skill(&mut *progress, name, outcome)?;
-            }
-            Ok(())
-        };
         if let Some(member) = &tools.member
             && let Some(mail) = member.mail(false, false)?
         {
-            mail_event(mail, &mut progress)?;
+            record_mail_event(self, tools, mail, &mut progress)?;
         }
         let mut continuation = false;
         let mut nudges = 0;
@@ -978,45 +933,126 @@ impl Llm {
             if tools.cancelled() {
                 bail!("Stopped by user");
             }
+            let swapped = apply_pending_client(self, tools, &mut prepared, &mut last_handoff)?;
             // Reconcile before the next provider request; a revocation retires
             // aliases immediately even while an older prefix is in flight.
             tools.reconcile_mcp();
-            body[key].as_array_mut().unwrap().truncate(prefix);
-            let mut compacted_this_round = std::mem::take(&mut pre_compacted);
-            if continuation && self.policy.due(tools.context.borrow().window) {
-                compact(&body, false, &mut progress, &mut on_intermediate, &mut emit).map_err(
-                    |error| anyhow::anyhow!("Automatic context compaction failed: {error:#}"),
-                )?;
+            prepared.body[prepared.key]
+                .as_array_mut()
+                .unwrap()
+                .truncate(prepared.prefix);
+            let mut compacted_this_round = if swapped {
+                pre_compacted = false;
+                false
+            } else {
+                std::mem::take(&mut pre_compacted)
+            };
+            if (swapped && self.needs_compaction(tools, &prepared.body))
+                || (continuation && self.policy.due(tools.context.borrow().window))
+            {
+                run_compact(
+                    self,
+                    tools,
+                    &prepared,
+                    false,
+                    &mut progress,
+                    &mut on_intermediate,
+                    &mut emit,
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("Automatic context compaction failed: {error:#}")
+                })?;
                 compacted_this_round = true;
             }
+            let is_continuation = continuation;
             continuation = true;
             let initial_steers = tools.take_steers();
             if !initial_steers.is_empty() {
-                deliver_steers(
+                deliver_steers_for(
+                    self,
+                    tools,
                     initial_steers,
                     None,
                     false,
                     &mut removed_skills,
                     &mut progress,
                 )?;
-                refresh_catalog(&mut body)?;
+                prepared.refresh_catalog(self.api, tools)?;
             }
             if ingest_notifications(tools)? {
                 removed_skills.extend(tools.refresh_skills()?);
-                refresh_catalog(&mut body)?;
+                prepared.refresh_catalog(self.api, tools)?;
             }
-            let projection = tools.context.borrow_mut().project(self, tools, &mut body)?;
+            let projection_result =
+                tools
+                    .context
+                    .borrow_mut()
+                    .project(self, tools, &mut prepared.body);
+            let projection = match projection_result {
+                Ok(projection) => projection,
+                Err(error)
+                    if (swapped || is_continuation)
+                        && !compacted_this_round
+                        && compact::is_context_overflow(&error)
+                        && tools.context.borrow().has_compactable_history() =>
+                {
+                    prepared.body[prepared.key]
+                        .as_array_mut()
+                        .unwrap()
+                        .truncate(prepared.prefix);
+                    run_compact(
+                        self,
+                        tools,
+                        &prepared,
+                        false,
+                        &mut progress,
+                        &mut on_intermediate,
+                        &mut emit,
+                    )
+                    .map_err(|compact_error| {
+                        anyhow::anyhow!("Automatic context compaction failed: {compact_error:#}")
+                    })?;
+                    compacted_this_round = true;
+                    prepared.body[prepared.key]
+                        .as_array_mut()
+                        .unwrap()
+                        .truncate(prepared.prefix);
+                    tools
+                        .context
+                        .borrow_mut()
+                        .project(self, tools, &mut prepared.body)?
+                }
+                Err(error) => return Err(error),
+            };
             if projection.evicted
                 && !compacted_this_round
                 && tools.context.borrow().has_compactable_history()
             {
-                body[key].as_array_mut().unwrap().truncate(prefix);
-                compact(&body, false, &mut progress, &mut on_intermediate, &mut emit).map_err(
-                    |error| anyhow::anyhow!("Automatic context compaction failed: {error:#}"),
-                )?;
+                prepared.body[prepared.key]
+                    .as_array_mut()
+                    .unwrap()
+                    .truncate(prepared.prefix);
+                run_compact(
+                    self,
+                    tools,
+                    &prepared,
+                    false,
+                    &mut progress,
+                    &mut on_intermediate,
+                    &mut emit,
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("Automatic context compaction failed: {error:#}")
+                })?;
                 compacted_this_round = true;
-                body[key].as_array_mut().unwrap().truncate(prefix);
-                tools.context.borrow_mut().project(self, tools, &mut body)?;
+                prepared.body[prepared.key]
+                    .as_array_mut()
+                    .unwrap()
+                    .truncate(prepared.prefix);
+                tools
+                    .context
+                    .borrow_mut()
+                    .project(self, tools, &mut prepared.body)?;
             }
             let mut retries = 0;
             let (reply, calls) = loop {
@@ -1029,8 +1065,8 @@ impl Llm {
                 tools.begin_request();
                 // Each request already includes the projected history and tool results.
                 let result = self.request_once(
-                    &mut body,
-                    mode,
+                    &mut prepared.body,
+                    prepared.mode,
                     &mut calls,
                     &mut emit,
                     &mut progress,
@@ -1043,16 +1079,33 @@ impl Llm {
                             && compact::overflow(&error)
                             && tools.context.borrow().has_compactable_history()
                         {
-                            body[key].as_array_mut().unwrap().truncate(prefix);
-                            compact(&body, false, &mut progress, &mut on_intermediate, &mut emit)
-                                .map_err(|compact_error| {
+                            prepared.body[prepared.key]
+                                .as_array_mut()
+                                .unwrap()
+                                .truncate(prepared.prefix);
+                            run_compact(
+                                self,
+                                tools,
+                                &prepared,
+                                false,
+                                &mut progress,
+                                &mut on_intermediate,
+                                &mut emit,
+                            )
+                            .map_err(|compact_error| {
                                 anyhow::anyhow!(
                                     "Automatic context compaction failed: {compact_error:#}"
                                 )
                             })?;
                             compacted_this_round = true;
-                            body[key].as_array_mut().unwrap().truncate(prefix);
-                            tools.context.borrow_mut().project(self, tools, &mut body)?;
+                            prepared.body[prepared.key]
+                                .as_array_mut()
+                                .unwrap()
+                                .truncate(prepared.prefix);
+                            tools
+                                .context
+                                .borrow_mut()
+                                .project(self, tools, &mut prepared.body)?;
                             retries = 0;
                             continue;
                         }
@@ -1060,13 +1113,16 @@ impl Llm {
                         // before failing it, then keep the provider error.
                         if nudges < EMPTY_REPLY_NUDGES && retry::empty_reply(&error) {
                             nudges += 1;
-                            archive(
+                            archive_exchange(
+                                self,
+                                tools,
                                 vec![json!({"role":"user","content":EMPTY_REPLY_NUDGE})],
                                 &[],
                             )?;
                             continue 'rounds;
                         }
-                        let delay = retry::delay(&error, retries).filter(|_| retries < limit);
+                        let delay =
+                            retry::delay(&error, retries).filter(|_| retries < prepared.limit);
                         let Some(delay) = delay else {
                             if retries == 0 {
                                 return Err(error);
@@ -1076,12 +1132,16 @@ impl Llm {
                         };
                         retries += 1;
                         progress(Progress::Retrying(format!(
-                            "Retry {retries}/{limit} · {}s delay · {error}",
+                            "Retry {retries}/{} · {}s delay · {error}",
+                            prepared.limit,
                             delay.as_secs()
                         )))?;
                         let start = std::time::Instant::now();
                         while let Some(left) = delay.checked_sub(start.elapsed()) {
                             ensure!(!tools.cancelled(), "Stopped by user");
+                            if tools.has_pending_client() {
+                                continue 'rounds;
+                            }
                             std::thread::sleep(left.min(Duration::from_millis(25)));
                         }
                     }
@@ -1095,11 +1155,12 @@ impl Llm {
                 let context = tools.context.borrow();
                 (context.estimate.unwrap_or(0), context.last_cost_bytes)
             };
-            tools
-                .context
-                .borrow_mut()
-                .window
-                .observe_calibrated(&reply, estimate, cost_bytes, scope_hash);
+            tools.context.borrow_mut().window.observe_calibrated(
+                &reply,
+                estimate,
+                cost_bytes,
+                prepared.scope_hash,
+            );
             let pending = calls.pending();
             if pending {
                 on_intermediate(
@@ -1107,33 +1168,43 @@ impl Llm {
                     reply.usage,
                     reply.estimated_output(),
                 )?;
-                let mut round = json!({key: []});
+                let mut round = json!({prepared.key: []});
                 let observations = calls.run(
                     self.api,
                     tools,
                     &mut round,
                     &reply.text,
-                    parallel,
+                    prepared.parallel,
                     &mut progress,
                 )?;
                 tools
                     .context
                     .borrow_mut()
                     .window
-                    .add_outputs(&round[key], scope_hash);
-                archive(
-                    std::mem::take(round[key].as_array_mut().unwrap()),
+                    .add_outputs(&round[prepared.key], prepared.scope_hash);
+                archive_exchange(
+                    self,
+                    tools,
+                    std::mem::take(round[prepared.key].as_array_mut().unwrap()),
                     &observations,
                 )?;
                 if let Some(member) = &tools.member
                     && let Some(mail) = member.mail(false, false)?
                 {
-                    mail_event(mail, &mut progress)?;
+                    record_mail_event(self, tools, mail, &mut progress)?;
                 }
                 let steered = tools.take_steers();
                 if !steered.is_empty() {
-                    deliver_steers(steered, None, true, &mut removed_skills, &mut progress)?;
-                    refresh_catalog(&mut body)?;
+                    deliver_steers_for(
+                        self,
+                        tools,
+                        steered,
+                        None,
+                        true,
+                        &mut removed_skills,
+                        &mut progress,
+                    )?;
+                    prepared.refresh_catalog(self.api, tools)?;
                 }
                 continue;
             }
@@ -1189,11 +1260,19 @@ impl Llm {
                 if !reply_committed {
                     commit_intermediate(&mut progress, &mut on_intermediate)?;
                 }
-                mail_event(mail, &mut progress)?;
+                record_mail_event(self, tools, mail, &mut progress)?;
                 steered.extend(tools.take_steers());
                 if !steered.is_empty() {
-                    deliver_steers(steered, None, false, &mut removed_skills, &mut progress)?;
-                    refresh_catalog(&mut body)?;
+                    deliver_steers_for(
+                        self,
+                        tools,
+                        steered,
+                        None,
+                        false,
+                        &mut removed_skills,
+                        &mut progress,
+                    )?;
+                    prepared.refresh_catalog(self.api, tools)?;
                 }
             } else {
                 if steered.is_empty() {
@@ -1210,14 +1289,16 @@ impl Llm {
                             reply.estimated_output(),
                         )?;
                     }
-                    deliver_steers(
+                    deliver_steers_for(
+                        self,
+                        tools,
                         steered,
                         (!reply_committed).then_some(&reply),
                         false,
                         &mut removed_skills,
                         &mut progress,
                     )?;
-                    refresh_catalog(&mut body)?;
+                    prepared.refresh_catalog(self.api, tools)?;
                 } else {
                     ensure!(!tools.cancelled(), "Stopped by user");
                     if !reply_committed {
@@ -1225,8 +1306,18 @@ impl Llm {
                             .context
                             .borrow_mut()
                             .ingest(&Message::Assistant(reply.text.clone()), &[])?;
-                        if self.policy.due(tools.context.borrow().window) {
-                            body[key].as_array_mut().unwrap().truncate(prefix);
+                        let post_swap =
+                            apply_pending_client(self, tools, &mut prepared, &mut last_handoff)?;
+                        let should_compact = if post_swap {
+                            self.needs_compaction(tools, &prepared.body)
+                        } else {
+                            self.policy.due(tools.context.borrow().window)
+                        };
+                        if should_compact {
+                            prepared.body[prepared.key]
+                                .as_array_mut()
+                                .unwrap()
+                                .truncate(prepared.prefix);
                             progress(Progress::AnswerReady {
                                 text: reply.text.clone(),
                                 usage: reply.usage,
@@ -1238,9 +1329,15 @@ impl Llm {
                                 ),
                             })?;
                             // Optional maintenance must not discard the completed answer.
-                            if let Err(error) =
-                                compact(&body, true, &mut progress, &mut on_intermediate, &mut emit)
-                                && !tools.cancelled()
+                            if let Err(error) = run_compact(
+                                self,
+                                tools,
+                                &prepared,
+                                true,
+                                &mut progress,
+                                &mut on_intermediate,
+                                &mut emit,
+                            ) && !tools.cancelled()
                             {
                                 progress(Progress::CompactionFailed(format!("{error:#}")))?;
                             }
@@ -1396,6 +1493,227 @@ impl Llm {
         }
         request.json(body).send().await
     }
+}
+
+struct PreparedTurn {
+    body: Value,
+    mode: Tristate,
+    system: bool,
+    extra_instructions: Option<String>,
+    parallel: bool,
+    limit: u32,
+    key: &'static str,
+    prefix: usize,
+    scope_hash: u64,
+}
+
+impl PreparedTurn {
+    // Set instructions and tool definitions once initially and again after a
+    // steer refreshes the catalog (byte-identical when unchanged).
+    fn refresh_catalog(&mut self, api: Api, tools: &Tools) -> Result<()> {
+        let prompt = tools.instructions();
+        if self.system {
+            match api {
+                Api::ChatCompletions => {
+                    let messages = self.body["messages"]
+                        .as_array_mut()
+                        .context("Expected messages")?;
+                    if messages
+                        .first()
+                        .is_some_and(|message| message["role"] == "system")
+                    {
+                        messages[0]["content"] = json!(prompt);
+                    } else {
+                        messages.insert(0, json!({"role":"system","content":prompt}));
+                    }
+                }
+                Api::Responses => {
+                    let rendered = match &self.extra_instructions {
+                        Some(extra) => format!("{prompt}\n\n{extra}"),
+                        None => prompt.clone(),
+                    };
+                    self.body["instructions"] = json!(rendered);
+                }
+            }
+        }
+        self.body["tools"] =
+            calls::definitions(api, tools, (!self.system).then_some(prompt.as_str()));
+        Ok(())
+    }
+}
+
+fn run_compact(
+    active: &Llm,
+    tools: &Tools,
+    prepared: &PreparedTurn,
+    post_turn: bool,
+    progress: &mut dyn FnMut(Progress) -> Result<()>,
+    usage: &mut dyn FnMut(RequestKind, Usage, u64) -> Result<()>,
+    live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
+) -> Result<()> {
+    let target = compact::Rewrite {
+        base: &prepared.body,
+        prefix: prepared.prefix,
+        mode: prepared.mode,
+        post_turn,
+    };
+    active.auto_compact(
+        tools,
+        &target,
+        progress,
+        &mut |reported, output| usage(RequestKind::Compaction, reported, output),
+        live,
+    )
+}
+
+fn archive_exchange(
+    active: &Llm,
+    tools: &Tools,
+    items: Vec<Value>,
+    observations: &[context::Observation],
+) -> Result<usize> {
+    tools.context.borrow_mut().ingest(
+        &Message::Exchange {
+            endpoint: active.endpoint.to_string(),
+            model: active.model.clone(),
+            items,
+        },
+        observations,
+    )
+}
+
+fn record_mail_event(
+    active: &Llm,
+    tools: &Tools,
+    mail: crate::team::Mail,
+    progress: &mut dyn FnMut(Progress) -> Result<()>,
+) -> Result<()> {
+    archive_exchange(
+        active,
+        tools,
+        vec![json!({"role":"user","content":tools::tagged_block(tools::MAIL_TAG, &mail.text)})],
+        &[],
+    )?;
+    let event = if mail.completed {
+        Progress::Completed(mail.summary)
+    } else {
+        Progress::Received(mail.summary)
+    };
+    progress(event)
+}
+
+fn deliver_steers_for(
+    active: &Llm,
+    tools: &Tools,
+    steers: Vec<tools::Steer>,
+    reply: Option<&Reply>,
+    keep_pending: bool,
+    removed_skills: &mut Vec<String>,
+    progress: &mut dyn FnMut(Progress) -> Result<()>,
+) -> Result<()> {
+    ensure!(!tools.cancelled(), "Stopped by user");
+    // A steer is user input too: discover again before its slash token
+    // or skill body is resolved, and fail closed for just-removed names.
+    removed_skills.extend(tools.refresh_skills()?);
+    let mut ids = Vec::with_capacity(steers.len());
+    let mut prompts = Vec::with_capacity(steers.len());
+    for steer in steers {
+        ids.push(steer.id);
+        prompts.push(steer.prompt);
+    }
+    let mut images = Vec::new();
+    for prompt in &prompts {
+        for path in &prompt.images {
+            images.push(
+                Image::from_bytes(&std::fs::read(path)?)
+                    .with_context(|| format!("Failed to load {}", path.display()))?,
+            );
+        }
+    }
+    // Inspect each steer before combining so only a prompt that opens
+    // with a skill name loads, never a later line or concatenation.
+    let skill_names: Vec<String> = prompts
+        .iter()
+        .filter_map(|prompt| crate::chat::skill_name(&prompt.text))
+        .map(str::to_owned)
+        .collect();
+    let combined = crate::chat::Prompt::combine(prompts);
+    ensure!(!tools.cancelled(), "Stopped by user");
+    let ui_reply = {
+        let mut context = tools.context.borrow_mut();
+        if let Some(reply) = reply {
+            context.ingest(&Message::Assistant(reply.text.clone()), &[])?;
+            (!reply.text.is_empty()).then(|| reply.text.clone())
+        } else {
+            None
+        }
+    };
+    let mut outcomes = Vec::with_capacity(skill_names.len());
+    for name in skill_names {
+        if let Some(outcome) = active.apply_slash_skill(tools, &name, removed_skills.as_slice())? {
+            outcomes.push((name, outcome));
+        }
+    }
+    // An unreadable skill fails the turn before the steer is committed,
+    // so the raw slash prompt never reaches the provider alone.
+    for (name, outcome) in &outcomes {
+        if let SlashSkill::Failed(error) = outcome {
+            emit_slash_skill(&mut *progress, name, outcome)?;
+            bail!("Failed to load skill {name}: {error}");
+        }
+    }
+    tools.context.borrow_mut().ingest_with(
+        &Message::User {
+            text: combined.text,
+            images,
+        },
+        &[],
+        keep_pending,
+    )?;
+    progress(Progress::Steered {
+        reply: ui_reply,
+        ids,
+    })?;
+    // Report after Steered so a finished answer is never re-committed.
+    for (name, outcome) in &outcomes {
+        emit_slash_skill(&mut *progress, name, outcome)?;
+    }
+    Ok(())
+}
+
+fn apply_pending_client(
+    active: &mut Llm,
+    tools: &Tools,
+    prepared: &mut PreparedTurn,
+    last_handoff: &mut usize,
+) -> Result<bool> {
+    let Some(next) = tools.take_pending_client() else {
+        return Ok(false);
+    };
+    let scope_changed = (active.endpoint.as_str(), active.model.as_str())
+        != (next.endpoint.as_str(), next.model.as_str());
+    if scope_changed {
+        let old_scope = (active.endpoint.to_string(), active.model.clone());
+        let handoff = tools
+            .context
+            .borrow()
+            .turn_handoff_since(*last_handoff, &old_scope)?;
+        *active = next;
+        tools.context.borrow_mut().clear_pending();
+        if let Some(handoff) = handoff {
+            archive_exchange(
+                active,
+                tools,
+                vec![active.api.user_message(&handoff, &[])],
+                &[],
+            )?;
+            *last_handoff = tools.context.borrow().len();
+        }
+    } else {
+        *active = next;
+    }
+    *prepared = active.prepare_request(tools)?;
+    Ok(true)
 }
 
 /// Applies `advanced.temperature`, `advanced.top_p` and `advanced.extra_params`.
@@ -4729,5 +5047,215 @@ mod mcp_tests {
         assert_eq!(chat.messages[2].0, '◆');
         assert_eq!(chat.activities[&2].actions[0].name, "receive_mail");
         assert_eq!(chat.messages[3], ('●', "Done after mail.".into()));
+    }
+
+    #[test]
+    fn mid_turn_model_switch_hands_off_round_one_tool_output() {
+        let server_a = Server::http("127.0.0.1:0").unwrap();
+        let server_b = Server::http("127.0.0.1:0").unwrap();
+        let provider_a = Provider {
+            name: None,
+            api: Api::ChatCompletions,
+            base_url: format!("http://{}/v1", server_a.server_addr()),
+            api_key: None,
+            api_key_env: None,
+            models: vec!["model-a".into()],
+            headers: std::collections::BTreeMap::new(),
+            settings: std::collections::BTreeMap::new(),
+        };
+        let provider_b = Provider {
+            name: None,
+            api: Api::Responses,
+            base_url: format!("http://{}/v1", server_b.server_addr()),
+            api_key: None,
+            api_key_env: None,
+            models: vec!["model-b".into()],
+            headers: std::collections::BTreeMap::new(),
+            settings: std::collections::BTreeMap::new(),
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "handoff-sentinel-42").unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let pending = tools.pending_client.clone();
+        let client_a = Llm::new(&provider_a, "model-a").unwrap();
+        let client_b = Llm::new(&provider_b, "model-b").unwrap();
+
+        let worker = std::thread::spawn(move || {
+            let mut active = client_a;
+            active.turn_with_usage_mut(
+                &[Message::User {
+                    text: "read note.txt and finish".into(),
+                    images: vec![],
+                }],
+                &tools,
+                |_, _, _| Ok(()),
+                |_| Ok(()),
+                |_, _, _| Ok(()),
+            )
+        });
+
+        let req_a = server_a
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let tool_reply = json!({
+            "choices": [{
+                "message": {
+                    "content": "reading note",
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "read",
+                            "arguments": json!({"path": "note.txt"}).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        req_a
+            .respond(Response::from_string(tool_reply.to_string()))
+            .unwrap();
+
+        // Queue switch right as round 1's tool call completes.
+        *pending.lock().unwrap() = Some(client_b);
+
+        let mut req_b = server_b
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req_b.url(), "/v1/responses");
+        let body_b: Value = serde_json::from_reader(req_b.as_reader()).unwrap();
+        assert_eq!(body_b["model"], "model-b");
+        let serialized = body_b["input"].to_string();
+        assert!(serialized.contains("turn_handoff"), "{serialized}");
+        assert!(serialized.contains("handoff-sentinel-42"), "{serialized}");
+
+        let reply_b = json!({
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": "finished on model-b"}]
+            }]
+        });
+        req_b
+            .respond(Response::from_string(reply_b.to_string()))
+            .unwrap();
+
+        let reply = worker.join().unwrap().unwrap();
+        assert_eq!(reply.text, "finished on model-b");
+    }
+
+    #[test]
+    fn mid_turn_provider_shrink_compacts_before_next_round() {
+        let server_a = Server::http("127.0.0.1:0").unwrap();
+        let server_b = Server::http("127.0.0.1:0").unwrap();
+        let provider_a = Provider {
+            name: None,
+            api: Api::ChatCompletions,
+            base_url: format!("http://{}/v1", server_a.server_addr()),
+            api_key: None,
+            api_key_env: None,
+            models: vec!["model-a".into()],
+            headers: std::collections::BTreeMap::new(),
+            settings: std::collections::BTreeMap::new(),
+        };
+        let mut provider_b = Provider {
+            name: None,
+            api: Api::ChatCompletions,
+            base_url: format!("http://{}/v1", server_b.server_addr()),
+            api_key: None,
+            api_key_env: None,
+            models: vec!["model-b".into()],
+            headers: std::collections::BTreeMap::new(),
+            settings: std::collections::BTreeMap::new(),
+        };
+        provider_b
+            .settings
+            .entry("model-b".into())
+            .or_default()
+            .context_window = std::num::NonZeroU64::new(6_000);
+
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let pending = tools.pending_client.clone();
+        // Seed enough prior context so the shrunk 6K window triggers compaction.
+        tools
+            .context
+            .borrow_mut()
+            .ingest(
+                &Message::User {
+                    text: "earlier ".repeat(2_000),
+                    images: vec![],
+                },
+                &[],
+            )
+            .unwrap();
+        tools
+            .context
+            .borrow_mut()
+            .ingest(&Message::Assistant("answer ".repeat(2_000)), &[])
+            .unwrap();
+
+        let client_a = Llm::new(&provider_a, "model-a").unwrap();
+        let client_b = Llm::new(&provider_b, "model-b").unwrap();
+
+        let worker = std::thread::spawn(move || {
+            let mut active = client_a;
+            tools.set_pending_client(client_b);
+            active.turn_with_usage_mut(
+                &[Message::User {
+                    text: "continue".into(),
+                    images: vec![],
+                }],
+                &tools,
+                |_, _, _| Ok(()),
+                |_| Ok(()),
+                |_, _, _| Ok(()),
+            )
+        });
+        drop(pending);
+
+        let mut compact_req = server_b
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let compact_body: Value = serde_json::from_reader(compact_req.as_reader()).unwrap();
+        assert!(
+            compact_body["messages"]
+                .to_string()
+                .contains("CONTEXT CHECKPOINT COMPACTION")
+        );
+        compact_req
+            .respond(Response::from_string(
+                json!({
+                    "choices":[{"message":{"content":"shrunk summary"}}],
+                    "usage":{"prompt_tokens":1000,"completion_tokens":10,"total_tokens":1010}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let mut next_req = server_b
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let next_body: Value = serde_json::from_reader(next_req.as_reader()).unwrap();
+        assert_eq!(next_body["model"], "model-b");
+        assert!(next_body["messages"].to_string().contains("shrunk summary"));
+        next_req
+            .respond(Response::from_string(
+                json!({
+                    "choices":[{"message":{"content":"ok after compact"}}],
+                    "usage":{"prompt_tokens":500,"completion_tokens":10,"total_tokens":510}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        assert!(server_a.try_recv().unwrap().is_none());
+        let reply = worker.join().unwrap().unwrap();
+        assert_eq!(reply.text, "ok after compact");
     }
 }

@@ -134,6 +134,37 @@ impl Window {
     }
 }
 
+pub(super) fn effective_input_limit(settings: &ModelSettings) -> u64 {
+    let window = settings
+        .context_window
+        .map_or(crate::config::DEFAULT_CONTEXT_WINDOW, |n| n.get());
+    let fallback = (window / 8).min(4096);
+    let extra_output = settings.advanced.as_ref().and_then(|advanced| {
+        ["max_tokens", "max_output_tokens", "max_completion_tokens"]
+            .into_iter()
+            .filter_map(|key| {
+                advanced
+                    .extra_params
+                    .get(key)
+                    .and_then(toml::Value::as_integer)
+                    .and_then(|value| u64::try_from(value).ok())
+                    .filter(|&value| value > 0)
+            })
+            .max()
+    });
+    let explicit_output = extra_output.or_else(|| settings.default_output_tokens.map(|n| n.get()));
+    let reserved_output = explicit_output.unwrap_or_else(|| {
+        settings
+            .max_output_tokens
+            .map_or(window, |n| n.get())
+            .min(fallback)
+    });
+    let input = window.saturating_sub(reserved_output);
+    settings
+        .max_input_tokens
+        .map_or(input, |n| input.min(n.get()))
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Policy {
     limit: u64,
@@ -144,10 +175,13 @@ pub(super) struct Policy {
 impl Policy {
     pub(super) fn new(config: &Config, settings: &ModelSettings) -> Self {
         let window = settings.context_window.map(|v| v.get());
+        let input_limit = effective_input_limit(settings);
+        let hard = crate::config::compact_safety_cap(window).min(input_limit);
+        let limit = config.auto_compact_limit(window).min(hard);
         Self {
-            limit: config.auto_compact_limit(window),
+            limit,
             scope: config.model_auto_compact_token_limit_scope,
-            hard: crate::config::compact_safety_cap(window),
+            hard,
         }
     }
 
@@ -162,6 +196,17 @@ impl Policy {
                 .saturating_sub(window.prefill.unwrap_or(window.active)),
         };
         counted >= self.limit || window.active >= self.hard
+    }
+
+    pub(super) fn due_with_estimate(self, window: Window, estimated: Option<u64>) -> bool {
+        if self.due(window) {
+            return true;
+        }
+        if window.active == 0 {
+            estimated.is_some_and(|est| est >= self.limit || est >= self.hard)
+        } else {
+            estimated.is_some_and(|est| est >= self.hard)
+        }
     }
 }
 
@@ -202,7 +247,7 @@ impl Llm {
         tools
             .context
             .borrow_mut()
-            .project(self, tools, &mut snapshot)?;
+            .project_for_compaction(self, tools, &mut snapshot)?;
         let result = if self.api == Api::Responses {
             // Negotiate remote compaction optimistically. Unsupported Responses
             // endpoints transparently fall back to local handoff generation.
@@ -228,18 +273,36 @@ impl Llm {
                         usage(remote_usage, 0)?;
                     }
                     let users = tools.context.borrow().user_texts()?;
-                    local::summarize(self, tools, snapshot, target.mode, users, usage, live)
-                        .map_err(|local_error| {
-                            anyhow::anyhow!(
-                                "Remote compaction unavailable ({remote_error:#}); local compaction failed: {local_error:#}"
-                            )
-                        })
+                    local::summarize(
+                        self,
+                        tools,
+                        snapshot,
+                        target.prefix,
+                        target.mode,
+                        users,
+                        usage,
+                        live,
+                    )
+                    .map_err(|local_error| {
+                        anyhow::anyhow!(
+                            "Remote compaction unavailable ({remote_error:#}); local compaction failed: {local_error:#}"
+                        )
+                    })
                 }
                 Err(error) => Err(error),
             }
         } else {
             let users = tools.context.borrow().user_texts()?;
-            local::summarize(self, tools, snapshot, target.mode, users, usage, live)
+            local::summarize(
+                self,
+                tools,
+                snapshot,
+                target.prefix,
+                target.mode,
+                users,
+                usage,
+                live,
+            )
         };
         // A failure is reported by the caller: a required compaction adds the
         // context and fails the turn, an optional one keeps the finished answer.
@@ -277,6 +340,10 @@ pub(super) fn remaining(api: &Api, target: &Rewrite, items: &[Value]) -> u64 {
             .iter()
             .map(|item| context::cost(item).div_ceil(4))
             .sum::<u64>()
+}
+
+pub(super) fn is_context_overflow(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("CONTEXT_OVERFLOW")
 }
 
 pub(super) fn overflow(error: &anyhow::Error) -> bool {
@@ -1047,5 +1114,45 @@ mod tests {
                 assert!(err.to_string().contains("context_length_exceeded"));
             }
         }
+    }
+
+    #[test]
+    fn policy_respects_shrunk_context_window_and_output_reservations() {
+        use std::num::NonZeroU64;
+
+        let config = Config::default();
+        let mut settings = ModelSettings {
+            context_window: NonZeroU64::new(10_000),
+            ..Default::default()
+        };
+        let policy = Policy::new(&config, &settings);
+        assert_eq!(policy.hard, 8_750);
+        assert_eq!(policy.limit, 7_500);
+        assert!(policy.due_with_estimate(Window::default(), Some(7_500)));
+        assert!(!policy.due_with_estimate(Window::default(), Some(7_499)));
+
+        settings.default_output_tokens = NonZeroU64::new(6_000);
+        let policy = Policy::new(&config, &settings);
+        assert_eq!(policy.hard, 4_000);
+        assert_eq!(policy.limit, 4_000);
+
+        settings.max_input_tokens = NonZeroU64::new(3_000);
+        let policy = Policy::new(&config, &settings);
+        assert_eq!(policy.hard, 3_000);
+        assert_eq!(policy.limit, 3_000);
+
+        settings.max_input_tokens = None;
+        settings.default_output_tokens = None;
+        settings.advanced = Some(crate::config::Advanced {
+            extra_params: std::collections::BTreeMap::from([(
+                "max_tokens".to_owned(),
+                toml::Value::Integer(7_500),
+            )]),
+            ..Default::default()
+        });
+        assert_eq!(effective_input_limit(&settings), 2_500);
+        let policy = Policy::new(&config, &settings);
+        assert_eq!(policy.hard, 2_500);
+        assert_eq!(policy.limit, 2_500);
     }
 }

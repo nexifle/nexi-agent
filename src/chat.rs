@@ -1574,6 +1574,33 @@ impl Chat {
             }
     }
 
+    pub fn finish_compaction(&mut self, result: anyhow::Result<()>) {
+        self.compacting = false;
+        self.stopping = false;
+        self.in_flight = SessionUsage::default();
+        self.context_before_turn = None;
+        self.checkpoint_notices.clear();
+        if let Err(error) = result {
+            if error.to_string() == "Stopped by user" {
+                self.messages.push(('!', "Stopped by user".into()));
+            } else {
+                self.messages.push((
+                    '!',
+                    clean(&format!("Automatic context compaction failed: {error}")),
+                ));
+                self.scroll.push(Scroll::Bottom);
+            }
+        }
+    }
+
+    pub(super) fn reload_config_from_disk(&mut self) {
+        if !self.config_path.as_os_str().is_empty()
+            && let Ok(Some(disk)) = Config::load(&self.config_path)
+        {
+            self.config = disk;
+        }
+    }
+
     pub fn finish(&mut self, result: anyhow::Result<Reply>) {
         self.waiting = false;
         self.stopping = false;
@@ -1796,8 +1823,20 @@ impl Chat {
                 // invocations are ordinary prompts and may steer.
                 let mcp = command == "/mcp" || self.slash_token() == Some("/mcp");
                 if !skill
-                    && !matches!(command, "/agents" | "/config" | "/exit" | "/new" | "/clear")
-                    && self.slash_token() != Some("/config")
+                    && !matches!(
+                        command,
+                        "/agents"
+                            | "/config"
+                            | "/exit"
+                            | "/new"
+                            | "/clear"
+                            | "/models"
+                            | "/provider"
+                    )
+                    && !matches!(
+                        self.slash_token(),
+                        Some("/config" | "/mcp" | "/models" | "/provider")
+                    )
                     && !mcp
                 {
                     return;
@@ -2008,7 +2047,7 @@ impl Chat {
         } else if self.browsing() {
             // Esc drops the recalled prompt and the draft comes back.
             self.restore_browse();
-        } else if self.waiting {
+        } else if self.waiting || self.compacting {
             self.stop_requested = true;
             self.stopping = true;
         } else {

@@ -182,6 +182,10 @@ impl Chat {
             messages: self.messages.len(),
             agents: self.team.as_ref().map_or(0, |t| t.count()),
             model: self.status.clone(),
+            session_model: self
+                .model_override
+                .clone()
+                .or_else(|| self.active_model_id()),
             path: Default::default(),
         };
         let usage = SavedUsage::Current(
@@ -249,7 +253,6 @@ impl Chat {
     pub fn switch_chat(&mut self, dir: SessionDir) -> Result<()> {
         let mut next = Self::default();
         next.restore_chat(dir)?;
-        next.model_override = self.model_override.take();
         next.workdir = std::mem::take(&mut self.workdir);
         next.config = std::mem::take(&mut self.config);
         next.config_path = std::mem::take(&mut self.config_path);
@@ -393,6 +396,7 @@ impl Chat {
                 metadata,
             };
             self.manual_title = summary.manual_title.then_some(summary.title);
+            self.model_override = summary.session_model;
             self.messages = messages;
             self.activities = activities;
             self.mcp_details.clear();
@@ -1334,5 +1338,37 @@ mod tests {
         let mut frame = String::new();
         crate::view::footer(&mut frame, &empty, 120, 24);
         assert!(!frame.contains("↑ ") && !frame.contains("↓ ") && !frame.contains("token"));
+    }
+
+    #[test]
+    fn session_model_persists_per_session_and_resets_on_new() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.model_override = Some("acme/alpha".into());
+        chat.input(b"session one\r");
+        chat.save_chat().unwrap();
+        let dir_one = chat.directory.as_ref().unwrap().path().to_owned();
+        assert_eq!(
+            chat.directory.as_ref().unwrap().saved_model().as_deref(),
+            Some("acme/alpha")
+        );
+
+        // Second message updates metadata.json; saved_model reads metadata.json too.
+        chat.messages.push(('●', "reply".into()));
+        chat.save_chat().unwrap();
+        assert_eq!(
+            chat.directory.as_ref().unwrap().saved_model().as_deref(),
+            Some("acme/alpha")
+        );
+
+        // `/new` clears model_override so the new session uses its own model.
+        let fresh = SessionDir::pending(root.path(), chrono::Local::now().date_naive());
+        chat.switch_chat(fresh).unwrap();
+        assert_eq!(chat.model_override, None);
+
+        // `/resume` restores the saved session's own model_override.
+        chat.switch_chat(SessionDir::resume(dir_one).unwrap())
+            .unwrap();
+        assert_eq!(chat.model_override.as_deref(), Some("acme/alpha"));
     }
 }

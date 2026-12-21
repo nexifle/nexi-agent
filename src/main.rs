@@ -187,8 +187,7 @@ fn apply_selection(
     use chat::picker::Selection;
     let effort_model = match selection {
         Selection::Model(id) => {
-            let mut config = chat.config.clone();
-            config.default_model = id.clone();
+            let config = chat.config.clone();
             match session {
                 Some(active) => active.switch_model(config, &id)?,
                 None => {
@@ -202,9 +201,8 @@ fn apply_selection(
                     .session
                 }
             }
-            chat.config.default_model = id.clone();
             chat.model_override = Some(id);
-            None
+            return Ok(());
         }
         // `/config` selector results never reach this point: the picker applies
         // them to the parked panel inside `Chat`.
@@ -315,7 +313,9 @@ fn main() -> anyhow::Result<()> {
     chat.restore_chat(directory)?;
     // Prompt history is global: every session of this user shares it.
     chat.history = chat::history::PromptHistory::open();
-    chat.model_override = start.pinned;
+    if start.pinned.is_some() {
+        chat.model_override = start.pinned;
+    }
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
     let cwd = std::env::current_dir()?;
     chat.attach_skill_root(&cwd);
@@ -377,16 +377,42 @@ fn main() -> anyhow::Result<()> {
         if chat.take_config_change().is_some() {
             let config = chat.config.clone();
             previous_size = None;
-            match &session {
-                Some(active) => match active.reconfigure(config.clone()) {
-                    Ok(()) => sync_session_state(&mut chat, Some(active))?,
-                    // The old client keeps working: show why the save did not
-                    // take effect instead of failing silently.
-                    Err(error) => {
-                        chat.messages.push(('!', error.to_string()));
-                        chat.scroll.push(chat::Scroll::Bottom);
+            let mut dropped_to_local = false;
+            match &mut session {
+                Some(active) => {
+                    let missing = chat
+                        .model_override
+                        .as_deref()
+                        .is_some_and(|sel| config.select(Some(sel)).is_err());
+                    if missing {
+                        if config.select(None).is_ok() {
+                            let fallback = config.default_model.clone();
+                            match active.switch_model(config.clone(), &fallback) {
+                                Ok(()) => {
+                                    chat.model_override = Some(fallback);
+                                    sync_session_state(&mut chat, Some(active))?;
+                                    chat.save_chat()?;
+                                }
+                                Err(error) => {
+                                    chat.messages.push(('!', error.to_string()));
+                                    chat.scroll.push(chat::Scroll::Bottom);
+                                }
+                            }
+                        } else {
+                            dropped_to_local = true;
+                        }
+                    } else {
+                        match active.reconfigure(config.clone()) {
+                            Ok(()) => sync_session_state(&mut chat, Some(active))?,
+                            // The old client keeps working: show why the save did not
+                            // take effect instead of failing silently.
+                            Err(error) => {
+                                chat.messages.push(('!', error.to_string()));
+                                chat.scroll.push(chat::Scroll::Bottom);
+                            }
+                        }
                     }
-                },
+                }
                 // First valid configuration while in local mode: start the
                 // worker now so the very next prompt reaches the new endpoint.
                 None => {
@@ -400,6 +426,7 @@ fn main() -> anyhow::Result<()> {
                         ) {
                             Ok(start) => {
                                 if let Some(started) = start.session {
+                                    chat.model_override = start.pinned;
                                     sync_session_state(&mut chat, Some(&started))?;
                                     session = Some(started);
                                     attach_fresh_mcp(&mut chat, session.as_ref(), &mut local_mcp);
@@ -412,6 +439,12 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
+            }
+            if dropped_to_local {
+                session = None;
+                chat.model_override = None;
+                sync_session_state(&mut chat, None)?;
+                attach_fresh_mcp(&mut chat, None, &mut local_mcp);
             }
         }
         // A wizard save can delete the provider/model the session points at.
@@ -481,9 +514,17 @@ fn main() -> anyhow::Result<()> {
                     session::Event::Finished(reply) => {
                         notification = chat.should_notify().then_some(reply.is_ok());
                         chat.finish(reply);
+                        if chat.effort.is_none() {
+                            chat.effort = session.effort();
+                        }
                         if let Some(prompt) = chat.submission.take() {
+                            chat.compacting = false;
                             session.send(prompt)?;
                         }
+                        save = true;
+                    }
+                    session::Event::CompactionFinished(result) => {
+                        chat.finish_compaction(result);
                         save = true;
                     }
                 }
@@ -570,6 +611,7 @@ fn main() -> anyhow::Result<()> {
         }
         let busy = feedback_until.is_some()
             || chat.waiting
+            || chat.compacting
             || chat.running_agents > 0
             || chat.escape_pending()
             || chat.composer_panel_busy()
@@ -632,6 +674,7 @@ fn main() -> anyhow::Result<()> {
                 match apply_selection(&mut chat, &mut session, selection) {
                     Ok(()) => {
                         sync_session_state(&mut chat, session.as_ref())?;
+                        chat.save_chat()?;
                         if !had_session && session.is_some() {
                             attach_fresh_mcp(&mut chat, session.as_ref(), &mut local_mcp);
                         }
@@ -680,14 +723,26 @@ fn main() -> anyhow::Result<()> {
                         None => storage::SessionDir::open()?,
                         Some(path) => storage::SessionDir::resume(path)?,
                     };
+                    let next_config = config::Config::load(&chat.config_path)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| chat.config.clone());
+                    let requested = if new_session {
+                        None
+                    } else {
+                        dir.saved_model()
+                            .filter(|id| session::can_build_client(&next_config, id))
+                    };
                     let next = session::Session::start_in(
-                        chat.config.clone(),
+                        next_config.clone(),
                         chat.config_path.clone(),
-                        chat.model_override.clone(),
+                        requested,
                         Vec::new(),
                         Some(&dir),
                     )?;
                     chat.switch_chat(dir)?;
+                    chat.config = next_config;
+                    chat.model_override = next.pinned;
                     session = next.session;
                     replaced = true;
                     sync_session_state(&mut chat, session.as_ref())?;
@@ -781,6 +836,7 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 if let Some(prompt) = chat.submission.take() {
+                    chat.compacting = false;
                     session.send(prompt)?;
                 }
                 if !chat.stop_requested {
@@ -1178,5 +1234,70 @@ mod tests {
 
         write_frame(&mut out, &mut packet, "\x1b[?25lhello\x1b[?25h").unwrap();
         assert_eq!(out, b"\x1b[?2026h\x1b[?25lhello\x1b[?25h\x1b[?2026l");
+    }
+
+    #[test]
+    fn model_selection_is_session_local_while_effort_saves_globally() {
+        use chat::picker::Selection;
+        use config::{Config, Effort, Provider};
+        use llm::Api;
+        use std::collections::BTreeMap;
+
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let sessions_root = temp.path().join("sessions");
+        let cfg = Config {
+            default_model: "acme/m1".into(),
+            providers: BTreeMap::from([(
+                "acme".into(),
+                Provider {
+                    name: Some("Acme".into()),
+                    api: Api::ChatCompletions,
+                    base_url: "https://a.example/v1".into(),
+                    api_key: Some("sk-test".into()),
+                    api_key_env: None,
+                    models: vec!["m1".into(), "m2".into()],
+                    headers: BTreeMap::new(),
+                    settings: BTreeMap::new(),
+                },
+            )]),
+            ..Config::default()
+        };
+        cfg.save(&config_path).unwrap();
+
+        let dir = storage::SessionDir::pending(&sessions_root, chrono::Local::now().date_naive());
+        let mut session =
+            session::Session::start_in(cfg.clone(), config_path.clone(), None, vec![], Some(&dir))
+                .unwrap()
+                .session;
+        let mut chat = Chat::default();
+        chat.config = cfg;
+        chat.config_path = config_path.clone();
+        chat.restore_chat(dir).unwrap();
+        sync_session_state(&mut chat, session.as_ref()).unwrap();
+
+        apply_selection(&mut chat, &mut session, Selection::Model("acme/m2".into())).unwrap();
+        assert_eq!(chat.model_override.as_deref(), Some("acme/m2"));
+        assert_eq!(chat.config.default_model, "acme/m1");
+        assert_eq!(
+            Config::load(&config_path).unwrap().unwrap().default_model,
+            "acme/m1"
+        );
+
+        apply_selection(
+            &mut chat,
+            &mut session,
+            Selection::Effort(Some(Effort::High)),
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&config_path)
+                .unwrap()
+                .unwrap()
+                .effort_overrides
+                .get("acme/m2")
+                .copied(),
+            Some(Effort::High)
+        );
     }
 }

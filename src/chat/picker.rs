@@ -200,6 +200,7 @@ impl Chat {
     }
 
     pub(super) fn open_models(&mut self) {
+        self.reload_config_from_disk();
         let active = self
             .model_override
             .as_deref()

@@ -898,6 +898,10 @@ impl Engine {
         self.pending = None;
     }
 
+    pub(super) fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
     fn archive_records(
         &mut self,
         message: &Message,
@@ -1306,6 +1310,191 @@ impl Engine {
         self.persist(start)
     }
 
+    pub(super) fn exceeds_budget(
+        &mut self,
+        client: &Llm,
+        tools: &Tools,
+        base_body: &Value,
+    ) -> bool {
+        let saved_scope = self.scope.clone();
+        let saved_last_cost = self.last_cost_bytes;
+        let saved_estimate = self.estimate;
+        let mut probe = base_body.clone();
+        let exceeded = match self.project(client, tools, &mut probe) {
+            Err(err) => super::compact::is_context_overflow(&err),
+            Ok(projection) => {
+                projection.evicted || client.policy.due_with_estimate(self.window, self.estimate)
+            }
+        };
+        self.scope = saved_scope;
+        self.last_cost_bytes = saved_last_cost;
+        self.estimate = saved_estimate;
+        exceeded
+    }
+
+    pub(super) fn project_for_compaction(
+        &mut self,
+        client: &Llm,
+        tools: &Tools,
+        body: &mut Value,
+    ) -> Result<()> {
+        let backup = body.clone();
+        match self.project(client, tools, body) {
+            Ok(_) => return Ok(()),
+            Err(error) if !super::compact::is_context_overflow(&error) => return Err(error),
+            Err(_) => *body = backup,
+        }
+        self.scope = (client.endpoint.to_string(), client.model.clone());
+        let scope_hash = super::compact::scope_hash(client.endpoint.as_str(), &client.model);
+        let calibration = self.window.calibration_for(scope_hash);
+        let automatic = automatic_output(client, body);
+        if let Some((key, maximum)) = automatic {
+            body[key] = json!(maximum);
+        }
+        let budget = budget(client, body, calibration);
+        let reserve = 1024u64;
+        let available = budget
+            .input_bytes
+            .saturating_sub(cost(body).saturating_add(reserve));
+        ensure!(
+            available > 0,
+            "CONTEXT_OVERFLOW: no input budget available for compaction"
+        );
+        // Gather visible non-aborted entries from recent history and pins,
+        // grouping split tool batches by their first event id.
+        let mut ids = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &id in self.pins.iter().chain(self.recent.iter()) {
+            if !self.visible(id) {
+                continue;
+            }
+            let group_id = self.entries[id - 1].batch.map_or(id, |batch| batch.first);
+            if seen.insert(group_id) {
+                ids.push(group_id);
+            }
+        }
+        ids.sort_unstable();
+        let mut chosen: Vec<(Id, Vec<Value>)> = Vec::new();
+        let mut used = 0u64;
+        for id in ids.iter().copied().rev() {
+            let items = if let Some(batch) = self.entries[id - 1].batch {
+                let mut selected = BTreeMap::new();
+                for member in batch.first..=batch.last {
+                    if self.visible(member) {
+                        selected.insert(member, self.render(client, member)?);
+                    }
+                }
+                if selected.is_empty() {
+                    continue;
+                }
+                batch.render(&self.archive, &mut selected)?
+            } else {
+                self.render(client, id)?
+            };
+            let size = items_cost(&items);
+            if size <= available.saturating_sub(used) {
+                used += size;
+                chosen.push((id, items));
+            }
+        }
+        if chosen.is_empty()
+            && let Some(&id) = ids.last()
+            && let Ok((message, _)) = self.read(id)
+        {
+            let role = if matches!(message, Message::Assistant(_)) {
+                "assistant"
+            } else {
+                "user"
+            };
+            let text = match message {
+                Message::User { text, .. } | Message::Notice(text) | Message::Assistant(text) => {
+                    Some(text)
+                }
+                Message::Checkpoint { items, .. } | Message::Exchange { items, .. } => items
+                    .iter()
+                    .filter_map(|item| item["content"].as_str().or_else(|| item["output"].as_str()))
+                    .next()
+                    .map(str::to_owned),
+            };
+            if let Some(text) = text {
+                let excerpt = truncate_head_tail(&text, available.saturating_sub(128) as usize);
+                if !excerpt.is_empty() {
+                    let item = json!({"role": role, "content": excerpt});
+                    if items_cost(std::slice::from_ref(&item)) <= available {
+                        chosen.push((id, vec![item]));
+                    }
+                }
+            }
+        }
+        chosen.reverse();
+        let input = body[client.api.input_key()]
+            .as_array_mut()
+            .context("Expected a message list")?;
+        for (_, items) in chosen {
+            input.extend(items);
+        }
+        let actual = cost(body);
+        ensure!(
+            actual <= budget.input_bytes,
+            "CONTEXT_OVERFLOW: compaction request exceeds the input budget"
+        );
+        if let Some((key, maximum)) = automatic {
+            let estimated_tokens =
+                calibration.map_or_else(|| actual.div_ceil(4), |c| c.bytes_to_tokens(actual));
+            let remaining = budget.window.saturating_sub(estimated_tokens);
+            ensure!(remaining > 0, "CONTEXT_OVERFLOW: no room for model output");
+            body[key] = json!(maximum.min(remaining));
+        }
+        Ok(())
+    }
+
+    pub(super) fn turn_handoff_since(
+        &self,
+        start: usize,
+        from_scope: &(String, String),
+    ) -> Result<Option<String>> {
+        let mut sections = Vec::new();
+        for id in (start + 1)..=self.len() {
+            let entry = &self.entries[id - 1];
+            if entry.aborted {
+                continue;
+            }
+            if entry
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope != from_scope)
+            {
+                continue;
+            }
+            let message = if let Some(batch) = entry.batch {
+                if id != batch.first {
+                    continue;
+                }
+                batch.read(&self.archive)?
+            } else {
+                self.read(id)?.0
+            };
+            match message {
+                Message::Assistant(text) => {
+                    if !text.trim().is_empty() {
+                        sections.push(format!("Assistant:\n{}", text.trim()));
+                    }
+                }
+                Message::Exchange { items, .. } => {
+                    for item in items {
+                        format_handoff_item(&item, &mut sections);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if sections.is_empty() {
+            return Ok(None);
+        }
+        let body = sections.join("\n\n");
+        Ok(Some(super::tools::tagged_block("turn_handoff", &body)))
+    }
+
     pub(super) fn project(
         &mut self,
         client: &Llm,
@@ -1522,6 +1711,59 @@ impl Engine {
 
 /// Ephemeral state block. The tag makes the boundary explicit, and the payload is
 /// escaped so a fact can never close it early.
+fn truncate_head_tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    const MARKER: &str = "\n…[truncated]…\n";
+    if max_bytes <= MARKER.len() + 2 {
+        let end = text.floor_char_boundary(max_bytes);
+        return text[..end].to_owned();
+    }
+    let keep = max_bytes - MARKER.len();
+    let head_len = text.floor_char_boundary(keep / 2);
+    let tail_start = text.ceil_char_boundary(text.len() - (keep - keep / 2));
+    if head_len >= tail_start {
+        return text.to_owned();
+    }
+    format!("{}{MARKER}{}", &text[..head_len], &text[tail_start..])
+}
+
+const MAX_HANDOFF_OUTPUT_BYTES: usize = 32 * 1024;
+
+fn format_handoff_item(item: &Value, sections: &mut Vec<String>) {
+    if let Some(calls) = item["tool_calls"].as_array() {
+        if let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty()) {
+            sections.push(format!("Assistant:\n{}", text.trim()));
+        }
+        for call in calls {
+            let name = call["function"]["name"].as_str().unwrap_or("tool");
+            let args = call["function"]["arguments"].as_str().unwrap_or("");
+            sections.push(format!("Tool call {name}: {args}"));
+        }
+    } else if item["type"] == "function_call" {
+        let name = item["name"].as_str().unwrap_or("tool");
+        let args = item["arguments"].as_str().unwrap_or("");
+        sections.push(format!("Tool call {name}: {args}"));
+    } else if item["role"] == "tool" {
+        let raw = item["content"].as_str().unwrap_or("");
+        let output = truncate_head_tail(raw, MAX_HANDOFF_OUTPUT_BYTES);
+        sections.push(format!("Tool result:\n{output}"));
+    } else if item["type"] == "function_call_output" {
+        let raw = item["output"].as_str().unwrap_or("");
+        let output = truncate_head_tail(raw, MAX_HANDOFF_OUTPUT_BYTES);
+        sections.push(format!("Tool result:\n{output}"));
+    } else if item["role"] == "assistant"
+        && let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty())
+    {
+        sections.push(format!("Assistant:\n{}", text.trim()));
+    } else if item["role"] == "user"
+        && let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty())
+    {
+        sections.push(text.trim().to_owned());
+    }
+}
+
 fn state_item(id: Id, rows: &BTreeMap<(String, String), Value>, kind: &str, role: &str) -> Value {
     let facts: Vec<_> = rows.values().collect();
     let tag = super::tools::STATE_TAG;
@@ -4310,5 +4552,29 @@ mod mcp_tests {
                 .unwrap()
                 .contains("second payload")
         );
+    }
+
+    #[test]
+    fn project_for_compaction_handles_shrunk_mandatory_overflow() {
+        let (mut client, tools, _dir) = fixture();
+        client.settings.context_window = std::num::NonZeroU64::new(1_200);
+        let mut engine = tools.context.borrow_mut();
+        engine
+            .ingest(&user(&"long prompt ".repeat(400)), &[])
+            .unwrap();
+        engine
+            .ingest(&Message::Assistant("latest answer".into()), &[])
+            .unwrap();
+        let mut strict = client.request(&tools).unwrap();
+        let err = engine.project(&client, &tools, &mut strict).unwrap_err();
+        assert!(super::super::compact::is_context_overflow(&err));
+
+        let mut compact_body = client.request(&tools).unwrap();
+        engine
+            .project_for_compaction(&client, &tools, &mut compact_body)
+            .unwrap();
+        let messages = compact_body["messages"].as_array().unwrap();
+        assert!(messages.len() >= 2, "{compact_body}");
+        assert!(compact_body.to_string().contains("latest answer"));
     }
 }
