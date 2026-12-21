@@ -58,7 +58,6 @@ pub enum Progress {
         reply: Option<String>,
         ids: Vec<u64>,
     },
-    Superseded,
     Retrying(String),
     /// In-flight tool call preview while provider arguments are still streaming.
     Calling(Vec<StreamingCall>),

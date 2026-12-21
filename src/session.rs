@@ -582,8 +582,7 @@ impl Session {
                         }
                         if matches!(
                             progress,
-                            Progress::Superseded
-                                | Progress::Compacting
+                            Progress::Compacting
                                 | Progress::Steered { .. }
                                 | Progress::Retrying(_)
                                 | Progress::Started { .. }
@@ -830,6 +829,7 @@ impl Session {
                     event @ (Event::RequestUsage(..)
                     | Event::Progress(
                         crate::llm::Progress::AnswerReady { .. }
+                        | crate::llm::Progress::Commentary(_)
                         | crate::llm::Progress::Compacted { .. }
                         | crate::llm::Progress::CompactionRolledBack
                         | crate::llm::Progress::Steered { .. },

@@ -1329,7 +1329,7 @@ impl Chat {
                     self.pending_epoch = self.pending_epoch.wrapping_add(1);
                 }
             }
-            Progress::Superseded | Progress::Retrying(_) => {
+            Progress::Retrying(message) => {
                 self.clear_pending_calls();
                 self.finish_action(Some("Interrupted"), None, None);
                 // Only the live tail can be discarded: attachments and activities
@@ -1341,9 +1341,7 @@ impl Chat {
                 }
                 self.in_flight = SessionUsage::default();
                 self.transcript_epoch += 1;
-                if let Progress::Retrying(message) = event {
-                    self.retry = Some(clean(&message).replace('\n', " "));
-                }
+                self.retry = Some(clean(&message).replace('\n', " "));
             }
             Progress::Commentary(text) => {
                 // Keep pending_calls across Commentary so Thinking… does not flash before Started.
@@ -4324,23 +4322,28 @@ models = [{ id = "m", context_window = 200000 }]
         assert_eq!(chat.activities[&2].actions.len(), 1);
         assert_eq!(chat.activities[&2].actions[0].target, "supervisor/b");
 
-        // Superseded followed by Received still pops the premature streamed reply.
-        chat.append_delta("premature");
+        // Commentary followed by Received preserves the streamed reply and opens a new group.
+        chat.append_delta("intermediate");
         assert_eq!(chat.messages.len(), 4);
-        chat.progress(Progress::Superseded);
+        chat.progress(Progress::Commentary("intermediate".into()));
         chat.progress(Progress::Received("supervisor/c".into()));
         assert!(chat.streaming.is_none());
-        assert!(chat.messages.iter().all(|(_, text)| text != "premature"));
-        assert_eq!(chat.messages.len(), 3);
-        assert_eq!(chat.activities[&2].actions.len(), 2);
-        assert_eq!(chat.activities[&2].actions[1].target, "supervisor/c");
+        assert_eq!(chat.messages[3], ('●', "intermediate".into()));
+        assert_eq!(chat.messages[4].0, '◆');
+        assert_eq!(chat.activities[&2].actions.len(), 1);
+        assert_eq!(chat.activities[&4].actions.len(), 1);
+        assert_eq!(chat.activities[&4].actions[0].target, "supervisor/c");
 
-        // After a user message, Superseded + Received pops the reply and starts a new group.
+        // After a user message, Retrying still pops a failed partial stream.
         chat.messages.push(('›', "next".into()));
-        chat.append_delta("premature-2");
-        chat.progress(Progress::Superseded);
+        chat.append_delta("failed-partial");
+        chat.progress(Progress::Retrying("retry".into()));
         chat.progress(Progress::Received("supervisor/d".into()));
-        assert!(chat.messages.iter().all(|(_, text)| text != "premature-2"));
+        assert!(
+            chat.messages
+                .iter()
+                .all(|(_, text)| text != "failed-partial")
+        );
         assert_eq!(chat.messages.last().map(|(m, _)| *m), Some('◆'));
         let last_id = chat.messages.len() - 1;
         assert_eq!(chat.activities[&last_id].actions[0].target, "supervisor/d");
@@ -4364,17 +4367,23 @@ models = [{ id = "m", context_window = 200000 }]
         assert!(chat.activities[&last_id].actions[1].state == ActionState::Succeeded);
         assert_eq!(chat.activities[&last_id].failures, 0);
 
-        chat.append_delta("premature-3");
-        chat.progress(Progress::Superseded);
+        chat.append_delta("still-waiting");
+        chat.progress(Progress::Commentary("still-waiting".into()));
         chat.progress(Progress::Completed("supervisor/bima".into()));
         assert!(chat.streaming.is_none());
-        assert!(chat.messages.iter().all(|(_, text)| text != "premature-3"));
-        assert_eq!(chat.activities[&last_id].actions[2].name, "complete_agent");
+        let commentary_id = last_id + 1;
+        let completed_group_id = last_id + 2;
+        assert_eq!(chat.messages[commentary_id], ('●', "still-waiting".into()));
+        assert_eq!(chat.messages[completed_group_id].0, '◆');
         assert_eq!(
-            chat.activities[&last_id].actions[2].target,
+            chat.activities[&completed_group_id].actions[0].name,
+            "complete_agent"
+        );
+        assert_eq!(
+            chat.activities[&completed_group_id].actions[0].target,
             "supervisor/bima"
         );
-        assert!(chat.activities[&last_id].actions[2].state == ActionState::Succeeded);
+        assert!(chat.activities[&completed_group_id].actions[0].state == ActionState::Succeeded);
     }
 
     #[test]
@@ -4473,7 +4482,6 @@ models = [{ id = "m", context_window = 200000 }]
         // Every clearing transition wipes all remaining pending_calls and bumps epoch once.
         for event in [
             Progress::Retrying("retry".into()),
-            Progress::Superseded,
             Progress::Steered {
                 reply: None,
                 ids: vec![],
@@ -4493,7 +4501,7 @@ models = [{ id = "m", context_window = 200000 }]
 
         // Clearing when already empty does not bump pending_epoch.
         let epoch = chat.pending_epoch;
-        chat.progress(Progress::Superseded);
+        chat.progress(Progress::Retrying("retry".into()));
         assert_eq!(chat.pending_epoch, epoch);
 
         // detach_turn (via finish) also clears pending_calls.
@@ -4503,7 +4511,8 @@ models = [{ id = "m", context_window = 200000 }]
         assert!(chat.pending_calls.is_empty());
         assert_eq!(chat.pending_epoch, epoch + 1);
 
-        // Calling trims trailing whitespace on streaming text and drops whitespace-only tails.
+        // Calling trims trailing whitespace on streaming text and drops whitespace-only tails;
+        // Commentary preserves the trimmed text while Retrying discards a failed partial tail.
         let mut trimmed = Chat {
             waiting: true,
             ..Default::default()
@@ -4513,19 +4522,19 @@ models = [{ id = "m", context_window = 200000 }]
         trimmed.progress(Progress::Calling(vec![exec_call(0, "ls")]));
         assert_eq!(trimmed.streaming, Some(1));
         assert_eq!(trimmed.messages[1], ('●', "I'll inspect...".into()));
-        trimmed.progress(Progress::Superseded);
-        assert_eq!(trimmed.messages.len(), 1);
+        trimmed.progress(Progress::Commentary("I'll inspect...\n\n".into()));
+        assert_eq!(trimmed.messages[1], ('●', "I'll inspect...".into()));
         assert!(trimmed.streaming.is_none());
-        assert!(trimmed.pending_calls.is_empty());
 
         trimmed.append_delta("  \n\n");
         trimmed.progress(Progress::Calling(vec![exec_call(0, "ls")]));
-        assert_eq!(trimmed.messages.len(), 1);
+        assert_eq!(trimmed.messages.len(), 2);
         assert_eq!(trimmed.messages[0], ('›', "hi".into()));
+        assert_eq!(trimmed.messages[1], ('●', "I'll inspect...".into()));
         assert!(trimmed.streaming.is_none());
         assert_eq!(trimmed.pending_calls.len(), 1);
         trimmed.progress(Progress::Retrying("retry".into()));
-        assert_eq!(trimmed.messages.len(), 1);
+        assert_eq!(trimmed.messages.len(), 2);
         assert!(trimmed.pending_calls.is_empty());
     }
 

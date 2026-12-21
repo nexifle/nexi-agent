@@ -1140,6 +1140,25 @@ impl Llm {
             // Deliver mail and pending steers at complete protocol boundaries,
             // never between a call and its output. Collect outstanding child
             // results before returning, waking immediately if a steer arrives.
+            let commit_intermediate =
+                |progress: &mut dyn FnMut(Progress) -> Result<()>,
+                 on_intermediate: &mut dyn FnMut(RequestKind, Usage, u64) -> Result<()>|
+                 -> Result<()> {
+                    on_intermediate(
+                        RequestKind::Conversation,
+                        reply.usage,
+                        reply.estimated_output(),
+                    )?;
+                    tools
+                        .context
+                        .borrow_mut()
+                        .ingest(&Message::Assistant(reply.text.clone()), &[])?;
+                    if !reply.text.trim().is_empty() {
+                        progress(Progress::Commentary(reply.text.clone()))?;
+                    }
+                    Ok(())
+                };
+            let mut reply_committed = false;
             let mut mail = match &tools.member {
                 Some(member) => member.mail(false, false)?,
                 None => None,
@@ -1149,6 +1168,10 @@ impl Llm {
                 && steered.is_empty()
                 && let Some(member) = &tools.member
             {
+                if member.has_active_children() {
+                    commit_intermediate(&mut progress, &mut on_intermediate)?;
+                    reply_committed = true;
+                }
                 loop {
                     mail = member.mail(true, true)?;
                     if mail.is_some() {
@@ -1161,12 +1184,9 @@ impl Llm {
                 }
             }
             if let Some(mail) = mail {
-                on_intermediate(
-                    RequestKind::Conversation,
-                    reply.usage,
-                    reply.estimated_output(),
-                )?;
-                progress(Progress::Superseded)?;
+                if !reply_committed {
+                    commit_intermediate(&mut progress, &mut on_intermediate)?;
+                }
                 mail_event(mail, &mut progress)?;
                 steered.extend(tools.take_steers());
                 if !steered.is_empty() {
@@ -1181,14 +1201,16 @@ impl Llm {
                 }
                 if !steered.is_empty() {
                     ensure!(!tools.cancelled(), "Stopped by user");
-                    on_intermediate(
-                        RequestKind::Conversation,
-                        reply.usage,
-                        reply.estimated_output(),
-                    )?;
+                    if !reply_committed {
+                        on_intermediate(
+                            RequestKind::Conversation,
+                            reply.usage,
+                            reply.estimated_output(),
+                        )?;
+                    }
                     deliver_steers(
                         steered,
-                        Some(&reply),
+                        (!reply_committed).then_some(&reply),
                         false,
                         &mut removed_skills,
                         &mut progress,
@@ -1196,30 +1218,32 @@ impl Llm {
                     refresh_catalog(&mut body)?;
                 } else {
                     ensure!(!tools.cancelled(), "Stopped by user");
-                    tools
-                        .context
-                        .borrow_mut()
-                        .ingest(&Message::Assistant(reply.text.clone()), &[])?;
-                    if self.policy.due(tools.context.borrow().window) {
-                        body[key].as_array_mut().unwrap().truncate(prefix);
-                        progress(Progress::AnswerReady {
-                            text: reply.text.clone(),
-                            usage: reply.usage,
-                            estimate: crate::usage::Estimate::fallback(
-                                reply.usage,
-                                Some(estimate),
-                                reply.estimated_output(),
-                                Duration::ZERO,
-                            ),
-                        })?;
-                        // Optional maintenance must not discard the completed answer.
-                        if let Err(error) =
-                            compact(&body, true, &mut progress, &mut on_intermediate, &mut emit)
-                            && !tools.cancelled()
-                        {
-                            progress(Progress::CompactionFailed(format!("{error:#}")))?;
+                    if !reply_committed {
+                        tools
+                            .context
+                            .borrow_mut()
+                            .ingest(&Message::Assistant(reply.text.clone()), &[])?;
+                        if self.policy.due(tools.context.borrow().window) {
+                            body[key].as_array_mut().unwrap().truncate(prefix);
+                            progress(Progress::AnswerReady {
+                                text: reply.text.clone(),
+                                usage: reply.usage,
+                                estimate: crate::usage::Estimate::fallback(
+                                    reply.usage,
+                                    Some(estimate),
+                                    reply.estimated_output(),
+                                    Duration::ZERO,
+                                ),
+                            })?;
+                            // Optional maintenance must not discard the completed answer.
+                            if let Err(error) =
+                                compact(&body, true, &mut progress, &mut on_intermediate, &mut emit)
+                                && !tools.cancelled()
+                            {
+                                progress(Progress::CompactionFailed(format!("{error:#}")))?;
+                            }
+                            tools.context.borrow_mut().estimate = Some(estimate);
                         }
-                        tools.context.borrow_mut().estimate = Some(estimate);
                     }
                     return Ok(reply);
                 }
@@ -3236,9 +3260,17 @@ thinking.mapping = {{ off = "omit", high = "deep" }}
             ))
             .unwrap();
 
-        // Round 3 sees SECRET_END; finish cleanly.
+        // Round 3 sees both the committed commentary and SECRET_END; finish cleanly.
         let (req3, body3) = receive();
         assert!(body3.to_string().contains("SECRET_END"), "{body3}");
+        assert!(
+            body3["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == "premature"),
+            "{body3}"
+        );
         req3.respond(Response::from_string(
             json!({"choices": [{"message": {"content": "final"}}]}).to_string(),
         ))
@@ -3278,16 +3310,16 @@ thinking.mapping = {{ off = "omit", high = "deep" }}
             .iter()
             .position(|event| matches!(event, Progress::Finished { .. }))
             .unwrap();
-        let superseded_pos = events
+        let commentary_pos = events
             .iter()
-            .position(|event| matches!(event, Progress::Superseded))
+            .position(|event| matches!(event, Progress::Commentary(text) if text == "premature"))
             .unwrap();
         assert!(received_positions[0] < started_pos, "{events:?}");
         assert!(
-            received_positions[1] > finished_pos && received_positions[1] < superseded_pos,
+            received_positions[1] > finished_pos && received_positions[1] < commentary_pos,
             "{events:?}"
         );
-        assert_eq!(completed_positions[0], superseded_pos + 1, "{events:?}");
+        assert_eq!(completed_positions[0], commentary_pos + 1, "{events:?}");
 
         let rendered_events = format!("{events:?}");
         for secret in ["SECRET_START", "SECRET_TOOL", "SECRET_END"] {
@@ -4290,6 +4322,635 @@ mod mcp_tests {
                 .unwrap()
                 .is_none(),
             "no request follows the last nudge"
+        );
+    }
+
+    #[test]
+    fn auto_wait_commits_commentary_before_child_and_background_completion() {
+        for wake_with_background in [false, true] {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let provider: Provider = serde_json::from_value(json!({
+                "api": "chat-completions",
+                "models": ["test"],
+                "base_url": format!("http://{}/v1", server.server_addr())
+            }))
+            .unwrap();
+            let client = Llm::new(&provider, "test").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let team = crate::team::Team::new(client.clone(), dir.path().into());
+            team.root()
+                .call("spawn_agent", &json!({"name": "worker", "task": "hold"}))
+                .unwrap();
+            let mut child_req = Some(
+                server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .expect("child request"),
+            );
+
+            let replay = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let replay_delta = replay.clone();
+            let replay_event = replay.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker_team = team.clone();
+            let worker_dir = dir.path().to_path_buf();
+            let worker = std::thread::spawn(move || {
+                let mut tools = Tools::new(&worker_dir).unwrap();
+                tools.member = Some(worker_team.root());
+                client
+                    .turn_with_usage(
+                        &[Message::User {
+                            text: "run checks".into(),
+                            images: vec![],
+                        }],
+                        &tools,
+                        |delta, _, _| {
+                            if !delta.is_empty() {
+                                replay_delta
+                                    .lock()
+                                    .unwrap()
+                                    .push((Some(delta.to_owned()), None));
+                                let _ = tx.send(delta.to_owned());
+                            }
+                            Ok(())
+                        },
+                        |event| {
+                            let _ = tx.send(format!("EVENT:{event:?}"));
+                            replay_event.lock().unwrap().push((None, Some(event)));
+                            Ok(())
+                        },
+                        |_, _, _| Ok(()),
+                    )
+                    .unwrap()
+            });
+
+            let receive = || {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .expect("supervisor request");
+                let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                (req, body)
+            };
+
+            // Round 1 runs a tool so there is an earlier activity group.
+            let (req1, _) = receive();
+            req1.respond(Response::from_string(
+                json!({
+                    "choices": [{
+                        "message": {
+                            "tool_calls": [{
+                                "id": "call-1",
+                                "type": "function",
+                                "function": {"name": "list_agents", "arguments": "{}"}
+                            }]
+                        }
+                    }]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+            // Round 2 streams a text-only status update while the child is still active.
+            let (req2, _) = receive();
+            let status_text = "Verification is still running.";
+            let sse = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [{"delta": {"content": status_text}}]})
+            );
+            req2.respond(Response::from_string(sse).with_header(
+                tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+            ))
+            .unwrap();
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while team.snapshot(0)[0].status != crate::team::Status::Waiting {
+                assert!(std::time::Instant::now() < deadline, "expected auto-wait");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            // Collect everything emitted up to entering auto-wait.
+            let mut seen_during_wait = Vec::new();
+            while let Ok(item) = rx.try_recv() {
+                seen_during_wait.push(item);
+            }
+            assert!(
+                seen_during_wait
+                    .iter()
+                    .any(|item| item == &format!("EVENT:Commentary({status_text:?})")),
+                "expected Commentary before auto-wait: {seen_during_wait:?}"
+            );
+            assert!(
+                !seen_during_wait
+                    .iter()
+                    .any(|item| item.contains("Superseded")),
+                "unexpected Superseded: {seen_during_wait:?}"
+            );
+
+            // Replay into Chat while still waiting to verify streaming cleared & Thinking… shows.
+            let mut wait_chat = crate::chat::Chat::default();
+            wait_chat.waiting = true;
+            wait_chat.messages.push(('›', "run checks".into()));
+            wait_chat.progress(Progress::Started {
+                edit_ops: None,
+                name: "list_agents".into(),
+                target: "team".into(),
+            });
+            wait_chat.progress(Progress::Finished {
+                error: None,
+                name: None,
+                target: None,
+            });
+            wait_chat.append_delta(status_text);
+            wait_chat.progress(Progress::Commentary(status_text.into()));
+            assert!(wait_chat.streaming.is_none());
+            assert!(wait_chat.is_waiting_row());
+
+            // Wake auto-wait with either a background command completion or child completion.
+            if wake_with_background {
+                team.background_completed(
+                    crate::team::ROOT_NAME,
+                    "Background command cmd-1 completed".into(),
+                );
+            } else {
+                child_req
+                    .take()
+                    .unwrap()
+                    .respond(Response::from_string(
+                        json!({"choices": [{"message": {"content": "child finished"}}]})
+                            .to_string(),
+                    ))
+                    .unwrap();
+            }
+
+            let (req3, body3) = receive();
+            let messages3 = body3["messages"].as_array().unwrap();
+            let assistant_pos = messages3
+                .iter()
+                .position(|m| m["role"] == "assistant" && m["content"] == status_text)
+                .unwrap_or_else(|| panic!("missing committed assistant text in {body3}"));
+            let expected_mail = if wake_with_background {
+                "Background command cmd-1 completed"
+            } else {
+                "child finished"
+            };
+            let mail_pos = messages3
+                .iter()
+                .position(|m| {
+                    m["role"] == "user"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains(expected_mail))
+                })
+                .unwrap_or_else(|| panic!("missing team updates in {body3}"));
+            assert!(assistant_pos < mail_pos, "{body3}");
+
+            req3.respond(Response::from_string(
+                json!({"choices": [{"message": {"content": "All checks passed."}}]}).to_string(),
+            ))
+            .unwrap();
+
+            if wake_with_background {
+                // Still has active child after round 3 finishes; complete it to end the turn.
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while team.snapshot(0)[0].status != crate::team::Status::Waiting {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "expected second auto-wait"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                child_req
+                    .take()
+                    .unwrap()
+                    .respond(Response::from_string(
+                        json!({"choices": [{"message": {"content": "worker done"}}]}).to_string(),
+                    ))
+                    .unwrap();
+                let (req4, body4) = receive();
+                assert!(
+                    body4["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m["role"] == "assistant" && m["content"] == "All checks passed."),
+                    "{body4}"
+                );
+                req4.respond(Response::from_string(
+                    json!({"choices": [{"message": {"content": "Final summary."}}]}).to_string(),
+                ))
+                .unwrap();
+            }
+
+            let reply = worker.join().unwrap();
+            let replay = std::mem::take(&mut *replay.lock().unwrap());
+            team.close();
+
+            let final_text = if wake_with_background {
+                "Final summary."
+            } else {
+                "All checks passed."
+            };
+            assert_eq!(reply.text, final_text);
+
+            // Feed the exact emitted events into Chat + Renderer and verify visual layout.
+            let mut chat = crate::chat::Chat::default();
+            chat.waiting = true;
+            chat.messages.push(('›', "run checks".into()));
+            for (delta, event) in replay {
+                if let Some(delta) = delta {
+                    chat.append_delta(&delta);
+                }
+                if let Some(event) = event {
+                    chat.progress(event);
+                }
+            }
+            chat.finish(Ok(reply));
+
+            // Message 0: user, 1: first activity group, 2: commentary, 3: NEW activity group.
+            assert_eq!(chat.messages[0].0, '›');
+            assert_eq!(chat.messages[1].0, '◆');
+            assert_eq!(chat.messages[2], ('●', status_text.into()));
+            assert_eq!(chat.messages[3].0, '◆');
+            assert_eq!(chat.activities[&1].actions.len(), 1);
+            assert_eq!(chat.activities[&1].actions[0].name, "list_agents");
+            if wake_with_background {
+                assert_eq!(chat.activities[&3].actions[0].name, "receive_mail");
+                assert_eq!(chat.activities[&3].actions[0].target, "background command");
+            } else {
+                assert_eq!(chat.activities[&3].actions[0].name, "complete_agent");
+                assert_eq!(chat.activities[&3].actions[0].target, "supervisor/worker");
+            }
+            let mut renderer = crate::view::Renderer::default();
+            let plain = crate::team::strip_ansi(renderer.render(&mut chat, (100, 30)));
+            assert!(plain.contains(&format!("◦ {status_text}")), "{plain}");
+            assert!(plain.contains(&format!("● {final_text}")), "{plain}");
+        }
+    }
+
+    #[test]
+    fn mail_arriving_during_streaming_preserves_text_and_opens_new_activity() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api": "chat-completions",
+            "models": ["test"],
+            "base_url": format!("http://{}/v1", listener.local_addr().unwrap())
+        }))
+        .unwrap();
+        let client = Llm::new(&provider, "test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let team = crate::team::Team::new(client.clone(), dir.path().into());
+        let (delta_tx, delta_rx) = std::sync::mpsc::channel();
+
+        let worker_team = team.clone();
+        let worker_dir = dir.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let mut tools = Tools::new(&worker_dir).unwrap();
+            tools.member = Some(worker_team.root());
+            let mut events = Vec::new();
+            let reply = client
+                .turn(
+                    &[Message::User {
+                        text: "status?".into(),
+                        images: vec![],
+                    }],
+                    &tools,
+                    |delta, _| {
+                        if !delta.is_empty() {
+                            let _ = delta_tx.send(delta.to_owned());
+                        }
+                        Ok(())
+                    },
+                    |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            (reply, events)
+        });
+
+        let read_request = |listener: &TcpListener| {
+            let (socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(val) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = val.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+            (socket, serde_json::from_slice::<Value>(&body).unwrap())
+        };
+
+        // Round 1: stream chunk 1, deliver background mail mid-stream, then finish SSE.
+        let (mut sock1, _) = read_request(&listener);
+        write!(
+            sock1,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .unwrap();
+        let chunk1 = format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"content": "Streaming now"}}]})
+        );
+        write!(sock1, "{:x}\r\n{chunk1}\r\n", chunk1.len()).unwrap();
+        sock1.flush().unwrap();
+
+        assert_eq!(
+            delta_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            "Streaming now"
+        );
+        team.background_completed(
+            crate::team::ROOT_NAME,
+            "Background command cmd-9 completed".into(),
+        );
+        let chunk2 = "data: [DONE]\n\n";
+        write!(sock1, "{:x}\r\n{chunk2}\r\n0\r\n\r\n", chunk2.len()).unwrap();
+        sock1.flush().unwrap();
+        drop(sock1);
+
+        // Round 2: must see both the streamed assistant message and the background mail.
+        let (mut sock2, body2) = read_request(&listener);
+        let messages2 = body2["messages"].as_array().unwrap();
+        let assistant_pos = messages2
+            .iter()
+            .position(|m| m["role"] == "assistant" && m["content"] == "Streaming now")
+            .unwrap_or_else(|| panic!("missing streamed text in {body2}"));
+        let mail_pos = messages2
+            .iter()
+            .position(|m| {
+                m["role"] == "user"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("Background command cmd-9 completed"))
+            })
+            .unwrap_or_else(|| panic!("missing background mail in {body2}"));
+        assert!(assistant_pos < mail_pos, "{body2}");
+
+        let resp2 = json!({"choices": [{"message": {"content": "Done after mail."}}]}).to_string();
+        write!(
+            sock2,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp2}",
+            resp2.len()
+        )
+        .unwrap();
+        drop(sock2);
+
+        let (reply, events) = worker.join().unwrap();
+        team.close();
+        assert_eq!(reply.text, "Done after mail.");
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0], Progress::Commentary("Streaming now".into()));
+        assert_eq!(events[1], Progress::Received("background command".into()));
+
+        let mut chat = crate::chat::Chat::default();
+        chat.waiting = true;
+        chat.messages.push(('›', "status?".into()));
+        chat.append_delta("Streaming now");
+        for event in events {
+            chat.progress(event);
+        }
+        chat.finish(Ok(reply));
+        assert_eq!(chat.messages[1], ('●', "Streaming now".into()));
+        assert_eq!(chat.messages[2].0, '◆');
+        assert_eq!(chat.activities[&2].actions[0].name, "receive_mail");
+        assert_eq!(chat.messages[3], ('●', "Done after mail.".into()));
+    }
+
+    #[test]
+    fn steer_during_auto_wait_does_not_duplicate_committed_commentary() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider = provider(&server, Api::ChatCompletions);
+        let client = Llm::new(&provider, "test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let team = crate::team::Team::new(client.clone(), dir.path().into());
+        team.root()
+            .call("spawn_agent", &json!({"name": "worker", "task": "hold"}))
+            .unwrap();
+        let child_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("child request");
+
+        let tools = Tools::new(dir.path()).unwrap();
+        team.bind_root(&tools);
+        let mut root_tools = tools;
+        root_tools.member = Some(team.root());
+        let steers = root_tools.steers.clone();
+        let intermediate_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = intermediate_calls.clone();
+
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let reply = client
+                .turn_with_usage(
+                    &[Message::User {
+                        text: "go".into(),
+                        images: vec![],
+                    }],
+                    &root_tools,
+                    |_, _, _| Ok(()),
+                    |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                    |kind, _, _| {
+                        if kind == RequestKind::Conversation {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            (reply, events)
+        });
+
+        let receive = || {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .expect("supervisor request");
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            (req, body)
+        };
+
+        let (req1, _) = receive();
+        req1.respond(Response::from_string(
+            json!({"choices": [{"message": {"content": "Waiting on worker."}}]}).to_string(),
+        ))
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while team.snapshot(0)[0].status != crate::team::Status::Waiting {
+            assert!(std::time::Instant::now() < deadline, "expected auto-wait");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Enqueue a steer while waiting (without child finishing yet).
+        steers.lock().unwrap().pending.push(tools::Steer {
+            id: 42,
+            prompt: crate::chat::Prompt {
+                text: "Also check docs".into(),
+                images: vec![],
+            },
+        });
+        team.wake();
+
+        let (req2, body2) = receive();
+        let assistant_count = body2["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant" && m["content"] == "Waiting on worker.")
+            .count();
+        assert_eq!(assistant_count, 1, "{body2}");
+        assert!(
+            body2["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"] == "Also check docs"),
+            "{body2}"
+        );
+
+        child_req
+            .respond(Response::from_string(
+                json!({"choices": [{"message": {"content": "worker ok"}}]}).to_string(),
+            ))
+            .unwrap();
+        req2.respond(Response::from_string(
+            json!({"choices": [{"message": {"content": "Checked docs too."}}]}).to_string(),
+        ))
+        .unwrap();
+
+        // Drain the child completion round.
+        let (req3, _) = receive();
+        req3.respond(Response::from_string(
+            json!({"choices": [{"message": {"content": "All set."}}]}).to_string(),
+        ))
+        .unwrap();
+
+        let (reply, events) = worker.join().unwrap();
+        team.close();
+        assert_eq!(reply.text, "All set.");
+        // Round 1 committed once before wait; round 2 committed once before round 3.
+        assert_eq!(
+            intermediate_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "{events:?}"
+        );
+        let commentary_count = events
+            .iter()
+            .filter(|e| matches!(e, Progress::Commentary(t) if t == "Waiting on worker."))
+            .count();
+        assert_eq!(commentary_count, 1, "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Progress::Steered { reply: None, ids } if ids == &[42])),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn cancel_during_auto_wait_keeps_committed_commentary_and_usage() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider = provider(&server, Api::ChatCompletions);
+        let client = Llm::new(&provider, "test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let team = crate::team::Team::new(client.clone(), dir.path().into());
+        team.root()
+            .call("spawn_agent", &json!({"name": "worker", "task": "hold"}))
+            .unwrap();
+        let _child_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("child request");
+
+        let mut tools = Tools::new(dir.path()).unwrap();
+        team.bind_root(&tools);
+        tools.member = Some(team.root());
+        let cancel = tools.cancel.clone();
+        let intermediate_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = intermediate_calls.clone();
+
+        let worker_team = team.clone();
+        let worker_client = client.clone();
+        let worker = std::thread::spawn(move || {
+            let err = client
+                .turn_with_usage(
+                    &[Message::User {
+                        text: "start".into(),
+                        images: vec![],
+                    }],
+                    &tools,
+                    |_, _, _| Ok(()),
+                    |_| Ok(()),
+                    |kind, _, _| {
+                        if kind == RequestKind::Conversation {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Ok(())
+                    },
+                )
+                .err()
+                .unwrap();
+            let mut body = json!({"messages": []});
+            tools
+                .context
+                .borrow_mut()
+                .project(&worker_client, &tools, &mut body)
+                .unwrap();
+            (err, body)
+        });
+
+        let mut req1 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("supervisor request");
+        let _ = serde_json::from_reader::<_, Value>(req1.as_reader()).unwrap();
+        req1.respond(Response::from_string(
+            json!({
+                "choices": [{"message": {"content": "Still waiting for worker."}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while team.snapshot(0)[0].status != crate::team::Status::Waiting {
+            assert!(std::time::Instant::now() < deadline, "expected auto-wait");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        worker_team.wake();
+
+        let (err, projected) = worker.join().unwrap();
+        team.close();
+        assert_eq!(err.to_string(), "Stopped by user");
+        assert_eq!(
+            intermediate_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(
+            projected["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == "Still waiting for worker."),
+            "{projected}"
         );
     }
 }

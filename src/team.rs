@@ -1628,10 +1628,6 @@ impl Member {
             }
             Progress::CompactionRolledBack => "Context compaction rolled back".to_owned(),
             Progress::CompactionFailed(error) => format!("Compaction failed · {error}"),
-            Progress::Superseded => {
-                agent.interrupt_action("Interrupted");
-                String::new()
-            }
             Progress::AnswerReady { .. }
             | Progress::Calling(_)
             | Progress::Steered { .. }
@@ -2239,7 +2235,7 @@ mod tests {
         assert_eq!(actions.first_key_value().map(|(&index, _)| index), Some(6));
 
         start("read", "a.txt");
-        record(Progress::Superseded);
+        record(Progress::Retrying("Retry 1/3".into()));
         let actions = f.team.agent_actions(1);
         assert!(
             matches!(&actions.last_key_value().unwrap().1.state, ActionState::Failed(error) if error == "Interrupted")
@@ -2941,6 +2937,16 @@ mod tests {
         f.answer(req, "Premature reply");
         f.answer(f.receive("Command C2 completed"), "Both done");
         wait_until_idle(&f.team, &[id]);
+        let worker_log = f.team.snapshot(id)[id].log.clone();
+        let premature_pos = worker_log
+            .iter()
+            .position(|line| line == "Premature reply")
+            .unwrap_or_else(|| panic!("missing commentary in {worker_log:?}"));
+        let done_pos = worker_log
+            .iter()
+            .position(|line| line == "Result · Both done")
+            .unwrap_or_else(|| panic!("missing final result in {worker_log:?}"));
+        assert!(premature_pos < done_pos, "{worker_log:?}");
         assert!(f.team.pending_background());
         let mail = f.team.root().mail(false, false).unwrap().unwrap();
         assert!(mail.completed && mail.text.contains("Both done"));
@@ -3188,12 +3194,33 @@ mod tests {
     }
 
     #[test]
-    fn superseded_stream_is_removed_before_the_updated_answer() {
+    fn commentary_stream_is_preserved_and_retry_removes_failed_stream() {
         let mut chat = Chat::default();
-        chat.append_delta("Premature");
-        chat.progress(Progress::Superseded);
+        chat.append_delta("Still working");
+        chat.progress(Progress::Commentary("Still working".into()));
+        chat.progress(Progress::Received("supervisor/worker".into()));
         chat.append_delta("Updated");
-        assert_eq!(chat.messages, vec![('●', "Updated".into())]);
+        chat.progress(Progress::Commentary("Updated".into()));
+        assert_eq!(
+            chat.messages,
+            vec![
+                ('●', "Still working".into()),
+                ('◆', String::new()),
+                ('●', "Updated".into()),
+            ]
+        );
+        chat.append_delta("Partial");
+        chat.progress(Progress::Retrying("Retry 1/3".into()));
+        chat.append_delta("Recovered");
+        assert_eq!(
+            chat.messages,
+            vec![
+                ('●', "Still working".into()),
+                ('◆', String::new()),
+                ('●', "Updated".into()),
+                ('●', "Recovered".into()),
+            ]
+        );
     }
 
     #[test]

@@ -5547,7 +5547,7 @@ mod tests {
             "{narrow_empty:?}"
         );
 
-        // Incremental Renderer repaint on wait_agent -> receive_mail and Superseded -> Received.
+        // Incremental Renderer repaint on wait_agent -> receive_mail and Commentary -> Received.
         let mut chat = Chat::default();
         chat.status = Some("test".into());
         chat.input(b"check\r");
@@ -5569,16 +5569,28 @@ mod tests {
         assert!(updated.contains("Received supervisor/rani"), "{updated}");
         assert!(!updated.contains("Waiting for"), "{updated}");
 
-        chat.append_delta("premature");
+        chat.append_delta("intermediate");
         let _ = renderer.render(&mut chat, (80, 24));
-        chat.progress(Superseded);
+        chat.progress(Commentary("intermediate".into()));
         chat.progress(Received("supervisor/rani (failed)".into()));
         let after = crate::team::strip_ansi(renderer.render(&mut chat, (80, 24)));
+        assert!(after.contains("◦ intermediate"), "{after}");
         assert!(
             after.contains("Received supervisor/rani (failed)"),
             "{after}"
         );
-        assert!(!after.contains("premature"), "{after}");
+        let mut fresh = Renderer::default();
+        assert_eq!(renderer.history.extra, {
+            fresh.render(&mut chat, (80, 24));
+            fresh.history.extra
+        });
+
+        // Retrying still removes a failed partial stream cleanly.
+        chat.append_delta("partial-fail");
+        let _ = renderer.render(&mut chat, (80, 24));
+        chat.progress(Retrying("retry".into()));
+        let retried = crate::team::strip_ansi(renderer.render(&mut chat, (80, 24)));
+        assert!(!retried.contains("partial-fail"), "{retried}");
         let mut fresh = Renderer::default();
         assert_eq!(renderer.history.extra, {
             fresh.render(&mut chat, (80, 24));
@@ -7144,8 +7156,8 @@ mod tests {
             assert_eq!(gap_between(&sr, &streaming, '●', '◆'), 1, "{text:?}");
             assert_eq!(gap_between(&cr, &commentary, '●', '◆'), 1, "{text:?}");
 
-            // Superseded after Calling drops the trimmed tail cleanly with no panic or stray rows.
-            streaming.progress(Progress::Superseded);
+            // Retrying after Calling drops the trimmed tail cleanly with no panic or stray rows.
+            streaming.progress(Progress::Retrying("retry".into()));
             let _ = sr.render(&mut streaming, size);
             assert_eq!(marks(&sr, &streaming), " ›  … ");
         }

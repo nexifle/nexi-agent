@@ -460,7 +460,9 @@ fn main() -> anyhow::Result<()> {
                         let before = chat.messages.len();
                         save |= matches!(
                             progress,
-                            llm::Progress::AnswerReady { .. } | llm::Progress::CompactionRolledBack
+                            llm::Progress::AnswerReady { .. }
+                                | llm::Progress::Commentary(_)
+                                | llm::Progress::CompactionRolledBack
                         );
                         chat.progress(progress);
                         if chat.messages.len() != before {
