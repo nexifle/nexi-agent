@@ -691,6 +691,7 @@ pub struct Chat {
     pub messages: Vec<(char, String)>,
     message_attachments: BTreeMap<usize, Vec<Attachment>>,
     pub copy_latest: bool,
+    pub pointer: Option<(usize, usize)>,
     pub exec_key: Option<ExecKey>,
     pub link_click: Option<(usize, usize)>,
     pub scroll: Vec<Scroll>,
@@ -864,6 +865,7 @@ impl Chat {
     // the pointer stays on the same target. Split reports use the normal parser.
     pub fn motion(&mut self, bytes: &[u8]) -> Option<bool> {
         let mouse = Mouse::parse(bytes).filter(Mouse::is_motion)?;
+        self.pointer = Some((mouse.col, mouse.row));
         Some(
             self.workspace
                 .as_mut()
@@ -2236,6 +2238,9 @@ impl Chat {
                                 self.pending.clear();
                                 continue;
                             };
+                            if mouse.is_motion() {
+                                self.pointer = Some((mouse.col, mouse.row));
+                            }
                             let event = mouse.action(isize::from(self.config.scroll_lines.max(1)));
                             // Ghostty and other emulators report one physical notch as
                             // several wheel events in the same read. Only the first one

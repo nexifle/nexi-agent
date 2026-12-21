@@ -152,8 +152,16 @@ fn detail(action: &Action) -> Option<Detail<'_>> {
     if action.state == ActionState::Running {
         return None;
     }
+    inline_detail(action)
+}
+
+// A running command can be copied before its output is ready for inspection.
+fn inline_detail(action: &Action) -> Option<Detail<'_>> {
     if action.name == "exec" {
         return action.exec.as_ref().map(Detail::Exec);
+    }
+    if action.state == ActionState::Running {
+        return None;
     }
     if action.name == "edit" {
         return action.diff.as_deref().map(Detail::Edit);
@@ -499,7 +507,7 @@ impl Inspector {
 
     pub(super) fn icon(&self, frame: &mut String, key: Key, action: &Action, col: Option<usize>) {
         let Some(col) = col else { return };
-        let Some(detail) = detail(action) else {
+        let Some(detail) = inline_detail(action) else {
             return;
         };
         if !self.show_inline_copy(key, detail) {
@@ -911,7 +919,7 @@ impl Renderer {
                     else {
                         return true;
                     };
-                    let Some(detail) = detail(action) else {
+                    let Some(detail) = inline_detail(action) else {
                         return true;
                     };
                     let key = (id, index);
@@ -921,6 +929,8 @@ impl Renderer {
                         }
                     } else if copy_column(cols).is_some_and(|x| col.abs_diff(x) == 1) {
                         return false;
+                    } else if action.state == ActionState::Running {
+                        return true;
                     } else if selected == Some(key) {
                         selected = None;
                     } else if !detail.expandable(action, width) {
@@ -975,7 +985,7 @@ impl Renderer {
         } else {
             (selected?, copy?)
         };
-        let detail = detail(chat.activities.get(&key.0)?.actions.get(key.1)?)?;
+        let detail = inline_detail(chat.activities.get(&key.0)?.actions.get(key.1)?)?;
         let text = match part {
             Part::Command => detail.primary(),
             Part::Output => detail.secondary(),
@@ -1346,6 +1356,28 @@ mod tests {
             .extend([Scroll::PanelPage(1), Scroll::PanelPage(-1)]);
         r.exec_input_at(&mut chat, ready + CHAIN_DELAY);
         assert_eq!(chat.scroll, [Scroll::PanelPage(1)]);
+    }
+
+    #[test]
+    fn running_command_hover_survives_shimmer_and_copies_the_full_command() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        r.set_color_level(shimmer::ColorLevel::TrueColor);
+        let command = "echo first\nsleep 5";
+        chat.progress(Progress::Started {
+            name: "exec".into(),
+            target: command.into(),
+            edit_ops: None,
+        });
+        let size = (72, 30);
+        assert!(!r.render(&mut chat, size).contains('⧉'));
+        let row = find_row(&r, &chat, activity::Row::Action(0));
+        chat.motion(format!("\x1b[<35;8;{}M", row + 1).as_bytes());
+        assert!(r.render(&mut chat, size).contains('⧉'));
+        r.set_shimmer_tick(1);
+        assert!(r.render(&mut chat, size).contains('⧉'));
+        let col = copy_column(size.0 - 2 * r.viewport.gutter).unwrap() + r.viewport.gutter;
+        assert_eq!(press(&mut r, &mut chat, col, row).as_deref(), Some(command));
     }
 
     #[test]

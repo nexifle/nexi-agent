@@ -236,12 +236,6 @@ fn apply_selection(
     Ok(())
 }
 
-fn should_tick_shimmer(chat: &Chat, color_level: view::shimmer::ColorLevel) -> bool {
-    color_level.is_animated()
-        && chat.has_animated_indicator()
-        && !view::has_fullscreen_overlay(chat)
-}
-
 /// Local-mode MCP manager. Shut down on drop, including error exits, so no
 /// owner thread or child process outlives the chat.
 struct LocalMcp(Option<mcp::manager::Handle>);
@@ -533,7 +527,7 @@ fn main() -> anyhow::Result<()> {
             }
             previous_size = None;
         }
-        let animate_shimmer = should_tick_shimmer(&chat, color_level);
+        let animate_shimmer = renderer.should_tick_shimmer(&chat);
         if animate_shimmer {
             if let Some(tick) = shimmer_clock.advance(std::time::Instant::now()) {
                 renderer.set_shimmer_tick(tick);
@@ -550,10 +544,12 @@ fn main() -> anyhow::Result<()> {
         }
         if previous_size != Some(dimensions) {
             let frame = renderer.render(&mut chat, dimensions);
-            let track = chat
-                .workspace
-                .as_ref()
-                .is_some_and(chat::workspace::Workspace::tracks_motion);
+            let track = (!chat.activities.is_empty() && !view::has_fullscreen_overlay(&chat))
+                || chat.panel.is_some()
+                || chat
+                    .workspace
+                    .as_ref()
+                    .is_some_and(chat::workspace::Workspace::tracks_motion);
             let mut out = stdout().lock();
             if track != motion {
                 // Any-event tracking supersedes button tracking in xterm and tmux.
@@ -598,7 +594,7 @@ fn main() -> anyhow::Result<()> {
                 && chat.idle_input()
                 && let Some(changed) = chat.motion(&buffer[..count])
             {
-                if changed {
+                if changed || renderer.action_hover_changed(&chat) {
                     previous_size = None;
                 }
                 continue;
@@ -1112,6 +1108,11 @@ mod tests {
     #[test]
     fn shimmer_tick_helper_respects_state_color_and_overlays() {
         use view::shimmer::ColorLevel;
+        let should_tick_shimmer = |chat: &Chat, level| {
+            let mut renderer = view::Renderer::default();
+            renderer.set_color_level(level);
+            renderer.should_tick_shimmer(chat)
+        };
 
         let temp = tempfile::tempdir().unwrap();
         let dir = storage::SessionDir::pending(temp.path(), chrono::Local::now().date_naive());
@@ -1155,7 +1156,7 @@ mod tests {
         assert!(should_tick_shimmer(&chat, ColorLevel::TrueColor));
         chat.picker = None;
 
-        // Fullscreen /resume picker and /agents panel pause shimmer ticks.
+        // Fullscreen pickers and an empty /agents panel hide chat animations.
         chat.input(b"/resume\r");
         assert!(chat.picker.is_some());
         assert!(!should_tick_shimmer(&chat, ColorLevel::TrueColor));

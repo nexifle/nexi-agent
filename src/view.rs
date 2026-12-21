@@ -565,11 +565,13 @@ fn wrap_message(mark: char, text: &str, width: usize, start: impl FnMut(usize)) 
 }
 
 pub(crate) fn has_fullscreen_overlay(chat: &Chat) -> bool {
-    chat.panel.is_some()
-        || chat
-            .picker
-            .as_ref()
-            .is_some_and(|picker| picker.inline_command().is_none())
+    chat.panel.is_some() || has_fullscreen_picker(chat)
+}
+
+fn has_fullscreen_picker(chat: &Chat) -> bool {
+    chat.picker
+        .as_ref()
+        .is_some_and(|picker| picker.inline_command().is_none())
 }
 
 fn spinner_glyph(shimmer: shimmer::ShimmerFrame) -> &'static str {
@@ -1288,11 +1290,21 @@ struct Viewport {
     pending_epoch: u64,
 }
 
+fn chat_pointer(chat: &Chat) -> Option<(usize, usize)> {
+    let (col, row) = chat.pointer?;
+    let header = chat.workspace.as_ref().map_or(0, |pane| pane.layout.header);
+    Some((col, row.checked_sub(header)?))
+}
+
 impl Viewport {
-    fn activity_under_pointer(self, chat: &Chat, history: &History, cols: usize) -> Option<usize> {
-        let (col, row) = chat.pointer?;
-        let header = chat.workspace.as_ref().map_or(0, |pane| pane.layout.header);
-        let row = row.checked_sub(header)?;
+    fn activity_under_pointer(
+        self,
+        chat: &Chat,
+        history: &History,
+        cols: usize,
+        pointer: Option<(usize, usize)>,
+    ) -> Option<usize> {
+        let (col, row) = pointer?;
         let first = self.height.saturating_sub(self.total);
         if !(first..self.height).contains(&row)
             || !(self.gutter + 1..cols.saturating_sub(self.gutter)).contains(&col)
@@ -1419,6 +1431,13 @@ impl Viewport {
                     None,
                     shimmer,
                 );
+                if self.hovered_action_index == Some(index)
+                    && let activity::Row::Action(i) = layout.rows[offset]
+                    && let Some(action) = group.actions.get(i)
+                {
+                    let col = copy_column(cols - 2 * self.gutter).map(|col| col + self.gutter);
+                    history.inspector.icon(frame, (id, i), action, col);
+                }
             }
             frame.push_str("\x1b[K");
             if !bar.is_empty() {
@@ -2001,6 +2020,19 @@ impl Renderer {
         }
     }
 
+    pub fn should_tick_shimmer(&self, chat: &Chat) -> bool {
+        if !self.shimmer_style.level.is_animated() || has_fullscreen_picker(chat) {
+            return false;
+        }
+        if chat.panel.is_some() {
+            return self
+                .agents_frame
+                .as_ref()
+                .is_some_and(|panel| panel.animated);
+        }
+        chat.has_animated_indicator()
+    }
+
     pub fn set_shimmer_tick(&mut self, tick: u64) {
         self.shimmer_tick = tick;
     }
@@ -2027,11 +2059,21 @@ impl Renderer {
     }
 
     pub fn action_hover_changed(&self, chat: &Chat) -> bool {
-        !has_fullscreen_overlay(chat)
-            && self.viewport.hovered_action_index
-                != self
-                    .viewport
-                    .activity_under_pointer(chat, &self.history, self.size.0)
+        if has_fullscreen_picker(chat) {
+            return false;
+        }
+        if chat.panel.is_some() {
+            return self.agent_transcript.as_ref().is_some_and(|t| {
+                t.renderer.viewport.hovered_action_index != t.hovered_action(chat.pointer)
+            });
+        }
+        self.viewport.hovered_action_index
+            != self.viewport.activity_under_pointer(
+                chat,
+                &self.history,
+                self.size.0,
+                chat_pointer(chat),
+            )
     }
 
     // Resolve clicks against the frame the user saw, before processing scroll.
@@ -2416,7 +2458,8 @@ impl Renderer {
             shimmer_tick: self.shimmer_tick,
             pending_epoch: chat.pending_epoch,
         };
-        viewport.hovered_action_index = viewport.activity_under_pointer(chat, &self.history, cols);
+        viewport.hovered_action_index =
+            viewport.activity_under_pointer(chat, &self.history, cols, chat_pointer(chat));
         let shimmer = shimmer::ShimmerFrame {
             tick: self.shimmer_tick,
             style: self.shimmer_style,

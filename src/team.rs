@@ -2061,6 +2061,82 @@ mod tests {
     }
 
     #[test]
+    fn agents_panel_animates_running_tools_while_supervisor_is_idle() {
+        use crate::view::shimmer::ColorLevel;
+
+        let f = Fixture::new(false);
+        let member = Member {
+            team: f.team.clone(),
+            id: 1,
+        };
+        let child = Agent::new("child".into(), Some(0));
+        f.team.0.state.lock().unwrap().agents.push(child);
+        let mut chat = Chat::default();
+        chat.team = Some(f.team.clone());
+        chat.input(b"/agents\r");
+        let mut renderer = Renderer::default();
+        renderer.set_color_level(ColorLevel::TrueColor);
+        let size = (100, 20);
+        let start = |target: &str| {
+            member
+                .record_progress(Progress::Started {
+                    name: "exec".into(),
+                    target: target.into(),
+                    edit_ops: None,
+                })
+                .unwrap();
+        };
+        let finish = || {
+            member
+                .record_progress(Progress::Finished {
+                    error: None,
+                    name: None,
+                    target: None,
+                })
+                .unwrap();
+        };
+        start("echo first");
+        finish();
+        start("sleep 5");
+        let first = strip_ansi(renderer.render(&mut chat, size));
+        assert!(
+            first.contains("⠋ 2 actions") && first.contains("Running sleep 5"),
+            "{first}"
+        );
+        assert!(!chat.has_animated_indicator());
+        assert!(renderer.should_tick_shimmer(&chat));
+        renderer.set_shimmer_tick(1);
+        let next = strip_ansi(renderer.render(&mut chat, size));
+        assert!(
+            next.contains("⠙ 2 actions") && next.contains("Running sleep 5"),
+            "{next}"
+        );
+        assert!(!next.contains("Agents") && !next.contains("echo first"));
+
+        // The group header occupies row 4, followed by the two commands.
+        assert!(!first.contains('⧉'));
+        for (row, command) in [(5, "echo first"), (6, "sleep 5")] {
+            chat.motion(format!("\x1b[<35;50;{row}M").as_bytes());
+            assert!(renderer.action_hover_changed(&chat));
+            let hovered = renderer.render(&mut chat, size);
+            assert_eq!(hovered.matches('⧉').count(), 1, "{hovered:?}");
+            assert!(!renderer.action_hover_changed(&chat));
+            chat.input(format!("\x1b[<0;97;{row}M").as_bytes());
+            let request = renderer.exec_input(&mut chat).unwrap();
+            assert_eq!(request.text, command);
+        }
+        chat.motion(b"\x1b[<35;12;6M");
+        assert!(renderer.action_hover_changed(&chat));
+        assert!(!renderer.render(&mut chat, size).contains('⧉'));
+        renderer.set_color_level(ColorLevel::NoColor);
+        assert!(!renderer.should_tick_shimmer(&chat));
+        renderer.set_color_level(ColorLevel::TrueColor);
+        finish();
+        renderer.render(&mut chat, size);
+        assert!(!renderer.should_tick_shimmer(&chat));
+    }
+
+    #[test]
     fn agent_actions_follow_tool_log_rows_without_persisting_details() {
         let f = Fixture::new(false);
         let mut child = Agent::new("child".into(), Some(0));

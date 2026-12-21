@@ -107,6 +107,7 @@ pub(super) struct PanelFrame {
     chrome: String,
     detail: Vec<String>,
     cursor: String,
+    pub(super) animated: bool,
 }
 
 impl PanelFrame {
@@ -304,6 +305,7 @@ fn draw_snapshot(
             .map(|team| team.agent_actions(p.selected))
             .unwrap_or_default();
         transcript.update(a, actions, p, (x, top, w));
+        transcript.renderer.viewport.hovered_action_index = transcript.hovered_action(chat.pointer);
         let total = transcript.renderer.viewport.total;
         let end = total - p.offset;
         let scroll = if p.offset > 0 {
@@ -322,7 +324,7 @@ fn draw_snapshot(
         let mut title = String::new();
         put_raw(&mut title, top, x, "\x1b[1m", &header);
         panel.detail.push(title);
-        transcript.draw(&mut panel.detail, shimmer);
+        panel.animated = transcript.draw(&mut panel.detail, shimmer);
     }
     let selected_path = selected_agent.map_or("", |a| a.path.as_str());
     if p.mode == Mode::Message {

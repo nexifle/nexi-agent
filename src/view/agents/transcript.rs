@@ -168,14 +168,29 @@ impl Transcript {
         };
     }
 
-    pub(super) fn draw(&mut self, rows: &mut Vec<String>, shimmer: shimmer::ShimmerFrame) {
+    pub(in crate::view) fn hovered_action(&self, pointer: Option<(usize, usize)>) -> Option<usize> {
+        let (col, row) = pointer?;
+        let local = (col.checked_sub(self.x)? + 1, row.checked_sub(self.top)?);
+        let r = &self.renderer;
+        r.viewport
+            .activity_under_pointer(&self.chat, &r.history, r.size.0, Some(local))
+    }
+
+    /// Return whether any visible row needs another animation frame.
+    pub(super) fn draw(&mut self, rows: &mut Vec<String>, shimmer: shimmer::ShimmerFrame) -> bool {
+        let mut animated = false;
         let r = &mut self.renderer;
         let history = &r.history;
         let cols = r.size.0;
         r.links.clear();
         for row in 0..r.viewport.height {
             let index = r.viewport.top + row;
-            let (id, _) = history.start(index);
+            let (id, offset) = history.start(index);
+            // Agent history is unpadded, so the offset indexes the activity directly.
+            if let Some(group) = self.chat.activities.get(&id) {
+                let layout = &history.activity[&id];
+                animated |= layout.animation(group, layout.rows[offset], 0).0;
+            }
             let x = self.x;
             let mut line = format!("\x1b[{};{x}H{RESET}\x1b[K", self.top + row + 1);
             let role = self.chat.messages[id].0;
@@ -198,7 +213,13 @@ impl Transcript {
                     &self.chat,
                     index,
                     (&mut line, &mut r.links),
-                    (row, x - 1, copy_column(cols).map(|col| col + x - 1)),
+                    (
+                        row,
+                        x - 1,
+                        copy_column(cols)
+                            .filter(|_| r.viewport.hovered_action_index == Some(index))
+                            .map(|col| col + x - 1),
+                    ),
                     &[],
                     shimmer,
                 );
@@ -206,5 +227,6 @@ impl Transcript {
             line.push_str(RESET);
             rows.push(line);
         }
+        animated
     }
 }
