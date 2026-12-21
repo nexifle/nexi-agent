@@ -2681,6 +2681,69 @@ mod tests {
     }
 
     #[test]
+    fn subagent_recovers_when_first_compaction_request_returns_tool_calls() {
+        let f = Fixture::configured(
+            true,
+            json!({"context_window":200000,"max_output_tokens":160000}),
+        );
+        std::fs::write(f._dir.path().join("note"), "important finding").unwrap();
+        let id = f
+            .team
+            .spawn(0, "reader", "Inspect note", None, None)
+            .unwrap();
+        // Return a tool call with usage above the compaction threshold so the
+        // subagent triggers required mid-turn compaction right after the read.
+        f.receive("Inspect note")
+            .respond(Response::from_string(
+                json!({
+                    "choices":[{"message":{"tool_calls":[{
+                        "id":"c1","type":"function",
+                        "function":{"name":"read","arguments":r#"{"path":"note"}"#}
+                    }]}}],
+                    "usage":{"prompt_tokens":199000,"completion_tokens":1000,"total_tokens":200000}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        // First compaction attempt sets tool_choice: "none" and keeps tools,
+        // but the model erroneously emits a tool call anyway.
+        let (compact1, body1) = f.capture("CONTEXT CHECKPOINT COMPACTION");
+        assert_eq!(body1["tool_choice"], "none");
+        assert!(body1.get("tools").is_some());
+        f.calls(compact1, &[("read", json!({"path":"note"}))]);
+
+        // Second compaction attempt drops tools and flattens tool history.
+        let mut compact2 = f
+            .server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .expect("tool-free compaction request");
+        let body2: Value = serde_json::from_reader(compact2.as_reader()).unwrap();
+        assert!(body2.get("tools").is_none());
+        assert!(body2.get("tool_choice").is_none());
+        let msgs2 = body2["messages"].as_array().unwrap();
+        assert!(
+            msgs2
+                .iter()
+                .all(|m| m.get("tool_calls").is_none() && m["role"] != "tool")
+        );
+        let serialized2 = body2["messages"].to_string();
+        assert!(serialized2.contains("Tools are unavailable during compaction"));
+        assert!(serialized2.contains("[Tool call: read]"));
+        assert!(serialized2.contains("[Tool result: read]"));
+        f.answer(compact2, "Reader summary");
+
+        let (next, next_body) = f.capture("Reader summary");
+        assert!(next_body["messages"].to_string().contains("Inspect note"));
+        f.answer(next, "Subagent finished cleanly");
+        assert!(f.wait().contains("Subagent finished cleanly"));
+        wait_until_idle(&f.team, &[id]);
+        assert_eq!(f.team.snapshot(1)[1].status, Status::Idle);
+        f.team.close();
+    }
+
+    #[test]
     fn main_and_child_page_archived_rounds_on_both_protocols() {
         for chat in [true, false] {
             for child in [true, false] {

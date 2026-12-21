@@ -1425,6 +1425,17 @@ impl Llm {
             {
                 continue;
             }
+            if matches!(status.as_u16(), 400 | 422)
+                && (reason.contains("tool_choice") || reason.contains("tool choice"))
+                && body.get("tool_choice") == Some(&json!("none"))
+                && body
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("tool_choice")
+                    .is_some()
+            {
+                continue;
+            }
             if matches!(status.as_u16(), 400 | 422) && body.get("stream").is_some() {
                 if reason.contains("stream_options")
                     && body

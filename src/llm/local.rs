@@ -2,6 +2,19 @@
 use super::*;
 
 const SUMMARIZATION_PROMPT: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+Do not call any tools and do not continue executing the task. Respond with plain text only.
+
+Include:
+- Current progress and key decisions made
+- Important context, constraints, or user preferences
+- What remains to be done (clear next steps)
+- Any critical data, examples, or references needed to continue
+
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+";
+
+const TOOL_FREE_SUMMARIZATION_PROMPT: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+Tools are unavailable during compaction. Do not attempt any tool calls and do not continue executing the task. Respond with plain text only.
 
 Include:
 - Current progress and key decisions made
@@ -34,13 +47,25 @@ pub(super) fn summarize(
     }
     let prefix_tokens = super::context::cost(&prefix_only).div_ceil(4);
     // Keep the same tool schemas as the original prefix (they may contain
-    // instructions). Never execute calls from a checkpoint request.
+    // instructions), but forbid tool calls while summarizing. If a provider
+    // still returns tool calls, retry once with tools removed and tool history
+    // flattened into plain text.
+    let has_tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    if has_tools {
+        body["tool_choice"] = json!("none");
+    } else if let Some(map) = body.as_object_mut() {
+        map.remove("tool_choice");
+    }
     body[key]
         .as_array_mut()
         .context("Expected a message list")?
         .push(api.user_message(SUMMARIZATION_PROMPT, &[]));
     let limit = client.max_retries;
     let mut retries = 0;
+    let mut stripped_tools = false;
     let reply = loop {
         ensure!(!tools.cancelled(), "Stopped by user");
         if let Some(member) = &tools.member {
@@ -59,10 +84,19 @@ pub(super) fn summarize(
         ) {
             Ok(reply) => {
                 usage(reply.usage, reply.estimated_output())?;
-                ensure!(
-                    !calls.pending(),
-                    "The compaction request returned tool calls"
-                );
+                if calls.pending() {
+                    if !stripped_tools && strip_tools_for_compaction(&mut body, api) {
+                        stripped_tools = true;
+                        retries = 0;
+                        if let Some(list) = body[key].as_array_mut()
+                            && let Some(last) = list.last_mut()
+                        {
+                            *last = api.user_message(TOOL_FREE_SUMMARIZATION_PROMPT, &[]);
+                        }
+                        continue;
+                    }
+                    bail!("The compaction request returned tool calls");
+                }
                 ensure!(
                     !reply.text.trim().is_empty(),
                     "The compaction request returned no summary"
@@ -95,6 +129,155 @@ pub(super) fn summarize(
         .saturating_sub(summary_tokens);
     let max_user_tokens = (remaining_room / 2).min(USER_MESSAGE_MAX_TOKENS as u64) as usize;
     Ok(replacement(api, users, &reply.text, max_user_tokens))
+}
+
+// Remove tool configuration and flatten tool history into plain messages so a
+// tool-free compaction retry stays valid on strict providers.
+fn strip_tools_for_compaction(body: &mut Value, api: Api) -> bool {
+    let mut changed = false;
+    if let Some(map) = body.as_object_mut() {
+        for field in ["tools", "tool_choice", "parallel_tool_calls"] {
+            changed |= map.remove(field).is_some();
+        }
+    }
+    if let Some(items) = body.get_mut(api.input_key()).and_then(Value::as_array_mut) {
+        changed |= flatten_tool_history(items, api);
+    }
+    changed
+}
+
+fn format_tool_call_line(name: Option<&str>, arguments: Option<&str>) -> String {
+    let label = name
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "[Tool call]".to_owned(), |n| format!("[Tool call: {n}]"));
+    match arguments.filter(|s| !s.is_empty()) {
+        Some(args) => format!("{label} {args}"),
+        None => label,
+    }
+}
+
+fn format_tool_result_block(label: Option<&str>, content: &Value) -> String {
+    let text = match content {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    let header = label.filter(|s| !s.is_empty()).map_or_else(
+        || "[Tool result]".to_owned(),
+        |l| format!("[Tool result: {l}]"),
+    );
+    format!("{header}\n{text}")
+}
+
+fn push_coalesced_text(
+    out: &mut Vec<Value>,
+    role: &str,
+    text: String,
+    sep: &str,
+    pending: &mut Option<&'static str>,
+) {
+    let target_role = if role == "assistant" {
+        "assistant"
+    } else {
+        "user"
+    };
+    if *pending == Some(target_role)
+        && let Some(last) = out.last_mut()
+        && let Some(existing) = last["content"].as_str()
+    {
+        last["content"] = json!(format!("{existing}{sep}{text}"));
+    } else {
+        out.push(json!({"role": target_role, "content": text}));
+        *pending = Some(target_role);
+    }
+}
+
+fn flatten_tool_history(items: &mut Vec<Value>, api: Api) -> bool {
+    let mut changed = false;
+    let mut call_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(items.len());
+    let mut pending_coalesce: Option<&'static str> = None;
+
+    for item in items.drain(..) {
+        match api {
+            Api::ChatCompletions => {
+                if item["role"] == "assistant"
+                    && let Some(tool_calls) = item.get("tool_calls").and_then(Value::as_array)
+                {
+                    changed = true;
+                    pending_coalesce = None;
+                    let mut parts = Vec::new();
+                    if let Some(text) = item["content"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        parts.push(text.to_owned());
+                    }
+                    for call in tool_calls {
+                        let name = call["function"]["name"].as_str();
+                        let args = call["function"]["arguments"].as_str();
+                        if let (Some(id), Some(name)) = (
+                            call["id"].as_str().filter(|s| !s.is_empty()),
+                            name.filter(|s| !s.is_empty()),
+                        ) {
+                            call_names.insert(id.to_owned(), name.to_owned());
+                        }
+                        parts.push(format_tool_call_line(name, args));
+                    }
+                    let rendered = if parts.is_empty() {
+                        "[Tool call]".to_owned()
+                    } else {
+                        parts.join("\n")
+                    };
+                    out.push(json!({"role": "assistant", "content": rendered}));
+                } else if item["role"] == "tool" {
+                    changed = true;
+                    let id = item["tool_call_id"].as_str().filter(|s| !s.is_empty());
+                    let label = id
+                        .and_then(|id| call_names.get(id).map(String::as_str))
+                        .or(id);
+                    let block = format_tool_result_block(label, &item["content"]);
+                    push_coalesced_text(&mut out, "user", block, "\n\n", &mut pending_coalesce);
+                } else {
+                    pending_coalesce = None;
+                    out.push(item);
+                }
+            }
+            Api::Responses => {
+                if item["type"] == "reasoning" {
+                    changed = true;
+                } else if item["type"] == "function_call" {
+                    changed = true;
+                    let name = item["name"].as_str();
+                    let args = item["arguments"].as_str();
+                    if let (Some(id), Some(name)) = (
+                        item["call_id"].as_str().filter(|s| !s.is_empty()),
+                        name.filter(|s| !s.is_empty()),
+                    ) {
+                        call_names.insert(id.to_owned(), name.to_owned());
+                    }
+                    let line = format_tool_call_line(name, args);
+                    push_coalesced_text(&mut out, "assistant", line, "\n", &mut pending_coalesce);
+                } else if item["type"] == "function_call_output" {
+                    changed = true;
+                    let id = item["call_id"].as_str().filter(|s| !s.is_empty());
+                    let label = id
+                        .and_then(|id| call_names.get(id).map(String::as_str))
+                        .or(id);
+                    let block = format_tool_result_block(label, &item["output"]);
+                    push_coalesced_text(&mut out, "user", block, "\n\n", &mut pending_coalesce);
+                } else {
+                    pending_coalesce = None;
+                    out.push(item);
+                }
+            }
+        }
+    }
+
+    *items = out;
+    changed
 }
 
 // Trim only the request copy. Keep the system instructions and final compaction
@@ -268,6 +451,409 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("short summary")
+        );
+    }
+
+    #[test]
+    fn summarize_sets_tool_choice_none_while_keeping_tools() {
+        for (api_name, key, tool_def) in [
+            (
+                "chat-completions",
+                "messages",
+                json!({"type": "function", "function": {"name": "read", "parameters": {}}}),
+            ),
+            (
+                "responses",
+                "input",
+                json!({"type": "function", "name": "read", "parameters": {}}),
+            ),
+        ] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let provider: Provider = serde_json::from_value(json!({
+                "api": api_name,
+                "models": ["test"],
+                "base_url": format!("http://{}/v1", server.server_addr()),
+            }))
+            .unwrap();
+            let client = Llm::new(&provider, "test").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let tools = Tools::new(dir.path()).unwrap();
+            let body = json!({
+                "model": "test",
+                "tools": [tool_def],
+                key: [{"role": "user", "content": "task"}],
+            });
+            let worker = std::thread::spawn(move || {
+                summarize(
+                    &client,
+                    &tools,
+                    body,
+                    0,
+                    Tristate::Disabled,
+                    vec!["task".into()],
+                    &mut |_, _| Ok(()),
+                    &mut |_, _, _| Ok(()),
+                )
+            });
+            let mut req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let received: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            assert_eq!(received["tool_choice"], "none");
+            assert_eq!(received["tools"].as_array().unwrap().len(), 1);
+            let prompt = received[key].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            assert!(prompt.contains("CONTEXT CHECKPOINT COMPACTION"));
+            assert!(prompt.contains("Do not call any tools"));
+            let response = if api_name == "chat-completions" {
+                json!({
+                    "choices": [{"message": {"content": "handoff"}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55}
+                })
+            } else {
+                json!({
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": "handoff"}]}],
+                    "usage": {"input_tokens": 50, "output_tokens": 5}
+                })
+            };
+            req.respond(tiny_http::Response::from_string(response.to_string()))
+                .unwrap();
+            let items = worker.join().unwrap().unwrap();
+            assert!(
+                items.last().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("handoff")
+            );
+        }
+    }
+
+    #[test]
+    fn summarize_retries_without_tools_and_flattens_history_on_tool_calls() {
+        for chat in [true, false] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let provider: Provider = serde_json::from_value(json!({
+                "api": if chat { "chat-completions" } else { "responses" },
+                "models": ["test"],
+                "base_url": format!("http://{}/v1", server.server_addr()),
+            }))
+            .unwrap();
+            let client = Llm::new(&provider, "test").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let tools = Tools::new(dir.path()).unwrap();
+            let body = if chat {
+                json!({
+                    "model": "test",
+                    "tools": [{"type": "function", "function": {"name": "read", "parameters": {}}}],
+                    "parallel_tool_calls": true,
+                    "messages": [
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "inspect files"},
+                        {
+                            "role": "assistant",
+                            "content": "Checking files",
+                            "reasoning_content": "internal thought",
+                            "tool_calls": [
+                                {"id": "c1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"a"}"#}},
+                                {"id": "c2", "type": "function", "function": {"name": "pwd", "arguments": ""}}
+                            ]
+                        },
+                        {"role": "tool", "tool_call_id": "c1", "content": "file body"},
+                        {"role": "tool", "tool_call_id": "c2", "content": {"dir": "/tmp"}}
+                    ]
+                })
+            } else {
+                json!({
+                    "model": "test",
+                    "tools": [{"type": "function", "name": "read", "parameters": {}}],
+                    "parallel_tool_calls": true,
+                    "input": [
+                        {"role": "user", "content": "inspect files"},
+                        {"type": "reasoning", "id": "rs_1", "summary": []},
+                        {"type": "function_call", "call_id": "c1", "name": "read", "arguments": r#"{"path":"a"}"#},
+                        {"type": "function_call", "call_id": "c2", "name": "pwd", "arguments": ""},
+                        {"type": "function_call_output", "call_id": "c1", "output": "file body"},
+                        {"type": "function_call_output", "call_id": "c2", "output": {"dir": "/tmp"}}
+                    ]
+                })
+            };
+            let key = if chat { "messages" } else { "input" };
+            let worker = std::thread::spawn(move || {
+                let mut usages = Vec::new();
+                let items = summarize(
+                    &client,
+                    &tools,
+                    body,
+                    1,
+                    Tristate::Disabled,
+                    vec!["inspect files".into()],
+                    &mut |usage, _| {
+                        usages.push(usage);
+                        Ok(())
+                    },
+                    &mut |_, _, _| Ok(()),
+                )?;
+                Ok::<_, anyhow::Error>((items, usages))
+            });
+
+            // Attempt 1 sends tool_choice: "none" with tools and gets tool calls back.
+            let mut req1 = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let body1: Value = serde_json::from_reader(req1.as_reader()).unwrap();
+            assert_eq!(body1["tool_choice"], "none");
+            assert!(body1.get("tools").is_some());
+            let resp1 = if chat {
+                json!({
+                    "choices": [{"message": {"tool_calls": [
+                        {"id": "x1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+                    ]}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}
+                })
+            } else {
+                json!({
+                    "output": [{"type": "function_call", "call_id": "x1", "name": "read", "arguments": "{}"}],
+                    "usage": {"input_tokens": 100, "output_tokens": 10}
+                })
+            };
+            req1.respond(tiny_http::Response::from_string(resp1.to_string()))
+                .unwrap();
+
+            // Attempt 2 strips tools/tool_choice/parallel_tool_calls and flattens tool history.
+            let mut req2 = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let body2: Value = serde_json::from_reader(req2.as_reader()).unwrap();
+            assert!(body2.get("tools").is_none());
+            assert!(body2.get("tool_choice").is_none());
+            assert!(body2.get("parallel_tool_calls").is_none());
+            let items2 = body2[key].as_array().unwrap();
+            assert!(
+                items2.last().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Tools are unavailable during compaction")
+            );
+            assert!(items2.iter().all(|item| {
+                item.get("tool_calls").is_none()
+                    && item.get("reasoning_content").is_none()
+                    && item["role"] != "tool"
+                    && item["type"] != "reasoning"
+                    && item["type"] != "function_call"
+                    && item["type"] != "function_call_output"
+            }));
+            if chat {
+                assert_eq!(items2[0]["role"], "system");
+                assert_eq!(items2[1]["content"], "inspect files");
+                assert_eq!(items2[2]["role"], "assistant");
+                assert_eq!(
+                    items2[2]["content"],
+                    "Checking files\n[Tool call: read] {\"path\":\"a\"}\n[Tool call: pwd]"
+                );
+                assert_eq!(items2[3]["role"], "user");
+                assert_eq!(
+                    items2[3]["content"],
+                    "[Tool result: read]\nfile body\n\n[Tool result: pwd]\n{\"dir\":\"/tmp\"}"
+                );
+            } else {
+                assert_eq!(items2[0]["content"], "inspect files");
+                assert_eq!(items2[1]["role"], "assistant");
+                assert_eq!(
+                    items2[1]["content"],
+                    "[Tool call: read] {\"path\":\"a\"}\n[Tool call: pwd]"
+                );
+                assert_eq!(items2[2]["role"], "user");
+                assert_eq!(
+                    items2[2]["content"],
+                    "[Tool result: read]\nfile body\n\n[Tool result: pwd]\n{\"dir\":\"/tmp\"}"
+                );
+            }
+            let resp2 = if chat {
+                json!({
+                    "choices": [{"message": {"content": "clean summary"}}],
+                    "usage": {"prompt_tokens": 80, "completion_tokens": 12, "total_tokens": 92}
+                })
+            } else {
+                json!({
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": "clean summary"}]}],
+                    "usage": {"input_tokens": 80, "output_tokens": 12}
+                })
+            };
+            req2.respond(tiny_http::Response::from_string(resp2.to_string()))
+                .unwrap();
+
+            let (items, usages) = worker.join().unwrap().unwrap();
+            assert!(
+                items.last().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("clean summary")
+            );
+            assert_eq!(
+                usages,
+                [
+                    Usage {
+                        input: Some(100),
+                        output: Some(10),
+                        total: Some(110),
+                        cached: None,
+                    },
+                    Usage {
+                        input: Some(80),
+                        output: Some(12),
+                        total: Some(92),
+                        cached: None,
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn summarize_fails_if_tool_free_retry_still_returns_tool_calls() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api": "chat-completions",
+            "models": ["test"],
+            "base_url": format!("http://{}/v1", server.server_addr()),
+        }))
+        .unwrap();
+        let client = Llm::new(&provider, "test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let body = json!({
+            "model": "test",
+            "tools": [{"type": "function", "function": {"name": "read", "parameters": {}}}],
+            "messages": [{"role": "user", "content": "task"}],
+        });
+        let worker = std::thread::spawn(move || {
+            let mut usages = Vec::new();
+            let err = summarize(
+                &client,
+                &tools,
+                body,
+                0,
+                Tristate::Disabled,
+                vec!["task".into()],
+                &mut |usage, _| {
+                    usages.push(usage);
+                    Ok(())
+                },
+                &mut |_, _, _| Ok(()),
+            )
+            .unwrap_err();
+            (err, usages)
+        });
+        for (input, output, total) in [(100, 10, 110), (80, 5, 85)] {
+            let req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            req.respond(tiny_http::Response::from_string(
+                json!({
+                    "choices": [{"message": {"tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+                    ]}}],
+                    "usage": {"prompt_tokens": input, "completion_tokens": output, "total_tokens": total}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        }
+        let (err, usages) = worker.join().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "The compaction request returned tool calls"
+        );
+        assert_eq!(
+            usages,
+            [
+                Usage {
+                    input: Some(100),
+                    output: Some(10),
+                    total: Some(110),
+                    cached: None,
+                },
+                Usage {
+                    input: Some(80),
+                    output: Some(5),
+                    total: Some(85),
+                    cached: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn summarize_retries_when_provider_rejects_tool_choice_none() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api": "chat-completions",
+            "models": ["test"],
+            "base_url": format!("http://{}/v1", server.server_addr()),
+        }))
+        .unwrap();
+        let client = Llm::new(&provider, "test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let body = json!({
+            "model": "test",
+            "tools": [{"type": "function", "function": {"name": "read", "parameters": {}}}],
+            "messages": [{"role": "user", "content": "task"}],
+        });
+        let worker = std::thread::spawn(move || {
+            summarize(
+                &client,
+                &tools,
+                body,
+                0,
+                Tristate::Disabled,
+                vec!["task".into()],
+                &mut |_, _| Ok(()),
+                &mut |_, _, _| Ok(()),
+            )
+        });
+        let mut req1 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body1: Value = serde_json::from_reader(req1.as_reader()).unwrap();
+        assert_eq!(body1["tool_choice"], "none");
+        req1.respond(
+            tiny_http::Response::from_string(
+                json!({"error": {"param": "tool_choice", "message": "Unsupported parameter"}})
+                    .to_string(),
+            )
+            .with_status_code(400),
+        )
+        .unwrap();
+
+        let mut req2 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body2: Value = serde_json::from_reader(req2.as_reader()).unwrap();
+        assert!(body2.get("tool_choice").is_none());
+        assert!(body2.get("tools").is_some());
+        req2.respond(tiny_http::Response::from_string(
+            json!({
+                "choices": [{"message": {"content": "fallback summary"}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+        let items = worker.join().unwrap().unwrap();
+        assert!(
+            items.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("fallback summary")
         );
     }
 }
