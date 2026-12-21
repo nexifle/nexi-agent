@@ -2,15 +2,90 @@
 use super::*;
 use crate::config::{AutoCompactScope, Config};
 
+const MIN_BYTES_PER_TOKEN: u128 = 2;
+const MAX_BYTES_PER_TOKEN: u128 = 12;
+
+/// Deterministic 64-bit FNV-1a hash scoping a [`Calibration`] to one endpoint and model.
+pub(super) fn scope_hash(endpoint: &str, model: &str) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for byte in endpoint
+        .bytes()
+        .chain(std::iter::once(0))
+        .chain(model.bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Recent provider-measured ratio between serialized request cost bytes and
+/// reported input tokens, scoped per `(endpoint, model)` and clamped to guard
+/// against malformed provider usage counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) struct Calibration {
+    scope_hash: u64,
+    cost_bytes: u64,
+    measured_tokens: u64,
+}
+
+impl Calibration {
+    pub(super) fn matches(self, scope_hash: u64) -> bool {
+        self.scope_hash == scope_hash && self.cost_bytes > 0 && self.measured_tokens > 0
+    }
+
+    pub(super) fn tokens_to_bytes(self, tokens: u64) -> u64 {
+        if tokens == 0 {
+            return 0;
+        }
+        let tokens = u128::from(tokens);
+        let scaled = (tokens * u128::from(self.cost_bytes)) / u128::from(self.measured_tokens);
+        let clamped = scaled.clamp(
+            tokens.saturating_mul(MIN_BYTES_PER_TOKEN),
+            tokens.saturating_mul(MAX_BYTES_PER_TOKEN),
+        );
+        u64::try_from(clamped).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn bytes_to_tokens(self, bytes: u64) -> u64 {
+        if bytes == 0 {
+            return 0;
+        }
+        let bytes = u128::from(bytes);
+        let scaled =
+            (bytes * u128::from(self.measured_tokens)).div_ceil(u128::from(self.cost_bytes));
+        let clamped = scaled.clamp(
+            bytes.div_ceil(MAX_BYTES_PER_TOKEN),
+            bytes.div_ceil(MIN_BYTES_PER_TOKEN),
+        );
+        u64::try_from(clamped).unwrap_or(u64::MAX)
+    }
+}
+
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 pub(super) struct Window {
     active: u64,
     prefill: Option<u64>,
     observed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calibration: Option<Calibration>,
 }
 
 impl Window {
+    #[cfg(test)]
     pub(super) fn observe(&mut self, reply: &Reply, estimate: u64) {
+        self.observe_calibrated(reply, estimate, None, 0);
+    }
+
+    pub(super) fn observe_calibrated(
+        &mut self,
+        reply: &Reply,
+        estimate: u64,
+        cost_bytes: Option<u64>,
+        scope_hash: u64,
+    ) {
         let usage = reply.usage;
         let input = usage.input.unwrap_or(estimate);
         if !self.observed {
@@ -26,16 +101,34 @@ impl Window {
                     .unwrap_or((reply.text.len() as u64).div_ceil(4)),
             )
         });
+        if let (Some(measured_tokens), Some(cost_bytes)) = (usage.input, cost_bytes)
+            && measured_tokens > 0
+            && cost_bytes > 0
+        {
+            self.calibration = Some(Calibration {
+                scope_hash,
+                cost_bytes,
+                measured_tokens,
+            });
+        }
     }
 
-    pub(super) fn add_outputs(&mut self, items: &Value) {
+    pub(super) fn calibration_for(self, scope_hash: u64) -> Option<Calibration> {
+        self.calibration.filter(|cal| cal.matches(scope_hash))
+    }
+
+    pub(super) fn add_outputs(&mut self, items: &Value, scope_hash: u64) {
+        let calibration = self.calibration_for(scope_hash);
         // Assistant calls are already counted by the preceding completion.
         for item in items.as_array().into_iter().flatten() {
             if item["role"] == "tool"
                 || item["type"] == "function_call_output"
                 || item["role"] == "user"
             {
-                self.active = self.active.saturating_add(context::cost(item).div_ceil(4));
+                let bytes = context::cost(item);
+                let tokens =
+                    calibration.map_or_else(|| bytes.div_ceil(4), |cal| cal.bytes_to_tokens(bytes));
+                self.active = self.active.saturating_add(tokens);
             }
         }
     }
@@ -96,7 +189,14 @@ impl Llm {
         live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
     ) -> Result<()> {
         ensure!(!tools.cancelled(), "Stopped by user");
-        let before = tools.context.borrow().window.active;
+        let before = {
+            let context = tools.context.borrow();
+            if context.window.active > 0 {
+                context.window.active
+            } else {
+                context.estimate.unwrap_or(0)
+            }
+        };
         progress(Progress::Compacting)?;
         let mut snapshot = target.base.clone();
         tools
@@ -205,6 +305,7 @@ mod tests {
             active,
             prefill: Some(prefill),
             observed: true,
+            calibration: None,
         };
 
         // The default threshold is 75% of the 128K fallback window.
@@ -665,5 +766,286 @@ mod tests {
             .respond(Response::from_string(response.to_string()))
             .unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn calibration_scales_clamps_isolates_scopes_and_preserves_old_journals() {
+        let scope = scope_hash("https://api.example/v1/responses", "gpt-a");
+        let other_model = scope_hash("https://api.example/v1/responses", "gpt-b");
+        let other_endpoint = scope_hash("https://other.example/v1/responses", "gpt-a");
+        assert_ne!(scope, other_model);
+        assert_ne!(scope, other_endpoint);
+
+        // Legacy serialized Window without `calibration` deserializes cleanly.
+        let legacy: Window =
+            serde_json::from_str(r#"{"active":1234,"prefill":500,"observed":true}"#).unwrap();
+        assert_eq!(legacy.active, 1234);
+        assert_eq!(legacy.calibration_for(scope), None);
+
+        // Normal ratio (6 bytes/token) scales both directions and round-trips through JSON.
+        let mut window = Window::default();
+        window.observe_calibrated(
+            &Reply {
+                estimate: Default::default(),
+                text: String::new(),
+                usage: Usage {
+                    input: Some(1_000),
+                    output: Some(10),
+                    total: Some(1_010),
+                    cached: None,
+                },
+                effort: None,
+            },
+            0,
+            Some(6_000),
+            scope,
+        );
+        let cal = window.calibration_for(scope).unwrap();
+        assert_eq!(cal.tokens_to_bytes(100), 600);
+        assert_eq!(cal.bytes_to_tokens(600), 100);
+        assert_eq!(cal.bytes_to_tokens(601), 101);
+        assert_eq!(window.calibration_for(other_model), None);
+
+        let serialized = serde_json::to_string(&window).unwrap();
+        let restored: Window = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored.calibration_for(scope), Some(cal));
+
+        // Calibrated add_outputs uses ~6 bytes/token instead of fixed 4 bytes/token.
+        let before = window.active;
+        let output = json!([{"role":"tool","content":"x".repeat(580)}]);
+        let expected_tokens = cal.bytes_to_tokens(context::cost(&output[0]));
+        window.add_outputs(&output, scope);
+        assert_eq!(window.active, before + expected_tokens);
+
+        // Clamping guards against extreme/malformed ratios.
+        window.observe_calibrated(
+            &Reply {
+                estimate: Default::default(),
+                text: String::new(),
+                usage: Usage {
+                    input: Some(1),
+                    ..Default::default()
+                },
+                effort: None,
+            },
+            0,
+            Some(100_000),
+            scope,
+        );
+        let high = window.calibration_for(scope).unwrap();
+        assert_eq!(high.tokens_to_bytes(100), 1_200);
+        assert_eq!(high.bytes_to_tokens(1_200), 100);
+
+        window.observe_calibrated(
+            &Reply {
+                estimate: Default::default(),
+                text: String::new(),
+                usage: Usage {
+                    input: Some(100_000),
+                    ..Default::default()
+                },
+                effort: None,
+            },
+            0,
+            Some(10),
+            scope,
+        );
+        let low = window.calibration_for(scope).unwrap();
+        assert_eq!(low.tokens_to_bytes(100), 200);
+        assert_eq!(low.bytes_to_tokens(200), 100);
+    }
+
+    #[test]
+    fn budget_eviction_triggers_compaction_once_before_sending() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api":"chat-completions", "models":["test"],
+            "base_url":format!("http://{}/v1", server.server_addr()),
+            "settings":{"test":{"context_window":100000,"max_input_tokens":5000}}
+        }))
+        .unwrap();
+        let config: Config = toml::from_str("model_auto_compact_threshold_percent = 95").unwrap();
+        let client = Llm::new(&provider, "test")
+            .unwrap()
+            .with_compaction(&config);
+        let worker = std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let tools = Tools::new(dir.path()).unwrap();
+            tools
+                .context
+                .borrow_mut()
+                .ingest(&Message::Assistant("optional".repeat(1200)), &[])
+                .unwrap();
+            let mut compacted_events = Vec::new();
+            let reply = client
+                .turn(
+                    &[Message::User {
+                        text: "continue".into(),
+                        images: vec![],
+                    }],
+                    &tools,
+                    |_, _| Ok(()),
+                    |event| {
+                        if let Progress::Compacted {
+                            before,
+                            after,
+                            post_turn,
+                        } = event
+                        {
+                            compacted_events.push((before, after, post_turn));
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(reply.text, "after compaction");
+            assert_eq!(compacted_events.len(), 1);
+            assert!(compacted_events[0].0 > 0);
+            assert!(!compacted_events[0].2);
+        });
+
+        // First request must be the automatic compaction request triggered by eviction.
+        let mut req1 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body1: Value = serde_json::from_reader(req1.as_reader()).unwrap();
+        assert!(
+            body1["messages"]
+                .to_string()
+                .contains("CONTEXT CHECKPOINT COMPACTION")
+        );
+        req1.respond(Response::from_string(
+            json!({
+                "choices":[{"message":{"content":"compact handoff"}}],
+                "usage":{"prompt_tokens":900,"completion_tokens":20,"total_tokens":920}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+        // Second request is the compacted follow-up carrying the summary.
+        let mut req2 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body2: Value = serde_json::from_reader(req2.as_reader()).unwrap();
+        let text2 = body2["messages"].to_string();
+        assert!(text2.contains("compact handoff"));
+        assert!(!text2.contains("CONTEXT CHECKPOINT COMPACTION"));
+        req2.respond(Response::from_string(
+            json!({
+                "choices":[{"message":{"content":"after compaction"}}],
+                "usage":{"prompt_tokens":400,"completion_tokens":10,"total_tokens":410}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn provider_context_overflow_compacts_and_retries_once() {
+        for retry_succeeds in [true, false] {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let provider: Provider = serde_json::from_value(json!({
+                "api":"chat-completions", "models":["test"],
+                "base_url":format!("http://{}/v1", server.server_addr())
+            }))
+            .unwrap();
+            let client = Llm::new(&provider, "test").unwrap();
+            let worker = std::thread::spawn(move || {
+                let dir = tempfile::tempdir().unwrap();
+                let tools = Tools::new(dir.path()).unwrap();
+                tools
+                    .context
+                    .borrow_mut()
+                    .ingest(&Message::Assistant("earlier".into()), &[])
+                    .unwrap();
+                client.turn(
+                    &[Message::User {
+                        text: "next".into(),
+                        images: vec![],
+                    }],
+                    &tools,
+                    |_, _| Ok(()),
+                    |_| Ok(()),
+                )
+            });
+
+            // 1. Initial conversation request fails with context_length_exceeded.
+            let req1 = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            req1.respond(
+                Response::from_string(
+                    json!({
+                        "error":{
+                            "code":"context_length_exceeded",
+                            "message":"maximum context length exceeded"
+                        }
+                    })
+                    .to_string(),
+                )
+                .with_status_code(400),
+            )
+            .unwrap();
+
+            // 2. Recovery triggers one automatic compaction request.
+            let mut req2 = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let body2: Value = serde_json::from_reader(req2.as_reader()).unwrap();
+            assert!(
+                body2["messages"]
+                    .to_string()
+                    .contains("CONTEXT CHECKPOINT COMPACTION")
+            );
+            req2.respond(Response::from_string(
+                json!({
+                    "choices":[{"message":{"content":"overflow summary"}}],
+                    "usage":{"prompt_tokens":500,"completion_tokens":10,"total_tokens":510}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+            // 3. Retried conversation request uses the checkpoint.
+            let mut req3 = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            let body3: Value = serde_json::from_reader(req3.as_reader()).unwrap();
+            assert!(body3["messages"].to_string().contains("overflow summary"));
+            if retry_succeeds {
+                req3.respond(Response::from_string(
+                    json!({
+                        "choices":[{"message":{"content":"recovered"}}],
+                        "usage":{"prompt_tokens":200,"completion_tokens":10,"total_tokens":210}
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+                assert_eq!(worker.join().unwrap().unwrap().text, "recovered");
+            } else {
+                req3.respond(
+                    Response::from_string(
+                        json!({
+                            "error":{
+                                "code":"context_length_exceeded",
+                                "message":"still too large"
+                            }
+                        })
+                        .to_string(),
+                    )
+                    .with_status_code(400),
+                )
+                .unwrap();
+                let err = worker.join().unwrap().err().expect("must not loop");
+                assert!(err.to_string().contains("context_length_exceeded"));
+            }
+        }
     }
 }

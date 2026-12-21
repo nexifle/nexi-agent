@@ -839,10 +839,13 @@ impl Llm {
                 live,
             )
         };
+        let scope_hash = compact::scope_hash(self.endpoint.as_str(), &self.model);
+        let mut pre_compacted = false;
         if self.policy.due(tools.context.borrow().window) {
             compact(&body, false, &mut progress, &mut on_intermediate, &mut emit).map_err(
                 |error| anyhow::anyhow!("Automatic context compaction failed: {error:#}"),
             )?;
+            pre_compacted = true;
         }
         let archive = |items: Vec<Value>, observations: &[context::Observation]| {
             tools.context.borrow_mut().ingest(
@@ -979,10 +982,12 @@ impl Llm {
             // aliases immediately even while an older prefix is in flight.
             tools.reconcile_mcp();
             body[key].as_array_mut().unwrap().truncate(prefix);
+            let mut compacted_this_round = std::mem::take(&mut pre_compacted);
             if continuation && self.policy.due(tools.context.borrow().window) {
                 compact(&body, false, &mut progress, &mut on_intermediate, &mut emit).map_err(
                     |error| anyhow::anyhow!("Automatic context compaction failed: {error:#}"),
                 )?;
+                compacted_this_round = true;
             }
             continuation = true;
             let initial_steers = tools.take_steers();
@@ -1000,7 +1005,19 @@ impl Llm {
                 removed_skills.extend(tools.refresh_skills()?);
                 refresh_catalog(&mut body)?;
             }
-            tools.context.borrow_mut().project(self, tools, &mut body)?;
+            let projection = tools.context.borrow_mut().project(self, tools, &mut body)?;
+            if projection.evicted
+                && !compacted_this_round
+                && tools.context.borrow().has_compactable_history()
+            {
+                body[key].as_array_mut().unwrap().truncate(prefix);
+                compact(&body, false, &mut progress, &mut on_intermediate, &mut emit).map_err(
+                    |error| anyhow::anyhow!("Automatic context compaction failed: {error:#}"),
+                )?;
+                compacted_this_round = true;
+                body[key].as_array_mut().unwrap().truncate(prefix);
+                tools.context.borrow_mut().project(self, tools, &mut body)?;
+            }
             let mut retries = 0;
             let (reply, calls) = loop {
                 if let Some(member) = &tools.member {
@@ -1022,6 +1039,23 @@ impl Llm {
                 match result {
                     Ok(reply) => break (reply, calls),
                     Err(error) => {
+                        if !compacted_this_round
+                            && compact::overflow(&error)
+                            && tools.context.borrow().has_compactable_history()
+                        {
+                            body[key].as_array_mut().unwrap().truncate(prefix);
+                            compact(&body, false, &mut progress, &mut on_intermediate, &mut emit)
+                                .map_err(|compact_error| {
+                                anyhow::anyhow!(
+                                    "Automatic context compaction failed: {compact_error:#}"
+                                )
+                            })?;
+                            compacted_this_round = true;
+                            body[key].as_array_mut().unwrap().truncate(prefix);
+                            tools.context.borrow_mut().project(self, tools, &mut body)?;
+                            retries = 0;
+                            continue;
+                        }
                         // An empty reply leaves the turn unfinished. Ask once more
                         // before failing it, then keep the provider error.
                         if nudges < EMPTY_REPLY_NUDGES && retry::empty_reply(&error) {
@@ -1057,8 +1091,15 @@ impl Llm {
             if tools.cancelled() {
                 bail!("Stopped by user");
             }
-            let estimate = tools.context.borrow().estimate.unwrap_or(0);
-            tools.context.borrow_mut().window.observe(&reply, estimate);
+            let (estimate, cost_bytes) = {
+                let context = tools.context.borrow();
+                (context.estimate.unwrap_or(0), context.last_cost_bytes)
+            };
+            tools
+                .context
+                .borrow_mut()
+                .window
+                .observe_calibrated(&reply, estimate, cost_bytes, scope_hash);
             let pending = calls.pending();
             if pending {
                 on_intermediate(
@@ -1075,7 +1116,11 @@ impl Llm {
                     parallel,
                     &mut progress,
                 )?;
-                tools.context.borrow_mut().window.add_outputs(&round[key]);
+                tools
+                    .context
+                    .borrow_mut()
+                    .window
+                    .add_outputs(&round[key], scope_hash);
                 archive(
                     std::mem::take(round[key].as_array_mut().unwrap()),
                     &observations,

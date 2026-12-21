@@ -713,6 +713,11 @@ struct SavedEvent {
     compact_before: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Projection {
+    pub(super) evicted: bool,
+}
+
 pub(crate) struct Engine {
     journal: Option<std::path::PathBuf>,
     file: File,
@@ -727,6 +732,7 @@ pub(crate) struct Engine {
     pending: Option<Id>,
     pub(super) window: super::compact::Window,
     pub(crate) estimate: Option<u64>,
+    pub(super) last_cost_bytes: Option<u64>,
 }
 
 impl Engine {
@@ -745,6 +751,7 @@ impl Engine {
             pending: None,
             window: Default::default(),
             estimate: None,
+            last_cost_bytes: None,
         })
     }
 
@@ -1074,6 +1081,7 @@ impl Engine {
         self.notices.clear();
         self.recent.clear();
         self.task.clear();
+        self.last_cost_bytes = None;
         let end = self.len();
         for id in 1..=end {
             if !self.entries[id - 1].aborted {
@@ -1245,9 +1253,14 @@ impl Engine {
         self.notices.clear();
         self.recent.clear();
         self.checkpoint_at = id;
+        self.last_cost_bytes = None;
         for index in self.scopes.values_mut() {
             index.checkpoint(id);
         }
+    }
+
+    pub(super) fn has_compactable_history(&self) -> bool {
+        self.recent.len() >= 2
     }
 
     fn compact_recent(&mut self) {
@@ -1298,8 +1311,15 @@ impl Engine {
         self.persist(start)
     }
 
-    pub(super) fn project(&mut self, client: &Llm, tools: &Tools, body: &mut Value) -> Result<()> {
+    pub(super) fn project(
+        &mut self,
+        client: &Llm,
+        tools: &Tools,
+        body: &mut Value,
+    ) -> Result<Projection> {
         self.scope = (client.endpoint.to_string(), client.model.clone());
+        let scope_hash = super::compact::scope_hash(client.endpoint.as_str(), &client.model);
+        let calibration = self.window.calibration_for(scope_hash);
         let revision = tools.revision().load(Ordering::SeqCst);
         // The body is reused across tool rounds. Restore the model ceiling
         // before estimating the next request so an earlier cap cannot stick.
@@ -1307,7 +1327,7 @@ impl Engine {
         if let Some((key, maximum)) = automatic {
             body[key] = json!(maximum);
         }
-        let budget = budget(client, body);
+        let budget = budget(client, body, calibration);
         let limit = budget.input_bytes;
         let base = cost(body);
         let checkpoint_at = self.checkpoint_at;
@@ -1394,12 +1414,14 @@ impl Engine {
         let state_cost = state.cost();
         used += state_cost;
         // Discard superseded observations oldest first, only until the request fits.
+        let mut evicted = false;
         let mut excess = possible.saturating_add(state_cost).saturating_sub(limit);
         if excess > 0 {
             candidates.retain(|&id| {
                 if excess == 0 || !index.stale_candidates.contains(&id) {
                     return true;
                 }
+                evicted = true;
                 excess = excess.saturating_sub(all.adjust(&self.entries[id - 1], false));
                 false
             });
@@ -1422,6 +1444,7 @@ impl Engine {
                     continue;
                 };
                 if item[key].as_str().is_some_and(|s| s.len() > 128) {
+                    evicted = true;
                     item[key] = json!(format!(
                         "Archived at event:{id}. Use context_recall with offset and a small limit."
                     ));
@@ -1455,6 +1478,7 @@ impl Engine {
                 }
                 used += size;
             } else {
+                evicted = true;
                 for id in missing {
                     batches.adjust(&self.entries[id - 1], false);
                 }
@@ -1482,19 +1506,22 @@ impl Engine {
             "CONTEXT_OVERFLOW: rendered request exceeds the input budget"
         );
         if let Some((key, maximum)) = automatic {
-            let remaining = budget.window.saturating_sub(actual.div_ceil(4));
+            let estimated_tokens =
+                calibration.map_or_else(|| actual.div_ceil(4), |c| c.bytes_to_tokens(actual));
+            let remaining = budget.window.saturating_sub(estimated_tokens);
             ensure!(remaining > 0, "CONTEXT_OVERFLOW: no room for model output");
             body[key] = json!(maximum.min(remaining));
         }
+        let final_cost = if automatic.is_some() {
+            cost(body)
+        } else {
+            actual
+        };
+        self.last_cost_bytes = Some(final_cost);
         self.estimate = Some(
-            if automatic.is_some() {
-                cost(body)
-            } else {
-                actual
-            }
-            .div_ceil(4),
+            calibration.map_or_else(|| final_cost.div_ceil(4), |c| c.bytes_to_tokens(final_cost)),
         );
-        Ok(())
+        Ok(Projection { evicted })
     }
 }
 
@@ -1515,6 +1542,8 @@ fn state_item(id: Id, rows: &BTreeMap<(String, String), Value>, kind: &str, role
 pub(super) fn cost(value: &Value) -> u64 {
     // Account for images as visual input instead of tokenizing base64 transport.
     // Each image reserves 1,024 estimated tokens, independent of the protocol.
+    // Opaque Responses API `reasoning.encrypted_content` ciphertext is also
+    // excluded so its base64 length does not inflate context estimates.
     match value {
         Value::Object(fields) => {
             if matches!(value["type"].as_str(), Some("image_url" | "input_image"))
@@ -1522,10 +1551,19 @@ pub(super) fn cost(value: &Value) -> u64 {
             {
                 return 4096;
             }
+            let encrypted_reasoning = value["type"].as_str() == Some("reasoning")
+                && value.get("encrypted_content").is_some();
             2 + fields.len().saturating_sub(1) as u64
                 + fields
                     .iter()
-                    .map(|(key, v)| serde_json::to_string(key).unwrap().len() as u64 + 1 + cost(v))
+                    .map(|(key, v)| {
+                        let value_cost = if encrypted_reasoning && key == "encrypted_content" {
+                            0
+                        } else {
+                            cost(v)
+                        };
+                        serde_json::to_string(key).unwrap().len() as u64 + 1 + value_cost
+                    })
                     .sum::<u64>()
         }
         Value::Array(items) => {
@@ -1566,7 +1604,7 @@ struct Budget {
     input_bytes: u64,
 }
 
-fn budget(client: &Llm, body: &Value) -> Budget {
+fn budget(client: &Llm, body: &Value, calibration: Option<super::compact::Calibration>) -> Budget {
     let settings = &client.settings;
     let window = settings.context_window.map_or(128_000, |n| n.get());
     let fallback = (window / 8).min(4096);
@@ -1593,7 +1631,8 @@ fn budget(client: &Llm, body: &Value) -> Budget {
         .map_or(input, |n| input.min(n.get()));
     Budget {
         window,
-        input_bytes: hard.saturating_mul(4),
+        input_bytes: calibration
+            .map_or_else(|| hard.saturating_mul(4), |cal| cal.tokens_to_bytes(hard)),
     }
 }
 
@@ -1763,10 +1802,10 @@ mod tests {
         let (mut client, tools, _dir) = fixture();
         client.settings.context_window = NonZeroU64::new(200_000);
         let body = json!({"max_output_tokens": 8192});
-        let limits = budget(&client, &body);
+        let limits = budget(&client, &body, None);
         assert_eq!(limits.input_bytes / 4, 191_808);
         client.settings.max_input_tokens = NonZeroU64::new(50_000);
-        assert_eq!(budget(&client, &body).input_bytes / 4, 50_000);
+        assert_eq!(budget(&client, &body, None).input_bytes / 4, 50_000);
 
         // Compaction can discard optional history, never a required instruction.
         client.settings.max_input_tokens = NonZeroU64::new(1200);
@@ -3975,5 +4014,176 @@ mod mcp_tests {
         restored.start_checkpoint(restored.len());
         let body = stitched(&mut restored);
         assert!(!body.to_string().contains("skill_catalog_update"), "{body}");
+    }
+
+    #[test]
+    fn encrypted_reasoning_ciphertext_is_excluded_from_cost_and_batch_shared() {
+        let provider: super::super::Provider = serde_json::from_value(json!({
+            "api": "responses",
+            "base_url": "http://127.0.0.1:1/v1",
+            "models": ["gpt-6.3-astra"],
+            "settings": {
+                "gpt-6.3-astra": {
+                    "context_window": 4000,
+                    "max_output_tokens": 1000
+                }
+            }
+        }))
+        .unwrap();
+        let client = Llm::new(&provider, "gpt-6.3-astra").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+
+        let small_reasoning = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [],
+            "content": [],
+            "encrypted_content": "abc"
+        });
+        let huge_reasoning = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [],
+            "content": [],
+            "encrypted_content": "A".repeat(40_000)
+        });
+        assert_eq!(cost(&huge_reasoning), cost(&small_reasoning));
+
+        // Non-encrypted reasoning fields and plain objects carrying encrypted_content still count.
+        let with_summary = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "thinking step"}],
+            "encrypted_content": "A".repeat(40_000)
+        });
+        assert!(cost(&with_summary) > cost(&small_reasoning));
+        let non_reasoning = json!({
+            "type": "message",
+            "role": "assistant",
+            "encrypted_content": "A".repeat(1000)
+        });
+        assert!(cost(&non_reasoning) > 1000);
+
+        // Multi-call Responses batch with large encrypted reasoning keeps exact Batch::shared
+        // and stays strictly append-only without triggering eviction.
+        let mut engine = tools.context.borrow_mut();
+        engine.ingest(&user("start"), &[]).unwrap();
+        let batch_items = vec![
+            huge_reasoning,
+            json!({"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{\"path\":\"a\"}"}),
+            json!({"type": "function_call", "call_id": "c2", "name": "read", "arguments": "{\"path\":\"b\"}"}),
+            json!({"type": "function_call_output", "call_id": "c1", "output": "ok-a"}),
+            json!({"type": "function_call_output", "call_id": "c2", "output": "ok-b"}),
+        ];
+        let obs = [
+            Observation::capture(
+                &tools,
+                "read",
+                &json!({"path": "a"}),
+                false,
+                None,
+                0,
+                "c1",
+                false,
+            ),
+            Observation::capture(
+                &tools,
+                "read",
+                &json!({"path": "b"}),
+                false,
+                None,
+                0,
+                "c2",
+                false,
+            ),
+        ];
+        engine
+            .ingest(
+                &Message::Exchange {
+                    endpoint: client.endpoint.to_string(),
+                    model: client.model.clone(),
+                    items: batch_items,
+                },
+                &obs,
+            )
+            .unwrap();
+        let mut body = client.request(&tools).unwrap();
+        let projection = engine.project(&client, &tools, &mut body).unwrap();
+        assert!(!projection.evicted);
+        assert!(engine.last_cost_bytes.unwrap() < 40_000);
+        assert!(body.to_string().contains("ok-a") && body.to_string().contains("ok-b"));
+    }
+
+    #[test]
+    fn calibration_scales_budget_per_scope_and_reports_eviction() {
+        use std::num::NonZeroU64;
+        let (mut client, tools, _dir) = fixture();
+        client.settings.context_window = NonZeroU64::new(100_000);
+        client.settings.max_input_tokens = NonZeroU64::new(10_000);
+        let body = json!({"max_output_tokens": 1024});
+        let scope = super::super::compact::scope_hash(client.endpoint.as_str(), &client.model);
+        let other_scope =
+            super::super::compact::scope_hash(client.endpoint.as_str(), "other-model");
+
+        // Uncalibrated default is 4 bytes/token.
+        assert_eq!(budget(&client, &body, None).input_bytes, 40_000);
+
+        // 8 bytes/token (provider tokenizes more densely) doubles the byte budget.
+        let mut window = super::super::compact::Window::default();
+        window.observe_calibrated(
+            &super::super::Reply {
+                estimate: Default::default(),
+                text: String::new(),
+                usage: super::super::Usage {
+                    input: Some(1_000),
+                    ..Default::default()
+                },
+                effort: None,
+            },
+            0,
+            Some(8_000),
+            scope,
+        );
+        assert_eq!(
+            budget(&client, &body, window.calibration_for(scope)).input_bytes,
+            80_000
+        );
+        // Different scope ignores calibration.
+        assert_eq!(window.calibration_for(other_scope), None);
+
+        // 2 bytes/token (lower bound clamp) halves the byte budget.
+        window.observe_calibrated(
+            &super::super::Reply {
+                estimate: Default::default(),
+                text: String::new(),
+                usage: super::super::Usage {
+                    input: Some(10_000),
+                    ..Default::default()
+                },
+                effort: None,
+            },
+            0,
+            Some(5_000),
+            scope,
+        );
+        assert_eq!(
+            budget(&client, &body, window.calibration_for(scope)).input_bytes,
+            20_000
+        );
+
+        // Verify Projection.evicted is false when history fits and true when optional history drops.
+        client.settings.max_input_tokens = NonZeroU64::new(1_200);
+        let mut engine = tools.context.borrow_mut();
+        engine.ingest(&user("small"), &[]).unwrap();
+        let mut req = client.request(&tools).unwrap();
+        assert!(!engine.project(&client, &tools, &mut req).unwrap().evicted);
+
+        engine
+            .ingest(&Message::Assistant("optional".repeat(800)), &[])
+            .unwrap();
+        engine.ingest(&user("followup"), &[]).unwrap();
+        let mut req = client.request(&tools).unwrap();
+        assert!(engine.project(&client, &tools, &mut req).unwrap().evicted);
     }
 }
