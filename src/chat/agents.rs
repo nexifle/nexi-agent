@@ -1,4 +1,4 @@
-use super::{Chat, Command, ExecKey, Scroll};
+use super::{Chat, Command, ExecKey, Scroll, SelectionEvent};
 use crate::team::{Status, Team, tree_order};
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -201,6 +201,7 @@ impl Chat {
     }
 
     pub(super) fn panel_escape(&mut self) {
+        self.selection_events.push(SelectionEvent::Clear);
         let Some(p) = &mut self.panel else { return };
         if p.mode != Mode::Browse {
             p.mode = Mode::Browse;
@@ -229,6 +230,7 @@ impl Chat {
                 && row >= 2
                 && (2..=p.roster.left).contains(&col) =>
             {
+                self.selection_events.push(SelectionEvent::Clear);
                 let visual = (row - 2) / p.roster.stride;
                 if visual < p.roster.list_rows
                     && let Some(team) = &self.team
@@ -249,8 +251,26 @@ impl Chat {
                     }
                 }
             }
-            Some(event @ Scroll::Press { ctrl: false, .. }) if p.mode == Mode::Browse => {
-                p.transcript_scroll.push(event);
+            Some(
+                event @ Scroll::Press {
+                    col,
+                    row,
+                    ctrl: false,
+                },
+            ) => {
+                if p.mode == Mode::Browse {
+                    p.transcript_scroll.push(event);
+                }
+                self.selection_events
+                    .push(SelectionEvent::Press { col, row });
+            }
+            Some(Scroll::Drag { col, row }) => {
+                self.selection_events
+                    .push(SelectionEvent::Drag { col, row });
+            }
+            Some(Scroll::Release { col, row }) => {
+                self.selection_events
+                    .push(SelectionEvent::Release { col, row });
             }
             _ => {}
         }

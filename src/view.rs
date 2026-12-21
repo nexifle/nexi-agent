@@ -14,6 +14,8 @@ mod logo;
 mod mention;
 #[path = "view/resume.rs"]
 mod resume;
+#[path = "view/selection.rs"]
+mod selection;
 #[path = "view/shimmer.rs"]
 pub(crate) mod shimmer;
 #[path = "view/welcome.rs"]
@@ -305,12 +307,86 @@ fn stats_height(totals: crate::usage::SessionUsage, cols: usize, rows: usize) ->
 pub(crate) fn footer(frame: &mut String, chat: &Chat, cols: usize, rows: usize) -> usize {
     let height = stats_height(chat.displayed_totals(), cols, rows);
     if height != 0 {
-        draw_stats(frame, chat, cols, rows - height + 1, height);
+        let mut spans = Vec::new();
+        let mut text = Vec::new();
+        draw_stats(
+            frame,
+            chat,
+            cols,
+            (rows - height + 1, height),
+            None,
+            (&mut spans, &mut text),
+        );
     }
     height
 }
 
-fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: usize) {
+fn draw_runs_selected(
+    frame: &mut String,
+    runs: &[(&'static str, String)],
+    first_style_implicit: bool,
+    sel: Option<&(Range<usize>, &str)>,
+) {
+    let Some((range, sel_style)) = sel else {
+        for (idx, (style, text)) in runs.iter().enumerate() {
+            if idx == 0 && first_style_implicit {
+                frame.push_str(text);
+            } else {
+                write!(frame, "{style}{text}").unwrap();
+            }
+        }
+        return;
+    };
+    let mut offset = 0;
+    let mut after_sel = false;
+    for (idx, (style, text)) in runs.iter().enumerate() {
+        let end = offset + text.len();
+        let a = range.start.max(offset);
+        let b = range.end.min(end);
+        if a < b {
+            let local_a = selection::clamp_char_boundary(text, a - offset);
+            let local_b = selection::clamp_char_boundary(text, b - offset);
+            if local_a > 0 {
+                if idx == 0 && first_style_implicit && !after_sel {
+                    frame.push_str(&text[..local_a]);
+                } else {
+                    write!(frame, "{style}{}", &text[..local_a]).unwrap();
+                }
+            }
+            if local_a < local_b {
+                write!(frame, "{sel_style}{}{RESET}", &text[local_a..local_b]).unwrap();
+                after_sel = true;
+            }
+            if local_b < text.len() {
+                write!(frame, "{style}{}", &text[local_b..]).unwrap();
+            }
+        } else if idx == 0 && first_style_implicit && !after_sel {
+            frame.push_str(text);
+        } else {
+            write!(frame, "{style}{text}").unwrap();
+        }
+        offset = end;
+    }
+}
+
+fn runs_text(runs: &[(&'static str, String)]) -> String {
+    let mut out = String::new();
+    for (_, text) in runs {
+        out.push_str(text);
+    }
+    out
+}
+
+fn draw_stats(
+    frame: &mut String,
+    chat: &Chat,
+    cols: usize,
+    (top, height): (usize, usize),
+    selection: Option<(&selection::Selection, &str)>,
+    (footer_rows, footer_lines_text): (&mut Vec<selection::RowSpan>, &mut Vec<String>),
+) {
+    footer_rows.clear();
+    footer_lines_text.clear();
     let margin = 2;
     let width = cols - 2 * margin;
     let totals = chat.displayed_totals();
@@ -357,12 +433,18 @@ fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: 
     };
     let context_top = format!("{context_top}{window_top}");
     let context_space = context_top.width() + usize::from(!context_top.is_empty()) * 2;
-    write!(frame, "\x1b[{top};1H{BASE}\x1b[K{:margin$}", "").unwrap();
+
+    let mut left_runs: Vec<(&'static str, String)> = Vec::new();
     let (provider, name) = model_parts(&model);
     if let Some(provider) = provider {
-        write!(frame, "{SECONDARY}({provider}) ").unwrap();
+        left_runs.push((SECONDARY, format!("({provider}) ")));
     }
-    write!(frame, "{STRONG}{name}{SECONDARY}{:gap$}{effort}", "").unwrap();
+    left_runs.push((STRONG, name.to_owned()));
+    if !effort.is_empty() {
+        left_runs.push((SECONDARY, format!("{:gap$}{effort}", "")));
+    }
+    let mut right_runs: Vec<(&'static str, String)> = Vec::new();
+    let mut right_col = None;
     if !context_top.is_empty() {
         const METER_WIDTH: usize = 8;
         let col = cols + 1 - margin - context_top.width();
@@ -373,14 +455,80 @@ fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: 
         {
             let col = col - METER_WIDTH - 1;
             let filled = (ratio * METER_WIDTH as f64).round() as usize;
-            write!(frame, "\x1b[{col}Gctx {ACCENT}").unwrap();
-            frame.extend(std::iter::repeat_n('█', filled));
-            frame.push_str(SECONDARY);
-            frame.extend(std::iter::repeat_n('░', METER_WIDTH - filled));
-            write!(frame, " {VALUE}{percent}{SECONDARY}{window_top}").unwrap();
+            let empty = METER_WIDTH - filled;
+            right_col = Some(col);
+            right_runs.push((SECONDARY, "ctx ".to_owned()));
+            right_runs.push((ACCENT, "█".repeat(filled)));
+            right_runs.push((SECONDARY, format!("{} ", "░".repeat(empty))));
+            right_runs.push((VALUE, percent.to_owned()));
+            if !window_top.is_empty() {
+                right_runs.push((SECONDARY, window_top.to_owned()));
+            }
         } else {
-            write!(frame, "\x1b[{col}G{context_top}").unwrap();
+            right_col = Some(col);
+            right_runs.push((SECONDARY, context_top.clone()));
         }
+    }
+    let left_text = runs_text(&left_runs);
+    let right_text = runs_text(&right_runs);
+    let right_byte_start = if !left_text.is_empty() && !right_text.is_empty() {
+        left_text.len() + 2
+    } else {
+        0
+    };
+    let line0 = match (left_text.is_empty(), right_text.is_empty()) {
+        (false, false) => format!("{left_text}  {right_text}"),
+        (false, true) => left_text.clone(),
+        (true, false) => right_text.clone(),
+        (true, true) => String::new(),
+    };
+    footer_lines_text.push(line0);
+    if !left_text.is_empty() {
+        footer_rows.push(selection::RowSpan {
+            region: selection::RegionId::Footer,
+            screen_row: top - 1,
+            box_left: margin + 1,
+            col_start: margin + 1,
+            col_end: margin + 1 + left_text.width(),
+            logical_line: 0,
+            byte_start: 0,
+            byte_end: left_text.len(),
+            text: left_text.clone(),
+        });
+    }
+    if let Some(col) = right_col
+        && !right_text.is_empty()
+    {
+        footer_rows.push(selection::RowSpan {
+            region: selection::RegionId::Footer,
+            screen_row: top - 1,
+            box_left: col,
+            col_start: col,
+            col_end: col + right_text.width(),
+            logical_line: 0,
+            byte_start: right_byte_start,
+            byte_end: right_byte_start + right_text.len(),
+            text: right_text.clone(),
+        });
+    }
+    let left_sel = selection.and_then(|(s, style)| {
+        s.row_slice(selection::RegionId::Footer, 0, 0, left_text.len())
+            .map(|r| (r, style))
+    });
+    let right_sel = selection.and_then(|(s, style)| {
+        s.row_slice(
+            selection::RegionId::Footer,
+            0,
+            right_byte_start,
+            right_byte_start + right_text.len(),
+        )
+        .map(|r| (r, style))
+    });
+    write!(frame, "\x1b[{top};1H{BASE}\x1b[K{:margin$}", "").unwrap();
+    draw_runs_selected(frame, &left_runs, false, left_sel.as_ref());
+    if let Some(col) = right_col {
+        write!(frame, "\x1b[{col}G").unwrap();
+        draw_runs_selected(frame, &right_runs, true, right_sel.as_ref());
     }
 
     frame.push_str(RESET);
@@ -412,14 +560,73 @@ fn draw_stats(frame: &mut String, chat: &Chat, cols: usize, top: usize, height: 
         _ => ctx_row,
     };
 
-    write!(frame, "\x1b[{};1H{BASE}\x1b[K{:margin$}", top + 1, "").unwrap();
-    draw_stat_group(frame, &left, dots);
-    if !right.is_empty() {
+    let left_runs = stat_group_runs(&left, dots);
+    let right_runs = stat_group_runs(&right, dots);
+    let left_text = runs_text(&left_runs);
+    let right_text = runs_text(&right_runs);
+    let right_byte_start = if !left_text.is_empty() && !right_text.is_empty() {
+        left_text.len() + 2
+    } else {
+        0
+    };
+    let line1 = match (left_text.is_empty(), right_text.is_empty()) {
+        (false, false) => format!("{left_text}  {right_text}"),
+        (false, true) => left_text.clone(),
+        (true, false) => right_text.clone(),
+        (true, true) => String::new(),
+    };
+    footer_lines_text.push(line1);
+    if !left_text.is_empty() {
+        footer_rows.push(selection::RowSpan {
+            region: selection::RegionId::Footer,
+            screen_row: top,
+            box_left: margin + 1,
+            col_start: margin + 1,
+            col_end: margin + 1 + left_text.width(),
+            logical_line: 1,
+            byte_start: 0,
+            byte_end: left_text.len(),
+            text: left_text.clone(),
+        });
+    }
+    let right_col = if !right.is_empty() {
         let gap = if dots { 3 } else { 2 };
         let right_width = right.iter().map(Stat::width).sum::<usize>() + (right.len() - 1) * gap;
         let col = cols + 1 - margin - right_width;
+        footer_rows.push(selection::RowSpan {
+            region: selection::RegionId::Footer,
+            screen_row: top,
+            box_left: col,
+            col_start: col,
+            col_end: col + right_text.width(),
+            logical_line: 1,
+            byte_start: right_byte_start,
+            byte_end: right_byte_start + right_text.len(),
+            text: right_text.clone(),
+        });
+        Some(col)
+    } else {
+        None
+    };
+    let left_sel = selection.and_then(|(s, style)| {
+        s.row_slice(selection::RegionId::Footer, 1, 0, left_text.len())
+            .map(|r| (r, style))
+    });
+    let right_sel = selection.and_then(|(s, style)| {
+        s.row_slice(
+            selection::RegionId::Footer,
+            1,
+            right_byte_start,
+            right_byte_start + right_text.len(),
+        )
+        .map(|r| (r, style))
+    });
+
+    write!(frame, "\x1b[{};1H{BASE}\x1b[K{:margin$}", top + 1, "").unwrap();
+    draw_runs_selected(frame, &left_runs, false, left_sel.as_ref());
+    if let Some(col) = right_col {
         write!(frame, "\x1b[{col}G").unwrap();
-        draw_stat_group(frame, &right, dots);
+        draw_runs_selected(frame, &right_runs, false, right_sel.as_ref());
     }
     frame.push_str(RESET);
 }
@@ -516,20 +723,21 @@ fn push_stat(group: &mut Vec<Stat>, field: Stat, used: &mut usize, width: usize)
     }
 }
 
-fn draw_stat_group(frame: &mut String, group: &[Stat], dots: bool) {
+fn stat_group_runs(group: &[Stat], dots: bool) -> Vec<(&'static str, String)> {
+    let mut runs = Vec::new();
     for (index, field) in group.iter().enumerate() {
         if index != 0 {
-            frame.push_str(SECONDARY);
-            frame.push_str(if dots { " · " } else { "  " });
+            runs.push((SECONDARY, if dots { " · " } else { "  " }.to_owned()));
         }
         if !field.label.is_empty() {
-            write!(frame, "{}{}", field.label_style, field.label).unwrap();
+            runs.push((field.label_style, field.label.to_owned()));
         }
-        write!(frame, "{}{}", field.value_style, field.value).unwrap();
+        runs.push((field.value_style, field.value.clone()));
         if !field.suffix.is_empty() {
-            write!(frame, "{SECONDARY}{}", field.suffix).unwrap();
+            runs.push((SECONDARY, field.suffix.clone()));
         }
     }
+    runs
 }
 
 fn compact(text: &str, limit: usize) -> String {
@@ -989,7 +1197,7 @@ impl History {
                         continue;
                     }
                 }
-                Scroll::Release => self.grab = None,
+                Scroll::Release { .. } => self.grab = None,
                 _ => {}
             }
             top = match action {
@@ -999,8 +1207,8 @@ impl History {
                 }
                 Scroll::Top => 0,
                 Scroll::Bottom => max,
-                Scroll::Release => continue,
-                Scroll::Press { row, .. } | Scroll::Drag(row) => {
+                Scroll::Release { .. } => continue,
+                Scroll::Press { row, .. } | Scroll::Drag { row, .. } => {
                     let Some((in_draft, offset)) = self.grab else {
                         continue;
                     };
@@ -1277,6 +1485,7 @@ struct Viewport {
     exec_epoch: u64,
     hovered_action_index: Option<usize>,
     activity_epoch: u64,
+    selection_epoch: u64,
     top: usize,
     total: usize,
     height: usize,
@@ -1320,6 +1529,7 @@ impl Viewport {
         other.exec_epoch == self.exec_epoch
             && other.hovered_action_index == self.hovered_action_index
             && other.activity_epoch == self.activity_epoch
+            && other.selection_epoch == self.selection_epoch
             && other.height == self.height
             && other.gutter == self.gutter
             && other.total == self.total
@@ -1455,7 +1665,7 @@ impl Viewport {
         history: &History,
         chat: &Chat,
         (frame, links): (&mut String, &mut Vec<LinkHit>),
-        shimmer: shimmer::ShimmerFrame,
+        (shimmer, selection): (shimmer::ShimmerFrame, Option<&selection::Selection>),
     ) {
         if self.only_animated_changed(previous) {
             self.draw_animated_rows(
@@ -1584,8 +1794,8 @@ impl Viewport {
                         gutter,
                         copy_col.filter(|_| self.hovered_action_index == Some(index)),
                     ),
-                    pending,
-                    shimmer,
+                    (pending, shimmer),
+                    (selection, false),
                 );
                 if let Some(col) = copy_col
                     && history.copy_row(chat, id, start, row)
@@ -1609,7 +1819,164 @@ impl Viewport {
     }
 }
 
+fn draw_selected_doc(
+    frame: &mut String,
+    links: &mut Vec<LinkHit>,
+    doc: Option<&Document>,
+    (row, col, base): (usize, usize, &str),
+    text: &str,
+    offset: usize,
+    sel: Option<(Range<usize>, &str)>,
+) {
+    if let Some((range, sel_style)) = sel {
+        let start = selection::clamp_char_boundary(text, range.start);
+        let end = selection::clamp_char_boundary(text, range.end);
+        if start < end {
+            if start > 0 {
+                let before = &text[..start];
+                if let Some(doc) = doc {
+                    doc.draw(frame, before, offset, base);
+                    push_document_links(links, doc, row, col, before, offset);
+                } else {
+                    frame.push_str(before);
+                }
+            }
+            write!(frame, "{sel_style}{}{RESET}{base}", &text[start..end]).unwrap();
+            if end < text.len() {
+                let after = &text[end..];
+                let after_col = col + text[..end].width();
+                if let Some(doc) = doc {
+                    doc.draw(frame, after, offset + end, base);
+                    push_document_links(links, doc, row, after_col, after, offset + end);
+                } else {
+                    frame.push_str(after);
+                }
+            }
+            return;
+        }
+    }
+    if let Some(doc) = doc {
+        doc.draw(frame, text, offset, base);
+        push_document_links(links, doc, row, col, text, offset);
+    } else {
+        frame.push_str(text);
+    }
+}
+
+fn draw_selected_linked_text<'a>(
+    frame: &mut String,
+    links: &mut Vec<LinkHit>,
+    (row, col, base): (usize, usize, &str),
+    (text, offset): (&str, usize),
+    images: impl Iterator<Item = (&'a Range<usize>, &'a Path)>,
+    document: Option<&Document>,
+    sel: Option<(Range<usize>, &str)>,
+) {
+    if let Some((range, sel_style)) = sel {
+        let start = selection::clamp_char_boundary(text, range.start);
+        let end = selection::clamp_char_boundary(text, range.end);
+        if start < end {
+            let collected: Vec<(&'a Range<usize>, &'a Path)> = images.collect();
+            if start > 0 {
+                linked_text(
+                    frame,
+                    links,
+                    (row, col, base),
+                    &text[..start],
+                    offset,
+                    collected.iter().copied(),
+                    document,
+                );
+            }
+            write!(frame, "{sel_style}{}{RESET}{base}", &text[start..end]).unwrap();
+            if end < text.len() {
+                let after_col = col + text[..end].width();
+                linked_text(
+                    frame,
+                    links,
+                    (row, after_col, base),
+                    &text[end..],
+                    offset + end,
+                    collected.into_iter(),
+                    document,
+                );
+            }
+            return;
+        }
+    }
+    linked_text(
+        frame,
+        links,
+        (row, col, base),
+        text,
+        offset,
+        images,
+        document,
+    );
+}
+
 impl History {
+    fn entry_selection_span(
+        &self,
+        chat: &Chat,
+        index: usize,
+        row: usize,
+        gutter: usize,
+        agent: bool,
+    ) -> Option<selection::RowSpan> {
+        let (id, start) = self.start(index);
+        if start == usize::MAX {
+            return None;
+        }
+        let offset = start.saturating_sub(usize::from(self.padded));
+        if chat.activities.contains_key(&id) {
+            if self.padded && start == 0 {
+                return None;
+            }
+            let layout = self.activity.get(&id)?;
+            if let activity::Row::Panel(panel_row) = *layout.rows.get(offset)? {
+                let (_, action_idx) = self.inspector.selected_key()?;
+                let region = if agent {
+                    selection::RegionId::AgentInspector(id, action_idx)
+                } else {
+                    selection::RegionId::Inspector(id, action_idx)
+                };
+                return self.inspector.row_span(region, panel_row, row, gutter);
+            }
+            return None;
+        }
+        let (mark, text) = self.line(chat, index);
+        if self.padded && has_padding(chat.messages[id].0) && start == 0 {
+            return None;
+        }
+        let text = text.trim_end_matches(' ');
+        if text.is_empty() && !matches!(mark, '›' | '●' | '!' | '·') {
+            return None;
+        }
+        let doc = self.documents.get(&id);
+        let indent = doc
+            .and_then(|d| d.indents.get(&offset))
+            .copied()
+            .unwrap_or(0);
+        let region = if agent {
+            selection::RegionId::AgentMessage(id)
+        } else {
+            selection::RegionId::Message(id)
+        };
+        let col_start = gutter + TEXT_COL + indent;
+        Some(selection::RowSpan {
+            region,
+            screen_row: row,
+            box_left: gutter + TEXT_COL,
+            col_start,
+            col_end: gutter + TEXT_COL + self.width,
+            logical_line: 0,
+            byte_start: offset,
+            byte_end: offset + text.len(),
+            text: text.to_owned(),
+        })
+    }
+
     /// Paint one transcript row, independent of the surrounding pane and its scroll region.
     fn draw_entry(
         &self,
@@ -1617,8 +1984,8 @@ impl History {
         index: usize,
         (frame, links): (&mut String, &mut Vec<LinkHit>),
         (row, gutter, copy_col): (usize, usize, Option<usize>),
-        pending: &[crate::chat::Action],
-        shimmer: shimmer::ShimmerFrame,
+        (pending, shimmer): (&[crate::chat::Action], shimmer::ShimmerFrame),
+        (selection, agent): (Option<&selection::Selection>, bool),
     ) {
         let history = self;
         let surface = self.surface.as_deref().unwrap_or(BASE);
@@ -1632,16 +1999,31 @@ impl History {
             .copied()
             .unwrap_or(0);
         let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
+        let sel_style = selection::selection_style(shimmer.style);
         if let Some(group) = chat.activities.get(&id) {
             if mark == '◆' {
                 let layout = &history.activity[&id];
                 match layout.rows[offset] {
-                    activity::Row::Panel(line) => history.inspector.draw(
-                        frame,
-                        line,
-                        shimmer.style,
-                        layout.has_later_action(offset),
-                    ),
+                    activity::Row::Panel(line) => {
+                        let panel_sel = selection.and_then(|s| {
+                            let (_, action_idx) = history.inspector.selected_key()?;
+                            let region = if agent {
+                                selection::RegionId::AgentInspector(id, action_idx)
+                            } else {
+                                selection::RegionId::Inspector(id, action_idx)
+                            };
+                            let span = history.inspector.row_span(region, line, row, gutter)?;
+                            s.row_slice(region, span.logical_line, span.byte_start, span.byte_end)
+                                .map(|range| (range, sel_style))
+                        });
+                        history.inspector.draw(
+                            frame,
+                            line,
+                            shimmer.style,
+                            layout.has_later_action(offset),
+                            panel_sel,
+                        );
+                    }
                     activity::Row::Action(index) => {
                         let action = group.actions.get(index);
                         let key = (id, index);
@@ -1678,16 +2060,24 @@ impl History {
             } else {
                 frame.push_str("   ");
             }
-
+            let msg_region = if agent {
+                selection::RegionId::AgentMessage(id)
+            } else {
+                selection::RegionId::Message(id)
+            };
+            let msg_sel = selection.and_then(|s| {
+                s.row_slice(msg_region, 0, offset, offset + text.len())
+                    .map(|r| (r, sel_style))
+            });
             frame.extend(std::iter::repeat_n(' ', indent));
-            linked_text(
+            draw_selected_linked_text(
                 frame,
                 links,
                 (row, gutter + TEXT_COL + indent, surface),
-                text,
-                offset,
+                (text, offset),
                 chat.images(Some(id)),
                 doc,
+                msg_sel,
             );
             frame.push_str(RESET);
         } else {
@@ -1699,13 +2089,17 @@ impl History {
             };
             write!(frame, " {color}{mark}{BASE} ").unwrap();
             frame.extend(std::iter::repeat_n(' ', indent));
-            if let Some(doc) = doc {
-                let start = gutter + TEXT_COL + indent;
-                doc.draw(frame, text, offset, BASE);
-                push_document_links(links, doc, row, start, text, offset);
+            let msg_region = if agent {
+                selection::RegionId::AgentMessage(id)
             } else {
-                frame.push_str(text)
-            }
+                selection::RegionId::Message(id)
+            };
+            let msg_sel = selection.and_then(|s| {
+                s.row_slice(msg_region, 0, offset, offset + text.len())
+                    .map(|r| (r, sel_style))
+            });
+            let start = gutter + TEXT_COL + indent;
+            draw_selected_doc(frame, links, doc, (row, start, BASE), text, offset, msg_sel);
         }
     }
 }
@@ -1807,6 +2201,18 @@ pub struct Renderer {
     /// Context window the last footer was built from. A live reconfigure can
     /// change only this, and the `ctx %` item must not stay stale.
     context_window: Option<u64>,
+    selection: Option<selection::Selection>,
+    selection_epoch: u64,
+    selection_map: selection::SelectionMap,
+    consumed_presses: Vec<(usize, usize)>,
+    pub selection_feedback: Option<bool>,
+    rendered_selection_feedback: Option<bool>,
+    footer_selection_epoch: u64,
+    footer_rows: Vec<selection::RowSpan>,
+    footer_lines_text: Vec<String>,
+    agent_header_text: String,
+    agent_input_text: String,
+    bg_detail_cache: workspace::BackgroundSelectionCache,
 }
 
 fn draw_steers(frame: &mut String, chat: &Chat, top: usize, height: usize, cols: usize) {
@@ -2103,6 +2509,272 @@ impl Renderer {
         })
     }
 
+    pub fn selection_input(&mut self, chat: &mut Chat, external_consumed: bool) -> Option<String> {
+        let consumed = std::mem::take(&mut self.consumed_presses);
+        let events = std::mem::take(&mut chat.selection_events);
+        if events.is_empty() {
+            return None;
+        }
+        let mut copied = None;
+        let bg_open = chat
+            .workspace
+            .as_ref()
+            .is_some_and(|pane| pane.background.detail.is_some());
+        let in_agents = chat.panel.is_some();
+        for event in events {
+            match event {
+                crate::chat::SelectionEvent::Clear => {
+                    if self.selection.take().is_some() {
+                        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+                    }
+                }
+                crate::chat::SelectionEvent::Press { col, row } => {
+                    let prev_dragged = self.selection.is_some_and(|s| s.dragged);
+                    if external_consumed || consumed.contains(&(col, row)) {
+                        if self.selection.take().is_some() && prev_dragged {
+                            self.selection_epoch = self.selection_epoch.wrapping_add(1);
+                        }
+                        continue;
+                    }
+                    if !bg_open && !in_agents {
+                        let composer_area = &chat.composer.area;
+                        let in_draft = composer_area.contains(&row);
+                        let bar_col = if in_draft {
+                            chat.composer.width + TEXT_COL + chat.composer.inset
+                        } else {
+                            history_scrollbar_column(self.size.0, self.viewport.gutter)
+                        };
+                        if col == bar_col
+                            && (in_draft && chat.composer.max_top > 0
+                                || row < self.viewport.height
+                                    && self.viewport.total > self.viewport.height)
+                        {
+                            if self.selection.take().is_some() && prev_dragged {
+                                self.selection_epoch = self.selection_epoch.wrapping_add(1);
+                            }
+                            continue;
+                        }
+                        if self.link_at(col, row).is_some() {
+                            if self.selection.take().is_some() && prev_dragged {
+                                self.selection_epoch = self.selection_epoch.wrapping_add(1);
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some((region, pos)) = self.selection_map.hit(col, row) {
+                        self.selection = Some(selection::Selection::start(region, pos, (col, row)));
+                        if prev_dragged {
+                            self.selection_epoch = self.selection_epoch.wrapping_add(1);
+                        }
+                    } else if self.selection.take().is_some() && prev_dragged {
+                        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+                    }
+                }
+                crate::chat::SelectionEvent::Drag { col, row } => {
+                    if self.history.grab.is_some() {
+                        continue;
+                    }
+                    let Some(sel) = &mut self.selection else {
+                        continue;
+                    };
+                    if !sel.active {
+                        continue;
+                    }
+                    if sel.region == selection::RegionId::BackgroundOutput
+                        && let Some(detail) = chat
+                            .workspace
+                            .as_mut()
+                            .and_then(|pane| pane.background.detail.as_mut())
+                    {
+                        detail.follow = false;
+                    }
+                    let Some(clamped) = self.selection_map.clamp(sel.region, col, row) else {
+                        continue;
+                    };
+                    if !sel.dragged && (col, row) != sel.press_cell {
+                        sel.dragged = true;
+                        sel.head = clamped;
+                        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+                    } else if sel.dragged && sel.head != clamped {
+                        sel.head = clamped;
+                        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+                    }
+                }
+                crate::chat::SelectionEvent::Release { col, row } => {
+                    let Some(mut sel) = self.selection else {
+                        continue;
+                    };
+                    if !sel.active {
+                        continue;
+                    }
+                    sel.active = false;
+                    if !sel.dragged
+                        && (col, row) != sel.press_cell
+                        && let Some(clamped) = self.selection_map.clamp(sel.region, col, row)
+                    {
+                        sel.dragged = true;
+                        sel.head = clamped;
+                    } else if sel.dragged
+                        && let Some(clamped) = self.selection_map.clamp(sel.region, col, row)
+                    {
+                        sel.head = clamped;
+                    }
+                    if sel.dragged {
+                        let text = self.extract_selection_text(chat, sel);
+                        if !text.is_empty() {
+                            self.selection = Some(sel);
+                            copied = Some(text);
+                        } else {
+                            self.selection = None;
+                        }
+                        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+                    } else {
+                        self.selection = None;
+                    }
+                }
+            }
+        }
+        copied
+    }
+
+    fn extract_selection_text(&self, chat: &Chat, sel: selection::Selection) -> String {
+        let (lo, hi) = sel.bounds();
+        let slice_single = |text: &str| {
+            let a = selection::clamp_char_boundary(text, lo.start);
+            let b = selection::clamp_char_boundary(text, hi.end);
+            if a < b {
+                text[a..b].to_owned()
+            } else {
+                String::new()
+            }
+        };
+        let slice_lines = |lines: &[String], skip_empty: bool| {
+            if lines.is_empty() {
+                return String::new();
+            }
+            let start = lo.line.min(lines.len() - 1);
+            let end = hi.line.min(lines.len() - 1);
+            let mut out = Vec::new();
+            for (offset, line) in lines[start..=end].iter().enumerate() {
+                let line_idx = start + offset;
+                if skip_empty && line.is_empty() {
+                    continue;
+                }
+                let a = if line_idx == lo.line {
+                    selection::clamp_char_boundary(line, lo.start)
+                } else {
+                    0
+                };
+                let b = if line_idx == hi.line {
+                    selection::clamp_char_boundary(line, hi.end)
+                } else {
+                    line.len()
+                };
+                if a <= b {
+                    out.push(line[a..b].to_owned());
+                }
+            }
+            out.join("\n")
+        };
+        match sel.region {
+            selection::RegionId::Composer => chat.copy_draft_range(lo.start..hi.end),
+            selection::RegionId::Message(id) => {
+                let Some((_, raw)) = chat.messages.get(id) else {
+                    return String::new();
+                };
+                let text = self
+                    .history
+                    .documents
+                    .get(&id)
+                    .map_or(raw.as_str(), |d| d.text.as_str());
+                slice_single(text)
+            }
+            selection::RegionId::Inspector(id, idx) => {
+                if self.history.inspector.selected_key() != Some((id, idx)) {
+                    return String::new();
+                }
+                self.history.inspector.extract_text(lo, hi)
+            }
+            selection::RegionId::Footer => slice_lines(&self.footer_lines_text, false),
+            selection::RegionId::AgentHeader => slice_single(&self.agent_header_text),
+            selection::RegionId::AgentMessage(id) => {
+                let Some(transcript) = &self.agent_transcript else {
+                    return String::new();
+                };
+                let Some((_, raw)) = transcript.chat.messages.get(id) else {
+                    return String::new();
+                };
+                let text = transcript
+                    .renderer
+                    .history
+                    .documents
+                    .get(&id)
+                    .map_or(raw.as_str(), |d| d.text.as_str());
+                slice_single(text)
+            }
+            selection::RegionId::AgentInspector(id, idx) => {
+                let Some(transcript) = &self.agent_transcript else {
+                    return String::new();
+                };
+                if transcript.renderer.history.inspector.selected_key() != Some((id, idx)) {
+                    return String::new();
+                }
+                transcript.renderer.history.inspector.extract_text(lo, hi)
+            }
+            selection::RegionId::AgentInput => slice_single(&self.agent_input_text),
+            selection::RegionId::BackgroundHeader => {
+                slice_lines(&self.bg_detail_cache.header_lines, true)
+            }
+            selection::RegionId::BackgroundOutput => {
+                let cache = &self.bg_detail_cache;
+                let cache_end = cache.output_top + cache.output_lines.len();
+                let lines = if lo.line >= cache.output_top && hi.line < cache_end {
+                    let s = lo.line - cache.output_top;
+                    let e = hi.line - cache.output_top;
+                    cache.output_lines[s..=e].to_vec()
+                } else if let Some(cmd_id) = &cache.command_id {
+                    let count = hi.line.saturating_sub(lo.line) + 1;
+                    match chat.command_registry.page(
+                        crate::team::ROOT_NAME,
+                        cmd_id,
+                        Some(lo.line),
+                        count,
+                    ) {
+                        Ok(page) => page
+                            .lines
+                            .into_iter()
+                            .map(|l| clean(&crate::team::strip_ansi(&l)).replace('\n', " "))
+                            .collect(),
+                        Err(_) => return String::new(),
+                    }
+                } else {
+                    return String::new();
+                };
+                if lines.is_empty() {
+                    return String::new();
+                }
+                let mut out = Vec::new();
+                let last_idx = lines.len() - 1;
+                for (i, line) in lines.iter().enumerate() {
+                    let a = if i == 0 {
+                        selection::clamp_char_boundary(line, lo.start)
+                    } else {
+                        0
+                    };
+                    let b = if i == last_idx {
+                        selection::clamp_char_boundary(line, hi.end)
+                    } else {
+                        line.len()
+                    };
+                    if a <= b {
+                        out.push(line[a..b].to_owned());
+                    }
+                }
+                out.join("\n")
+            }
+        }
+    }
+
     pub fn link_at(&self, col: usize, row: usize) -> Option<&LinkTarget> {
         self.links
             .iter()
@@ -2164,12 +2836,20 @@ impl Renderer {
             let rows = if previous_layout == base {
                 None
             } else {
+                let mut scratch_map = selection::SelectionMap::default();
+                let mut scratch_cache = workspace::BackgroundSelectionCache::default();
                 Some(workspace::rows(
                     chat,
                     &mut pane,
                     self.shimmer_style,
                     self.workspace.background,
                     &[],
+                    workspace::BackgroundSelectionContext {
+                        selection: None,
+                        feedback: None,
+                        map: &mut scratch_map,
+                        cache: &mut scratch_cache,
+                    },
                 ))
             };
             self.workspace.capture(base, &self.frame, rows.as_deref());
@@ -2182,6 +2862,13 @@ impl Renderer {
         } else {
             self.frame.clear();
             self.links.clear();
+            if chat
+                .workspace
+                .as_ref()
+                .is_some_and(|pane| pane.background.detail.is_none())
+            {
+                self.selection_map.clear();
+            }
         }
         let mut pane = chat.workspace.take().unwrap();
         let rows = workspace::rows(
@@ -2190,7 +2877,19 @@ impl Renderer {
             self.shimmer_style,
             self.workspace.background,
             &self.workspace.backdrop,
+            workspace::BackgroundSelectionContext {
+                selection: self.selection.as_ref(),
+                feedback: self.selection_feedback,
+                map: &mut self.selection_map,
+                cache: &mut self.bg_detail_cache,
+            },
         );
+        if let Some(sel) = self.selection
+            && !self.selection_map.contains_region(sel.region)
+        {
+            self.selection = None;
+            self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        }
         self.workspace
             .draw(&self.frame, rows, changed, pane.focused);
         chat.workspace = Some(pane);
@@ -2219,6 +2918,7 @@ impl Renderer {
                 .history
                 .surface
                 .clone_from(&self.history.surface);
+            self.selection_map.clear();
             let next = agents::draw(
                 chat,
                 cols,
@@ -2228,7 +2928,20 @@ impl Renderer {
                     tick: self.shimmer_tick,
                     style: self.shimmer_style,
                 },
+                agents::AgentSelectionContext {
+                    selection: self.selection.as_ref(),
+                    feedback: self.selection_feedback,
+                    map: &mut self.selection_map,
+                    header_text: &mut self.agent_header_text,
+                    input_text: &mut self.agent_input_text,
+                },
             );
+            if let Some(sel) = self.selection
+                && !self.selection_map.contains_region(sel.region)
+            {
+                self.selection = None;
+                self.selection_epoch = self.selection_epoch.wrapping_add(1);
+            }
             next.paint(frame, self.agents_frame.as_ref().filter(|_| !resized));
             self.agents_frame = Some(next);
             return frame;
@@ -2238,6 +2951,8 @@ impl Renderer {
             self.agents_frame = None;
             self.chrome = None;
             self.links.clear();
+            self.selection = None;
+            self.selection_map.clear();
             let mut next = String::new();
             resume::draw(&mut next, chat, cols, rows);
             if !resized && self.resume_frame.as_deref() == Some(next.as_str()) {
@@ -2289,7 +3004,8 @@ impl Renderer {
             || self.totals != totals
             || self.effort != chat.effort
             || self.status != chat.status
-            || self.context_window != chat.context_window;
+            || self.context_window != chat.context_window
+            || self.footer_selection_epoch != self.selection_epoch;
         if let Some(picker) = &mut chat.picker {
             if frame.is_empty() {
                 frame.push_str("\x1b[?25l");
@@ -2349,6 +3065,11 @@ impl Renderer {
         let stats_row = bottom_row + field_pad + spacer;
         let composer = &mut chat.composer;
         composer.area = divider..divider + height;
+        composer.footer_area = if !choices_open && self.footer_lines > 0 {
+            stats_row - 1..stats_row - 1 + self.footer_lines
+        } else {
+            0..0
+        };
         composer.padding = pad;
         composer.max_top = match panel_height {
             Some(desired) => desired.saturating_sub(height),
@@ -2446,6 +3167,7 @@ impl Renderer {
             exec_epoch: self.history.inspector.epoch,
             hovered_action_index: None,
             activity_epoch: self.history.activity_epoch,
+            selection_epoch: self.selection_epoch,
             top,
             total,
             height: visible,
@@ -2460,6 +3182,49 @@ impl Renderer {
         };
         viewport.hovered_action_index =
             viewport.activity_under_pointer(chat, &self.history, cols, chat_pointer(chat));
+        let sel_style = selection::selection_style(self.shimmer_style);
+        let blank = viewport.height.saturating_sub(viewport.total);
+        self.selection_map
+            .retain_not(|s| s.region != selection::RegionId::Footer);
+        for row in blank..viewport.height {
+            let index = viewport.top + row - blank;
+            if self.history.virtual_row(chat, index).is_some() {
+                continue;
+            }
+            if let Some(span) =
+                self.history
+                    .entry_selection_span(chat, index, row, chat_gutter, false)
+            {
+                self.selection_map.push(span);
+            }
+        }
+        if editing && !chat.draft.is_empty() {
+            for i in first..first + height {
+                let end = draft.get(i + 1).copied().unwrap_or(chat.draft.len());
+                let drawn = chat.draft[draft[i]..end].trim_end_matches('\n');
+                if !drawn.is_empty() {
+                    self.selection_map.push(selection::RowSpan {
+                        region: selection::RegionId::Composer,
+                        screen_row: divider + i - first,
+                        box_left: text_col,
+                        col_start: text_col,
+                        col_end: text_col + draft_width,
+                        logical_line: 0,
+                        byte_start: draft[i],
+                        byte_end: draft[i] + drawn.len(),
+                        text: drawn.to_owned(),
+                    });
+                }
+            }
+        }
+        if let Some(sel) = self.selection
+            && sel.region != selection::RegionId::Footer
+            && !self.selection_map.contains_region(sel.region)
+        {
+            self.selection = None;
+            self.selection_epoch = self.selection_epoch.wrapping_add(1);
+            viewport.selection_epoch = self.selection_epoch;
+        }
         let shimmer = shimmer::ShimmerFrame {
             tick: self.shimmer_tick,
             style: self.shimmer_style,
@@ -2472,6 +3237,7 @@ impl Renderer {
         };
         let selected_suggestion = chat.selected_suggestion();
         if !footer_dirty
+            && self.rendered_selection_feedback == self.selection_feedback
             && !choices_open
             && !mention_active
             && panel_height.is_none()
@@ -2525,7 +3291,7 @@ impl Renderer {
                 &self.history,
                 chat,
                 (frame, &mut self.links),
-                shimmer,
+                (shimmer, self.selection.as_ref()),
             );
             if viewport.total == 0 && chat.messages.is_empty() {
                 let accent = match shimmer.style.level {
@@ -2547,9 +3313,14 @@ impl Renderer {
         }
         let composer_surface = self.composer_surface.as_deref().unwrap_or(BASE);
         let surface = if choices_open { BASE } else { composer_surface };
-        if layout_changed || self.hidden != hidden || self.background_hint != hint {
+        if layout_changed
+            || self.hidden != hidden
+            || self.background_hint != hint
+            || self.rendered_selection_feedback != self.selection_feedback
+        {
             self.hidden = hidden;
             self.background_hint = hint;
+            self.rendered_selection_feedback = self.selection_feedback;
             if pad > 0 {
                 let gap_row = divider - field_pad;
                 write!(frame, "\x1b[{gap_row};1H{BASE}\x1b[K{RESET}").unwrap();
@@ -2560,6 +3331,22 @@ impl Renderer {
                         ACCENT
                     };
                     write!(frame, "\x1b[{}G{color}{hint}{RESET}", gutter + 2).unwrap();
+                }
+                if let Some(ok) = self.selection_feedback {
+                    let (badge, badge_color) = if ok {
+                        ("✓ Copied", "\x1b[32m")
+                    } else {
+                        ("× Copy failed", "\x1b[31m")
+                    };
+                    let used_left = if hint.is_empty() {
+                        gutter + 1
+                    } else {
+                        gutter + 1 + hint.width() + 2
+                    };
+                    let badge_col = cols.saturating_sub(gutter + badge.width());
+                    if badge_col > used_left {
+                        write!(frame, "\x1b[{badge_col}G{badge_color}{badge}{RESET}").unwrap();
+                    }
                 }
             }
             if field_pad > 0 {
@@ -2613,7 +3400,25 @@ impl Renderer {
             chat.mention.set_panel_view(None);
         }
         if !choices_open && self.footer_lines > 0 && (footer_dirty || layout_changed) {
-            draw_stats(frame, chat, cols, stats_row, self.footer_lines);
+            self.footer_selection_epoch = self.selection_epoch;
+            draw_stats(
+                frame,
+                chat,
+                cols,
+                (stats_row, self.footer_lines),
+                self.selection.as_ref().map(|s| (s, sel_style)),
+                (&mut self.footer_rows, &mut self.footer_lines_text),
+            );
+            self.selection_map
+                .retain_not(|s| s.region == selection::RegionId::Footer);
+            for span in &self.footer_rows {
+                self.selection_map.push(span.clone());
+            }
+        } else if choices_open || self.footer_lines == 0 {
+            self.footer_rows.clear();
+            self.footer_lines_text.clear();
+            self.selection_map
+                .retain_not(|s| s.region == selection::RegionId::Footer);
         }
         if let Some(panel) = &mut chat.composer_panel {
             self.chrome = None;
@@ -2710,26 +3515,101 @@ impl Renderer {
                     && token.start < draft[i] + text.len()
                     && token.end > draft[i]
                 {
-                    let start = token.start.saturating_sub(draft[i]);
                     consumed = (token.end - draft[i]).min(text.len());
-                    frame.push_str(&text[..start]);
-                    frame.push_str(COMMAND);
-                    frame.push_str(&text[start..consumed]);
-                    frame.push_str(surface);
                 }
-                linked_text(
-                    frame,
-                    &mut self.links,
-                    (
-                        divider + i - first,
-                        text_col + text[..consumed].width(),
-                        surface,
-                    ),
-                    &text[consumed..],
-                    draft[i] + consumed,
-                    chat.images(None),
-                    None,
-                );
+                let composer_sel = self.selection.as_ref().and_then(|s| {
+                    s.row_slice(
+                        selection::RegionId::Composer,
+                        0,
+                        draft[i],
+                        draft[i] + text.len(),
+                    )
+                });
+                let images: Vec<(&Range<usize>, &Path)> = if composer_sel.is_some() {
+                    chat.images(None).collect()
+                } else {
+                    Vec::new()
+                };
+                if let Some(sel_range) = composer_sel {
+                    let s = selection::clamp_char_boundary(text, sel_range.start);
+                    let e = selection::clamp_char_boundary(text, sel_range.end);
+                    let cmd_start = command
+                        .as_ref()
+                        .map_or(0, |token| token.start.saturating_sub(draft[i]));
+                    let draw_slice =
+                        |frame: &mut String, links: &mut Vec<LinkHit>, slice: Range<usize>| {
+                            if slice.is_empty() {
+                                return;
+                            }
+                            let slice_col = text_col + text[..slice.start].width();
+                            if slice.start < consumed {
+                                let cmd_seg_end = consumed.min(slice.end);
+                                if slice.start < cmd_start {
+                                    let pre_end = cmd_start.min(cmd_seg_end);
+                                    frame.push_str(&text[slice.start..pre_end]);
+                                    if pre_end < cmd_seg_end {
+                                        frame.push_str(COMMAND);
+                                        frame.push_str(&text[pre_end..cmd_seg_end]);
+                                        frame.push_str(surface);
+                                    }
+                                } else {
+                                    frame.push_str(COMMAND);
+                                    frame.push_str(&text[slice.start..cmd_seg_end]);
+                                    frame.push_str(surface);
+                                }
+                                if cmd_seg_end < slice.end {
+                                    let rest_col = text_col + text[..cmd_seg_end].width();
+                                    linked_text(
+                                        frame,
+                                        links,
+                                        (divider + i - first, rest_col, surface),
+                                        &text[cmd_seg_end..slice.end],
+                                        draft[i] + cmd_seg_end,
+                                        images.iter().copied(),
+                                        None,
+                                    );
+                                }
+                            } else {
+                                linked_text(
+                                    frame,
+                                    links,
+                                    (divider + i - first, slice_col, surface),
+                                    &text[slice.clone()],
+                                    draft[i] + slice.start,
+                                    images.iter().copied(),
+                                    None,
+                                );
+                            }
+                        };
+                    draw_slice(frame, &mut self.links, 0..s);
+                    if s < e {
+                        write!(frame, "{sel_style}{}{RESET}{surface}", &text[s..e]).unwrap();
+                    }
+                    draw_slice(frame, &mut self.links, e..text.len());
+                } else {
+                    if let Some(token) = &command
+                        && consumed > 0
+                    {
+                        let start = token.start.saturating_sub(draft[i]);
+                        frame.push_str(&text[..start]);
+                        frame.push_str(COMMAND);
+                        frame.push_str(&text[start..consumed]);
+                        frame.push_str(surface);
+                    }
+                    linked_text(
+                        frame,
+                        &mut self.links,
+                        (
+                            divider + i - first,
+                            text_col + text[..consumed].width(),
+                            surface,
+                        ),
+                        &text[consumed..],
+                        draft[i] + consumed,
+                        chat.images(None),
+                        None,
+                    );
+                }
             }
             if inline.is_none() && draft.len() == 1 {
                 let room = draft_width.saturating_sub(occupied + 3);
@@ -7201,5 +8081,175 @@ mod tests {
         let mut fresh = Renderer::default();
         let _ = fresh.render(&mut after_act, size);
         assert_eq!(ar.history.extra, fresh.history.extra);
+    }
+
+    fn drag_select(
+        r: &mut Renderer,
+        chat: &mut Chat,
+        from: (usize, usize),
+        to: (usize, usize),
+    ) -> Option<String> {
+        chat.input(
+            format!(
+                "\x1b[<0;{};{}M\x1b[<32;{};{}M\x1b[<0;{};{}m",
+                from.0,
+                from.1 + 1,
+                to.0,
+                to.1 + 1,
+                to.0,
+                to.1 + 1
+            )
+            .as_bytes(),
+        );
+        let exec_copy = r.exec_input(chat);
+        let message = r.copy_target(chat);
+        let command = chat
+            .workspace
+            .as_mut()
+            .and_then(|p| p.background.detail.as_mut())
+            .and_then(|d| std::mem::take(&mut d.copy_requested).then(|| d.command.clone()));
+        assert!(exec_copy.is_none() && message.is_none() && command.is_none());
+        r.selection_input(chat, false)
+    }
+
+    #[test]
+    fn composer_selection_is_bounded_and_click_still_moves_caret() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        let size = (30, 20);
+        chat.input(b"alpha beta gamma\nsecond");
+        r.render(&mut chat, size);
+        let top = chat.composer.area.start;
+        let text_col = TEXT_COL + chat.composer.inset;
+
+        // Click without drag moves caret and copies nothing.
+        chat.input(
+            format!(
+                "\x1b[<0;{text_col};{}M\x1b[<0;{text_col};{}m",
+                top + 1,
+                top + 1
+            )
+            .as_bytes(),
+        );
+        assert!(r.selection_input(&mut chat, false).is_none());
+        assert_eq!(chat.cursor, 0);
+
+        // Dragging above composer clamps strictly to start of composer draft (cell-inclusive).
+        let text = drag_select(&mut r, &mut chat, (text_col + 5, top + 1), (1, 0));
+        assert_eq!(text.as_deref(), Some("alpha beta gamma\nsecond"));
+        let sel_style = selection::selection_style(r.shimmer_style);
+        let highlighted = r.render(&mut chat, size);
+        assert!(highlighted.contains(sel_style));
+
+        // Typing clears the active selection.
+        chat.input(b"!");
+        assert!(r.selection_input(&mut chat, false).is_none());
+        assert!(r.selection.is_none());
+    }
+
+    #[test]
+    fn message_selection_is_bounded_per_bubble_and_preserves_copy_icon() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        let size = (44, 24);
+        chat.messages.push(('›', "user prompt".into()));
+        chat.messages.push((
+            '●',
+            "first answer sentence that wraps across lines cleanly".into(),
+        ));
+        chat.messages.push(('●', "second message".into()));
+        r.render(&mut chat, size);
+
+        // Find the first screen row of Message(1) and drag downward into Message(2).
+        let msg1_span = r
+            .selection_map
+            .hit(TEXT_COL + r.viewport.gutter, {
+                (0..r.viewport.height)
+                    .find(|&row| {
+                        matches!(
+                            r.selection_map.hit(TEXT_COL + r.viewport.gutter, row),
+                            Some((selection::RegionId::Message(1), _))
+                        )
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(msg1_span.0, selection::RegionId::Message(1));
+        let msg1_row = (0..r.viewport.height)
+            .find(|&row| {
+                matches!(
+                    r.selection_map.hit(TEXT_COL + r.viewport.gutter, row),
+                    Some((selection::RegionId::Message(1), _))
+                )
+            })
+            .unwrap();
+        let gutter = r.viewport.gutter;
+        let height = r.viewport.height;
+        let sel_style = selection::selection_style(r.shimmer_style);
+        let text = drag_select(
+            &mut r,
+            &mut chat,
+            (TEXT_COL + gutter, msg1_row),
+            (40, height - 1),
+        );
+        assert_eq!(
+            text.as_deref(),
+            Some("first answer sentence that wraps across lines cleanly")
+        );
+        let frame = r.render(&mut chat, size);
+        assert!(frame.contains(sel_style));
+
+        // Copy icon click still resolves copy_target and skips selection.
+        let col = copy_column(size.0 - 2 * r.viewport.gutter).unwrap() + r.viewport.gutter;
+        chat.input(
+            format!(
+                "\x1b[<0;{col};{}M\x1b[<0;{col};{}m",
+                msg1_row + 1,
+                msg1_row + 1
+            )
+            .as_bytes(),
+        );
+        assert_eq!(r.copy_target(&mut chat), Some(1));
+        assert!(r.selection_input(&mut chat, true).is_none());
+    }
+
+    #[test]
+    fn footer_selection_covers_left_right_and_short_terminal() {
+        let mut chat = Chat::default();
+        chat.status = Some("(openai) gpt-5".into());
+        chat.effort = Some("high".into());
+        chat.context_window = Some(200_000);
+        chat.totals.input = Some(1000);
+        chat.totals.output = Some(200);
+        chat.totals.last_input = Some(50_000);
+        let mut r = Renderer::default();
+        let size = (90, 20);
+        r.render(&mut chat, size);
+        let row0 = chat.composer.footer_area.start;
+        let row1 = row0 + 1;
+        assert!(r.selection_map.contains_region(selection::RegionId::Footer));
+
+        // Dragging across both footer lines selects both groups and stays out of composer.
+        let text = drag_select(&mut r, &mut chat, (3, row0), (88, row1));
+        let copied = text.unwrap();
+        assert!(copied.contains("(openai) gpt-5"), "{copied:?}");
+        assert!(
+            copied.contains("ctx ") && copied.contains("25% / 200K"),
+            "{copied:?}"
+        );
+        assert!(copied.contains("1.2K tokens"), "{copied:?}");
+        let sel_style = selection::selection_style(r.shimmer_style);
+        assert!(r.render(&mut chat, size).contains(sel_style));
+
+        // Short terminal where footer sits right beside composer.
+        let short = (60, 8);
+        r.render(&mut chat, short);
+        let footer_row = chat.composer.footer_area.start;
+        assert!(footer_row >= chat.composer.area.end);
+        let short_text = drag_select(&mut r, &mut chat, (3, footer_row), (25, footer_row));
+        assert!(
+            short_text.as_deref().is_some_and(|t| t.contains("gpt-5")),
+            "{short_text:?}"
+        );
     }
 }

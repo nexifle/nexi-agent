@@ -137,11 +137,29 @@ enum Line {
     Divider(&'static str),
 }
 
+struct PanelLine {
+    kind: Line,
+    wrapped: bool,
+}
+
+impl PanelLine {
+    fn new(kind: Line, wrapped: bool) -> Self {
+        Self { kind, wrapped }
+    }
+
+    fn divider(title: &'static str) -> Self {
+        Self {
+            kind: Line::Divider(title),
+            wrapped: false,
+        }
+    }
+}
+
 struct Panel {
     kind: Kind,
     cols: usize,
     available: usize,
-    lines: Vec<Line>,
+    lines: Vec<PanelLine>,
     has_primary: bool,
     has_secondary: bool,
     top: usize,
@@ -185,20 +203,22 @@ fn clipped(action: &Action, exec: &ExecDetail, width: usize) -> bool {
         || activity::action_label(action).width() + 1 + action.target.width() > width
 }
 
-fn push_wrapped(lines: &mut Vec<Line>, safe: &str, width: usize, make: fn(String) -> Line) {
+fn push_wrapped(lines: &mut Vec<PanelLine>, safe: &str, width: usize, make: fn(String) -> Line) {
     for line in safe.lines() {
         let mut start = 0;
+        let mut wrapped = false;
         wrap(line, width, |end| {
             if end > start {
-                lines.push(make(line[start..end].to_owned()));
+                lines.push(PanelLine::new(make(line[start..end].to_owned()), wrapped));
                 start = end;
+                wrapped = true;
             }
         });
-        lines.push(make(line[start..].to_owned()));
+        lines.push(PanelLine::new(make(line[start..].to_owned()), wrapped));
     }
 }
 
-fn add_lines(lines: &mut Vec<Line>, text: &str, width: usize, make: fn(String) -> Line) {
+fn add_lines(lines: &mut Vec<PanelLine>, text: &str, width: usize, make: fn(String) -> Line) {
     let safe = clean(&crate::team::strip_ansi(text));
     push_wrapped(lines, &safe, width, make);
 }
@@ -223,7 +243,7 @@ impl Panel {
                 }
                 if has_secondary {
                     if !lines.is_empty() {
-                        lines.push(Line::Divider(" Output "));
+                        lines.push(PanelLine::divider(" Output "));
                     }
                     add_lines(&mut lines, &exec.output, body_width, Line::Text);
                 }
@@ -249,11 +269,11 @@ impl Panel {
                     }
                 }
                 if has_primary {
-                    lines.push(Line::Divider(" Params "));
+                    lines.push(PanelLine::divider(" Params "));
                     add_lines(&mut lines, &mcp.params, body_width, Line::Text);
                 }
                 if has_secondary {
-                    lines.push(Line::Divider(" Output "));
+                    lines.push(PanelLine::divider(" Output "));
                     add_lines(&mut lines, &mcp.output, body_width, Line::Text);
                 }
             }
@@ -283,7 +303,7 @@ impl Panel {
         if self.kind != Kind::Exec || self.lines.len() != 1 {
             return None;
         }
-        match &self.lines[0] {
+        match &self.lines[0].kind {
             Line::Text(text) if text.width() + 3 <= self.cols - PANEL_INDENT.len() - 6 => {
                 Some(text.as_str())
             }
@@ -333,6 +353,7 @@ impl Panel {
         feedback: Option<(Part, bool)>,
         style: shimmer::ShimmerStyle,
         continues: bool,
+        selection: Option<(Range<usize>, &str)>,
     ) {
         use shimmer::ColorLevel::*;
         let edge = match style.level {
@@ -384,7 +405,20 @@ impl Panel {
                 };
                 let (color, icon) = copy_icon(part);
                 let gap = " ".repeat(inner - text.width() - 3);
-                write!(frame, " {RESET}{text}{gap}{color}{icon} {edge}│{RESET}").unwrap();
+                frame.push(' ');
+                if let Some((range, sel_style)) = selection {
+                    selection::draw_selected_plain(
+                        frame,
+                        text,
+                        RESET,
+                        RESET,
+                        Some(range),
+                        sel_style,
+                    );
+                } else {
+                    write!(frame, "{RESET}{text}").unwrap();
+                }
+                write!(frame, "{gap}{color}{icon} {edge}│{RESET}").unwrap();
                 return;
             }
             let mut next_col = PANEL_INDENT.len() + 2;
@@ -415,7 +449,7 @@ impl Panel {
             write!(frame, "╰{}╯", "─".repeat(inner)).unwrap();
         } else {
             let index = self.top + row - 2;
-            let divider = match &self.lines[index] {
+            let divider = match &self.lines[index].kind {
                 Line::Divider(title) => {
                     let label = prefix(title, inner);
                     write!(frame, "├{label}{}", "─".repeat(inner - label.width())).unwrap();
@@ -424,24 +458,52 @@ impl Panel {
                 Line::Muted(line) => {
                     let text = prefix(line, inner - 2);
                     let gap = " ".repeat(inner - 1 - text.width());
-                    write!(frame, "│ {RESET}{muted}{text}{RESET}{gap}").unwrap();
+                    frame.push_str("│ ");
+                    if let Some((range, sel_style)) = selection {
+                        let normal = if muted.is_empty() { RESET } else { muted };
+                        selection::draw_selected_plain(
+                            frame,
+                            text,
+                            normal,
+                            RESET,
+                            Some(range),
+                            sel_style,
+                        );
+                    } else {
+                        write!(frame, "{RESET}{muted}{text}").unwrap();
+                    }
+                    write!(frame, "{RESET}{gap}").unwrap();
                     false
                 }
                 Line::Added(line) | Line::Removed(line) => {
                     frame.push('│');
-                    diff::draw(
+                    diff::draw_selected(
                         frame,
                         line,
-                        matches!(self.lines[index], Line::Added(_)),
+                        matches!(self.lines[index].kind, Line::Added(_)),
                         inner,
                         style,
+                        selection,
                     );
                     false
                 }
                 Line::Text(line) => {
                     let text = prefix(line, inner - 2);
                     let gap = " ".repeat(inner - 1 - text.width());
-                    write!(frame, "│ {RESET}{text}{gap}").unwrap();
+                    frame.push_str("│ ");
+                    if let Some((range, sel_style)) = selection {
+                        selection::draw_selected_plain(
+                            frame,
+                            text,
+                            RESET,
+                            RESET,
+                            Some(range),
+                            sel_style,
+                        );
+                    } else {
+                        write!(frame, "{RESET}{text}").unwrap();
+                    }
+                    frame.push_str(&gap);
                     false
                 }
             };
@@ -478,6 +540,7 @@ impl Inspector {
         row: usize,
         style: shimmer::ShimmerStyle,
         continues: bool,
+        selection: Option<(Range<usize>, &str)>,
     ) {
         let feedback = self
             .feedback
@@ -486,7 +549,120 @@ impl Inspector {
         self.panel
             .as_ref()
             .unwrap()
-            .draw(frame, row, feedback, style, continues);
+            .draw(frame, row, feedback, style, continues, selection);
+    }
+
+    pub(super) fn row_span(
+        &self,
+        region: selection::RegionId,
+        panel_row: usize,
+        screen_row: usize,
+        gutter: usize,
+    ) -> Option<selection::RowSpan> {
+        let panel = self.panel.as_ref()?;
+        let inner = panel.cols.checked_sub(PANEL_INDENT.len() + 4)?;
+        if panel_row == 1 {
+            let text = panel.compact_text()?;
+            let col_start = gutter + PANEL_INDENT.len() + 3;
+            let col_end = col_start + inner.checked_sub(3)?;
+            return Some(selection::RowSpan {
+                region,
+                screen_row,
+                box_left: col_start,
+                col_start,
+                col_end,
+                logical_line: 0,
+                byte_start: 0,
+                byte_end: text.len(),
+                text: text.to_owned(),
+            });
+        }
+        if panel_row < 2 || panel_row + 1 >= panel.rows() {
+            return None;
+        }
+        let line_idx = panel.top + panel_row - 2;
+        let line = panel.lines.get(line_idx)?;
+        match &line.kind {
+            Line::Divider(_) => None,
+            Line::Text(s) | Line::Muted(s) => {
+                let text_width = inner.checked_sub(2)?;
+                let shown = prefix(s, text_width);
+                let col_start = gutter + PANEL_INDENT.len() + 3;
+                Some(selection::RowSpan {
+                    region,
+                    screen_row,
+                    box_left: col_start,
+                    col_start,
+                    col_end: col_start + text_width,
+                    logical_line: line_idx,
+                    byte_start: 0,
+                    byte_end: shown.len(),
+                    text: shown.to_owned(),
+                })
+            }
+            Line::Added(s) | Line::Removed(s) => {
+                let clipped = s.width() > inner && inner > 0;
+                let shown = prefix(s, inner - usize::from(clipped));
+                let col_start = gutter + PANEL_INDENT.len() + 2;
+                Some(selection::RowSpan {
+                    region,
+                    screen_row,
+                    box_left: col_start,
+                    col_start,
+                    col_end: col_start + inner,
+                    logical_line: line_idx,
+                    byte_start: 0,
+                    byte_end: shown.len(),
+                    text: shown.to_owned(),
+                })
+            }
+        }
+    }
+
+    pub(super) fn extract_text(&self, lo: selection::TextPos, hi: selection::TextPos) -> String {
+        let Some(panel) = &self.panel else {
+            return String::new();
+        };
+        if panel.lines.is_empty() {
+            return String::new();
+        }
+        let start_line = lo.line.min(panel.lines.len() - 1);
+        let end_line = hi.line.min(panel.lines.len() - 1);
+        let mut out = String::new();
+        let mut crossed_divider = false;
+        for (idx, line) in panel.lines[start_line..=end_line].iter().enumerate() {
+            let line_idx = start_line + idx;
+            let text = match &line.kind {
+                Line::Divider(_) => {
+                    crossed_divider = true;
+                    continue;
+                }
+                Line::Text(s) | Line::Muted(s) | Line::Added(s) | Line::Removed(s) => s.as_str(),
+            };
+            let a = if line_idx == lo.line {
+                selection::clamp_char_boundary(text, lo.start)
+            } else {
+                0
+            };
+            let b = if line_idx == hi.line {
+                selection::clamp_char_boundary(text, hi.end)
+            } else {
+                text.len()
+            };
+            if a >= b && line_idx == lo.line && line_idx == hi.line {
+                continue;
+            }
+            if !out.is_empty() && (!line.wrapped || crossed_divider) {
+                out.push('\n');
+            }
+            crossed_divider = false;
+            out.push_str(&text[a..b]);
+        }
+        out
+    }
+
+    pub(super) fn selected_key(&self) -> Option<Key> {
+        self.selected
     }
 
     fn show_inline_copy(&self, key: Key, action: &Action) -> bool {
@@ -737,6 +913,11 @@ impl Renderer {
                 })
                 .collect();
             let request = child.exec_input_at(&mut transcript.chat, Instant::now());
+            for (local_col, local_row) in child.consumed_presses.drain(..) {
+                let col = local_col.saturating_sub(1) + transcript.x;
+                let row = local_row + transcript.top;
+                self.consumed_presses.push((col, row));
+            }
             transcript.chat.copy_latest = false;
             for event in transcript.chat.scroll.drain(..) {
                 panel.apply_transcript_scroll(event);
@@ -851,6 +1032,7 @@ impl Renderer {
             now.duration_since(*edge_since.get_or_insert(now)) >= CHAIN_DELAY
         };
         let mut scroll = std::mem::take(&mut chat.scroll);
+        let mut consumed = Vec::new();
         let chat_ref = &*chat;
         scroll.retain(|event| {
             let (col, row, wheel) = match *event {
@@ -874,18 +1056,20 @@ impl Renderer {
             if !(first..view.height).contains(&row) || !(1..cols).contains(&col) {
                 return true;
             }
-            let Some((id, layout, row)) =
+            let Some((id, layout, row_kind)) =
                 self.history.activity_at(chat_ref, view.top + row - first)
             else {
                 return true;
             };
-            match row {
+            match row_kind {
                 activity::Row::Header if wheel.is_none() => {
                     group_toggle = Some((id, Some(!layout.expanded), None));
+                    consumed.push((col + view.gutter, row));
                     false
                 }
                 activity::Row::Earlier(_) if wheel.is_none() => {
                     group_toggle = Some((id, None, Some(!layout.earlier)));
+                    consumed.push((col + view.gutter, row));
                     false
                 }
                 activity::Row::Panel(line)
@@ -901,12 +1085,17 @@ impl Renderer {
                             } else {
                                 Part::Command
                             });
+                            consumed.push((col + view.gutter, row));
                         }
                     } else if line == 1 {
-                        copy = panel
+                        let hit = panel
                             .buttons()
                             .find(|(_, x, text)| (*x - 1..*x + text.width() + 3).contains(&col))
                             .map(|(part, _, _)| part);
+                        if hit.is_some() {
+                            copy = hit;
+                            consumed.push((col + view.gutter, row));
+                        }
                     }
                     false
                 }
@@ -922,12 +1111,13 @@ impl Renderer {
                     };
                     let key = (id, index);
                     if copy_column(cols) == Some(col) {
-                        if matches!(row, activity::Row::Action(_))
+                        if matches!(row_kind, activity::Row::Action(_))
                             && inspector.show_inline_copy(key, action)
                         {
                             inline = Some(key);
                         }
                     } else if copy_column(cols).is_some_and(|x| col.abs_diff(x) == 1) {
+                        consumed.push((col + view.gutter, row));
                         return false;
                     } else {
                         let Some(detail) = detail(action) else {
@@ -941,11 +1131,13 @@ impl Renderer {
                             selected = Some(key);
                         }
                     }
+                    consumed.push((col + view.gutter, row));
                     false
                 }
                 _ => true,
             }
         });
+        self.consumed_presses.extend(consumed);
         chat.scroll = scroll;
         if let Some((id, expanded, earlier)) = group_toggle {
             self.history.set_activity_preference(id, expanded, earlier);
@@ -1169,7 +1361,9 @@ mod tests {
                         kind: Kind::Exec,
                         cols,
                         available: 20,
-                        lines: (0..height).map(|_| Line::Text("世界".into())).collect(),
+                        lines: (0..height)
+                            .map(|_| PanelLine::new(Line::Text("世界".into()), false))
+                            .collect(),
                         has_primary: true,
                         has_secondary: true,
                         top: 0,
@@ -1177,7 +1371,7 @@ mod tests {
                     };
                     for row in 0..panel.rows() {
                         let mut frame = String::new();
-                        panel.draw(&mut frame, row, None, style, false);
+                        panel.draw(&mut frame, row, None, style, false, None);
                         let plain = crate::team::strip_ansi(&frame);
                         assert_eq!(plain.width(), cols - 2);
                         if row == 0 {
@@ -1195,8 +1389,10 @@ mod tests {
 
     #[test]
     fn scrollbar_stays_continuous_across_the_output_divider() {
-        let mut lines: Vec<Line> = (0..16).map(|_| Line::Text(String::new())).collect();
-        lines[4] = Line::Divider(" Output ");
+        let mut lines: Vec<PanelLine> = (0..16)
+            .map(|_| PanelLine::new(Line::Text(String::new()), false))
+            .collect();
+        lines[4] = PanelLine::divider(" Output ");
         let mut panel = Panel {
             kind: Kind::Exec,
             cols: 48,
@@ -1208,12 +1404,12 @@ mod tests {
             height: 8,
         };
         let mut frame = String::new();
-        panel.draw(&mut frame, 6, None, Default::default(), false);
+        panel.draw(&mut frame, 6, None, Default::default(), false, None);
         assert!(frame.ends_with(&format!("┤{RESET}")));
         panel.top = panel.scroll_top(0, 2);
         for (row, stroke) in [(3, "┃"), (4, "┨"), (5, "┃")] {
             frame.clear();
-            panel.draw(&mut frame, row, None, Default::default(), false);
+            panel.draw(&mut frame, row, None, Default::default(), false, None);
             assert!(frame.ends_with(&format!("{ACCENT}{stroke}{RESET}")));
         }
     }
@@ -2108,6 +2304,7 @@ mod tests {
                         ..Default::default()
                     },
                     false,
+                    None,
                 );
                 assert_eq!(crate::team::strip_ansi(&line).width(), chat_cols - 2);
             }
@@ -2258,5 +2455,127 @@ mod tests {
         assert!(r.exec_input(&mut chat).is_none());
         chat.input(b"\x12");
         assert!(r.exec_input(&mut chat).is_none());
+    }
+
+    #[test]
+    fn exec_mcp_and_edit_panel_selections_are_bounded_and_preserve_buttons() {
+        // 1. Exec panel with command + output across divider (multiline command ensures command renders in box).
+        let mut chat = Chat::default();
+        command(&mut chat, "echo first\necho second", "out-one\nout-two");
+        let mut r = Renderer::default();
+        let size = (72, 24);
+        r.render(&mut chat, size);
+        chat.input(b"\x0f");
+        r.exec_input(&mut chat);
+        r.render(&mut chat, size);
+        let first_body_row = find_row(&r, &chat, activity::Row::Panel(2));
+        let last_body_row = find_row(&r, &chat, activity::Row::Panel(6));
+        let col_start = r.viewport.gutter + PANEL_INDENT.len() + 3;
+        chat.input(
+            format!(
+                "\x1b[<0;{col_start};{}M\x1b[<32;70;{}M\x1b[<0;70;{}m",
+                first_body_row + 1,
+                last_body_row + 3,
+                last_body_row + 3
+            )
+            .as_bytes(),
+        );
+        assert!(r.exec_input(&mut chat).is_none());
+        let copied = r.selection_input(&mut chat, false).unwrap();
+        assert_eq!(copied, "echo first\necho second\nout-one\nout-two");
+        let sel_style = selection::selection_style(r.shimmer_style);
+        assert!(r.render(&mut chat, size).contains(sel_style));
+
+        // Toolbar copy button still copies directly and does not trigger selection.
+        let toolbar_row = find_row(&r, &chat, activity::Row::Panel(1));
+        let btn_col = r.viewport.gutter + size.0 - 2 * r.viewport.gutter - 7;
+        chat.input(
+            format!(
+                "\x1b[<0;{btn_col};{}M\x1b[<0;{btn_col};{}m",
+                toolbar_row + 1,
+                toolbar_row + 1
+            )
+            .as_bytes(),
+        );
+        let btn_copy = r.exec_input(&mut chat).unwrap();
+        assert_eq!(btn_copy.text, "out-one\nout-two");
+        assert!(r.selection_input(&mut chat, false).is_none());
+
+        // 2. Edit panel diff line aligns one cell left of Line::Text.
+        let mut edit_chat = Chat::default();
+        let diff = "--- a\n+++ a\n@@ -1 +1 @@\n-old\n+new\n";
+        edit_chat.progress(Progress::Started {
+            name: "edit".into(),
+            target: "a".into(),
+            edit_ops: None,
+        });
+        edit_chat.progress(Progress::EditDiff(diff.into()));
+        edit_chat.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+        let mut er = Renderer::default();
+        er.render(&mut edit_chat, size);
+        edit_chat.input(b"\x0f");
+        er.exec_input(&mut edit_chat);
+        er.render(&mut edit_chat, size);
+        let added_row = find_row(&er, &edit_chat, activity::Row::Panel(6));
+        let diff_col = er.viewport.gutter + PANEL_INDENT.len() + 2;
+        edit_chat.input(
+            format!(
+                "\x1b[<0;{diff_col};{}M\x1b[<32;{};{}M\x1b[<0;{};{}m",
+                added_row + 1,
+                diff_col + 3,
+                added_row + 1,
+                diff_col + 3,
+                added_row + 1
+            )
+            .as_bytes(),
+        );
+        assert!(er.exec_input(&mut edit_chat).is_none());
+        assert_eq!(
+            er.selection_input(&mut edit_chat, false).as_deref(),
+            Some("+new")
+        );
+
+        // 3. MCP panel bounded selection.
+        let mut mcp_chat = Chat::default();
+        mcp_chat.progress(Progress::Started {
+            name: "mcp__docs__search".into(),
+            target: "docs".into(),
+            edit_ops: None,
+        });
+        mcp_chat.progress(Progress::McpDetail(McpDetail {
+            label: Some("Docs Search".into()),
+            params: "{\"q\":\"hi\"}".into(),
+            output: "ok".into(),
+        }));
+        mcp_chat.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+        let mut mr = Renderer::default();
+        mr.render(&mut mcp_chat, size);
+        mcp_chat.input(b"\x0f");
+        mr.exec_input(&mut mcp_chat);
+        mr.render(&mut mcp_chat, size);
+        let label_row = find_row(&mr, &mcp_chat, activity::Row::Panel(2));
+        let mcp_col = mr.viewport.gutter + PANEL_INDENT.len() + 3;
+        mcp_chat.input(
+            format!(
+                "\x1b[<0;{mcp_col};{}M\x1b[<32;70;{}M\x1b[<0;70;{}m",
+                label_row + 1,
+                label_row + 8,
+                label_row + 8
+            )
+            .as_bytes(),
+        );
+        assert!(mr.exec_input(&mut mcp_chat).is_none());
+        assert_eq!(
+            mr.selection_input(&mut mcp_chat, false).as_deref(),
+            Some("Docs Search\n{\"q\":\"hi\"}\nok")
+        );
     }
 }

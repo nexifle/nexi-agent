@@ -924,9 +924,9 @@ impl Chat {
                     ctrl: true,
                 })
             }
-            Some(Scroll::Release) => {
+            Some(Scroll::Release { col, row }) => {
                 let Some(index) = self.mention.take_pressed() else {
-                    return Some(Scroll::Release);
+                    return Some(Scroll::Release { col, row });
                 };
                 let row = mouse.row.checked_sub(header)?;
                 if mouse.button == 0 && self.mention.row_at(mouse.col, row) == Some(index) {
@@ -936,7 +936,7 @@ impl Chat {
                 }
                 None
             }
-            Some(Scroll::Drag(_)) => {
+            Some(Scroll::Drag { .. }) => {
                 if self.mention.pressed().is_some() {
                     None
                 } else {

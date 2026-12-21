@@ -244,14 +244,22 @@ impl Transcript {
     }
 
     /// Return whether any visible row needs another animation frame.
-    pub(super) fn draw(&mut self, rows: &mut Vec<String>, shimmer: shimmer::ShimmerFrame) -> bool {
+    pub(super) fn draw(
+        &mut self,
+        rows: &mut Vec<String>,
+        shimmer: shimmer::ShimmerFrame,
+        selection: Option<&selection::Selection>,
+        selection_map: &mut selection::SelectionMap,
+    ) -> bool {
         let mut animated = false;
         let r = &mut self.renderer;
         let history = &r.history;
         let cols = r.size.0;
+        let sel_style = selection::selection_style(shimmer.style);
         r.links.clear();
         for row in 0..r.viewport.height {
             let index = r.viewport.top + row;
+            let screen_row = self.top + row;
             let (id, offset) = history.start(index);
             // Agent history is unpadded, so the offset indexes the activity directly.
             if let Some(group) = self.chat.activities.get(&id) {
@@ -270,8 +278,37 @@ impl Transcript {
                     '·' => MUTED,
                     _ => ACCENT,
                 };
-                write!(line, " {color}{mark} {text}").unwrap();
+                let region = selection::RegionId::AgentMessage(id);
+                let col_start = x + 3;
+                if !text.is_empty() {
+                    selection_map.push(selection::RowSpan {
+                        region,
+                        screen_row,
+                        box_left: col_start,
+                        col_start,
+                        col_end: col_start + text.width(),
+                        logical_line: 0,
+                        byte_start: offset,
+                        byte_end: offset + text.len(),
+                        text: text.to_owned(),
+                    });
+                }
+                let sel_range =
+                    selection.and_then(|s| s.row_slice(region, 0, offset, offset + text.len()));
+                write!(line, " {color}{mark} ").unwrap();
+                if sel_range.is_some() {
+                    selection::draw_selected_plain(
+                        &mut line, text, color, RESET, sel_range, sel_style,
+                    );
+                } else {
+                    line.push_str(text);
+                }
             } else {
+                if let Some(span) =
+                    history.entry_selection_span(&self.chat, index, screen_row, x - 1, true)
+                {
+                    selection_map.push(span);
+                }
                 if role == '›'
                     && let Some(surface) = &history.surface
                 {
@@ -288,8 +325,8 @@ impl Transcript {
                             .filter(|_| r.viewport.hovered_action_index == Some(index))
                             .map(|col| col + x - 1),
                     ),
-                    &[],
-                    shimmer,
+                    (&[], shimmer),
+                    (selection, true),
                 );
             }
             line.push_str(RESET);

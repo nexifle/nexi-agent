@@ -107,6 +107,14 @@ pub fn draft_rows(text: &str, width: usize, rows: &mut Vec<usize>) {
         rows.push(text.len());
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionEvent {
+    Press { col: usize, row: usize },
+    Drag { col: usize, row: usize },
+    Release { col: usize, row: usize },
+    Clear,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scroll {
     Lines(isize),
@@ -124,8 +132,14 @@ pub enum Scroll {
         row: usize,
         ctrl: bool,
     },
-    Drag(usize),
-    Release,
+    Drag {
+        col: usize,
+        row: usize,
+    },
+    Release {
+        col: usize,
+        row: usize,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -319,13 +333,13 @@ impl Mouse {
             row,
         } = *self;
         match (end, button) {
-            (b'm', _) => Some(Scroll::Release),
+            (b'm', _) => Some(Scroll::Release { col, row }),
             (b'M', 0 | 16) => Some(Scroll::Press {
                 col,
                 row,
                 ctrl: button == 16,
             }),
-            (b'M', 32) => Some(Scroll::Drag(row)),
+            (b'M', 32) => Some(Scroll::Drag { col, row }),
             (b'M', 64) => Some(Scroll::Wheel {
                 col,
                 row,
@@ -373,6 +387,7 @@ pub struct Composer {
     pub width: usize,
     pub inset: usize,
     pub area: std::ops::Range<usize>,
+    pub footer_area: std::ops::Range<usize>,
     pub padding: usize,
     pub top: usize,
     pub max_top: usize,
@@ -695,6 +710,7 @@ pub struct Chat {
     pub exec_key: Option<ExecKey>,
     pub link_click: Option<(usize, usize)>,
     pub scroll: Vec<Scroll>,
+    pub selection_events: Vec<SelectionEvent>,
     pub status: Option<String>,
     pub effort: Option<String>,
     pub context_window: Option<u64>,
@@ -874,6 +890,7 @@ impl Chat {
     }
 
     pub fn insert_paste(&mut self, bytes: Vec<u8>) {
+        self.selection_events.push(SelectionEvent::Clear);
         self.composer.manual = false;
         self.composer.preferred_column = None;
         let mut text = String::from_utf8(bytes)
@@ -965,6 +982,35 @@ impl Chat {
             }
         }
         text.push_str(&source[offset..]);
+        text
+    }
+
+    pub fn copy_draft_range(&self, range: Range<usize>) -> String {
+        let clamp = |mut pos: usize| {
+            pos = pos.min(self.draft.len());
+            while pos > 0 && !self.draft.is_char_boundary(pos) {
+                pos -= 1;
+            }
+            pos
+        };
+        let start = clamp(range.start);
+        let end = clamp(range.end);
+        if start >= end {
+            return String::new();
+        }
+        let mut text = String::with_capacity(end - start);
+        let mut offset = start;
+        for attachment in &self.attachments {
+            if let Body::Text(body) = &attachment.body
+                && attachment.range.start >= start
+                && attachment.range.end <= end
+            {
+                text.push_str(&self.draft[offset..attachment.range.start]);
+                text.push_str(body);
+                offset = attachment.range.end;
+            }
+        }
+        text.push_str(&self.draft[offset..end]);
         text
     }
 
@@ -2028,6 +2074,7 @@ impl Chat {
     }
 
     fn escape(&mut self) -> bool {
+        self.selection_events.push(SelectionEvent::Clear);
         if self.picker.take().is_some() {
             self.restore_parked_panel();
             return true;
@@ -2242,6 +2289,7 @@ impl Chat {
                         continue;
                     }
                     if let Some(action) = command(seq) {
+                        self.selection_events.push(SelectionEvent::Clear);
                         if let Some(p) = &mut self.picker {
                             p.navigate(action);
                         } else if let Some(panel) = &mut self.panel {
@@ -2295,8 +2343,14 @@ impl Chat {
                                 _ => wheel = None,
                             }
                             if let Some(p) = &mut self.picker {
-                                if let Some(Scroll::Wheel { delta, .. }) = event {
-                                    p.navigate(Command::Vertical(delta));
+                                match event {
+                                    Some(Scroll::Wheel { delta, .. }) => {
+                                        p.navigate(Command::Vertical(delta));
+                                    }
+                                    Some(Scroll::Press { .. }) => {
+                                        self.selection_events.push(SelectionEvent::Clear);
+                                    }
+                                    _ => {}
                                 }
                                 self.pending.clear();
                                 continue;
@@ -2307,7 +2361,11 @@ impl Chat {
                                 continue;
                             }
                             let event = match &mut self.workspace {
-                                Some(pane) => pane.pointer(&mouse, event),
+                                Some(pane) => {
+                                    let ev = pane.pointer(&mouse, event);
+                                    self.selection_events.extend(pane.take_selection_events());
+                                    ev
+                                }
                                 None => event,
                             };
                             // The workspace reports chat-area rows without its header;
@@ -2320,16 +2378,22 @@ impl Chat {
                                     col,
                                     row,
                                     ctrl: true,
-                                }) => self.link_click = Some((col, row)),
+                                }) => {
+                                    self.link_click = Some((col, row));
+                                    self.selection_events.push(SelectionEvent::Clear);
+                                }
                                 Some(Scroll::Press {
                                     col,
                                     row,
                                     ctrl: false,
-                                }) if row + self.composer.padding >= self.composer.area.start
+                                }) if !self.composer.footer_area.contains(&row)
+                                    && row + self.composer.padding >= self.composer.area.start
                                     && row < self.composer.area.end + self.composer.padding
                                     && col < self.composer.width + 4 + self.composer.inset =>
                                 {
-                                    self.click(col, row)
+                                    self.click(col, row);
+                                    self.selection_events
+                                        .push(SelectionEvent::Press { col, row });
                                 }
                                 Some(
                                     action @ Scroll::Press {
@@ -2342,6 +2406,18 @@ impl Chat {
                                     // happens in the renderer against the drawn frame.
                                     self.link_click = Some((col, row));
                                     self.scroll.push(action);
+                                    self.selection_events
+                                        .push(SelectionEvent::Press { col, row });
+                                }
+                                Some(action @ Scroll::Drag { col, row }) => {
+                                    self.scroll.push(action);
+                                    self.selection_events
+                                        .push(SelectionEvent::Drag { col, row });
+                                }
+                                Some(action @ Scroll::Release { col, row }) => {
+                                    self.scroll.push(action);
+                                    self.selection_events
+                                        .push(SelectionEvent::Release { col, row });
                                 }
                                 Some(action) => self.scroll.push(action),
                                 None => {}
@@ -2358,12 +2434,14 @@ impl Chat {
                 }
             }
             if byte != 27 && self.picker.is_some() {
+                self.selection_events.push(SelectionEvent::Clear);
                 if !self.picker_key(byte) {
                     return false;
                 }
                 continue;
             }
             if byte != 27 && self.panel.is_some() {
+                self.selection_events.push(SelectionEvent::Clear);
                 if !self.panel_key(byte) {
                     return false;
                 }
@@ -2374,11 +2452,13 @@ impl Chat {
             }
             if byte == 2 {
                 self.pending.clear();
+                self.selection_events.push(SelectionEvent::Clear);
                 self.command_registry.background(crate::team::ROOT_NAME);
                 continue;
             }
             if let Some(pane) = &mut self.workspace {
                 let (handled, agent) = pane.key(byte);
+                self.selection_events.extend(pane.take_selection_events());
                 if let Some(id) = agent {
                     self.open_agents_at(id);
                 }
@@ -2393,6 +2473,7 @@ impl Chat {
             if byte != 27 {
                 self.composer.manual = false;
                 self.composer.preferred_column = None;
+                self.selection_events.push(SelectionEvent::Clear);
             }
             match byte {
                 27 => {

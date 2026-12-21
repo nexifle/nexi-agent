@@ -1,11 +1,11 @@
 #[path = "workspace/background.rs"]
 mod background;
-use super::{ACCENT, RESET, pending_actions, shimmer};
+use super::{ACCENT, RESET, pending_actions, selection, shimmer};
 use crate::chat::workspace::{Hit, Layout, Page, Pointer, Tab, Workspace};
 use crate::chat::{Action, ActionState, Chat, clean};
 use crate::team::{AgentView, Status, tree_order};
 use crate::wizard::fit;
-pub(super) use background::has_margins;
+pub(super) use background::{BackgroundSelectionCache, BackgroundSelectionContext, has_margins};
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
@@ -105,6 +105,30 @@ impl<'a> Line<'a> {
         let text = fit(text, width.min(self.width - self.used));
         self.used += text.width();
         write!(self.text, "{style}{text}{}", self.surface).unwrap();
+    }
+
+    fn put_selected(
+        &mut self,
+        style: &str,
+        text: &str,
+        width: usize,
+        sel: Option<(std::ops::Range<usize>, &str)>,
+    ) {
+        let fitted = fit(text, width.min(self.width - self.used));
+        self.used += fitted.width();
+        if let Some((range, sel_style)) = sel {
+            selection::draw_selected_plain(
+                &mut self.text,
+                &fitted,
+                style,
+                self.surface,
+                Some(range),
+                sel_style,
+            );
+            self.text.push_str(self.surface);
+        } else {
+            write!(self.text, "{style}{fitted}{}", self.surface).unwrap();
+        }
     }
 
     fn right(&mut self, style: &str, text: &str, padding: usize) {
@@ -832,6 +856,7 @@ pub(super) fn rows(
     style: shimmer::ShimmerStyle,
     background: Option<[u8; 3]>,
     backdrop: &[String],
+    sel: BackgroundSelectionContext<'_>,
 ) -> Vec<String> {
     let layout = pane.layout;
     pane.hits.clear();
@@ -847,8 +872,9 @@ pub(super) fn rows(
                 chat,
                 pane,
                 &commands[pane.background.selected],
-                style.level,
+                style,
                 backdrop,
+                sel,
             );
         }
     }
@@ -1457,6 +1483,12 @@ mod tests {
                 shimmer::ShimmerStyle::default(),
                 None,
                 &[],
+                BackgroundSelectionContext {
+                    selection: None,
+                    feedback: None,
+                    map: &mut selection::SelectionMap::default(),
+                    cache: &mut BackgroundSelectionCache::default(),
+                },
             );
             let plain = |index: usize| crate::team::strip_ansi(&lines[index]);
             assert!(plain(0).contains("Workspace"));

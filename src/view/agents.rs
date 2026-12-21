@@ -138,12 +138,21 @@ impl PanelFrame {
     }
 }
 
+pub(super) struct AgentSelectionContext<'a> {
+    pub selection: Option<&'a selection::Selection>,
+    pub feedback: Option<bool>,
+    pub map: &'a mut selection::SelectionMap,
+    pub header_text: &'a mut String,
+    pub input_text: &'a mut String,
+}
+
 pub(super) fn draw(
     chat: &mut Chat,
     cols: usize,
     rows: usize,
     transcript: &mut Transcript,
     shimmer: shimmer::ShimmerFrame,
+    sel: AgentSelectionContext<'_>,
 ) -> PanelFrame {
     let agents = {
         let p = chat.panel.as_mut().unwrap();
@@ -153,18 +162,58 @@ pub(super) fn draw(
             .map(|t| t.snapshot(p.selected))
             .unwrap_or_default()
     };
-    draw_snapshot(chat, agents, cols, rows, transcript, shimmer)
+    draw_snapshot_selected(chat, agents, cols, rows, transcript, shimmer, sel)
 }
 
+#[cfg(test)]
 fn draw_snapshot(
+    chat: &mut Chat,
+    agents: Vec<AgentView>,
+    cols: usize,
+    rows: usize,
+    transcript: &mut Transcript,
+    shimmer: shimmer::ShimmerFrame,
+) -> PanelFrame {
+    let mut map = selection::SelectionMap::default();
+    let mut header = String::new();
+    let mut input = String::new();
+    draw_snapshot_selected(
+        chat,
+        agents,
+        cols,
+        rows,
+        transcript,
+        shimmer,
+        AgentSelectionContext {
+            selection: None,
+            feedback: None,
+            map: &mut map,
+            header_text: &mut header,
+            input_text: &mut input,
+        },
+    )
+}
+
+fn draw_snapshot_selected(
     chat: &mut Chat,
     mut agents: Vec<AgentView>,
     cols: usize,
     rows: usize,
     transcript: &mut Transcript,
     shimmer: shimmer::ShimmerFrame,
+    sel: AgentSelectionContext<'_>,
 ) -> PanelFrame {
+    let AgentSelectionContext {
+        selection,
+        feedback: selection_feedback,
+        map: selection_map,
+        header_text: agent_header_text,
+        input_text: agent_input_text,
+    } = sel;
     let mut panel = PanelFrame::default();
+    agent_header_text.clear();
+    agent_input_text.clear();
+    let sel_style = selection::selection_style(shimmer.style);
     let frame = &mut panel.chrome;
     let p = chat.panel.as_mut().unwrap();
     let mut order = tree_order(&agents);
@@ -200,12 +249,19 @@ fn draw_snapshot(
     let mut put = |row: usize, col: usize, style: &str, text: &str| {
         put_raw(frame, row, col, style, text);
     };
-    put(
-        1,
-        2,
-        "\x1b[1;33m",
-        &format!("Agents   {active} active · {count} total"),
-    );
+    let top_title = format!("Agents   {active} active · {count} total");
+    put(1, 2, "\x1b[1;33m", &top_title);
+    if let Some(ok) = selection_feedback {
+        let (badge, color) = if ok {
+            ("✓ Copied", "\x1b[32m")
+        } else {
+            ("× Copy failed", "\x1b[31m")
+        };
+        let badge_col = cols.saturating_sub(badge.width());
+        if badge_col > 2 + top_title.width() + 2 {
+            put(1, badge_col, color, badge);
+        }
+    }
     if rows < 7 || cols < 20 {
         p.roster = RosterLayout::default();
         put(2, 2, BASE, "Resize to view agents");
@@ -327,10 +383,38 @@ fn draw_snapshot(
             &scroll,
             w,
         );
+        let header_shown = fit(&clean(&header).replace('\n', " "), cols - x);
+        *agent_header_text = header_shown.clone();
+        if !header_shown.is_empty() {
+            selection_map.push(selection::RowSpan {
+                region: selection::RegionId::AgentHeader,
+                screen_row: top - 1,
+                box_left: x,
+                col_start: x,
+                col_end: x + w,
+                logical_line: 0,
+                byte_start: 0,
+                byte_end: header_shown.len(),
+                text: header_shown.clone(),
+            });
+        }
+        let header_sel = selection
+            .and_then(|s| s.row_slice(selection::RegionId::AgentHeader, 0, 0, header_shown.len()));
         let mut title = String::new();
-        put_raw(&mut title, top, x, "\x1b[1m", &header);
+        if top <= rows && x < cols {
+            write!(title, "\x1b[{top};{x}H").unwrap();
+            selection::draw_selected_plain(
+                &mut title,
+                &header_shown,
+                "\x1b[1m",
+                RESET,
+                header_sel,
+                sel_style,
+            );
+            title.push_str(RESET);
+        }
         panel.detail.push(title);
-        panel.animated = transcript.draw(&mut panel.detail, shimmer);
+        panel.animated = transcript.draw(&mut panel.detail, shimmer, selection, selection_map);
     }
     let selected_path = selected_agent.map_or("", |a| a.path.as_str());
     if p.mode == Mode::Message {
@@ -343,16 +427,39 @@ fn draw_snapshot(
             room.saturating_sub(1),
         );
         let col = 2 + label.width();
-        put(
-            rows - 1,
-            col,
-            BASE,
-            &format!("{before}{}", p.text[p.cursor..].replace('\n', "↵")),
-        );
+        let raw_input = format!("{before}{}", p.text[p.cursor..].replace('\n', "↵"));
+        let shown_input = fit(&clean(&raw_input).replace('\n', " "), cols - col);
+        *agent_input_text = shown_input.clone();
+        if !shown_input.is_empty() {
+            selection_map.push(selection::RowSpan {
+                region: selection::RegionId::AgentInput,
+                screen_row: rows - 2,
+                box_left: col,
+                col_start: col,
+                col_end: cols,
+                logical_line: 0,
+                byte_start: 0,
+                byte_end: shown_input.len(),
+                text: shown_input.clone(),
+            });
+        }
+        let input_sel = selection
+            .and_then(|s| s.row_slice(selection::RegionId::AgentInput, 0, 0, shown_input.len()));
+        if rows - 1 <= rows && col < cols {
+            write!(frame, "\x1b[{};{col}H", rows - 1).unwrap();
+            selection::draw_selected_plain(frame, &shown_input, BASE, RESET, input_sel, sel_style);
+            frame.push_str(RESET);
+        }
         if p.error.is_empty() {
-            put(rows, 2, MUTED, "Enter send   Ctrl+J newline   Esc cancel");
+            put_raw(
+                frame,
+                rows,
+                2,
+                MUTED,
+                "Enter send   Ctrl+J newline   Esc cancel",
+            );
         } else {
-            put(rows, 2, "\x1b[31m", &p.error);
+            put_raw(frame, rows, 2, "\x1b[31m", &p.error);
         }
         write!(
             panel.cursor,
@@ -1103,7 +1210,12 @@ mod tests {
                 "{label}: unexpected first action state"
             );
             let mut rows = Vec::new();
-            transcript.draw(&mut rows, Default::default());
+            transcript.draw(
+                &mut rows,
+                Default::default(),
+                None,
+                &mut selection::SelectionMap::default(),
+            );
             let plain = crate::team::strip_ansi(&rows.join("\n"));
             assert!(!plain.contains("! Error"), "{label}: {plain}");
             assert!(plain.contains("1 read · 1 command"), "{label}: {plain}");
@@ -1132,7 +1244,12 @@ mod tests {
         p.page = 30;
         transcript.update(&interleaved_agents[1], interleaved_actions, p, (36, 4, 80));
         let mut rows = Vec::new();
-        transcript.draw(&mut rows, Default::default());
+        transcript.draw(
+            &mut rows,
+            Default::default(),
+            None,
+            &mut selection::SelectionMap::default(),
+        );
         let plain = crate::team::strip_ansi(&rows.join("\n"));
         assert!(!plain.contains("! Error"), "{plain}");
         assert_eq!(
@@ -1150,7 +1267,12 @@ mod tests {
         p.page = 30;
         transcript.update(&orphan_agents[1], BTreeMap::new(), p, (36, 4, 80));
         let mut rows = Vec::new();
-        transcript.draw(&mut rows, Default::default());
+        transcript.draw(
+            &mut rows,
+            Default::default(),
+            None,
+            &mut selection::SelectionMap::default(),
+        );
         let plain = crate::team::strip_ansi(&rows.join("\n"));
         assert!(plain.contains("! Error"), "{plain}");
         assert!(plain.contains("! standalone failure"), "{plain}");
@@ -1183,7 +1305,12 @@ mod tests {
         p.page = 40;
         transcript.update(&agent, BTreeMap::new(), p, (36, 4, 100));
         let mut rows = Vec::new();
-        transcript.draw(&mut rows, Default::default());
+        transcript.draw(
+            &mut rows,
+            Default::default(),
+            None,
+            &mut selection::SelectionMap::default(),
+        );
         let plain_rows: Vec<String> = rows.iter().map(|r| crate::team::strip_ansi(r)).collect();
         let row_of = |needle: &str| {
             plain_rows
@@ -1305,7 +1432,12 @@ mod tests {
         p.page = 20;
         transcript.update(&agent, BTreeMap::new(), p, (36, 4, 100));
         let mut rows = Vec::new();
-        transcript.draw(&mut rows, Default::default());
+        transcript.draw(
+            &mut rows,
+            Default::default(),
+            None,
+            &mut selection::SelectionMap::default(),
+        );
         let joined = rows.join("\n");
         assert!(
             joined.contains(&format!("{MUTED}· Compacted context · 400k → ~10k tokens")),
@@ -1410,5 +1542,175 @@ mod tests {
             "{:?}",
             tiny_panel.chrome
         );
+    }
+
+    #[test]
+    fn subagent_view_selection_bounds_header_message_inspector_and_input() {
+        use crate::{
+            config::Provider,
+            llm::{Llm, tools::Tools},
+            storage::SessionDir,
+            team::Team,
+        };
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::pending(temp.path(), chrono::Local::now().date_naive());
+        std::fs::write(
+            dir.writable_path().unwrap().join("agents.json"),
+            json!([
+                {"name": "supervisor", "parent": null, "status": "Running", "log": [], "inbox": [], "draft": ""},
+                {"name": "worker", "parent": 0, "status": "Idle", "log": ["Task · check", "Result · all good"], "inbox": [], "draft": ""}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api": "responses",
+            "base_url": "http://127.0.0.1:1/v1",
+            "models": ["test"]
+        }))
+        .unwrap();
+        let team = Team::new(Llm::new(&provider, "test").unwrap(), temp.path().into());
+        team.attach(&dir, &mut Tools::new(temp.path()).unwrap())
+            .unwrap();
+        let mut chat = Chat::default();
+        chat.team = Some(team.clone());
+        chat.input(b"/agents\r");
+        let mut r = Renderer::default();
+        let size = (100, 24);
+        r.render(&mut chat, size);
+
+        // Header selection stays bounded to the detail header row (row 2 0-based, col 37).
+        chat.input(b"\x1b[<0;37;3M\x1b[<32;90;10M\x1b[<0;90;10m");
+        assert!(r.exec_input(&mut chat).is_none());
+        let header_copy = r.selection_input(&mut chat, false).unwrap();
+        assert_eq!(header_copy, "supervisor/worker · From supervisor");
+
+        // Subagent message body selection stays bounded to its message.
+        let task_row = (0..size.1)
+            .find(|&row| {
+                matches!(
+                    r.selection_map.hit(41, row),
+                    Some((selection::RegionId::AgentMessage(_), _))
+                )
+            })
+            .unwrap();
+        let msg_row = task_row + 1;
+        chat.input(
+            format!(
+                "\x1b[<0;40;{}M\x1b[<32;90;{}M\x1b[<0;90;{}m",
+                msg_row + 1,
+                msg_row + 5,
+                msg_row + 5
+            )
+            .as_bytes(),
+        );
+        assert!(r.exec_input(&mut chat).is_none());
+        assert_eq!(
+            r.selection_input(&mut chat, false).as_deref(),
+            Some("check")
+        );
+
+        // Input mode selection is bounded to the message bar.
+        chat.input(b"mhello world");
+        r.render(&mut chat, size);
+        let input_col = (1..size.0)
+            .find(|&col| {
+                matches!(
+                    r.selection_map.hit(col, size.1 - 2),
+                    Some((selection::RegionId::AgentInput, _))
+                )
+            })
+            .unwrap();
+        chat.input(
+            format!(
+                "\x1b[<0;{input_col};{}M\x1b[<32;{};{}M\x1b[<0;{};{}m",
+                size.1 - 1,
+                size.0 - 1,
+                size.1 - 1,
+                size.0 - 1,
+                size.1 - 1
+            )
+            .as_bytes(),
+        );
+        assert!(r.exec_input(&mut chat).is_none());
+        assert_eq!(
+            r.selection_input(&mut chat, false).as_deref(),
+            Some("hello world")
+        );
+        let sel_style = selection::selection_style(r.shimmer_style);
+        assert!(r.render(&mut chat, size).contains(sel_style));
+        chat.input(b"\x1b");
+        assert!(chat.expire_escape());
+
+        // Subagent inspector selection stays bounded to the expanded tool box.
+        let make_exec_action = || {
+            let mut action =
+                crate::chat::Action::started("exec".into(), "echo sub-out".into(), None);
+            action.exec = Some(crate::chat::ExecDetail {
+                command: "echo sub-out".into(),
+                output: "sub-line-1\nsub-line-2".into(),
+            });
+            action.state = crate::chat::ActionState::Succeeded;
+            action
+        };
+        let agent = AgentView {
+            name: "worker".into(),
+            path: "supervisor/worker".into(),
+            parent: Some(0),
+            status: Status::Idle,
+            model: None,
+            effort: None,
+            log: vec!["Tool · exec echo sub-out".into(), "Result · done".into()],
+        };
+        let mut tool_chat = Chat::default();
+        tool_chat.input(b"/agents\r");
+        let mut transcript = Transcript::default();
+        let mut map = selection::SelectionMap::default();
+        let p = tool_chat.panel.as_mut().unwrap();
+        p.page = 20;
+        let actions = BTreeMap::from([(0, make_exec_action())]);
+        transcript.update(&agent, actions, p, (36, 4, 60));
+        let mut rows = Vec::new();
+        transcript.draw(&mut rows, Default::default(), None, &mut map);
+        let mut tr = Renderer {
+            agent_transcript: Some(Box::new(transcript)),
+            ..Default::default()
+        };
+        tool_chat.input(b"\x0f");
+        assert!(tr.exec_input(&mut tool_chat).is_none());
+        let mut transcript = tr.agent_transcript.take().unwrap();
+        let p = tool_chat.panel.as_mut().unwrap();
+        let actions = BTreeMap::from([(0, make_exec_action())]);
+        transcript.update(&agent, actions, p, (36, 4, 60));
+        rows.clear();
+        map.clear();
+        transcript.draw(&mut rows, Default::default(), None, &mut map);
+        tr.agent_transcript = Some(transcript);
+        tr.selection_map = map;
+        let inspector_row = (0..size.1)
+            .find(|&row| {
+                matches!(
+                    tr.selection_map.hit(41, row),
+                    Some((selection::RegionId::AgentInspector(_, _), _))
+                )
+            })
+            .expect("expanded subagent inspector row");
+        tool_chat.input(
+            format!(
+                "\x1b[<0;41;{}M\x1b[<32;90;{}M\x1b[<0;90;{}m",
+                inspector_row + 1,
+                inspector_row + 5,
+                inspector_row + 5
+            )
+            .as_bytes(),
+        );
+        assert!(tr.exec_input(&mut tool_chat).is_none());
+        let inspector_copy = tr.selection_input(&mut tool_chat, false).unwrap();
+        assert!(inspector_copy.contains("sub-line-1"), "{inspector_copy:?}");
+        assert!(inspector_copy.contains("sub-line-2"), "{inspector_copy:?}");
+        assert!(!inspector_copy.contains("done"), "{inspector_copy:?}");
+        team.close();
     }
 }

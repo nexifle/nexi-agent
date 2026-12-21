@@ -4,7 +4,7 @@ mod background;
 mod git;
 use background::Background;
 
-use super::{Command, Scroll};
+use super::{Command, Scroll, SelectionEvent};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -132,6 +132,7 @@ pub(crate) struct Workspace {
     pub elapsed: u64,
     open_agent: Option<usize>,
     pressed_agent: Option<usize>,
+    selection_events: Vec<SelectionEvent>,
 }
 
 impl Workspace {
@@ -167,7 +168,13 @@ impl Workspace {
             elapsed: 0,
             open_agent: None,
             pressed_agent: None,
+            selection_events: Vec::new(),
         }
+    }
+
+    /// Selection events emitted by the workspace or background detail dialog.
+    pub fn take_selection_events(&mut self) -> Vec<SelectionEvent> {
+        std::mem::take(&mut self.selection_events)
     }
 
     /// Agent that the last sidebar click asked to open, if any.
@@ -359,6 +366,7 @@ impl Workspace {
     pub fn escape(&mut self) -> bool {
         self.background.clear_pointer();
         if self.background.confirming.take().is_some() || self.background.detail.take().is_some() {
+            self.selection_events.push(SelectionEvent::Clear);
             return true;
         }
         if self.diff_open {
@@ -368,6 +376,7 @@ impl Workspace {
         } else {
             return false;
         }
+        self.selection_events.push(SelectionEvent::Clear);
         true
     }
 
@@ -498,6 +507,7 @@ impl Workspace {
         }
         if byte == 24 {
             self.toggle();
+            self.selection_events.push(SelectionEvent::Clear);
             return (true, None);
         }
         if !self.focused || matches!(byte, 3 | 4 | 20 | 27) {
@@ -556,7 +566,7 @@ impl Workspace {
         let pointer = event?;
         if let Some(id) = self.pressed_agent {
             match pointer {
-                Scroll::Release => {
+                Scroll::Release { .. } => {
                     self.pressed_agent = None;
                     if mouse.button == 0
                         && let Some(Hit::Agent(index)) = self.hit(mouse.col, mouse.row)
@@ -566,13 +576,13 @@ impl Workspace {
                     }
                     return None;
                 }
-                Scroll::Drag(_) => return None,
+                Scroll::Drag { .. } => return None,
                 _ => self.pressed_agent = None,
             }
         }
         if let Some(index) = self.background.pressed {
             match pointer {
-                Scroll::Release => {
+                Scroll::Release { .. } => {
                     self.background.pressed = None;
                     if mouse.button == 0
                         && self.hit(mouse.col, mouse.row) == Some(Hit::Background(index))
@@ -581,7 +591,7 @@ impl Workspace {
                     }
                     return None;
                 }
-                Scroll::Drag(_) => return None,
+                Scroll::Drag { .. } => return None,
                 _ => self.background.clear_pointer(),
             }
         }
@@ -595,6 +605,7 @@ impl Workspace {
                 } if detail.over_close(col, row) => {
                     self.background.confirming = None;
                     self.background.detail = None;
+                    self.selection_events.push(SelectionEvent::Clear);
                 }
                 Scroll::Press {
                     col,
@@ -602,6 +613,26 @@ impl Workspace {
                     ctrl: false,
                 } if detail.over_copy(col, row) && self.background.confirming.is_none() => {
                     detail.copy_requested = true;
+                    self.selection_events.push(SelectionEvent::Clear);
+                }
+                Scroll::Press {
+                    col,
+                    row,
+                    ctrl: false,
+                } if self.background.confirming.is_none() => {
+                    self.selection_events
+                        .push(SelectionEvent::Press { col, row });
+                }
+                Scroll::Press { .. } => {
+                    self.selection_events.push(SelectionEvent::Clear);
+                }
+                Scroll::Drag { col, row } if self.background.confirming.is_none() => {
+                    self.selection_events
+                        .push(SelectionEvent::Drag { col, row });
+                }
+                Scroll::Release { col, row } if self.background.confirming.is_none() => {
+                    self.selection_events
+                        .push(SelectionEvent::Release { col, row });
                 }
                 Scroll::Wheel { delta, .. } if self.background.confirming.is_none() => {
                     detail.scroll(delta)
@@ -620,6 +651,7 @@ impl Workspace {
             Scroll::Press { col, row, ctrl }
                 if row < layout.header || layout.panel && col > layout.chat_cols =>
             {
+                self.selection_events.push(SelectionEvent::Clear);
                 if ctrl {
                     return None;
                 }
@@ -691,7 +723,26 @@ impl Workspace {
                 row: row - layout.header,
                 delta,
             }),
-            Scroll::Drag(row) => Some(Scroll::Drag(row.saturating_sub(layout.header))),
+            Scroll::Drag { col, row } => {
+                if row < layout.header {
+                    Some(Scroll::Drag { col: 0, row: 0 })
+                } else {
+                    Some(Scroll::Drag {
+                        col,
+                        row: row - layout.header,
+                    })
+                }
+            }
+            Scroll::Release { col, row } => {
+                if row < layout.header {
+                    Some(Scroll::Release { col: 0, row: 0 })
+                } else {
+                    Some(Scroll::Release {
+                        col,
+                        row: row - layout.header,
+                    })
+                }
+            }
             other => Some(other),
         }
     }

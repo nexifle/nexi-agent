@@ -39,6 +39,17 @@ pub(super) fn draw(
     width: usize,
     style: shimmer::ShimmerStyle,
 ) {
+    draw_selected(frame, line, added, width, style, None);
+}
+
+pub(super) fn draw_selected(
+    frame: &mut String,
+    line: &str,
+    added: bool,
+    width: usize,
+    style: shimmer::ShimmerStyle,
+    selection: Option<(Range<usize>, &str)>,
+) {
     use shimmer::ColorLevel::*;
     let color = match (style.level, style.light, added) {
         (NoColor, _, _) => "",
@@ -55,14 +66,33 @@ pub(super) fn draw(
     };
     let clipped = line.width() > width && width > 0;
     let shown = prefix(line, width - usize::from(clipped));
+    let pad = width - shown.width() - usize::from(clipped);
+    if let Some((range, sel_style)) = selection {
+        let start = super::selection::clamp_char_boundary(shown, range.start);
+        let end = super::selection::clamp_char_boundary(shown, range.end);
+        if start < end {
+            frame.push_str(RESET);
+            if start > 0 {
+                write!(frame, "{color}{}", &shown[..start]).unwrap();
+            }
+            write!(frame, "{sel_style}{}{RESET}", &shown[start..end]).unwrap();
+            frame.push_str(color);
+            if end < shown.len() {
+                frame.push_str(&shown[end..]);
+            }
+            if clipped {
+                frame.push('…');
+            }
+            frame.extend(std::iter::repeat_n(' ', pad));
+            frame.push_str(RESET);
+            return;
+        }
+    }
     write!(frame, "{RESET}{color}{shown}").unwrap();
     if clipped {
         frame.push('…');
     }
-    frame.extend(std::iter::repeat_n(
-        ' ',
-        width - shown.width() - usize::from(clipped),
-    ));
+    frame.extend(std::iter::repeat_n(' ', pad));
     frame.push_str(RESET);
 }
 

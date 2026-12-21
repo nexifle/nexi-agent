@@ -2,6 +2,21 @@ use super::*;
 use crate::commands::{Info, Status as State};
 use shimmer::ColorLevel::{self, *};
 
+#[derive(Default)]
+pub(in crate::view) struct BackgroundSelectionCache {
+    pub command_id: Option<String>,
+    pub header_lines: Vec<String>,
+    pub output_top: usize,
+    pub output_lines: Vec<String>,
+}
+
+pub(in crate::view) struct BackgroundSelectionContext<'a> {
+    pub selection: Option<&'a selection::Selection>,
+    pub feedback: Option<bool>,
+    pub map: &'a mut selection::SelectionMap,
+    pub cache: &'a mut BackgroundSelectionCache,
+}
+
 fn duration(ms: u64) -> String {
     let seconds = ms / 1000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
@@ -222,7 +237,15 @@ impl Dialog {
         }
     }
 
-    fn row(&self, row: usize, text: &str, part: Part, base: &str) -> String {
+    fn row(
+        &self,
+        row: usize,
+        text: &str,
+        part: Part,
+        base: &str,
+        sel: Option<(std::ops::Range<usize>, &str)>,
+        heading_feedback: Option<bool>,
+    ) -> String {
         let mut line = Line::new(self.backdrop, self.screen.cols);
         if !(self.top..self.top + self.height).contains(&row) {
             self.margin(&mut line, base, self.screen.cols);
@@ -267,10 +290,11 @@ impl Dialog {
             if let Part::Title(_, hovered) = part
                 && let Some(col) = self.close_col()
             {
-                line.put(
+                line.put_selected(
                     self.ink(&part),
                     text,
                     width.saturating_sub(CLOSE.width() + 1),
+                    sel,
                 );
                 line.at(col);
                 let button = match (self.level, hovered) {
@@ -283,7 +307,7 @@ impl Dialog {
             } else if let Part::Command(hovered, feedback) = part
                 && self.copy_width() > 0
             {
-                line.put(self.ink(&part), text, self.command_width());
+                line.put_selected(self.ink(&part), text, self.command_width(), sel);
                 line.at(self.left + self.width - 2 - self.copy_width());
                 let label = match (self.copy_width(), feedback) {
                     (3, None) => " ⧉ ",
@@ -301,8 +325,36 @@ impl Dialog {
                     (_, None, _) => BOLD_ACCENT,
                 };
                 line.put(ink, label, self.copy_width());
+            } else if matches!(part, Part::Heading)
+                && let Some(ok) = heading_feedback
+            {
+                let (badge, badge_ink) = if ok {
+                    (
+                        "✓ Copied",
+                        if self.level == NoColor {
+                            BOLD
+                        } else {
+                            "\x1b[1;32m"
+                        },
+                    )
+                } else {
+                    (
+                        "× Copy failed",
+                        if self.level == NoColor {
+                            BOLD
+                        } else {
+                            "\x1b[1;31m"
+                        },
+                    )
+                };
+                if text.width() + 2 + badge.width() <= width {
+                    line.put(self.ink(&part), text, width - badge.width() - 2);
+                    line.right(badge_ink, badge, 2);
+                } else {
+                    line.put(self.ink(&part), text, width);
+                }
             } else {
-                line.put(self.ink(&part), text, width);
+                line.put_selected(self.ink(&part), text, width, sel);
             }
             if output && !self.outline {
                 line.at(self.left + self.width - 1);
@@ -324,10 +376,23 @@ pub(super) fn detail(
     chat: &Chat,
     pane: &mut Workspace,
     info: &Info,
-    level: shimmer::ColorLevel,
+    style: shimmer::ShimmerStyle,
     backdrop: &[String],
+    sel: BackgroundSelectionContext<'_>,
 ) -> Vec<String> {
-    let dialog = Dialog::new(pane.layout, level);
+    let BackgroundSelectionContext {
+        selection,
+        feedback: selection_feedback,
+        map: selection_map,
+        cache: bg_cache,
+    } = sel;
+    let dialog = Dialog::new(pane.layout, style.level);
+    let sel_style = selection::selection_style(style);
+    selection_map.clear();
+    bg_cache.command_id = Some(info.id.clone());
+    bg_cache.header_lines.clear();
+    bg_cache.output_top = 0;
+    bg_cache.output_lines.clear();
     let detail = pane.background.detail.as_mut().unwrap();
     detail.close = None;
     detail.copy = None;
@@ -406,6 +471,9 @@ pub(super) fn detail(
         }
         Err(_) => vec!["Could not read command output".to_owned()],
     };
+    bg_cache.header_lines = header.clone();
+    bg_cache.output_top = detail.top;
+    bg_cache.output_lines = output.iter().map(|text| safe(text)).collect();
     let mode = if detail.follow {
         "Following"
     } else {
@@ -434,6 +502,7 @@ pub(super) fn detail(
     };
     let width = dialog.width - 4;
     let end = body + visible;
+    let col_start = dialog.left + 3;
     (0..pane.layout.rows)
         .map(|row| {
             let base = backdrop.get(row).map_or("", String::as_str);
@@ -443,39 +512,94 @@ pub(super) fn detail(
                 } else {
                     Part::Footer
                 };
-                return dialog.row(row, &footer, part, base);
+                return dialog.row(row, &footer, part, base, None, None);
             }
             if heading && row + 1 == body {
-                return dialog.row(row, &range, Part::Heading, base);
+                return dialog.row(row, &range, Part::Heading, base, None, selection_feedback);
             }
             if (start..start + header.len()).contains(&row) {
-                let text = &header[row - start];
-                let part = match row - start {
+                let line_idx = row - start;
+                let text = &header[line_idx];
+                let part = match line_idx {
                     0 => Part::Title(info.status, detail.close_hovered),
                     n if n == 1 + title_gap => {
                         Part::Command(detail.copy_hovered, detail.copy_feedback)
                     }
                     _ => Part::Metadata,
                 };
-                let width = if matches!(part, Part::Command(..)) {
-                    dialog.command_width()
-                } else {
-                    width
+                let row_width = match part {
+                    Part::Title(..) if dialog.close_col().is_some() => {
+                        width.saturating_sub(CLOSE.width() + 1)
+                    }
+                    Part::Command(..) if dialog.copy_width() > 0 => dialog.command_width(),
+                    _ => width,
                 };
                 let offset = if row == start {
                     0
                 } else {
-                    detail.left.min(text.width().saturating_sub(width))
+                    detail.left.min(text.width().saturating_sub(row_width))
                 };
-                return dialog.row(row, skip_cells(text, offset), part, base);
+                let shown = skip_cells(text, offset);
+                let byte_start = text.len() - shown.len();
+                let fitted = fit(shown, row_width);
+                if !fitted.is_empty() {
+                    selection_map.push(selection::RowSpan {
+                        region: selection::RegionId::BackgroundHeader,
+                        screen_row: row,
+                        box_left: col_start,
+                        col_start,
+                        col_end: col_start + row_width,
+                        logical_line: line_idx,
+                        byte_start,
+                        byte_end: byte_start + fitted.len(),
+                        text: fitted.clone(),
+                    });
+                }
+                let sel = selection.and_then(|s| {
+                    s.row_slice(
+                        selection::RegionId::BackgroundHeader,
+                        line_idx,
+                        byte_start,
+                        byte_start + fitted.len(),
+                    )
+                    .map(|r| (r, sel_style))
+                });
+                return dialog.row(row, shown, part, base, sel, None);
             }
             if (body..end).contains(&row) {
-                let text = output
+                let line_idx = detail.top + row - body;
+                let text = bg_cache
+                    .output_lines
                     .get(row - body)
-                    .map_or_else(String::new, |text| safe(text));
-                return dialog.row(row, skip_cells(&text, detail.left), Part::Output, base);
+                    .map_or("", String::as_str);
+                let shown = skip_cells(text, detail.left);
+                let byte_start = text.len() - shown.len();
+                let fitted = fit(shown, width);
+                if !fitted.is_empty() {
+                    selection_map.push(selection::RowSpan {
+                        region: selection::RegionId::BackgroundOutput,
+                        screen_row: row,
+                        box_left: col_start,
+                        col_start,
+                        col_end: col_start + width,
+                        logical_line: line_idx,
+                        byte_start,
+                        byte_end: byte_start + fitted.len(),
+                        text: fitted.clone(),
+                    });
+                }
+                let sel = selection.and_then(|s| {
+                    s.row_slice(
+                        selection::RegionId::BackgroundOutput,
+                        line_idx,
+                        byte_start,
+                        byte_start + fitted.len(),
+                    )
+                    .map(|r| (r, sel_style))
+                });
+                return dialog.row(row, shown, Part::Output, base, sel, None);
             }
-            dialog.row(row, "", Part::Metadata, base)
+            dialog.row(row, "", Part::Metadata, base, None, None)
         })
         .collect()
 }
@@ -504,8 +628,14 @@ mod tests {
                     "界e\u{301}🦀".repeat(60)
                 ));
                 for row in 0..rows {
-                    let rendered =
-                        dialog.row(row, &text, Part::Command(false, None), &"a".repeat(cols));
+                    let rendered = dialog.row(
+                        row,
+                        &text,
+                        Part::Command(false, None),
+                        &"a".repeat(cols),
+                        None,
+                        None,
+                    );
                     let plain = strip_ansi(&rendered);
                     assert_eq!(plain.width(), cols, "{plain:?}");
                     assert!(!rendered.contains("\x1b[2J"));
@@ -555,7 +685,7 @@ mod tests {
             shimmer::ColorLevel::TrueColor,
         );
         let base = format!("{}界{}界{}", "a".repeat(9), "b".repeat(118), "c".repeat(9));
-        let row = dialog.row(dialog.top, "", Part::Metadata, &base);
+        let row = dialog.row(dialog.top, "", Part::Metadata, &base, None, None);
         assert_eq!(
             row,
             format!(
@@ -890,6 +1020,12 @@ mod tests {
             },
             None,
             &[],
+            BackgroundSelectionContext {
+                selection: None,
+                feedback: None,
+                map: &mut selection::SelectionMap::default(),
+                cache: &mut BackgroundSelectionCache::default(),
+            },
         );
         assert!(lines[y - 1].contains("\x1b[0;1;7m"));
         assert!(!lines[y].contains("48;2;43;63;77m"));
@@ -912,5 +1048,93 @@ mod tests {
         assert!(renderer.render(&mut chat, (150, 24)).contains("stopped"));
         chat.input(b"\x1b[27u");
         assert_eq!(chat.workspace.as_ref().unwrap().background.selected, 1);
+    }
+
+    #[test]
+    fn background_detail_selection_bounds_header_and_output_separately() {
+        let (mut chat, mut renderer) = setup();
+        let job = chat
+            .command_registry
+            .run(
+                ROOT_NAME,
+                "printf 'alpha\\nbeta\\ngamma\\n'",
+                Path::new("."),
+                true,
+                Some(5000),
+                Default::default(),
+            )
+            .unwrap();
+        chat.command_registry
+            .wait(ROOT_NAME, &job.id, Some(5000), &Default::default())
+            .unwrap();
+        let size = (122, 24);
+        renderer.render(&mut chat, size);
+        chat.input(b"\x18\r");
+        renderer.render(&mut chat, size);
+        let dialog = Dialog::new(chat.workspace.as_ref().unwrap().layout, Ansi16);
+        let col_start = dialog.left + 3;
+
+        // Drag from header down across the output area -> clamped strictly to header.
+        let header_row = dialog.top + 1;
+        chat.input(
+            format!(
+                "\x1b[<0;{col_start};{}M\x1b[<32;60;{}M\x1b[<0;60;{}m",
+                header_row + 1,
+                size.1 - 1,
+                size.1 - 1
+            )
+            .as_bytes(),
+        );
+        let header_copy = renderer.selection_input(&mut chat, false).unwrap();
+        assert!(header_copy.contains(&job.id), "{header_copy:?}");
+        assert!(header_copy.contains("Cwd:"), "{header_copy:?}");
+        assert!(
+            !header_copy.lines().any(|l| l == "alpha"),
+            "{header_copy:?}"
+        );
+        assert_eq!(header_copy.lines().count(), 4, "{header_copy:?}");
+
+        // Drag inside output and above into header -> clamped strictly to output and pauses follow.
+        let out_row = (0..size.1)
+            .find(|&row| {
+                matches!(
+                    renderer.selection_map.hit(col_start, row),
+                    Some((selection::RegionId::BackgroundOutput, _))
+                )
+            })
+            .unwrap();
+        assert!(
+            chat.workspace
+                .as_ref()
+                .unwrap()
+                .background
+                .detail
+                .as_ref()
+                .unwrap()
+                .follow
+        );
+        chat.input(
+            format!(
+                "\x1b[<0;{};{}M\x1b[<32;40;{}M\x1b[<0;40;{}m",
+                col_start + 3,
+                out_row + 2,
+                header_row + 1,
+                header_row + 1
+            )
+            .as_bytes(),
+        );
+        let out_copy = renderer.selection_input(&mut chat, false).unwrap();
+        assert_eq!(out_copy, "alpha\nbeta");
+        assert!(
+            !chat
+                .workspace
+                .as_ref()
+                .unwrap()
+                .background
+                .detail
+                .as_ref()
+                .unwrap()
+                .follow
+        );
     }
 }

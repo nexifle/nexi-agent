@@ -62,6 +62,31 @@ impl Drop for Terminal {
 // frame atomically without tearing; terminals without it silently ignore it.
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
+const OSC52_MAX_BYTES: usize = 74_994;
+
+fn osc52_sequence(text: &str) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    if text.len() > OSC52_MAX_BYTES {
+        return None;
+    }
+    Some(format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(text)))
+}
+
+fn copy_to_clipboard(
+    clipboard: &mut Option<Result<arboard::Clipboard, arboard::Error>>,
+    text: &str,
+    out: &mut impl Write,
+) -> bool {
+    let handle = clipboard.get_or_insert_with(arboard::Clipboard::new);
+    if handle.as_mut().is_ok_and(|c| c.set_text(text).is_ok()) {
+        return true;
+    }
+    *clipboard = None;
+    if let Some(seq) = osc52_sequence(text) {
+        return out.write_all(seq.as_bytes()).is_ok() && out.flush().is_ok();
+    }
+    false
+}
 
 fn write_frame(out: &mut impl Write, packet: &mut Vec<u8>, frame: &str) -> io::Result<()> {
     if frame.is_empty() {
@@ -560,6 +585,7 @@ fn main() -> anyhow::Result<()> {
         if feedback_until.is_some_and(|end| std::time::Instant::now() >= end) {
             feedback_until = None;
             renderer.feedback = None;
+            renderer.selection_feedback = None;
             renderer.exec_feedback(None);
             if let Some(detail) = chat
                 .workspace
@@ -783,15 +809,17 @@ fn main() -> anyhow::Result<()> {
                 .and_then(|p| p.background.detail.as_mut())
                 .and_then(|d| std::mem::take(&mut d.copy_requested).then(|| d.command.clone()));
             let copying_command = command.is_some();
+            let selection_copy =
+                renderer.selection_input(&mut chat, message.is_some() || copying_command);
+            let copying_selection = selection_copy.is_some();
             if let Some(text) = command
                 .or_else(|| exec_copy.as_ref().map(|request| request.text.clone()))
                 .or_else(|| message.map(|id| chat.copy_text(id)))
+                .or(selection_copy)
             {
-                let handle = clipboard.get_or_insert_with(arboard::Clipboard::new);
-                let success = handle.as_mut().is_ok_and(|c| c.set_text(text).is_ok());
-                if !success {
-                    clipboard = None;
-                }
+                let mut out = stdout().lock();
+                let success = copy_to_clipboard(&mut clipboard, &text, &mut out);
+                drop(out);
                 if copying_command
                     && let Some(detail) = chat
                         .workspace
@@ -801,6 +829,7 @@ fn main() -> anyhow::Result<()> {
                     detail.copy_feedback = Some(success);
                 }
                 renderer.feedback = message.map(|id| (id, success));
+                renderer.selection_feedback = copying_selection.then_some(success);
                 renderer.exec_feedback(exec_copy.as_ref().map(|request| (request, success)));
                 feedback_until =
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
@@ -1299,5 +1328,15 @@ mod tests {
                 .copied(),
             Some(Effort::High)
         );
+    }
+
+    #[test]
+    fn osc52_sequence_encodes_utf8_and_respects_size_cap() {
+        let seq = osc52_sequence("hello 界").unwrap();
+        assert!(seq.starts_with("\x1b]52;c;"));
+        assert!(seq.ends_with("\x1b\\"));
+        assert_eq!(seq, "\x1b]52;c;aGVsbG8g55WM\x1b\\");
+        assert!(osc52_sequence(&"a".repeat(OSC52_MAX_BYTES)).is_some());
+        assert!(osc52_sequence(&"a".repeat(OSC52_MAX_BYTES + 1)).is_none());
     }
 }
