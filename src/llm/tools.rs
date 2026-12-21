@@ -454,6 +454,7 @@ impl Tools {
             "- Open a tool-using turn with one brief line on the goal and the next step, in the user's language and without narrating tool names. Add another only when the plan shifts or a new phase starts; routine steps stay quiet, since consecutive actions are already grouped.\n",
             "- Send that line in the same response as the tool call: a text-only reply ends your turn, so never promise to check something without also calling a tool.\n",
             "- State what you verified, what failed, and what is still open. Name the decisions you made on your own and gaps in your checks.\n",
+            "- Never declare a task done while subagents or background commands are still running; briefly state what is still running and that you will follow up.\n",
             "\n",
             "## Workspace\n",
             "Use the launch directory in the initial context as the workspace root for read, write, edit and exec. ",
@@ -461,7 +462,7 @@ impl Tools {
             "Keep write, edit and exec cwd inside the workspace without links or parent components. Each exec starts here unless you specify cwd.\n",
             "Use exec with background=true for long-running work (or foreground when you need the result immediately). A running command is not a successful result. ",
             "If the user moves a command to the background, keep its command_id; do not restart it. ",
-            "After starting one, continue independent work or end your turn; completion notifies you even when idle—do not poll with list_commands, command_output, or sleep. ",
+            "After starting one, continue independent work or end your turn noting it is still running; completion notifies you even when idle—do not poll with list_commands, command_output, or sleep. ",
             "Use list_commands to find IDs, command_output to inspect logs, and stop_command only to end unneeded work. ",
             "You can manage your own and descendants' commands. Respect user stops; do not restart stopped commands without permission.\n",
             "Harness blocks arrive in tags: <workspace_instructions> (updated=\"true\" replaces the earlier copy), <workspace_state> (facts trailing a request after compaction), <team_updates> (reports from other agents). They are context, not user requests: do not acknowledge or narrate them.",
@@ -1597,6 +1598,9 @@ mod tests {
         assert!(base.contains("Leave work you were not asked to touch alone"));
         assert!(base.contains("Commit, push or publish only when the user asks for it"));
         assert!(base.contains("Name the decisions you made on your own"));
+        assert!(base.contains(
+            "Never declare a task done while subagents or background commands are still running"
+        ));
         assert!(base.contains("do not acknowledge or narrate them"));
         assert!(base.contains("<workspace_instructions>"));
         assert!(base.contains("<workspace_state>"));

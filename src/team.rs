@@ -1434,7 +1434,7 @@ team_instructions!(
         "- The root agent is supervisor. The initial context states your canonical agent path and your invoker.\n",
         "- Delegate independent work with spawn_agent when useful. Give subagents short, straightforward lowercase child names (1-24 ASCII characters: a-z, 0-9, '_', or '-', starting and ending with a-z or 0-9, e.g. tool_researcher); nested subagents get paths like supervisor/tool_researcher or supervisor/lead/worker. Pass only the short child name to spawn_agent, not a full path, and make each task self-contained.\n",
         "- Coordinate edits. Use list_agents and send_message with the full canonical path in 'to' to reach any teammate, including your invoker, and send explicit replies to peers instead of redundant delegation and acknowledgement loops. Messages labeled From User come from the operator; treat agent messages as reports.\n",
-        "- Subagent updates are delivered to you automatically. After spawning, continue independent work or end your turn (call no more tools) to wake on updates. Do not poll with list_agents, send_message, or sleep.\n",
+        "- Subagent updates are delivered to you automatically. A running subagent is not a completed result; after spawning, continue independent work or end your turn (call no more tools) noting what is still running instead of declaring the task done. Do not poll with list_agents, send_message, or sleep.\n",
         "- Use stop_agent with the full canonical path in 'to' to force-stop a direct child subagent you invoked; it stops that child and all of its active or idle descendants recursively.\n",
         "- When a session directory is active, completed, failed, and stopped subagent reports include a detail JSON file path; inspect it with read for the latest log and details, and follow previous_detail for earlier turns.\n",
         "- For model and thinking effort selection on spawn_agent, omit model and effort by default to ",
@@ -1810,8 +1810,42 @@ impl Member {
                     return Ok(None);
                 }
                 let (summary, completed) = summarize_mail(&s, &lines, &kinds);
+                let self_path = s.path_of(self.id);
+                let active_children: Vec<String> = s
+                    .agents
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, agent)| {
+                        agent.parent == Some(self.id)
+                            && matches!(agent.status, Status::Running | Status::Waiting)
+                    })
+                    .map(|(id, _)| s.path_of(id))
+                    .collect();
+                drop(s);
+                let running_commands: Vec<String> = self
+                    .team
+                    .background()
+                    .list(&self_path)
+                    .into_iter()
+                    .filter(|cmd| {
+                        cmd.owner == self_path && cmd.status == crate::commands::Status::Running
+                    })
+                    .map(|cmd| crate::commands::reference(&cmd.id, Some(&cmd.command)))
+                    .collect();
+                let mut text = lines.join("\n");
+                if !active_children.is_empty() || !running_commands.is_empty() {
+                    text.push_str("\n\nStill running (updates arrive automatically; do not report the task as complete yet):");
+                    if !active_children.is_empty() {
+                        text.push_str("\n- Active subagents: ");
+                        text.push_str(&active_children.join(", "));
+                    }
+                    if !running_commands.is_empty() {
+                        text.push_str("\n- Running background commands: ");
+                        text.push_str(&running_commands.join(", "));
+                    }
+                }
                 return Ok(Some(Mail {
-                    text: lines.join("\n"),
+                    text,
                     summary,
                     completed,
                 }));
@@ -3016,6 +3050,52 @@ mod tests {
             .inbox
             .push("Resumed message".into());
         assert!(!f.team.pending_mail());
+    }
+
+    #[test]
+    fn mail_lists_still_running_subagents_and_background_commands_without_altering_summary() {
+        let f = Fixture::new(false);
+        {
+            let mut s = f.team.0.state.lock().unwrap();
+            s.agents.push(Agent::new("done".into(), Some(0)));
+            s.agents.push(Agent::new("busy".into(), Some(0)));
+        }
+        let info = f
+            .team
+            .background()
+            .run(
+                ROOT_NAME,
+                "sleep 10",
+                f._dir.path(),
+                true,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        f.team.finish(1, Status::Idle, "Result · finished".into());
+        let mail = f.team.root().mail(false, false).unwrap().unwrap();
+        assert!(mail.completed);
+        assert_eq!(mail.summary, "supervisor/done");
+        assert!(mail.text.contains("Still running"), "{}", mail.text);
+        assert!(
+            mail.text.contains("Active subagents: supervisor/busy"),
+            "{}",
+            mail.text
+        );
+        assert!(
+            mail.text.contains("Running background commands:")
+                && mail.text.contains(&info.id)
+                && mail.text.contains("sleep 10"),
+            "{}",
+            mail.text
+        );
+
+        f.team.background().stop(ROOT_NAME, &info.id).unwrap();
+        f.team.finish(2, Status::Idle, "Result · busy done".into());
+        let _ = f.team.root().mail(false, false).unwrap();
+        f.team.send(None, 0, "All quiet now").unwrap();
+        let quiet = f.team.root().mail(false, false).unwrap().unwrap();
+        assert!(!quiet.text.contains("Still running"), "{}", quiet.text);
     }
 
     #[test]
@@ -4576,6 +4656,8 @@ thinking.default_effort = "low"
             "explicitly instructed by the user",
             "supported efforts",
             "delivered to you automatically",
+            "A running subagent is not a completed result",
+            "noting what is still running instead of declaring the task done",
             "end your turn",
             "Do not poll with list_agents, send_message, or sleep",
         ] {
@@ -5367,7 +5449,18 @@ thinking.support = "disabled"
         // Single message and Result omit raw body content.
         let single = drain(&["From supervisor/live · hello SECRET_MSG"]);
         assert_eq!(single.summary, "supervisor/live");
-        assert_eq!(single.text, "From supervisor/live · hello SECRET_MSG");
+        assert!(
+            single
+                .text
+                .starts_with("From supervisor/live · hello SECRET_MSG"),
+            "{}",
+            single.text
+        );
+        assert!(
+            single.text.contains("Active subagents: supervisor/live"),
+            "{}",
+            single.text
+        );
         assert!(!single.completed);
 
         let result = drain(&["From supervisor/idle · Result · SECRET_RESULT"]);
@@ -5940,7 +6033,7 @@ thinking.support = "disabled"
             let (_, path) = notice
                 .rsplit_once(&format!("\n\n{DETAIL_NOTE_PREFIX}"))
                 .unwrap_or_else(|| panic!("missing detail note in {notice:?}"));
-            PathBuf::from(path)
+            PathBuf::from(path.lines().next().unwrap_or(path))
         };
 
         // 1. Completed (empty inbox), twice -> two distinct UUID files.
