@@ -7,8 +7,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::File,
-    io::{Seek, SeekFrom, Write},
-    os::unix::fs::FileExt,
+    io::Write,
     sync::atomic::Ordering,
 };
 
@@ -525,15 +524,18 @@ struct Batch {
     image_wrapper: u64,
     first: Id,
     last: Id,
-    offset: u64,
-    size: usize,
+    slot: usize,
 }
 
 impl Batch {
     // Reuse the provider's original order, reasoning and assistant fields.
     // Only the selected calls, their (possibly paged) outputs and images vary.
-    fn render(self, file: &File, selected: &mut BTreeMap<Id, Vec<Value>>) -> Result<Vec<Value>> {
-        let Message::Exchange { items, .. } = self.read(file)? else {
+    fn render(
+        self,
+        archive: &[Box<[u8]>],
+        selected: &mut BTreeMap<Id, Vec<Value>>,
+    ) -> Result<Vec<Value>> {
+        let Message::Exchange { items, .. } = self.read(archive)? else {
             anyhow::bail!("Expected a tool exchange");
         };
         let mut calls = self.first..=self.last;
@@ -575,10 +577,9 @@ impl Batch {
         Ok(result)
     }
 
-    fn read(self, file: &File) -> Result<Message> {
-        let mut bytes = vec![0; self.size];
-        file.read_exact_at(&mut bytes, self.offset)?;
-        Ok(serde_json::from_slice(&bytes)?)
+    fn read(self, archive: &[Box<[u8]>]) -> Result<Message> {
+        let bytes = archive.get(self.slot).context("Unknown context batch")?;
+        Ok(serde_json::from_slice(bytes)?)
     }
 }
 
@@ -690,8 +691,7 @@ impl BatchCosts {
 struct Entry {
     has_images: bool,
     batch: Option<Batch>,
-    offset: u64,
-    size: usize,
+    slot: usize,
     scope: Option<Scope>,
     aborted: bool,
     compact_before: bool,
@@ -720,7 +720,7 @@ pub(super) struct Projection {
 
 pub(crate) struct Engine {
     journal: Option<std::path::PathBuf>,
-    file: File,
+    archive: Vec<Box<[u8]>>,
     entries: Vec<Entry>,
     scopes: HashMap<Scope, Index>,
     scope: Scope,
@@ -739,7 +739,7 @@ impl Engine {
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
             journal: None,
-            file: tempfile::tempfile()?,
+            archive: Vec::new(),
             entries: vec![],
             scopes: HashMap::new(),
             scope: Default::default(),
@@ -825,7 +825,7 @@ impl Engine {
                 for id in batch.first..=batch.last {
                     observations.extend(self.read(id)?.1);
                 }
-                (batch.read(&self.file)?, observations)
+                (batch.read(&self.archive)?, observations)
             } else {
                 self.read(i + 1)?
             };
@@ -928,15 +928,15 @@ impl Engine {
             })
             .unwrap_or_default();
         let costs: Vec<_> = records.iter().map(|items| member_cost(items)).collect();
+        let slot = self.archive.len();
+        self.archive.push(bytes.into_boxed_slice());
         let batch = Batch {
             shared: items_cost(items) - costs.iter().sum::<u64>() - image_wrapper,
             image_wrapper,
             first: self.len() + 1,
             last: self.len() + records.len(),
-            offset: self.file.seek(SeekFrom::End(0))?,
-            size: bytes.len(),
+            slot,
         };
-        self.file.write_all(&bytes)?;
         for (i, (items, observation)) in records.into_iter().zip(observations).enumerate() {
             let record = Message::Exchange {
                 endpoint: endpoint.clone(),
@@ -965,11 +965,9 @@ impl Engine {
         aborted: bool,
         compact_before: bool,
     ) -> Result<Id> {
-        let bytes = serde_json::to_vec(&(message, observations))?;
-        let offset = self.file.seek(SeekFrom::End(0))?;
-        self.file
-            .write_all(&bytes)
-            .context("Failed to archive context event")?;
+        let bytes = serde_json::to_vec(&(message, observations))?.into_boxed_slice();
+        let slot = self.archive.len();
+        self.archive.push(bytes);
         let scope = match message {
             Message::Exchange {
                 endpoint, model, ..
@@ -979,8 +977,7 @@ impl Engine {
         self.entries.push(Entry {
             batch: None,
             has_images: observations.iter().any(|o| o.images != 0),
-            offset,
-            size: bytes.len(),
+            slot,
             scope,
             aborted,
             compact_before,
@@ -1046,18 +1043,16 @@ impl Engine {
         self.recent.push_back(id);
     }
 
-    fn raw(&self, id: Id) -> Result<Vec<u8>> {
+    fn raw(&self, id: Id) -> Result<&[u8]> {
         let entry = self
             .entries
             .get(id.wrapping_sub(1))
             .context("Unknown context event")?;
-        let mut bytes = vec![0; entry.size];
-        self.file.read_exact_at(&mut bytes, entry.offset)?;
-        Ok(bytes)
+        Ok(&self.archive[entry.slot])
     }
 
     fn read(&self, id: Id) -> Result<(Message, Vec<Observation>)> {
-        Ok(serde_json::from_slice(&self.raw(id)?)?)
+        Ok(serde_json::from_slice(self.raw(id)?)?)
     }
 
     fn visible(&self, id: Id) -> bool {
@@ -1159,20 +1154,20 @@ impl Engine {
         .filter(|id| self.visible(*id))
         .context("Unknown context event")?;
         let entry = &self.entries[id - 1];
+        let data = &self.archive[entry.slot];
         let start = match args.get("offset") {
             Some(value) => usize::try_from(value.as_u64().context("Invalid byte offset")?)?,
             None => 0,
         };
-        ensure!(start < entry.size, "Invalid byte offset");
+        ensure!(start < data.len(), "Invalid byte offset");
         let limit = args["limit"]
             .as_u64()
             .unwrap_or(PAGE as u64)
             .clamp(1, PAGE as u64) as usize;
         // Read at most one page and the tail of its last UTF-8 character.
-        let mut bytes = vec![0; (entry.size - start).min(limit + 3)];
-        self.file
-            .read_exact_at(&mut bytes, entry.offset + start as u64)?;
-        let page = match std::str::from_utf8(&bytes) {
+        let end_read = start.saturating_add(limit + 3).min(data.len());
+        let bytes = &data[start..end_read];
+        let page = match std::str::from_utf8(bytes) {
             Ok(s) => s,
             Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()])?,
             Err(_) => anyhow::bail!("Invalid UTF-8 byte offset"),
@@ -1182,7 +1177,7 @@ impl Engine {
         Ok(json!({
             "ref":format!("event:{id}"),
             "data": &page[..end],
-            "next_offset": (next < entry.size).then_some(next)
+            "next_offset": (next < data.len()).then_some(next)
         })
         .to_string())
     }
@@ -1492,7 +1487,7 @@ impl Engine {
         }
         while let Some((&id, _)) = selected.first_key_value() {
             if let Some(batch) = self.entries[id - 1].batch {
-                input.extend(batch.render(&self.file, &mut selected)?);
+                input.extend(batch.render(&self.archive, &mut selected)?);
             } else {
                 input.extend(selected.pop_first().unwrap().1);
             }
@@ -4203,5 +4198,117 @@ mod mcp_tests {
         engine.ingest(&user("followup"), &[]).unwrap();
         let mut req = client.request(&tools).unwrap();
         assert!(engine.project(&client, &tools, &mut req).unwrap().evicted);
+    }
+
+    #[test]
+    fn in_memory_archive_avoids_scratch_files_and_resume_rewrites() {
+        let (_client, tools, _workspace) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("context-0.jsonl");
+        let mut engine = Engine::new().unwrap();
+        engine.attach(&journal).unwrap();
+
+        let utf8_text = "alpha café 日本語 🚀 beta";
+        let first_id = engine.ingest(&user(utf8_text), &[]).unwrap();
+
+        let args_a = json!({"path":"a.txt"});
+        let args_b = json!({"path":"b.txt"});
+        let obs_a = Observation::capture(&tools, "read", &args_a, false, None, 0, "call-a", false);
+        let obs_b = Observation::capture(&tools, "read", &args_b, false, None, 0, "call-b", false);
+        let batch = Message::Exchange {
+            endpoint: String::new(),
+            model: String::new(),
+            items: vec![
+                json!({
+                    "role": "assistant",
+                    "content": "reading both",
+                    "tool_calls": [
+                        {"id":"a","type":"function","function":{"name":"read","arguments":args_a.to_string()}},
+                        {"id":"b","type":"function","function":{"name":"read","arguments":args_b.to_string()}}
+                    ]
+                }),
+                json!({"role":"tool","tool_call_id":"a","content":"first payload"}),
+                json!({"role":"tool","tool_call_id":"b","content":"second payload"}),
+            ],
+        };
+        let batch_id = engine.ingest(&batch, &[obs_a, obs_b]).unwrap();
+        assert_eq!(batch_id, first_id + 1);
+
+        let paged_before = engine
+            .query_at(
+                "context_recall",
+                &json!({"ref": format!("event:{first_id}"), "limit": 24}),
+                0,
+            )
+            .unwrap();
+        let paged_json: Value = serde_json::from_str(&paged_before).unwrap();
+        assert!(paged_json["next_offset"].is_u64());
+        let raw_before = engine.raw(first_id).unwrap().to_vec();
+        let batch_before = engine.raw(batch_id).unwrap().to_vec();
+
+        engine.persist(0).unwrap();
+        let entries = |path: &std::path::Path| -> Vec<std::ffi::OsString> {
+            let mut names: Vec<_> = std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(entries(dir.path()), vec!["context-0.jsonl"]);
+        let journal_bytes = std::fs::read(&journal).unwrap();
+
+        let mut restored = Engine::new().unwrap();
+        restored.attach(&journal).unwrap();
+        assert_eq!(entries(dir.path()), vec!["context-0.jsonl"]);
+        assert_eq!(std::fs::read(&journal).unwrap(), journal_bytes);
+        assert_eq!(restored.raw(first_id).unwrap(), raw_before.as_slice());
+        assert_eq!(restored.raw(batch_id).unwrap(), batch_before.as_slice());
+        assert_eq!(
+            restored
+                .query_at(
+                    "context_recall",
+                    &json!({"ref": format!("event:{first_id}"), "limit": 24}),
+                    0,
+                )
+                .unwrap(),
+            paged_before
+        );
+        let mut cursor = Some(0u64);
+        let mut reconstructed = String::new();
+        while let Some(offset) = cursor {
+            let page = restored
+                .query_at(
+                    "context_recall",
+                    &json!({"ref": format!("event:{first_id}"), "offset": offset, "limit": 13}),
+                    0,
+                )
+                .unwrap();
+            let parsed: Value = serde_json::from_str(&page).unwrap();
+            reconstructed.push_str(parsed["data"].as_str().unwrap());
+            cursor = parsed["next_offset"].as_u64();
+        }
+        assert_eq!(reconstructed.as_bytes(), raw_before.as_slice());
+        assert!(reconstructed.contains(utf8_text));
+        assert!(
+            restored
+                .query_at(
+                    "context_recall",
+                    &json!({"ref": format!("event:{batch_id}")}),
+                    0,
+                )
+                .unwrap()
+                .contains("first payload")
+        );
+        assert!(
+            restored
+                .query_at(
+                    "context_recall",
+                    &json!({"ref": format!("event:{}", batch_id + 1)}),
+                    0,
+                )
+                .unwrap()
+                .contains("second payload")
+        );
     }
 }
