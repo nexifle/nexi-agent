@@ -743,7 +743,7 @@ impl Team {
         };
         restore(0, tools)?;
         for id in 1..s.agents.len() {
-            if s.agents[id].status != Status::Idle {
+            if !matches!(s.agents[id].status, Status::Idle | Status::Failed) {
                 continue;
             }
             let mut tools = Tools::new(&self.0.root)?;
@@ -757,7 +757,7 @@ impl Team {
             };
             thread::Builder::new()
                 .name(format!("agent-{id}"))
-                .spawn(move || member.work(tools))?;
+                .spawn(move || member.run(tools))?;
         }
         Ok(())
     }
@@ -1117,7 +1117,7 @@ impl Team {
         };
         if let Err(e) = thread::Builder::new()
             .name(format!("agent-{id}"))
-            .spawn(move || member.work(tools))
+            .spawn(move || member.run(tools))
         {
             s.agents.pop();
             return Err(e.into());
@@ -1140,12 +1140,24 @@ impl Team {
             ensure!(sender_agent.status != Status::Stopped, "Agent stopped");
         }
         let target = s.agents.get(to).context("Unknown agent")?;
+        let status = target.status;
+        // Only the direct invoker can resume a failed child; a stopped agent
+        // stays terminal for every caller.
+        let resumable =
+            status == Status::Failed && from.is_some_and(|id| target.parent == Some(id));
         ensure!(
-            !matches!(target.status, Status::Stopped | Status::Failed),
+            status != Status::Stopped && (status != Status::Failed || resumable),
             "Agent is unavailable"
         );
         let sender = from.map_or_else(|| "User".to_owned(), |id| s.path_of(id));
         let to_path = s.path_of(to);
+        if status == Status::Failed {
+            let target = &mut s.agents[to];
+            target.status = Status::Running;
+            target
+                .cancel
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
         s.agents[to].receive_with_kind(format!("From {sender} · {text}"), MailKind::Message);
         if let Some(id) = from {
             s.agents[id].log.push(format!("To {to_path} · {text}"));
@@ -1530,12 +1542,6 @@ impl Member {
         );
         Ok(())
     }
-    fn work(&self, tools: Tools) {
-        if let Err(err) = self.run(tools) {
-            self.team
-                .finish(self.id, Status::Failed, format!("Failed · {err:#}"));
-        }
-    }
     fn client_for_turn(&self) -> Result<Llm> {
         loop {
             let (canonical, override_effort, config, generation) = {
@@ -1694,7 +1700,19 @@ impl Member {
         s.dirty = true;
         Ok(())
     }
-    fn run(&self, mut tools: Tools) -> Result<()> {
+    fn restore_input(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut s = self.team.0.state.lock().unwrap();
+        if s.closed || s.agents[self.id].status == Status::Stopped {
+            return;
+        }
+        s.agents[self.id].inbox.insert(0, text.to_owned());
+        s.save = true;
+        s.dirty = true;
+    }
+    fn run(&self, mut tools: Tools) {
         let shared = &self.team.0;
 
         tools.commands = shared.background.clone();
@@ -1702,11 +1720,12 @@ impl Member {
         loop {
             let text = {
                 let mut s = shared.state.lock().unwrap();
-                while !s.closed && s.agents[self.id].status == Status::Idle {
+                while !s.closed && matches!(s.agents[self.id].status, Status::Idle | Status::Failed)
+                {
                     s = shared.changed.wait(s).unwrap();
                 }
                 if s.closed || s.agents[self.id].status == Status::Stopped {
-                    return Ok(());
+                    return;
                 }
                 let me = &mut s.agents[self.id];
                 me.background_turn = me.inbox_kinds.contains(&MailKind::Background);
@@ -1716,19 +1735,20 @@ impl Member {
             let client = match self.client_for_turn() {
                 Ok(client) => client,
                 Err(err) => {
+                    self.restore_input(&text);
                     self.team
                         .finish(self.id, Status::Failed, format!("Failed · {err:#}"));
-                    return Ok(());
+                    continue;
                 }
             };
             if self.check().is_err() {
-                return Ok(());
+                return;
             }
             let message = Message::User {
-                text,
+                text: text.clone(),
                 images: vec![],
             };
-            let reply = client.turn(
+            let reply = match client.turn(
                 &[message],
                 &tools,
                 |delta, _| {
@@ -1741,7 +1761,15 @@ impl Member {
                     Ok(())
                 },
                 |progress| self.record_progress(progress),
-            )?;
+            ) {
+                Ok(reply) => reply,
+                Err(err) => {
+                    self.restore_input(&text);
+                    self.team
+                        .finish(self.id, Status::Failed, format!("Failed · {err:#}"));
+                    continue;
+                }
+            };
             self.team
                 .finish(self.id, Status::Idle, format!("Result · {}", reply.text));
         }
@@ -2002,7 +2030,7 @@ pub fn definitions_for(defaults: Option<&SubagentDefaults>) -> [Value; 6] {
         ),
         spec(
             "send_message",
-            "Send a message to any agent by its full canonical path (e.g. 'supervisor' or 'supervisor/tool_researcher'), including a peer or parent. Idle recipients resume.",
+            "Send a message to any agent by its full canonical path (e.g. 'supervisor' or 'supervisor/tool_researcher'), including a peer or parent. Idle recipients resume. Only the invoker can resume a failed agent.",
             json!({
                 "to": {
                     "type": "string",
@@ -5980,5 +6008,411 @@ thinking.support = "disabled"
                 .cancel
                 .load(std::sync::atomic::Ordering::Acquire)
         );
+    }
+
+    fn session_with_agents(agents: Value) -> (tempfile::TempDir, crate::storage::SessionDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::storage::SessionDir::pending(tmp.path(), chrono::Local::now().date_naive());
+        std::fs::write(
+            dir.writable_path().unwrap().join("agents.json"),
+            agents.to_string(),
+        )
+        .unwrap();
+        (tmp, dir)
+    }
+
+    #[test]
+    fn failed_agent_resumes_from_its_invoker_with_preserved_context() {
+        for (chat, reload) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut f = Fixture::new(chat);
+            let key = if chat { "messages" } else { "input" };
+            let dir = reload.then(|| {
+                crate::storage::SessionDir::pending(
+                    f._dir.path(),
+                    chrono::Local::now().date_naive(),
+                )
+            });
+            if let Some(dir) = &dir {
+                f.team
+                    .attach(dir, &mut Tools::new(f._dir.path()).unwrap())
+                    .unwrap();
+            }
+            std::fs::write(f._dir.path().join("note"), "saved observation").unwrap();
+            let worker = f.team.spawn(0, "worker", "First task", None, None).unwrap();
+            let (req, first) = f.capture("First task");
+            let initial = first[key].as_array().unwrap().clone();
+            f.calls(req, &[("read", json!({"path": "note"}))]);
+            f.answer(f.receive("saved observation"), "first answer");
+            assert!(f.wait().contains("first answer"));
+            wait_until_idle(&f.team, &[worker]);
+
+            f.team.send(Some(0), worker, "Doomed follow up").unwrap();
+            f.receive("Doomed follow up")
+                .respond(Response::from_string("Bad request").with_status_code(400))
+                .unwrap();
+            let failed = f.wait();
+            assert!(
+                failed.contains("From supervisor/worker · Failed · HTTP 400"),
+                "{failed}"
+            );
+            assert_eq!(f.team.snapshot(worker)[worker].status, Status::Failed);
+
+            let failed_detail = if let Some(dir) = &dir {
+                let path = {
+                    let s = f.team.0.state.lock().unwrap();
+                    s.agents[worker]
+                        .detail
+                        .as_ref()
+                        .map(|(_, path)| path.clone())
+                        .expect("failed detail snapshot")
+                };
+                let json: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                assert_eq!(json["outcome"], "failed");
+                assert!(
+                    json["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("HTTP 400")),
+                    "{json}"
+                );
+                f.team.save(true).unwrap();
+                let client = f.team.0.state.lock().unwrap().client.clone();
+                f.team.close();
+                f.team = Team::new(client, f._dir.path().into());
+                f.team
+                    .attach(dir, &mut Tools::new(f._dir.path()).unwrap())
+                    .unwrap();
+                let snap = f.team.snapshot(worker);
+                assert_eq!(snap[worker].status, Status::Failed);
+                assert!(
+                    snap[worker].log.join("\n").contains("Failed · HTTP 400"),
+                    "{:?}",
+                    snap[worker].log
+                );
+                // The user/panel path still cannot resume a failed subagent.
+                assert!(f.team.send(None, worker, "user retry").is_err());
+                assert_eq!(f.team.snapshot(worker)[worker].status, Status::Failed);
+                Some(path)
+            } else {
+                None
+            };
+
+            let delivered = f
+                .team
+                .root()
+                .call(
+                    "send_message",
+                    &json!({"to": "supervisor/worker", "message": "Try again"}),
+                )
+                .unwrap();
+            assert_eq!(delivered, "Delivered to supervisor/worker");
+            let (req, resumed) = f.capture("Try again");
+            assert_eq!(resumed["instructions"], first["instructions"]);
+            assert_eq!(resumed["tools"], first["tools"]);
+            let history = resumed[key].as_array().unwrap();
+            assert_eq!(&history[..initial.len()], initial.as_slice());
+            let text = resumed[key].to_string();
+            for expected in [
+                "First task",
+                "saved observation",
+                "first answer",
+                "Try again",
+            ] {
+                assert!(text.contains(expected), "missing {expected:?} in {text}");
+            }
+            assert_eq!(
+                text.matches("Doomed follow up").count(),
+                1,
+                "failed input must be replayed once: {text}"
+            );
+
+            f.answer(req, "recovered");
+            let result = f.wait();
+            assert!(
+                result.contains("From supervisor/worker · Result · recovered"),
+                "{result}"
+            );
+            assert_eq!(f.team.snapshot(worker)[worker].status, Status::Idle);
+            let log = f.team.snapshot(worker)[worker].log.join("\n");
+            assert!(log.contains("Failed · HTTP 400"), "{log}");
+            assert!(log.contains("From supervisor · Try again"), "{log}");
+            assert!(log.contains("Result · recovered"), "{log}");
+            if let Some(failed_detail) = failed_detail {
+                let resumed_detail = {
+                    let s = f.team.0.state.lock().unwrap();
+                    s.agents[worker]
+                        .detail
+                        .as_ref()
+                        .map(|(_, path)| path.clone())
+                        .expect("resumed detail snapshot")
+                };
+                assert_ne!(resumed_detail, failed_detail);
+                let json: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&resumed_detail).unwrap())
+                        .unwrap();
+                assert_eq!(json["outcome"], "completed");
+                assert_eq!(
+                    json["previous_detail"].as_str(),
+                    Some(failed_detail.to_string_lossy().as_ref())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_resume_is_limited_to_the_direct_invoker_and_stopped_stays_terminal() {
+        let f = Fixture::new(false);
+        let (_sess, dir) = session_with_agents(json!([
+            {"name":"supervisor","parent":null,"status":"Running","log":[],"inbox":[],"draft":""},
+            {"name":"broken","parent":0,"status":"Failed","log":["Failed · earlier"],"inbox":[],"draft":""},
+            {"name":"peer","parent":0,"status":"Idle","log":[],"inbox":[],"draft":""},
+            {"name":"lead","parent":0,"status":"Idle","log":[],"inbox":[],"draft":""},
+            {"name":"nested","parent":3,"status":"Failed","log":[],"inbox":[],"draft":""},
+            {"name":"halted","parent":0,"status":"Stopped","log":[],"inbox":[],"draft":""}
+        ]));
+        f.team
+            .attach(&dir, &mut Tools::new(f._dir.path()).unwrap())
+            .unwrap();
+        let root = f.team.root();
+        let peer = Member {
+            team: f.team.clone(),
+            id: 2,
+        };
+        let lead = Member {
+            team: f.team.clone(),
+            id: 3,
+        };
+        let rejected = |result: Result<()>, label: &str| {
+            let err = result.unwrap_err().to_string();
+            assert_eq!(err, "Agent is unavailable", "{label}: {err}");
+        };
+
+        // The user/panel, peer, sibling, and tool path cannot revive a failed subagent.
+        for (from, label) in [
+            (None, "user->failed"),
+            (Some(2), "peer->failed"),
+            (Some(3), "sibling->failed"),
+        ] {
+            rejected(f.team.send(from, 1, "retry"), label);
+        }
+        rejected(
+            peer.call(
+                "send_message",
+                &json!({"to": "supervisor/broken", "message": "retry"}),
+            )
+            .map(|_| ()),
+            "peer tool->failed",
+        );
+        f.team
+            .background_completed("supervisor/broken", "Late completion".into());
+        assert_eq!(f.team.snapshot(1)[1].status, Status::Failed);
+        assert!(f.team.0.state.lock().unwrap().agents[1].inbox.is_empty());
+
+        // Stopped targets stay terminal for every sender.
+        for (from, label) in [
+            (None, "user->stopped"),
+            (Some(0), "invoker->stopped"),
+            (Some(2), "peer->stopped"),
+        ] {
+            rejected(f.team.send(from, 5, "retry"), label);
+        }
+        assert_eq!(f.team.snapshot(5)[5].status, Status::Stopped);
+        assert!(f.team.0.state.lock().unwrap().agents[5].inbox.is_empty());
+
+        // Only the direct invoker resumes: an ancestor is not enough for nested agents.
+        rejected(
+            f.team.send(Some(0), 4, "root retry"),
+            "ancestor->nested failed",
+        );
+        assert_eq!(f.team.snapshot(4)[4].status, Status::Failed);
+        assert!(f.team.0.state.lock().unwrap().agents[4].inbox.is_empty());
+        assert!(f.server.try_recv().unwrap().is_none());
+
+        let delivered = root
+            .call(
+                "send_message",
+                &json!({"to": "supervisor/broken", "message": "invoker retry"}),
+            )
+            .unwrap();
+        assert_eq!(delivered, "Delivered to supervisor/broken");
+        f.answer(f.receive("invoker retry"), "recovered once");
+        let notice = f.wait();
+        assert!(
+            notice.contains("From supervisor/broken · Result · recovered once"),
+            "{notice}"
+        );
+        assert_eq!(f.team.snapshot(1)[1].status, Status::Idle);
+
+        // A resumed agent that is later stopped cannot be revived either.
+        f.team.stop(1);
+        rejected(
+            f.team.send(Some(0), 1, "after stop"),
+            "invoker->resumed then stopped",
+        );
+        assert_eq!(f.team.snapshot(1)[1].status, Status::Stopped);
+
+        let delivered = lead
+            .call(
+                "send_message",
+                &json!({"to": "supervisor/lead/nested", "message": "parent retry"}),
+            )
+            .unwrap();
+        assert_eq!(delivered, "Delivered to supervisor/lead/nested");
+        f.answer(f.receive("parent retry"), "recovered nested");
+        let req = f.receive("From supervisor/lead/nested · Result · recovered nested");
+        assert_eq!(f.team.snapshot(4)[4].status, Status::Idle);
+        f.answer(req, "lead noted");
+        wait_until_idle(&f.team, &[3, 4]);
+    }
+
+    #[test]
+    fn first_task_failure_resumes_with_original_task() {
+        for chat in [true, false] {
+            let f = Fixture::new(chat);
+            let worker = f
+                .team
+                .spawn(0, "worker", "Original task", None, None)
+                .unwrap();
+            f.receive("Original task")
+                .respond(Response::from_string("Bad request").with_status_code(400))
+                .unwrap();
+            let failed = f.wait();
+            assert!(
+                failed.contains("From supervisor/worker · Failed · HTTP 400"),
+                "{failed}"
+            );
+            assert_eq!(f.team.snapshot(worker)[worker].status, Status::Failed);
+
+            let delivered = f
+                .team
+                .root()
+                .call(
+                    "send_message",
+                    &json!({"to": "supervisor/worker", "message": "Retry task"}),
+                )
+                .unwrap();
+            assert_eq!(delivered, "Delivered to supervisor/worker");
+            let (req, resumed) = f.capture("Retry task");
+            let key = if chat { "messages" } else { "input" };
+            let text = resumed[key].to_string();
+            assert_eq!(
+                text.matches("Original task").count(),
+                1,
+                "failed original task must be preserved once: {text}"
+            );
+            assert!(text.contains("Retry task"), "{text}");
+
+            f.answer(req, "recovered");
+            let result = f.wait();
+            assert!(
+                result.contains("From supervisor/worker · Result · recovered"),
+                "{result}"
+            );
+            assert_eq!(f.team.snapshot(worker)[worker].status, Status::Idle);
+            let log = f.team.snapshot(worker)[worker].log.join("\n");
+            assert!(log.contains("Failed · HTTP 400"), "{log}");
+            assert!(log.contains("Result · recovered"), "{log}");
+        }
+    }
+
+    #[test]
+    fn failed_agent_resume_preturn_error_keeps_input_until_recovery() {
+        let f = Fixture::new(true);
+        let (_sess, dir) = session_with_agents(json!([
+            {"name":"supervisor","parent":null,"status":"Running","log":[],"inbox":[],"draft":""},
+            {"name":"broken","parent":0,"status":"Failed","model":"missing/model","log":["Failed · HTTP 500"],"inbox":[],"draft":""}
+        ]));
+        f.team
+            .attach(&dir, &mut Tools::new(f._dir.path()).unwrap())
+            .unwrap();
+        let root = f.team.root();
+        let retry = |message: &str| {
+            let delivered = root
+                .call(
+                    "send_message",
+                    &json!({"to": "supervisor/broken", "message": message}),
+                )
+                .unwrap();
+            assert_eq!(delivered, "Delivered to supervisor/broken");
+            let notice = f.wait();
+            assert!(
+                notice.contains("From supervisor/broken · Failed · "),
+                "{notice}"
+            );
+            assert!(notice.contains("missing/model"), "{notice}");
+            assert_eq!(f.team.snapshot(1)[1].status, Status::Failed);
+            assert!(f.server.try_recv().unwrap().is_none());
+            f.team.snapshot(1)[1].log.clone()
+        };
+
+        let log = retry("first stuck input");
+        assert!(
+            log.iter().any(|line| line == "Failed · HTTP 500"),
+            "{log:?}"
+        );
+        assert!(
+            log.last()
+                .is_some_and(|line| line.starts_with("Failed · Model 'missing/model'")),
+            "{log:?}"
+        );
+
+        // A second retry fails before the provider again and keeps both inputs once.
+        let log = retry("second stuck input");
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.as_str() == "From supervisor · first stuck input")
+                .count(),
+            1,
+            "{log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|line| line == "From supervisor · second stuck input"),
+            "{log:?}"
+        );
+        assert!(
+            log.iter()
+                .filter(|line| line.starts_with("Failed · "))
+                .count()
+                >= 3,
+            "{log:?}"
+        );
+
+        // Repairing the model lets the next invoker message reach the provider with
+        // the previously consumed pre-turn input included once.
+        let provider = chat_provider(&f.server, &["model"]);
+        let config = Config {
+            default_model: "missing/model".into(),
+            providers: BTreeMap::from([("missing".into(), provider)]),
+            ..Config::default()
+        }
+        .with_efforts();
+        let client = Llm::with_config(&config.providers["missing"], "model", &config).unwrap();
+        f.team
+            .configure_runtime(Arc::new(config), "missing/model".into(), client);
+        let delivered = root
+            .call(
+                "send_message",
+                &json!({"to": "supervisor/broken", "message": "third resume"}),
+            )
+            .unwrap();
+        assert_eq!(delivered, "Delivered to supervisor/broken");
+        let (req, body) = f.capture("third resume");
+        let text = body["messages"].to_string();
+        for expected in ["first stuck input", "second stuck input", "third resume"] {
+            assert_eq!(
+                text.matches(expected).count(),
+                1,
+                "{expected:?} must appear once: {text}"
+            );
+        }
+        f.answer(req, "recovered after model repair");
+        let result = f.wait();
+        assert!(
+            result.contains("From supervisor/broken · Result · recovered after model repair"),
+            "{result}"
+        );
+        assert_eq!(f.team.snapshot(1)[1].status, Status::Idle);
     }
 }
