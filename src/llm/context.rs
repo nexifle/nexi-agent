@@ -111,8 +111,8 @@ impl Observation {
                 "exec" => command_kind(command),
                 "context_record" => "decision",
                 "read" | "write" | "edit" | "context_recall" | "load_skill" | "spawn_agent"
-                | "send_message" | "wait_agent" | "list_agents" | "list_models" | "stop_agent"
-                | "list_commands" | "command_output" | "stop_command" | "wait_command" => name,
+                | "send_message" | "list_agents" | "list_models" | "stop_agent"
+                | "list_commands" | "command_output" | "stop_command" => name,
                 _ => "unknown",
             }
         };

@@ -16,7 +16,7 @@ const DEFAULT_MATCHES: usize = 50;
 /// inside the smallest configured cap.
 const MIN_BODY: usize = 512;
 
-pub(super) fn specs() -> Result<[ToolSpec; 5], ToolError> {
+pub(super) fn specs() -> Result<[ToolSpec; 4], ToolError> {
     let id = json!({"type":"string", "minLength":1, "description":"The command_id returned by exec or list_commands."});
     let object = |properties: Value, required: &[&str]| {
         json!({
@@ -26,7 +26,7 @@ pub(super) fn specs() -> Result<[ToolSpec; 5], ToolError> {
     Ok([
         ToolSpec::new(
             "exec",
-            "Run one command in a fresh /bin/sh. Prefer edit for targeted file changes. Returns status, command_id and captured output. Use background=true to return without waiting.",
+            "Run one command in a fresh /bin/sh. Prefer edit for targeted file changes. Returns status, command_id and captured output. With background=true, returns immediately; continue other work or end your turn for the completion notice instead of polling.",
             object(
                 json!({
                     "command":{"type":"string","minLength":1},
@@ -39,12 +39,12 @@ pub(super) fn specs() -> Result<[ToolSpec; 5], ToolError> {
         )?,
         ToolSpec::new(
             "list_commands",
-            "List background commands owned by you and your descendants, including their IDs, status and exit codes.",
+            "List background commands owned by you and your descendants (IDs, status, exit codes). Do not poll for completion.",
             object(json!({}), &[]),
         )?,
         ToolSpec::new(
             "command_output",
-            "Read captured output without waiting. Byte offsets are relative to retained logs; use next_offset to continue a forward read. With query, list the lines that contain it, oldest first, each with the byte offset of its line.",
+            "Read captured output without waiting; do not poll for completion. Byte offsets are relative to retained logs; use next_offset to continue a forward read. With query, list the lines that contain it, oldest first, each with the byte offset of its line.",
             object(
                 json!({
                     "command_id":id,
@@ -61,17 +61,6 @@ pub(super) fn specs() -> Result<[ToolSpec; 5], ToolError> {
             "stop_command",
             "Stop a command and its process group.",
             object(json!({"command_id":id}), &["command_id"]),
-        )?,
-        ToolSpec::new(
-            "wait_command",
-            "Wait for a command and return status and output. Interrupting or timing out this wait does not stop the command.",
-            object(
-                json!({
-                    "command_id":id,
-                    "timeout_ms":{"type":"integer","minimum":0,"description":"Maximum wait in ms. Omit or set 0 to wait indefinitely."}
-                }),
-                &["command_id"],
-            ),
         )?,
     ])
 }
@@ -340,10 +329,6 @@ impl Tools {
                 let info = self.commands.stop(&owner, id()?)?;
                 return Ok((ToolOutput::text(metadata(&info).to_string()), None));
             }
-            "wait_command" => {
-                self.commands
-                    .wait(&owner, id()?, arg(input, "timeout_ms")?, &self.cancel)?
-            }
             _ => unreachable!("unknown command spec"),
         };
         // Preserve the outcome even if the log became unavailable after launch.
@@ -414,9 +399,7 @@ impl Tools {
 mod tests {
     use super::*;
     use std::{
-        fs,
-        sync::atomic::Ordering,
-        thread,
+        fs, thread,
         time::{Duration, Instant},
     };
 
@@ -445,7 +428,7 @@ mod tests {
             );
         }
         assert_eq!(tools.call("2", "list_commands", "{}").content(), "[]");
-        for tool in ["command_output", "stop_command", "wait_command"] {
+        for tool in ["command_output", "stop_command"] {
             assert!(tools.call("3", tool, "{}").is_error());
             assert!(
                 tools
@@ -685,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_zero_removes_foreground_timeout_and_wait_reports_background_failure() {
+    fn explicit_zero_removes_foreground_timeout_and_background_failure_is_readable() {
         let root = tempfile::tempdir().unwrap();
         let tools = Tools::new(root.path()).unwrap();
         let result = tools.call("1", "exec", r#"{"command":"true", "timeout_ms":0}"#);
@@ -696,17 +679,31 @@ mod tests {
             "exec",
             r#"{"command":"printf failed; exit 3", "background":true}"#,
         );
-        let args = json!({"command_id":header(&result)["command_id"]});
-        let executed = tools.execute("3", "wait_command", &args.to_string(), 0);
-        let (wait, exit) = (executed.output, executed.exit);
-        assert!(wait.is_error());
-        assert_eq!(exit, Some(3));
-        assert_eq!(header(&wait)["status"], Status::Failed.to_string());
-        assert!(wait.content().ends_with("\nfailed"));
+        let command_id = header(&result)["command_id"].as_str().unwrap().to_owned();
+        let args = json!({"command_id": command_id});
+        let unknown = tools.call("3", "wait_command", &args.to_string());
+        assert!(unknown.is_error());
+        assert_eq!(unknown.content(), "Unknown tool");
+        let info = tools
+            .commands
+            .wait(
+                crate::team::ROOT_NAME,
+                &command_id,
+                Some(5000),
+                &tools.cancel,
+            )
+            .unwrap();
+        assert_eq!(info.status, Status::Failed);
+        assert_eq!(info.exit_code, Some(3));
+        let output = tools.call("4", "command_output", &args.to_string());
+        assert!(!output.is_error());
+        assert_eq!(header(&output)["status"], Status::Failed.to_string());
+        assert_eq!(header(&output)["exit_code"], 3);
+        assert!(output.content().ends_with("\nfailed"));
     }
 
     #[test]
-    fn timing_out_or_interrupting_a_wait_leaves_the_command_running() {
+    fn removed_wait_command_does_not_affect_a_running_background_command() {
         let root = tempfile::tempdir().unwrap();
         let tools = Tools::new(root.path()).unwrap();
         let start = tools.call("1", "exec", r#"{"command":"sleep 10","background":true}"#);
@@ -714,31 +711,15 @@ mod tests {
         assert_eq!(info["background"], true);
         assert!(info["timeout_ms"].is_null());
         let args = json!({"command_id":info["command_id"]});
-        let wait = tools.call(
-            "2",
-            "wait_command",
-            &json!({"command_id":info["command_id"],"timeout_ms":10}).to_string(),
-        );
-        assert!(!wait.is_error(), "{}", wait.content());
-        assert_eq!(header(&wait)["status"], Status::Running.to_string());
-        let cancel = tools.cancel.clone();
-        let interrupt = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
-            cancel.store(true, Ordering::Release);
-        });
-        assert!(
-            tools
-                .call("3", "wait_command", &args.to_string())
-                .is_error()
-        );
-        interrupt.join().unwrap();
-        tools.cancel.store(false, Ordering::Release);
-        let list = header(&tools.call("4", "list_commands", "{}"));
+        let wait = tools.call("2", "wait_command", &args.to_string());
+        assert!(wait.is_error());
+        assert_eq!(wait.content(), "Unknown tool");
+        let list = header(&tools.call("3", "list_commands", "{}"));
         assert_eq!(list[0]["command_id"], info["command_id"]);
         assert_eq!(list[0]["status"], Status::Running.to_string());
         assert!(
             !tools
-                .call("5", "stop_command", &args.to_string())
+                .call("4", "stop_command", &args.to_string())
                 .is_error()
         );
     }

@@ -1,7 +1,7 @@
 //! Assemble a complete provider turn before allowing any side effects.
 use super::{
     Api, context,
-    tools::{Executed, MailOutcome, Tools, skill_cached_message, skill_name_from_args},
+    tools::{Executed, Tools, skill_cached_message, skill_name_from_args},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -75,11 +75,11 @@ pub enum Progress {
         name: Option<&'static str>,
         target: Option<String>,
     },
-    /// Incoming team mail outside `wait_agent`. Contains only a sanitized
-    /// sender and status summary, never raw message body content.
+    /// Incoming team mail. Contains only a sanitized sender and status summary,
+    /// never raw message body content.
     Received(String),
-    /// Incoming subagent completion mail outside `wait_agent`. Contains only a
-    /// sanitized sender summary, never raw message body content.
+    /// Incoming subagent completion mail. Contains only a sanitized sender
+    /// summary, never raw message body content.
     Completed(String),
 }
 
@@ -258,14 +258,14 @@ fn target_spec(name: &str) -> TargetSpec {
     match name {
         "exec" => TargetSpec::Field("command"),
         "list_commands" => TargetSpec::Literal("commands"),
-        "command_output" | "stop_command" | "wait_command" => TargetSpec::Command,
+        "command_output" | "stop_command" => TargetSpec::Command,
         "context_recall" => TargetSpec::Field("ref"),
         "context_record" => TargetSpec::Field("entity"),
         "read_result" => TargetSpec::Field("handle"),
         "spawn_agent" => TargetSpec::Field("name"),
         "send_message" | "stop_agent" => TargetSpec::Field("to"),
         "load_skill" => TargetSpec::Field("name"),
-        "list_agents" | "wait_agent" => TargetSpec::Literal("team"),
+        "list_agents" => TargetSpec::Literal("team"),
         "list_models" => TargetSpec::Literal("models"),
         _ => TargetSpec::Field("path"),
     }
@@ -711,12 +711,7 @@ impl Calls {
             .filter(|c| {
                 !matches!(
                     c.name.as_str(),
-                    "spawn_agent"
-                        | "list_agents"
-                        | "send_message"
-                        | "wait_agent"
-                        | "list_models"
-                        | "stop_agent"
+                    "spawn_agent" | "list_agents" | "send_message" | "list_models" | "stop_agent"
                 )
             })
             .count();
@@ -842,14 +837,13 @@ impl Calls {
                     Some(source) => Executed {
                         output: tools.finish_read(&call.id, args.clone(), source),
                         exit: None,
-                        mail: None,
                         edit_diff: None,
                         attempted: false,
                     },
                     None => tools.execute(&call.id, &call.name, &call.arguments, index),
                 }
             };
-            let (result, exit, mail) = (executed.output, executed.exit, executed.mail);
+            let (result, exit) = (executed.output, executed.exit);
             // One central cap bounds every model-facing result before the
             // observation, progress events and the tool message use it.
             let result = tools.cap_result(&call.name, &call.id, result);
@@ -866,7 +860,7 @@ impl Calls {
             observation.images = result.images().len();
             observations.push(observation);
             let error = result.is_error().then(|| {
-                if matches!(call.name.as_str(), "exec" | "wait_command") {
+                if call.name == "exec" {
                     if let Some(code) = exit {
                         return format!("Command failed (exit code {code})");
                     }
@@ -890,19 +884,10 @@ impl Calls {
                 }
                 .to_owned()
             });
-            let (name, target) = if error.is_some() {
-                (None, None)
-            } else if skill_cached {
+            let (name, target) = if error.is_none() && skill_cached {
                 (Some("skill_cached"), None)
             } else {
-                match mail {
-                    Some(MailOutcome::Received(summary)) => (Some("receive_mail"), Some(summary)),
-                    Some(MailOutcome::Completed(summary)) => {
-                        (Some("complete_agent"), Some(summary))
-                    }
-                    Some(MailOutcome::Empty) => (None, Some("team · no updates".into())),
-                    None => (None, None),
-                }
+                (None, None)
             };
             if call.name == "exec" {
                 notify(Progress::ExecOutput(exec_body(result.content()).to_owned()))?;
@@ -1474,7 +1459,7 @@ mod tests {
                         assert_eq!(schema["properties"]["background"]["default"], false);
                         assert_eq!(schema["properties"]["timeout_ms"]["minimum"], 0);
                     }
-                    "command_output" | "wait_command" | "stop_command" => {
+                    "command_output" | "stop_command" => {
                         assert_eq!(schema["required"], json!(["command_id"]));
                         assert_eq!(schema["properties"]["command_id"]["type"], "string");
                     }
@@ -1513,7 +1498,7 @@ mod tests {
                         .unwrap()
                         .unwrap();
                     let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-                    assert_eq!(body["tools"].as_array().unwrap().len(), 11);
+                    assert_eq!(body["tools"].as_array().unwrap().len(), 10);
                     let prompt = if chat {
                         &body["messages"][1]["content"]
                     } else {
@@ -1776,11 +1761,6 @@ mod tests {
         let expected = format!("sleep 30 ({})", task.id);
         for (name, arguments) in [
             ("command_output", json!({"command_id": task.id})),
-            // Waiting without a limit would hold the test for the whole sleep.
-            (
-                "wait_command",
-                json!({"command_id": task.id, "timeout_ms": 1}),
-            ),
             ("stop_command", json!({"command_id": task.id})),
         ] {
             assert_eq!(target(name, arguments), expected, "{name}");
@@ -1805,7 +1785,7 @@ mod tests {
     }
 
     #[test]
-    fn wait_agent_progress_reports_mail_empty_and_errors() {
+    fn removed_wait_tools_report_unknown_tool_errors() {
         let server = Server::http("127.0.0.1:0").unwrap();
         let provider: Provider = serde_json::from_value(json!({
             "api": "responses",
@@ -1815,14 +1795,22 @@ mod tests {
         .unwrap();
         let client = Llm::new(&provider, "test").unwrap();
         let dir = tempfile::tempdir().unwrap();
+        let bare_tools = Tools::new(dir.path()).unwrap();
+        let team = crate::team::Team::new(client, dir.path().into());
+        let mut team_tools = Tools::new(dir.path()).unwrap();
+        team_tools.member = Some(team.root());
 
-        let run_wait = |tools: &Tools, arguments: &str| -> (Vec<Progress>, String) {
+        for (tools, tool_name) in [
+            (&bare_tools, "wait_agent"),
+            (&team_tools, "wait_agent"),
+            (&team_tools, "wait_command"),
+        ] {
             let mut calls = Calls::default();
             calls.finished_item(&json!({
                 "type": "function_call",
                 "call_id": "w-1",
-                "name": "wait_agent",
-                "arguments": arguments
+                "name": tool_name,
+                "arguments": "{}"
             }));
             let mut body = json!({"input": []});
             let mut events = Vec::new();
@@ -1833,188 +1821,25 @@ mod tests {
                 })
                 .unwrap();
             let output = body["input"][1]["output"].as_str().unwrap().to_owned();
-            (events, output)
-        };
-
-        // Without a member, wait_agent reports Failed / Unknown tool.
-        let bare_tools = Tools::new(dir.path()).unwrap();
-        let (events, output) = run_wait(&bare_tools, "{}");
-        assert_eq!(output, "Unknown tool");
-        assert_eq!(
-            events,
-            vec![
-                Progress::Started {
-                    edit_ops: None,
-                    name: "wait_agent".into(),
-                    target: "team".into(),
-                },
-                Progress::Finished {
-                    error: Some("Failed".into()),
-                    name: None,
-                    target: None,
-                },
-            ]
-        );
-
-        let team = crate::team::Team::new(client, dir.path().into());
-        let mut tools = Tools::new(dir.path()).unwrap();
-        tools.member = Some(team.root());
-
-        // Invalid JSON emits Failed with the standard error message.
-        let (events, output) = run_wait(&tools, "{");
-        assert_eq!(output, "Invalid JSON arguments");
-        assert_eq!(
-            events[1],
-            Progress::Finished {
-                error: Some("Failed".into()),
-                name: None,
-                target: None,
-            }
-        );
-
-        // Non-object JSON matches list_agents (accepted as valid JSON by Tools::execute).
-        let list_out = tools.execute("l-1", "list_agents", "[]", 0).output;
-        let wait = tools.execute("w-2", "wait_agent", "[]", 0);
-        let (wait_out, wait_outcome) = (wait.output, wait.mail);
-        assert!(!list_out.is_error());
-        assert!(!wait_out.is_error());
-        assert_eq!(wait_out.content(), crate::team::NO_MAIL_UPDATES);
-        assert_eq!(wait_outcome, Some(MailOutcome::Empty));
-
-        // Empty wait_agent transitions target to "team · no updates".
-        let (events, output) = run_wait(&tools, "{}");
-        assert_eq!(output, crate::team::NO_MAIL_UPDATES);
-        assert_eq!(
-            events[1],
-            Progress::Finished {
-                error: None,
-                name: None,
-                target: Some("team · no updates".into()),
-            }
-        );
-
-        // Pending mail from a child rewrites name to "receive_mail" with summary only.
-        team.root()
-            .call("spawn_agent", &json!({"name": "rani", "task": "hold"}))
-            .unwrap();
-        let child_req = server
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap()
-            .expect("child request");
-        team.send(Some(1), 0, "SECRET_MAIL_BODY").unwrap();
-        let (events, output) = run_wait(&tools, "{}");
-        assert_eq!(output, "From supervisor/rani · SECRET_MAIL_BODY");
-        assert_eq!(
-            events[1],
-            Progress::Finished {
-                error: None,
-                name: Some("receive_mail"),
-                target: Some("supervisor/rani".into()),
-            }
-        );
-
-        // Clean completion from a child rewrites name to "complete_agent".
-        team.root()
-            .call("spawn_agent", &json!({"name": "bima", "task": "finish"}))
-            .unwrap();
-        let bima_req = server
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap()
-            .expect("bima request");
-        bima_req
-            .respond(Response::from_string(
-                json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "SECRET_DONE"}]}]})
-                    .to_string(),
-            ))
-            .unwrap();
-        let (events, output) = run_wait(&tools, "{}");
-        assert_eq!(output, "From supervisor/bima · Result · SECRET_DONE");
-        assert_eq!(
-            events[1],
-            Progress::Finished {
-                error: None,
-                name: Some("complete_agent"),
-                target: Some("supervisor/bima".into()),
-            }
-        );
-
-        // Mixed message + completion stays "receive_mail" with "(completed)" on the finisher.
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while team.snapshot(0)[2].status != crate::team::Status::Idle {
-            assert!(std::time::Instant::now() < deadline, "bima did not idle");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        team.send(Some(0), 2, "finish again").unwrap();
-        let bima_req2 = server
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap()
-            .expect("bima second request");
-        team.send(Some(1), 0, "still running").unwrap();
-        bima_req2
-            .respond(Response::from_string(
-                json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "done 2"}]}]})
-                    .to_string(),
-            ))
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while team.snapshot(0)[2].status != crate::team::Status::Idle {
-            assert!(std::time::Instant::now() < deadline, "bima did not idle");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let (events, _) = run_wait(&tools, "{}");
-        assert_eq!(
-            events[1],
-            Progress::Finished {
-                error: None,
-                name: Some("receive_mail"),
-                target: Some("supervisor/rani, supervisor/bima (completed)".into()),
-            }
-        );
-
-        // Closing the team while wait_agent is blocked produces Failed with no MailOutcome.
-        let team_close = team.clone();
-        let root_path = dir.path().to_path_buf();
-        let worker = std::thread::spawn(move || {
-            let mut wait_tools = Tools::new(&root_path).unwrap();
-            wait_tools.member = Some(team_close.root());
-            let mut calls = Calls::default();
-            calls.finished_item(&json!({
-                "type": "function_call",
-                "call_id": "w-3",
-                "name": "wait_agent",
-                "arguments": "{}"
-            }));
-            let mut body = json!({"input": []});
-            let mut events = Vec::new();
-            calls
-                .run(Api::Responses, &wait_tools, &mut body, "", false, |event| {
-                    events.push(event);
-                    Ok(())
-                })
-                .unwrap();
-            let output = body["input"][1]["output"].as_str().unwrap().to_owned();
-            (events, output)
-        });
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while team.snapshot(0)[0].status != crate::team::Status::Waiting {
-            assert!(std::time::Instant::now() < deadline, "wait_agent stuck");
-            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(output, "Unknown tool", "{tool_name}");
+            assert_eq!(
+                events,
+                vec![
+                    Progress::Started {
+                        edit_ops: None,
+                        name: tool_name.into(),
+                        target: String::new(),
+                    },
+                    Progress::Finished {
+                        error: Some("Failed".into()),
+                        name: None,
+                        target: None,
+                    },
+                ],
+                "{tool_name}"
+            );
         }
         team.close();
-        let (events, output) = worker.join().unwrap();
-        assert_eq!(output, "Agent stopped");
-        assert_eq!(
-            events[1],
-            Progress::Finished {
-                error: Some("Failed".into()),
-                name: None,
-                target: None,
-            }
-        );
-        let _ = child_req.respond(Response::from_string(
-            json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]})
-                .to_string(),
-        ));
     }
 
     #[test]
@@ -2219,7 +2044,7 @@ mod tests {
         );
         chat.chat_delta(&json!({
             "tool_calls": [
-                {"index": 1, "id": "c1", "function": {"name": "wait_agent", "arguments": "{}"}},
+                {"index": 1, "id": "c1", "function": {"name": "list_agents", "arguments": "{}"}},
                 {"index": 0, "function": {"name": "ite", "arguments": "{\"path\":\"src/"}}
             ]
         }));
@@ -2235,7 +2060,7 @@ mod tests {
                 },
                 StreamingCall {
                     index: 1,
-                    name: "wait_agent".into(),
+                    name: "list_agents".into(),
                     name_ready: true,
                     target: "team".into(),
                     bytes: 2,

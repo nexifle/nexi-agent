@@ -966,7 +966,6 @@ mod tests {
                         "list_commands",
                         "command_output",
                         "stop_command",
-                        "wait_command",
                         "read_result",
                         "load_skill",
                         "context_recall",
@@ -974,7 +973,6 @@ mod tests {
                         "spawn_agent",
                         "list_agents",
                         "send_message",
-                        "wait_agent",
                         "list_models",
                         "stop_agent",
                     ]

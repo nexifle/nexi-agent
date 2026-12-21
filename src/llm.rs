@@ -2413,7 +2413,6 @@ mod tests {
                 "list_commands",
                 "command_output",
                 "stop_command",
-                "wait_command",
                 "read_result",
                 "context_recall",
                 "context_record"

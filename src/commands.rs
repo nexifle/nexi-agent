@@ -553,6 +553,7 @@ impl Registry {
         Ok(state.jobs[&num].snapshot())
     }
 
+    #[cfg(test)]
     pub fn wait(
         &self,
         owner: &str,

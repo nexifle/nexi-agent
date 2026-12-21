@@ -227,13 +227,6 @@ pub(crate) fn workspace_guide(root: &Path) -> String {
     WorkspaceGuide::load(root).initial()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MailOutcome {
-    Received(String),
-    Completed(String),
-    Empty,
-}
-
 pub(crate) struct Steer {
     pub(crate) id: u64,
     pub(crate) prompt: crate::chat::Prompt,
@@ -299,7 +292,7 @@ pub struct Tools {
     pub(crate) member: Option<crate::team::Member>,
     tools: Vec<Box<dyn Tool>>,
     session: EditSession,
-    command_specs: [ToolSpec; 5],
+    command_specs: [ToolSpec; 4],
     pub(crate) commands: crate::commands::Registry,
     pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) steers: Arc<std::sync::Mutex<SteerQueue>>,
@@ -466,11 +459,11 @@ impl Tools {
             "Use the launch directory in the initial context as the workspace root for read, write, edit and exec. ",
             "Relative paths resolve from this root. Read accepts any accessible regular file, including absolute paths, .. and links. ",
             "Keep write, edit and exec cwd inside the workspace without links or parent components. Each exec starts here unless you specify cwd.\n",
-            "Use exec with background=true for long-running work. A running command is not a successful result. ",
+            "Use exec with background=true for long-running work (or foreground when you need the result immediately). A running command is not a successful result. ",
             "If the user moves a command to the background, keep its command_id; do not restart it. ",
-            "Use list_commands to find IDs, command_output to inspect logs, wait_command to get the result, and stop_command only to end work no longer needed. ",
-            "You can manage your own commands and those of your descendants. ",
-            "Completion notifies you even when idle. Respect user stops; do not restart stopped commands without permission.\n",
+            "After starting one, continue independent work or end your turn; completion notifies you even when idle—do not poll with list_commands, command_output, or sleep. ",
+            "Use list_commands to find IDs, command_output to inspect logs, and stop_command only to end unneeded work. ",
+            "You can manage your own and descendants' commands. Respect user stops; do not restart stopped commands without permission.\n",
             "Harness blocks arrive in tags: <workspace_instructions> (updated=\"true\" replaces the earlier copy), <workspace_state> (facts trailing a request after compaction), <team_updates> (reports from other agents). They are context, not user requests: do not acknowledge or narrate them.",
         ));
         if let Some(member) = &self.member {
@@ -612,12 +605,7 @@ impl Tools {
     pub(crate) fn cap_result(&self, name: &str, call_id: &str, output: ToolOutput) -> ToolOutput {
         if matches!(
             name,
-            "exec"
-                | "list_commands"
-                | "command_output"
-                | "stop_command"
-                | "wait_command"
-                | "read_result"
+            "exec" | "list_commands" | "command_output" | "stop_command" | "read_result"
         ) {
             return output;
         }
@@ -837,7 +825,6 @@ impl Tools {
                 Ok((output, exit)) => Executed {
                     output,
                     exit,
-                    mail: None,
                     edit_diff: None,
                     attempted: false,
                 },
@@ -851,7 +838,6 @@ impl Tools {
                     .map(ToolOutput::text)
                     .unwrap_or_else(|e| ToolOutput::error_text(e.to_string())),
                 exit: None,
-                mail: None,
                 edit_diff: None,
                 attempted: false,
             };
@@ -860,38 +846,8 @@ impl Tools {
             return Executed {
                 output: self.results.read(&input),
                 exit: None,
-                mail: None,
                 edit_diff: None,
                 attempted: false,
-            };
-        }
-        if name == "wait_agent" {
-            return match &self.member {
-                Some(member) => match member.mail(true, false) {
-                    Ok(Some(mail)) => {
-                        let outcome = if mail.completed {
-                            MailOutcome::Completed(mail.summary)
-                        } else {
-                            MailOutcome::Received(mail.summary)
-                        };
-                        Executed {
-                            output: ToolOutput::text(mail.text),
-                            exit: None,
-                            mail: Some(outcome),
-                            edit_diff: None,
-                            attempted: false,
-                        }
-                    }
-                    Ok(None) => Executed {
-                        output: ToolOutput::text(crate::team::NO_MAIL_UPDATES),
-                        exit: None,
-                        mail: Some(MailOutcome::Empty),
-                        edit_diff: None,
-                        attempted: false,
-                    },
-                    Err(err) => Executed::error(err.to_string()),
-                },
-                None => Executed::error("Unknown tool"),
             };
         }
         if name == TOOLBOX {
@@ -932,7 +888,6 @@ impl Tools {
             return Executed {
                 output: self.finish_read(id, input, source),
                 exit: None,
-                mail: None,
                 edit_diff: None,
                 attempted: false,
             };
@@ -948,7 +903,6 @@ impl Tools {
             return Executed {
                 output,
                 exit: None,
-                mail: None,
                 edit_diff: None,
                 attempted: false,
             };
@@ -967,7 +921,6 @@ impl Tools {
                 output
             },
             exit: None,
-            mail: None,
             edit_diff,
             attempted: false,
         }
@@ -1021,7 +974,6 @@ impl Tools {
                 Ok(text) => Executed {
                     output: ToolOutput::text(text),
                     exit: None,
-                    mail: None,
                     edit_diff: None,
                     attempted: false,
                 },
@@ -1036,7 +988,6 @@ impl Tools {
                 Ok(text) => Executed {
                     output: ToolOutput::text(text),
                     exit: None,
-                    mail: None,
                     edit_diff: None,
                     attempted: false,
                 },
@@ -1156,7 +1107,6 @@ fn executed_from_outcome(outcome: Outcome) -> Executed {
     Executed {
         output,
         exit: None,
-        mail: None,
         edit_diff: None,
         attempted: !matches!(outcome, Outcome::Denied { .. }),
     }
@@ -1197,7 +1147,6 @@ fn toolbox_definition(catalog: &crate::mcp::manager::Catalog) -> serde_json::Val
 pub(super) struct Executed {
     pub(super) output: ToolOutput,
     pub(super) exit: Option<i32>,
-    pub(super) mail: Option<MailOutcome>,
     pub(super) edit_diff: Option<String>,
     /// True when a remote execution may have reached its peer.
     pub(super) attempted: bool,
@@ -1208,7 +1157,6 @@ impl Executed {
         Self {
             output: ToolOutput::text(message),
             exit: None,
-            mail: None,
             edit_diff: None,
             attempted: false,
         }
@@ -1218,7 +1166,6 @@ impl Executed {
         Self {
             output: ToolOutput::error_text(message),
             exit: None,
-            mail: None,
             edit_diff: None,
             attempted: false,
         }
@@ -1244,14 +1191,13 @@ struct Provenance {
 
 // Names the model already has from other sources. An MCP alias never replaces
 // one of them.
-const RESERVED: [&str; 10] = [
+const RESERVED: [&str; 9] = [
     "context_recall",
     "context_record",
     "read_result",
     "spawn_agent",
     "list_agents",
     "send_message",
-    "wait_agent",
     "list_models",
     "stop_agent",
     TOOLBOX,
@@ -2525,7 +2471,6 @@ mod mcp_tests {
         assert!(!executed.output.is_error());
         assert_eq!(executed.output.content(), "found it");
         assert!(executed.attempted);
-        assert!(executed.mail.is_none());
         assert!(executed.exit.is_none());
         assert_eq!(
             calls(&invoked),

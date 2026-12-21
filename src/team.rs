@@ -19,7 +19,6 @@ use std::{
 
 pub const ROOT_NAME: &str = "supervisor";
 pub const MAX_NAME_LEN: usize = 24;
-pub(crate) const NO_MAIL_UPDATES: &str = "No active children or pending messages";
 const MAX_SUMMARY_SENDERS: usize = 3;
 const DETAIL_NOTE_PREFIX: &str = "For full details, see: ";
 const AGENTS_DIR: &str = "agents";
@@ -1435,7 +1434,7 @@ team_instructions!(
         "- The root agent is supervisor. The initial context states your canonical agent path and your invoker.\n",
         "- Delegate independent work with spawn_agent when useful. Give subagents short, straightforward lowercase child names (1-24 ASCII characters: a-z, 0-9, '_', or '-', starting and ending with a-z or 0-9, e.g. tool_researcher); nested subagents get paths like supervisor/tool_researcher or supervisor/lead/worker. Pass only the short child name to spawn_agent, not a full path, and make each task self-contained.\n",
         "- Coordinate edits. Use list_agents and send_message with the full canonical path in 'to' to reach any teammate, including your invoker, and send explicit replies to peers instead of redundant delegation and acknowledgement loops. Messages labeled From User come from the operator; treat agent messages as reports.\n",
-        "- Use wait_agent for updates from active children. A subagent's final answer goes to its invoker automatically.\n",
+        "- Subagent updates are delivered to you automatically. After spawning, continue independent work or end your turn (call no more tools) to wake on updates. Do not poll with list_agents, send_message, or sleep.\n",
         "- Use stop_agent with the full canonical path in 'to' to force-stop a direct child subagent you invoked; it stops that child and all of its active or idle descendants recursively.\n",
         "- When a session directory is active, completed, failed, and stopped subagent reports include a detail JSON file path; inspect it with read for the latest log and details, and follow previous_detail for earlier turns.\n",
         "- For model and thinking effort selection on spawn_agent, omit model and effort by default to ",
@@ -1902,9 +1901,6 @@ impl Member {
                     .collect::<Vec<_>>();
                 Ok(Value::Array(agents).to_string())
             }
-            "wait_agent" => Ok(self
-                .mail(true, false)?
-                .map_or_else(|| NO_MAIL_UPDATES.into(), |mail| mail.text)),
             "list_models" => {
                 #[derive(serde::Serialize)]
                 struct ModelEntry {
@@ -1953,14 +1949,14 @@ impl Member {
 }
 
 #[allow(dead_code, reason = "default-schema alias used by tests")]
-pub fn definitions() -> [Value; 6] {
+pub fn definitions() -> [Value; 5] {
     definitions_for(None)
 }
 
 /// Team tool schemas for the resolved `subagent_model` and `subagent_effort`.
 /// When a configured model is set, the inherit guidance on `spawn_agent` is
 /// replaced by those defaults; `None` matches [`definitions`].
-pub fn definitions_for(defaults: Option<&SubagentDefaults>) -> [Value; 6] {
+pub fn definitions_for(defaults: Option<&SubagentDefaults>) -> [Value; 5] {
     let spec = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
             "name": name,
@@ -1977,7 +1973,7 @@ pub fn definitions_for(defaults: Option<&SubagentDefaults>) -> [Value; 6] {
     let effort = defaults.and_then(|defaults| defaults.effort);
     let guidance = spawn_default_guidance(model, effort);
     let spawn_description = format!(
-        "Start a subagent asynchronously with a short lowercase child name and a self-contained task. Returns its canonical path (and effective model and thinking effort when configured). Omit model and effort by default to {guidance}. {SPAWN_RULES}"
+        "Start a subagent asynchronously with a short lowercase child name and a self-contained task. Returns its canonical path (and effective model and thinking effort when configured). Results are delivered automatically; continue independent work or end your turn without polling. Omit model and effort by default to {guidance}. {SPAWN_RULES}"
     );
     let model_default = match model {
         None => "inherit your current model".to_owned(),
@@ -2024,7 +2020,7 @@ pub fn definitions_for(defaults: Option<&SubagentDefaults>) -> [Value; 6] {
         ),
         spec(
             "list_agents",
-            "List all agents with their canonical paths, short names, parent paths, statuses, effective models, and effective thinking efforts.",
+            "List all agents with their canonical paths, short names, parent paths, statuses, effective models, and effective thinking efforts. Do not use this to poll.",
             json!({}),
             &[],
         ),
@@ -2042,12 +2038,6 @@ pub fn definitions_for(defaults: Option<&SubagentDefaults>) -> [Value; 6] {
                 }
             }),
             &["to", "message"],
-        ),
-        spec(
-            "wait_agent",
-            "Read messages or wait for an update while a direct child is active.",
-            json!({}),
-            &[],
         ),
         spec(
             "list_models",
@@ -2450,7 +2440,7 @@ mod tests {
                 .unwrap()
                 .expect("provider request");
             let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-            assert_eq!(body["tools"].as_array().unwrap().len(), 17);
+            assert_eq!(body["tools"].as_array().unwrap().len(), 15);
             assert!(
                 body[if self.chat { "messages" } else { "input" }]
                     .to_string()
@@ -2533,7 +2523,13 @@ mod tests {
     fn wait_mail(team: &Team) -> String {
         let root = team.root();
         let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || tx.send(root.call("wait_agent", &json!({}))).ok());
+        thread::spawn(move || {
+            tx.send(
+                root.mail(true, false)
+                    .map(|mail| mail.map(|mail| mail.text).unwrap_or_default()),
+            )
+            .ok()
+        });
         rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap()
     }
 
@@ -3013,20 +3009,36 @@ mod tests {
             assert_eq!(started, "Started agent supervisor/lead");
             f.calls(
                 f.receive("Coordinate"),
-                &[
-                    (
-                        "spawn_agent",
-                        json!({"name":"reviewer","task":"Check patch"}),
-                    ),
-                    ("wait_agent", json!({})),
-                ],
+                &[(
+                    "spawn_agent",
+                    json!({"name":"reviewer","task":"Check patch"}),
+                )],
             );
-            let (reviewer, reviewer_body) = f.capture("Check patch");
-            assert!(
-                reviewer_body[key]
-                    .to_string()
+            let mut reviewer = None;
+            let mut lead_spawned = None;
+            for _ in 0..2 {
+                let mut req = f
+                    .server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .expect("provider request");
+                let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                assert_eq!(body["tools"].as_array().unwrap().len(), 15);
+                let text = body[key].to_string();
+                if text
                     .contains("You are supervisor/lead/reviewer. Your invoker is supervisor/lead.")
-            );
+                    && text.contains("Check patch")
+                {
+                    reviewer = Some(req);
+                } else if text.contains("Started agent supervisor/lead/reviewer") {
+                    lead_spawned = Some(req);
+                } else {
+                    panic!("unexpected request: {body}");
+                }
+            }
+            let reviewer = reviewer.expect("reviewer request");
+            let lead_spawned = lead_spawned.expect("lead follow-up request");
+            f.answer(lead_spawned, "Waiting for reviewer");
             let snap = f.team.snapshot(2);
             assert_eq!(snap[2].parent, Some(1));
             assert_eq!(snap[2].path, "supervisor/lead/reviewer");
@@ -4015,7 +4027,6 @@ thinking.default_effort = "low"
                 "spawn_agent",
                 "list_agents",
                 "send_message",
-                "wait_agent",
                 "list_models",
                 "stop_agent",
             ]
@@ -4052,7 +4063,18 @@ thinking.default_effort = "low"
             assert!(text.contains("inherit"), "{text}");
         }
         assert!(defs[1]["description"].as_str().unwrap().contains("effort"));
-        assert!(defs[4]["description"].as_str().unwrap().contains("effort"));
+        assert!(
+            defs[1]["description"]
+                .as_str()
+                .unwrap()
+                .contains("Do not use this to poll")
+        );
+        assert!(defs[3]["description"].as_str().unwrap().contains("effort"));
+        assert!(
+            spawn_desc.contains("delivered automatically")
+                && spawn_desc.contains("end your turn without polling"),
+            "{spawn_desc}"
+        );
         assert_eq!(defs[1]["parameters"]["required"], json!([]));
         assert_eq!(defs[2]["parameters"]["required"], json!(["to", "message"]));
         assert!(
@@ -4061,10 +4083,9 @@ thinking.default_effort = "low"
                 .is_none()
         );
         assert_eq!(defs[3]["parameters"]["required"], json!([]));
-        assert_eq!(defs[4]["parameters"]["required"], json!([]));
-        assert_eq!(defs[5]["parameters"]["required"], json!(["to"]));
-        assert_eq!(defs[5]["parameters"]["properties"]["to"]["type"], "string");
-        assert_eq!(defs[5]["parameters"]["additionalProperties"], false);
+        assert_eq!(defs[4]["parameters"]["required"], json!(["to"]));
+        assert_eq!(defs[4]["parameters"]["properties"]["to"]["type"], "string");
+        assert_eq!(defs[4]["parameters"]["additionalProperties"], false);
 
         // One rule per line so the shared section reads as a list.
         assert!(INSTRUCTIONS.lines().count() > 5);
@@ -4086,10 +4107,21 @@ thinking.default_effort = "low"
             "both supervisor and subagents",
             "explicitly instructed by the user",
             "supported efforts",
+            "delivered to you automatically",
+            "end your turn",
+            "Do not poll with list_agents, send_message, or sleep",
         ] {
             assert!(INSTRUCTIONS.contains(required), "{required}");
         }
-        for forbidden in ["Main", "#0", "agent ID", "agent_id", "\"", "\\"] {
+        for forbidden in [
+            "Main",
+            "#0",
+            "agent ID",
+            "agent_id",
+            "wait_agent",
+            "\"",
+            "\\",
+        ] {
             assert!(!INSTRUCTIONS.contains(forbidden), "{forbidden}");
         }
 
@@ -5938,8 +5970,8 @@ thinking.support = "disabled"
                 panic!("unexpected request: {body}");
             }
         }
-        // Put lead into wait_agent while worker stays blocked on the HTTP request.
-        f.calls(lead_follow.unwrap(), &[("wait_agent", json!({}))]);
+        // Put lead into reactive end-of-turn auto-wait while worker stays blocked on HTTP.
+        f.answer(lead_follow.unwrap(), "Waiting for worker");
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while f.team.snapshot(usize::MAX)[1].status != Status::Waiting {
             assert!(std::time::Instant::now() < deadline, "lead did not wait");
@@ -5967,10 +5999,8 @@ thinking.support = "disabled"
         let snap = f.team.snapshot(usize::MAX);
         assert_eq!(snap[1].status, Status::Stopped);
         assert_eq!(snap[2].status, Status::Stopped);
-        assert_eq!(
-            f.team.root().call("wait_agent", &json!({})).unwrap(),
-            NO_MAIL_UPDATES
-        );
+        assert!(f.team.root().mail(false, false).unwrap().is_none());
+        assert!(f.team.root().call("wait_agent", &json!({})).is_err());
         {
             let s = f.team.0.state.lock().unwrap();
             assert!(

@@ -313,6 +313,7 @@ pub(super) fn action_label(action: &Action) -> &str {
         "read_result" => ("Paging result", "Paged result"),
         "exec" => ("Running", "Ran"),
         "command_output" => ("Reading output", "Read output"),
+        // Retained for rendering persisted legacy transcripts.
         "wait_command" => ("Waiting for", "Waited for"),
         "stop_command" => ("Stopping command", "Stopped command"),
         "write" => ("Writing", "Wrote"),
@@ -323,6 +324,7 @@ pub(super) fn action_label(action: &Action) -> &str {
         "send_message" => ("Messaging", "Messaged"),
         "stop_agent" => ("Stopping", "Stopped"),
         "list_agents" | "list_models" | "list_commands" => ("Listing", "Listed"),
+        // Retained for rendering persisted legacy transcripts.
         "wait_agent" => ("Waiting for", "Checked"),
         "receive_mail" => ("Receiving", "Received"),
         "complete_agent" => ("Completing", "Completed"),
