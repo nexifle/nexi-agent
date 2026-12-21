@@ -1,7 +1,7 @@
 //! Responses v2 compaction uses a request-only control on the usual endpoint.
 use super::*;
 
-const RETAINED_TOKENS: usize = 64_000;
+const RETAINED_TOKENS: usize = 20_000;
 
 pub(super) fn summarize(
     client: &Llm,
@@ -174,15 +174,40 @@ fn collect(
     ))
 }
 
-// Slash-loaded skill guidance carries the explicit input message type and the
-// skill tag as its first bytes. Only that shape is dropped from carryover.
-fn is_skill_message(item: &Value) -> bool {
-    if item["type"] != "message" {
+// Harness-injected `role: "user"` blocks that should not be carried over
+// across remote compactions. Tagged blocks require both opening and closing
+// lines so ordinary user text mentioning a tag stays intact. Mid-session
+// `<workspace_instructions updated="true">` updates stay retained because
+// `input[0]` keeps the frozen initial copy.
+fn is_non_user_carryover(item: &Value) -> bool {
+    let Some(content) = item["content"].as_str() else {
         return false;
+    };
+    if item["type"] == "message"
+        && content.starts_with(&format!("<{} name=\"", super::tools::SKILL_TAG))
+    {
+        return true;
     }
-    item["content"].as_str().is_some_and(|content| {
-        content.starts_with(&format!("<{} name=\"", super::tools::SKILL_TAG))
-    })
+    let mail = super::tools::MAIL_TAG;
+    if content.starts_with(&format!("<{mail}>\n")) && content.ends_with(&format!("\n</{mail}>")) {
+        return true;
+    }
+    if content.starts_with("<skill_catalog_update>\n")
+        && content.ends_with("\n</skill_catalog_update>")
+    {
+        return true;
+    }
+    let state = super::tools::STATE_TAG;
+    if content.starts_with(&format!("<{state} ")) && content.ends_with(&format!("\n</{state}>")) {
+        return true;
+    }
+    if content
+        .strip_prefix(local::SUMMARY_PREFIX)
+        .is_some_and(|tail| tail.starts_with('\n'))
+    {
+        return true;
+    }
+    content == EMPTY_REPLY_NUDGE
 }
 
 // Spend the carryover budget newest first, then restore chronological order.
@@ -192,10 +217,7 @@ fn retain(input: impl DoubleEndedIterator<Item = Value>, mut remaining: usize) -
         if remaining == 0 {
             break;
         }
-        // An explicit input message is slash-loaded skill guidance. It is not
-        // carried over: the skill cache clears at the checkpoint and a later
-        // invocation reloads it once instead of duplicating the body.
-        if item["role"] != "user" || is_skill_message(&item) {
+        if item["role"] != "user" || is_non_user_carryover(&item) {
             continue;
         }
         let before = remaining;
@@ -203,23 +225,26 @@ fn retain(input: impl DoubleEndedIterator<Item = Value>, mut remaining: usize) -
             Value::String(text) => trim_text(text, &mut remaining),
             Value::Array(parts) => {
                 parts.retain_mut(|part| {
-                    if remaining == 0 {
+                    if remaining == 0 || part["type"] == "input_image" {
                         return false;
                     }
-                    if let Some(Value::String(text)) = part.get_mut("text") {
-                        trim_text(text, &mut remaining);
-                    } else if part["type"] == "input_image" {
-                        // Match Nexi's projection cost, independent of base64 length.
-                        if remaining < 1024 {
-                            remaining = 0;
-                            return false;
-                        }
-                        remaining -= 1024;
+                    let Some(Value::String(text)) = part.get_mut("text") else {
+                        return false;
+                    };
+                    if text.is_empty() {
+                        return false;
                     }
-                    true
+                    trim_text(text, &mut remaining);
+                    !text.is_empty()
                 });
                 if parts.is_empty() {
                     continue;
+                }
+                if parts.len() == 1
+                    && parts[0]["type"] == "input_text"
+                    && let Some(text) = parts[0]["text"].as_str()
+                {
+                    item["content"] = Value::String(text.to_owned());
                 }
             }
             _ => continue,
@@ -357,6 +382,46 @@ mod tests {
         assert_eq!(
             retain([literal.clone(), explicit.clone()].into_iter(), 1024),
             vec![literal, explicit]
+        );
+    }
+
+    #[test]
+    fn drops_harness_blocks_local_summaries_nudges_and_images_while_keeping_user_text_and_guide_updates()
+     {
+        let user = |text: &str| json!({"role":"user","content":text});
+        let guide_update =
+            "<workspace_instructions updated=\"true\">\nNew rule\n</workspace_instructions>";
+        let inline_mention = "Why did <team_updates> appear in the transcript?";
+        let history = [
+            user("first real prompt"),
+            user("<team_updates>\nFrom supervisor/worker · done\n</team_updates>"),
+            user(
+                "<skill_catalog_update>\n{\"added\":[\"a\"],\"removed\":[]}\n</skill_catalog_update>",
+            ),
+            user(
+                "<workspace_state kind=\"checkpoint\" through=\"event:5\">\n[]\n</workspace_state>",
+            ),
+            user(&format!("{}\nold local summary", local::SUMMARY_PREFIX)),
+            user(EMPTY_REPLY_NUDGE),
+            // Tool read screenshot wrapper (image-only array).
+            json!({"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,abc"}]}),
+            // Multimodal user prompt: drop image, keep unwrapped text.
+            json!({"role":"user","content":[
+                {"type":"input_text","text":"why is this broken?"},
+                {"type":"input_image","image_url":"data:image/png;base64,def"}
+            ]}),
+            // Mid-session AGENTS.md update and ordinary text mentioning a tag stay kept.
+            user(guide_update),
+            user(inline_mention),
+        ];
+        assert_eq!(
+            retain(history.into_iter(), RETAINED_TOKENS),
+            vec![
+                user("first real prompt"),
+                user("why is this broken?"),
+                user(guide_update),
+                user(inline_mention),
+            ]
         );
     }
 

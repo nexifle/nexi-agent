@@ -1542,8 +1542,9 @@ fn state_item(id: Id, rows: &BTreeMap<(String, String), Value>, kind: &str, role
 pub(super) fn cost(value: &Value) -> u64 {
     // Account for images as visual input instead of tokenizing base64 transport.
     // Each image reserves 1,024 estimated tokens, independent of the protocol.
-    // Opaque Responses API `reasoning.encrypted_content` ciphertext is also
-    // excluded so its base64 length does not inflate context estimates.
+    // Opaque Responses API `reasoning.encrypted_content` ciphertext is excluded
+    // so its base64 length does not inflate context estimates, and
+    // `compaction.encrypted_content` is halved to roughly match provider counts.
     match value {
         Value::Object(fields) => {
             if matches!(value["type"].as_str(), Some("image_url" | "input_image"))
@@ -1553,12 +1554,16 @@ pub(super) fn cost(value: &Value) -> u64 {
             }
             let encrypted_reasoning = value["type"].as_str() == Some("reasoning")
                 && value.get("encrypted_content").is_some();
+            let encrypted_compaction = value["type"].as_str() == Some("compaction")
+                && value.get("encrypted_content").is_some();
             2 + fields.len().saturating_sub(1) as u64
                 + fields
                     .iter()
                     .map(|(key, v)| {
-                        let value_cost = if encrypted_reasoning && key == "encrypted_content" {
+                        let value_cost = if key == "encrypted_content" && encrypted_reasoning {
                             0
+                        } else if key == "encrypted_content" && encrypted_compaction {
+                            cost(v) / 2
                         } else {
                             cost(v)
                         };
@@ -4064,6 +4069,19 @@ mod mcp_tests {
             "encrypted_content": "A".repeat(1000)
         });
         assert!(cost(&non_reasoning) > 1000);
+
+        // Compaction encrypted_content is halved (~8 base64 bytes/token) while keeping other fields.
+        let compaction_empty = json!({
+            "type": "compaction",
+            "encrypted_content": ""
+        });
+        let compaction_large = json!({
+            "type": "compaction",
+            "encrypted_content": "A".repeat(40_000)
+        });
+        let expected_compaction_cost = cost(&compaction_empty) - (cost(&json!("")) / 2)
+            + (cost(&json!("A".repeat(40_000))) / 2);
+        assert_eq!(cost(&compaction_large), expected_compaction_cost);
 
         // Multi-call Responses batch with large encrypted reasoning keeps exact Batch::shared
         // and stays strictly append-only without triggering eviction.
