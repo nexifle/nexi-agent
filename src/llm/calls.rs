@@ -1283,7 +1283,8 @@ mod tests {
             assert_eq!(diff, "--- a.txt\n+++ a.txt\n@@ -1 +1 @@\n-old\n+new\n");
             assert_eq!(output["status"], "ok");
             if include_diff == Some(json!(true)) {
-                assert_eq!(output["diff"], diff.as_str());
+                let text = output["diff"].as_str().unwrap();
+                assert!(text.contains("-old\n+new\n"), "{text}");
             } else {
                 assert!(output.get("diff").is_none());
                 assert!(output.get("diff_notice").is_none());
@@ -1292,10 +1293,11 @@ mod tests {
     }
 
     #[test]
-    fn edit_diff_notice_stays_out_of_unrequested_model_output() {
+    fn large_edit_diff_stays_bounded_for_the_chat() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("large.txt");
-        std::fs::write(&path, format!("{}\n", "x".repeat(256 << 10))).unwrap();
+        let old: String = (1..=6000).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&path, &old).unwrap();
         let tools = Tools::new(dir.path()).unwrap();
         let read = tools.call("read", "read", r#"{"path":"large.txt"}"#);
         let rev = read
@@ -1305,15 +1307,22 @@ mod tests {
             .unwrap()
             .strip_prefix("Revision: ")
             .unwrap();
-        let args = json!({"path":"large.txt","rev":rev,"edits":[{"op":"replace","range":[1,1],"text":"new"}]});
+        let args = json!({"path":"large.txt","rev":rev,"edits":[{"op":"replace","range":[5000,5000],"text":"new line\n"}]});
         let result = tools.execute("edit", "edit", &args.to_string(), 0);
+        // The tool refuses a diff this size; the chat still shows the one hunk.
         assert_eq!(
             result.edit_diff.as_deref(),
-            Some("Diff exceeds 262144 bytes. Before: 262145 bytes. After: 4 bytes.")
+            Some(
+                "--- large.txt\n+++ large.txt\n@@ -4997,7 +4997,7 @@\n line 4997\n line 4998\n line 4999\n-line 5000\n+new line\n line 5001\n line 5002\n line 5003\n"
+            )
         );
         assert!(!result.output.is_error(), "{}", result.output.content());
         assert!(!result.output.content().contains("diff"));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "new\n");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("new line\n")
+        );
     }
     #[test]
     fn writes_separate_read_batches_and_parallel_revisions_support_edits() {

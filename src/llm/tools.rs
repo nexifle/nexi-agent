@@ -909,8 +909,23 @@ impl Tools {
     pub(crate) fn call(&self, id: &str, name: &str, args: &str) -> ToolOutput {
         self.execute(id, name, args, 0).output
     }
+    /// Snapshot one edit target small enough to diff after the edit.
+    fn edit_source(&self, input: &serde_json::Value) -> Option<EditSource> {
+        let path = input.get("path")?.as_str()?;
+        let file = Workspace(self.root.clone()).resolve(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_EDIT_SOURCE_BYTES {
+            return None;
+        }
+        let content = fs::read_to_string(&file).ok()?;
+        Some(EditSource {
+            path: path.to_owned(),
+            file,
+            content,
+        })
+    }
 
-    fn workspace_call(&self, id: &str, name: &str, mut input: serde_json::Value) -> Executed {
+    fn workspace_call(&self, id: &str, name: &str, input: serde_json::Value) -> Executed {
         if name == "read"
             && let Some(source) = Self::prepare_read(&self.root, &input)
         {
@@ -938,26 +953,12 @@ impl Tools {
                 attempted: false,
             };
         };
-        // Request a UI-only diff without changing how invalid arguments are validated.
-        let ui_only_diff = name == "edit"
-            && input.as_object_mut().is_some_and(|args| {
-                if matches!(
-                    args.get("include_diff"),
-                    None | Some(serde_json::Value::Bool(false))
-                ) {
-                    args.insert("include_diff".into(), true.into());
-                    true
-                } else {
-                    false
-                }
-            });
+        // The chat builds its own small diff from the pre-edit text, so the
+        // model's request stays untouched and a huge file still shows hunks.
+        let source = (name == "edit").then(|| self.edit_source(&input)).flatten();
         let output = futures_executor::block_on(tool.call(&CallContext::with_call_id(id), input))
             .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()));
-        let (output, edit_diff) = if name == "edit" {
-            edit_output(output, ui_only_diff)
-        } else {
-            (output, None)
-        };
+        let edit_diff = source.and_then(EditSource::unified);
         // Only `read` returns images, so only its output needs the attach check.
         Executed {
             output: if name == "read" {
@@ -1104,7 +1105,10 @@ impl Tools {
 
 /// Replaces a `read` result that carries an image the model must not receive.
 ///
-/// A refusal is still a successful read: the model gets the reason and the next
+/// Targets above the edit tool's own file limit are not re-read for a diff.
+const MAX_EDIT_SOURCE_BYTES: u64 = 16 << 20;
+
+/// Pre-edit text of one edit target, used to build the chat's own diff.
 /// step as text and no image bytes leave the workspace. `ToolOutput` cannot
 /// drop one image, so any refusal turns the whole result into text. The `read`
 /// tool returns at most one image per call, so nothing else is lost.
@@ -1120,29 +1124,19 @@ fn check_read_images(output: ToolOutput) -> ToolOutput {
     ToolOutput::text(refused.join("\n"))
 }
 
-// Split before result capping so a UI-only diff never enters model output or the result store.
-fn edit_output(output: ToolOutput, ui_only: bool) -> (ToolOutput, Option<String>) {
-    if output.is_error() {
-        return (output, None);
-    }
-    let Ok(mut fields) =
-        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(output.content())
-    else {
-        return (output, None);
-    };
-    let diff = fields
-        .get("diff")
-        .or_else(|| fields.get("diff_notice"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned);
-    if ui_only && (fields.remove("diff").is_some() | fields.remove("diff_notice").is_some()) {
-        (
-            ToolOutput::text(serde_json::Value::Object(fields).to_string()),
-            diff,
-        )
-    } else {
-        (output, diff)
+/// Pre-edit text of one edit target, used to build the chat's own diff.
+struct EditSource {
+    path: String,
+    file: PathBuf,
+    content: String,
+}
+
+impl EditSource {
+    /// Unified diff against the text the edit just wrote, or `None` when the
+    /// file is unchanged (a refused or no-op edit).
+    fn unified(self) -> Option<String> {
+        let new = fs::read_to_string(&self.file).ok()?;
+        super::diff::unified(&self.path, &self.content, &new)
     }
 }
 

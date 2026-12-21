@@ -536,8 +536,8 @@ pub(crate) fn is_mcp_tool(name: &str) -> bool {
 pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_ops: Option<String>,
-    /// Session-local edit details, not written to the journal.
-    #[serde(skip)]
+    /// Unified diff of one edit, or the notice shown when it is too large.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<ExecDetail>,
@@ -1400,24 +1400,19 @@ impl Chat {
                 }
             }
             Progress::EditDiff(diff) => {
-                if let Some((&id, group)) = self.activities.iter_mut().next_back()
-                    && let Some(index) = group.actions.len().checked_sub(1)
-                    && group.actions[index].name == "edit"
-                    && matches!(group.actions[index].state, ActionState::Running)
-                {
-                    let had = group.actions[index].diff.replace(diff).is_some();
-                    if !had {
-                        self.edit_diffs.push_back((id, index));
-                        if self.edit_diffs.len() > MAX_RETAINED_EDIT_DIFFS
-                            && let Some((old_id, old_index)) = self.edit_diffs.pop_front()
-                            && let Some(action) = self
-                                .activities
-                                .get_mut(&old_id)
-                                .and_then(|g| g.actions.get_mut(old_index))
-                        {
-                            action.diff = None;
-                        }
-                    }
+                let target = self
+                    .activities
+                    .iter_mut()
+                    .next_back()
+                    .and_then(|(&id, group)| {
+                        let index = group.actions.len().checked_sub(1)?;
+                        let action = &group.actions[index];
+                        (action.name == "edit" && matches!(action.state, ActionState::Running))
+                            .then_some((id, index))
+                    });
+                if let Some((id, index)) = target {
+                    self.journal.changed(id);
+                    self.attach_edit_diff(id, index, diff);
                 }
             }
             Progress::McpDetail(detail) => {
@@ -1496,6 +1491,56 @@ impl Chat {
             self.journal.changed(id);
             action.finish(error, name, target);
             group.failures += usize::from(error.is_some());
+        }
+    }
+
+    /// Stores one edit diff and keeps the in-memory index in attach order.
+    fn attach_edit_diff(&mut self, id: usize, index: usize, diff: String) {
+        let Some(action) = self
+            .activities
+            .get_mut(&id)
+            .and_then(|group| group.actions.get_mut(index))
+        else {
+            return;
+        };
+        if action.diff.replace(diff).is_none() {
+            self.edit_diffs.push_back((id, index));
+            self.trim_edit_diffs();
+        }
+    }
+
+    /// Reloads the diff index from a restored transcript.
+    fn restore_edit_diffs(&mut self) {
+        self.edit_diffs.clear();
+        for (&id, group) in &self.activities {
+            for (index, action) in group.actions.iter().enumerate() {
+                if action.diff.is_some() {
+                    self.edit_diffs.push_back((id, index));
+                }
+            }
+        }
+        self.trim_edit_diffs();
+    }
+
+    /// Keeps the newest diffs in memory. Rows before the last one are never
+    /// rewritten, so their diffs stay in the journal and survive a reload.
+    fn trim_edit_diffs(&mut self) {
+        let last = self.messages.len().saturating_sub(1);
+        while self.edit_diffs.len() > MAX_RETAINED_EDIT_DIFFS {
+            let Some(&(id, index)) = self.edit_diffs.front() else {
+                break;
+            };
+            if id >= last {
+                break;
+            }
+            self.edit_diffs.pop_front();
+            if let Some(action) = self
+                .activities
+                .get_mut(&id)
+                .and_then(|group| group.actions.get_mut(index))
+            {
+                action.diff = None;
+            }
         }
     }
 
@@ -4480,7 +4525,7 @@ models = [{ id = "m", context_window = 200000 }]
     }
 
     #[test]
-    fn edit_diffs_are_ephemeral_and_evict_oldest_entries() {
+    fn edit_diffs_persist_and_reload_within_the_memory_budget() {
         use crate::llm::Progress;
         let temp = tempfile::tempdir().unwrap();
         let dir = SessionDir::pending(temp.path(), chrono::Local::now().date_naive());
@@ -4508,20 +4553,38 @@ models = [{ id = "m", context_window = 200000 }]
             chat.progress(Progress::EditDiff(format!("private diff {n}")));
             chat.progress(finish());
         }
-        let actions = &chat.activities[&1].actions;
-        assert!(actions[1].diff.is_none());
-        assert_eq!(actions[2].diff.as_deref(), Some("private diff 1"));
-        assert_eq!(chat.edit_diffs.len(), MAX_RETAINED_EDIT_DIFFS);
         chat.save_chat().unwrap();
         let journal = std::fs::read_to_string(dir.path().join("chat.jsonl")).unwrap();
-        assert!(!journal.contains("private diff"));
-        chat.restore_chat(dir).unwrap();
-        assert!(chat.edit_diffs.is_empty());
-        assert!(
-            chat.activities[&1]
-                .actions
-                .iter()
-                .all(|action| action.diff.is_none())
+        assert!(journal.contains("private diff 0"));
+        assert!(journal.contains(&format!("private diff {MAX_RETAINED_EDIT_DIFFS}")));
+        chat.restore_chat(dir.clone()).unwrap();
+        assert_eq!(
+            chat.activities[&1].actions[1].diff.as_deref(),
+            Some("private diff 0")
+        );
+        // A newer row turns the first one into history, so its diffs leave memory.
+        chat.messages.push(('›', "next".into()));
+        chat.progress(start("edit"));
+        chat.progress(Progress::EditDiff("fresh diff".into()));
+        chat.progress(finish());
+        let actions = &chat.activities[&1].actions;
+        assert!(actions[1].diff.is_none());
+        assert!(actions[2].diff.is_none());
+        assert_eq!(actions[3].diff.as_deref(), Some("private diff 2"));
+        assert_eq!(chat.edit_diffs.len(), MAX_RETAINED_EDIT_DIFFS);
+        assert_eq!(
+            chat.activities[&3].actions[0].diff.as_deref(),
+            Some("fresh diff")
+        );
+        // Eviction only drops memory: the journal still holds the trimmed diff.
+        chat.save_chat().unwrap();
+        let journal = std::fs::read_to_string(dir.path().join("chat.jsonl")).unwrap();
+        assert!(journal.contains("private diff 0"));
+        let mut reloaded = Chat::default();
+        reloaded.restore_chat(dir).unwrap();
+        assert_eq!(
+            reloaded.activities[&1].actions[3].diff.as_deref(),
+            Some("private diff 2")
         );
     }
     #[test]

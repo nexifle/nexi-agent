@@ -2,6 +2,8 @@
 mod calls;
 #[path = "llm/context.rs"]
 mod context;
+#[path = "llm/diff.rs"]
+mod diff;
 #[path = "llm/http.rs"]
 mod http;
 #[path = "llm/images.rs"]
