@@ -15,15 +15,27 @@ pub(in crate::view) struct Transcript {
 // in the body must still start at the beginning of its own block.
 pub(super) fn message<'a>(path: &str, entry: &'a str) -> (Option<(char, String)>, char, &'a str) {
     let Some((label, body)) = entry.split_once(" · ") else {
+        // A completion notice carries the command it names after the log path,
+        // so the reader sees what finished instead of the bare command id.
         if entry.starts_with("Background command ")
-            && let Some((status, log)) = entry.split_once(". Log: ")
+            && let Some((head, tail)) = entry.split_once(". Log: ")
         {
-            let icon = if status.contains(" completed.") {
+            let (status, code) = head.split_once(". Exit code: ").unwrap_or((head, ""));
+            let (log, command) = tail.split_once(". Command: ").unwrap_or((tail, ""));
+            let mut title = status.to_owned();
+            if !code.is_empty() {
+                write!(title, " (exit {code})").unwrap();
+            }
+            if !command.is_empty() {
+                title.push_str(" · ");
+                title.push_str(command);
+            }
+            let icon = if status.ends_with(" completed") {
                 '✓'
             } else {
                 '!'
             };
-            return (Some((icon, status.into())), '·', log);
+            return (Some((icon, title)), '·', log);
         }
         return (None, '●', entry);
     };

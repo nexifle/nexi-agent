@@ -808,6 +808,46 @@ mod tests {
     }
 
     #[test]
+    fn background_completion_notices_name_their_command() {
+        let title = |entry: &str| match transcript::message("supervisor", entry) {
+            (Some((icon, title)), '·', log) => (icon, title, log.to_owned()),
+            other => panic!("unexpected layout: {other:?}"),
+        };
+        // Sessions recorded before the command was named keep their wording.
+        assert_eq!(
+            title("Background command cmd-52 completed. Exit code: 0. Log: /tmp/cmd-52.log"),
+            (
+                '✓',
+                "Background command cmd-52 completed (exit 0)".into(),
+                "/tmp/cmd-52.log".into()
+            )
+        );
+        assert_eq!(
+            title(
+                "Background command cmd-52 completed. Exit code: 0. Log: /tmp/cmd-52.log. \
+                 Command: cargo test --all-targets"
+            ),
+            (
+                '✓',
+                "Background command cmd-52 completed (exit 0) · cargo test --all-targets".into(),
+                "/tmp/cmd-52.log".into()
+            )
+        );
+        // A command whose own text reads like a status never flips the icon.
+        assert_eq!(
+            title(
+                "Background command cmd-62 failed. Exit code: 1. Log: /tmp/cmd-62.log. \
+                 Command: echo completed."
+            ),
+            (
+                '!',
+                "Background command cmd-62 failed (exit 1) · echo completed.".into(),
+                "/tmp/cmd-62.log".into()
+            )
+        );
+    }
+
+    #[test]
     fn sidebar_status_styles_are_distinct_and_right_aligned() {
         use std::collections::HashSet;
 

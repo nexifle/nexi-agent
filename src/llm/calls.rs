@@ -171,6 +171,9 @@ enum TargetSpec {
     Name,
     /// Deferred MCP proxy tool (`search`, `open`, `run`).
     Toolbox,
+    /// Background shell follow-up: the argument is a command id, so the
+    /// transcript names the command instead of the opaque id alone.
+    Command,
 }
 
 fn toolbox_target(args: &Value) -> String {
@@ -255,7 +258,7 @@ fn target_spec(name: &str) -> TargetSpec {
     match name {
         "exec" => TargetSpec::Field("command"),
         "list_commands" => TargetSpec::Literal("commands"),
-        "command_output" | "stop_command" | "wait_command" => TargetSpec::Field("command_id"),
+        "command_output" | "stop_command" | "wait_command" => TargetSpec::Command,
         "context_recall" => TargetSpec::Field("ref"),
         "context_record" => TargetSpec::Field("entity"),
         "read_result" => TargetSpec::Field("handle"),
@@ -635,6 +638,12 @@ impl Calls {
                         // so a preview shows the reserved alias itself.
                         TargetSpec::Name => call.name.clone(),
                         TargetSpec::Toolbox => toolbox_streaming_target(&call.arguments),
+                        // A partial id can match an earlier command, so the
+                        // preview keeps the raw argument until the call starts.
+                        TargetSpec::Command => {
+                            extract_partial_json_string(&call.arguments, "command_id")
+                                .unwrap_or_default()
+                        }
                     }
                 } else {
                     String::new()
@@ -791,6 +800,9 @@ impl Calls {
             let target = match target_spec(&call.name) {
                 TargetSpec::Literal(value) => value.to_owned(),
                 TargetSpec::Field(field) => args[field].as_str().unwrap_or_default().to_owned(),
+                TargetSpec::Command => tools
+                    .commands
+                    .label(args["command_id"].as_str().unwrap_or_default()),
                 TargetSpec::Name => tools
                     .mcp_provenance(&call.name)
                     .unwrap_or_else(|| call.name.clone()),
@@ -1723,6 +1735,73 @@ mod tests {
             started[34],
             ("send_message".into(), "supervisor/worker".into())
         );
+    }
+
+    #[test]
+    fn background_shell_followups_name_the_command_they_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let task = tools
+            .commands
+            .run(
+                crate::team::ROOT_NAME,
+                "cd /tmp && sleep 30",
+                dir.path(),
+                true,
+                Some(0),
+                Default::default(),
+            )
+            .unwrap();
+        let target = |name: &str, arguments: Value| -> String {
+            let mut calls = Calls::default();
+            calls.finished_item(&json!({
+                "type": "function_call",
+                "call_id": "c-1",
+                "name": name,
+                "arguments": arguments.to_string()
+            }));
+            let mut body = json!({"input": []});
+            let mut targets = Vec::new();
+            calls
+                .run(Api::Responses, &tools, &mut body, "", false, |event| {
+                    if let Progress::Started { target, .. } = event {
+                        targets.push(target);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(targets.len(), 1, "{targets:?}");
+            targets.pop().unwrap()
+        };
+        let expected = format!("sleep 30 ({})", task.id);
+        for (name, arguments) in [
+            ("command_output", json!({"command_id": task.id})),
+            // Waiting without a limit would hold the test for the whole sleep.
+            (
+                "wait_command",
+                json!({"command_id": task.id, "timeout_ms": 1}),
+            ),
+            ("stop_command", json!({"command_id": task.id})),
+        ] {
+            assert_eq!(target(name, arguments), expected, "{name}");
+        }
+        // An id from outside this session keeps the id it was given.
+        assert_eq!(
+            target("command_output", json!({"command_id": "cmd-999"})),
+            "cmd-999"
+        );
+        // The streaming preview cannot resolve a partial id, so it keeps the
+        // raw argument until the call starts.
+        let mut streaming = Calls::default();
+        streaming.chat_delta(&json!({
+            "tool_calls": [{
+                "index": 0,
+                "id": "c-1",
+                "function": {"name": "command_output", "arguments": "{\"command_id\":\"cmd-21\"}"}
+            }]
+        }));
+        assert_eq!(streaming.streaming_calls()[0].target, "cmd-21");
+        tools.commands.shutdown();
     }
 
     #[test]

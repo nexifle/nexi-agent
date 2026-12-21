@@ -86,6 +86,62 @@ impl Info {
     }
 }
 
+const LABEL_CHARS: usize = 48;
+
+/// Skips a working-directory prefix only when it has a simple operand.
+pub(crate) fn command_preview(command: &str) -> &str {
+    let command = command.trim();
+    let Some((directory, remainder)) = command
+        .strip_prefix("cd ")
+        .and_then(|s| s.split_once(" && "))
+    else {
+        return command;
+    };
+    let directory = directory
+        .trim()
+        .strip_prefix("-- ")
+        .unwrap_or(directory.trim());
+    let quoted = ['\'', '"'].into_iter().any(|quote| {
+        directory
+            .strip_prefix(quote)
+            .and_then(|s| s.strip_suffix(quote))
+            .is_some_and(|s| !s.is_empty() && !s.contains(quote))
+    });
+    let bare = !directory.is_empty()
+        && directory
+            .chars()
+            .all(|c| !c.is_whitespace() && !";&|<>()`\\'\"".contains(c));
+    if (quoted || bare) && !remainder.trim().is_empty() {
+        remainder.trim_start()
+    } else {
+        command
+    }
+}
+
+/// One sanitized line naming a command, bounded so a transcript row stays
+/// readable. The text is host data about the command, never command output.
+fn command_label(command: &str) -> String {
+    let line = crate::mcp::protocol::sanitize_line(command_preview(command), usize::MAX);
+    if line.chars().count() <= LABEL_CHARS {
+        return line;
+    }
+    let mut short: String = line.chars().take(LABEL_CHARS - 1).collect();
+    short.push('\u{2026}');
+    short
+}
+
+/// Transcript label for a command reference: the command preview followed by
+/// the id tool calls still use, so a row never shows an opaque `cmd-N` alone.
+/// An unknown command keeps just its id.
+pub fn reference(id: &str, command: Option<&str>) -> String {
+    let label = command.map(command_label).unwrap_or_default();
+    if label.is_empty() {
+        id.to_owned()
+    } else {
+        format!("{label} ({id})")
+    }
+}
+
 struct Active {
     started: Instant,
     stop: bool,
@@ -241,6 +297,20 @@ impl Drop for Lease {
 pub struct Registry(Arc<Lease>);
 
 impl Registry {
+    /// Transcript label for one command id. Ids are unique per session, so a
+    /// label never depends on which owner is asking.
+    pub fn label(&self, id: &str) -> String {
+        let command = {
+            let state = self.0.shared.state.lock().unwrap();
+            state
+                .jobs
+                .values()
+                .find(|job| job.info.id == id)
+                .map(|job| job.info.command.clone())
+        };
+        reference(id, command.as_deref())
+    }
+
     /// Byte cap for one model-facing command result.
     pub fn output_limit(&self) -> usize {
         self.0
@@ -742,6 +812,12 @@ impl Shared {
             if let Err(error) = persisted {
                 message.push_str(&format!(". Failed to save command metadata: {error}"));
             }
+            // Name the command after the machine-readable prefix, so existing
+            // readers keep the id, status, exit code and log path in place.
+            let command = command_label(&job.info.command);
+            if !command.is_empty() {
+                message.push_str(&format!(". Command: {command}"));
+            }
             if !state.closed && !state.stopped.contains(&owner) {
                 state.completions.push((owner, message));
             }
@@ -911,10 +987,13 @@ mod tests {
                 )
                 .is_err()
         );
+        // The command prints its output from a file, so the notice can name the
+        // command without carrying what it printed.
+        fs::write(root.path().join("leak"), b"secret").unwrap();
         let task = registry
             .run(
                 OWNER,
-                "printf secret; exit 7",
+                "cat leak; exit 7",
                 root.path(),
                 true,
                 Some(0),
@@ -931,6 +1010,7 @@ mod tests {
         assert!(
             notice.contains("Exit code: 7")
                 && notice.contains(".log")
+                && notice.contains("Command: cat leak")
                 && !notice.contains("secret")
         );
         drop(registry);
@@ -959,5 +1039,58 @@ mod tests {
         );
         assert!(restored.drain_completions().is_empty());
         assert_ne!(start(&restored, OWNER).unwrap().id, task.id);
+    }
+
+    #[test]
+    fn command_previews_skip_a_simple_directory_prefix() {
+        assert_eq!(command_preview("cd /tmp && rg Cargo"), "rg Cargo");
+        assert_eq!(
+            command_preview("cd '/tmp/a && b' && rg Cargo"),
+            "cd '/tmp/a && b' && rg Cargo"
+        );
+        assert_eq!(
+            command_preview("cd /tmp; echo done && rg Cargo"),
+            "cd /tmp; echo done && rg Cargo"
+        );
+    }
+
+    #[test]
+    fn references_name_the_command_before_the_id_they_keep() {
+        assert_eq!(
+            reference("cmd-21", Some("cd /tmp && cargo test --all-targets")),
+            "cargo test --all-targets (cmd-21)"
+        );
+        // Unknown commands keep the id alone, and no label spans lines.
+        assert_eq!(reference("cmd-21", None), "cmd-21");
+        assert_eq!(reference("cmd-21", Some("  \n")), "cmd-21");
+        assert_eq!(
+            reference("cmd-21", Some("echo a\necho b")),
+            "echo a echo b (cmd-21)"
+        );
+        assert_eq!(
+            reference("cmd-21", Some("printf '\x1b[31mred")),
+            "printf 'red (cmd-21)"
+        );
+        // Long commands are cut, and the id stays visible after the ellipsis.
+        let long = reference("cmd-21", Some(&"a".repeat(200)));
+        assert!(long.ends_with(" (cmd-21)"), "{long}");
+        assert!(long.contains('\u{2026}'), "{long}");
+        assert!(long.chars().count() < 70, "{long}");
+    }
+
+    #[test]
+    fn labels_resolve_known_ids_and_keep_unknown_ones() {
+        let registry = Registry::default();
+        let task = start(&registry, OWNER).unwrap();
+        let label = registry.label(&task.id);
+        assert_eq!(label, format!("exec sleep 30 ({})", task.id));
+        // Ids are per session, so the label never depends on the owner asking.
+        assert_eq!(registry.label(&task.id), label);
+        assert_eq!(registry.label("cmd-999"), "cmd-999");
+        assert_eq!(registry.label(""), "");
+        // A finished command still names itself while its output is readable.
+        registry.stop(ROOT, &task.id).unwrap();
+        assert_eq!(registry.label(&task.id), label);
+        registry.shutdown();
     }
 }

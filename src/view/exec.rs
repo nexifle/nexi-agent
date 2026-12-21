@@ -10,36 +10,6 @@ const CHAIN_DELAY: Duration = Duration::from_millis(180);
 
 type Key = (usize, usize);
 
-pub(super) fn command_preview(command: &str) -> &str {
-    // Skip a working-directory prefix only when it has a simple operand.
-    let command = command.trim();
-    let Some((directory, remainder)) = command
-        .strip_prefix("cd ")
-        .and_then(|s| s.split_once(" && "))
-    else {
-        return command;
-    };
-    let directory = directory
-        .trim()
-        .strip_prefix("-- ")
-        .unwrap_or(directory.trim());
-    let quoted = ['\'', '"'].into_iter().any(|quote| {
-        directory
-            .strip_prefix(quote)
-            .and_then(|s| s.strip_suffix(quote))
-            .is_some_and(|s| !s.is_empty() && !s.contains(quote))
-    });
-    let bare = !directory.is_empty()
-        && directory
-            .chars()
-            .all(|c| !c.is_whitespace() && !";&|<>()`\\'\"".contains(c));
-    if (quoted || bare) && !remainder.trim().is_empty() {
-        remainder.trim_start()
-    } else {
-        command
-    }
-}
-
 pub(super) fn draw_group_preview(frame: &mut String, group: &Activity, width: usize) {
     const SEPARATOR: &str = " · ";
     let width = width.saturating_sub(SEPARATOR.width());
@@ -63,7 +33,7 @@ pub(super) fn draw_group_preview(frame: &mut String, group: &Activity, width: us
     let target = clean(&crate::team::strip_ansi(&action.target));
     let target = target.lines().next().unwrap_or_default().trim();
     let preview = if action.name == "exec" {
-        command_preview(target)
+        crate::commands::command_preview(target)
     } else {
         target
     };
@@ -615,7 +585,7 @@ impl History {
 }
 
 impl History {
-    fn activity_at(
+    pub(super) fn activity_at(
         &self,
         chat: &Chat,
         visual: usize,
@@ -1125,14 +1095,6 @@ mod tests {
             crate::team::strip_ansi(&header),
             " ✓ 2 commands ▸ · sed -n '…"
         );
-        assert_eq!(
-            command_preview("cd '/tmp/a && b' && rg Cargo"),
-            "cd '/tmp/a && b' && rg Cargo"
-        );
-        assert_eq!(
-            command_preview("cd /tmp; echo done && rg Cargo"),
-            "cd /tmp; echo done && rg Cargo"
-        );
     }
 
     #[test]
@@ -1387,6 +1349,35 @@ mod tests {
     }
 
     #[test]
+    fn only_the_hovered_action_shows_copy_alongside_both_message_icons() {
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        chat.waiting = true;
+        chat.messages.push(('›', "Run both".into()));
+        chat.messages.push(('●', "Checking".into()));
+        command(&mut chat, "echo first", "first");
+        command(&mut chat, "echo second", "second");
+        let size = (72, 36);
+        assert_eq!(r.render(&mut chat, size).matches('⧉').count(), 2);
+        for index in [0, 1] {
+            let row = find_row(&r, &chat, activity::Row::Action(index));
+            chat.motion(format!("\x1b[<35;8;{}M", row + 1).as_bytes());
+            assert!(r.action_hover_changed(&chat));
+            let frame = r.render(&mut chat, size);
+            assert_eq!(frame.matches('⧉').count(), 3);
+            let (_, second) = frame.split_once("echo second").unwrap();
+            assert_eq!(second.contains('⧉'), index == 1);
+            chat.motion(format!("\x1b[<35;68;{}M", row + 1).as_bytes());
+            assert!(!r.action_hover_changed(&chat));
+        }
+        for byte in b"\x1b[<35;8;1M" {
+            chat.input(&[*byte]);
+        }
+        assert!(r.action_hover_changed(&chat));
+        assert_eq!(r.render(&mut chat, size).matches('⧉').count(), 2);
+    }
+
+    #[test]
     fn tree_clicks_scroll_and_copy_full_text_without_moving_history() {
         let mut chat = Chat::default();
         let mut r = Renderer::default();
@@ -1397,9 +1388,11 @@ mod tests {
         command(&mut chat, "true", "");
         let size = (72, 36);
         let frame = r.render(&mut chat, size);
-        assert!(frame.contains("\x1b[68G"));
+        assert!(!frame.contains('⧉'));
         assert!(crate::team::strip_ansi(frame).contains("Ran ▸ printf 'first'"));
         let first = r.viewport.height - r.viewport.total + 2;
+        chat.input(format!("\x1b[<35;8;{}M", first + 1).as_bytes());
+        assert!(r.render(&mut chat, size).contains("\x1b[68G"));
         assert_eq!(press(&mut r, &mut chat, 68, first).as_deref(), Some(cmd));
         assert!(press(&mut r, &mut chat, 67, first).is_none());
         assert!(press(&mut r, &mut chat, 71, first).is_none());
@@ -1447,7 +1440,7 @@ mod tests {
             let frame = r.render(&mut chat, (64, 25));
             assert!(
                 crate::team::strip_ansi(frame).contains("Ran ▾ echo hi")
-                    && frame.contains("\x1b[60G")
+                    && !frame.contains("\x1b[60G")
                     && !frame.contains("├ Output ")
                     && !frame.contains("\x1b[31mhi")
             );
@@ -1915,6 +1908,10 @@ mod tests {
         let plain = crate::team::strip_ansi(frame);
         assert!(!plain.contains("Called ▸ docs/ping"));
         assert!(plain.contains("Called ▸ docs/lookup"));
+        assert!(!frame.contains('⧉'));
+        let row = find_row(&r, &chat, activity::Row::Action(1));
+        chat.input(format!("\x1b[<35;8;{}M", row + 1).as_bytes());
+        let frame = r.render(&mut chat, size);
         assert!(frame.contains("\x1b[68G"));
 
         // Click row to expand; verify non-compact toolbar, muted label, and both dividers.

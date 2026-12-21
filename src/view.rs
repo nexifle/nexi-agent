@@ -1273,6 +1273,7 @@ enum VirtualRow {
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Viewport {
     exec_epoch: u64,
+    hovered_action_index: Option<usize>,
     activity_epoch: u64,
     top: usize,
     total: usize,
@@ -1288,8 +1289,24 @@ struct Viewport {
 }
 
 impl Viewport {
+    fn activity_under_pointer(self, chat: &Chat, history: &History, cols: usize) -> Option<usize> {
+        let (col, row) = chat.pointer?;
+        let header = chat.workspace.as_ref().map_or(0, |pane| pane.layout.header);
+        let row = row.checked_sub(header)?;
+        let first = self.height.saturating_sub(self.total);
+        if !(first..self.height).contains(&row)
+            || !(self.gutter + 1..cols.saturating_sub(self.gutter)).contains(&col)
+        {
+            return None;
+        }
+        let index = self.top + row - first;
+        let (_, _, line) = history.activity_at(chat, index)?;
+        matches!(line, activity::Row::Action(_)).then_some(index)
+    }
+
     fn same_content(self, other: Self) -> bool {
         other.exec_epoch == self.exec_epoch
+            && other.hovered_action_index == self.hovered_action_index
             && other.activity_epoch == self.activity_epoch
             && other.height == self.height
             && other.gutter == self.gutter
@@ -1543,7 +1560,11 @@ impl Viewport {
                     chat,
                     index,
                     (frame, links),
-                    (row, gutter, copy_col),
+                    (
+                        row,
+                        gutter,
+                        copy_col.filter(|_| self.hovered_action_index == Some(index)),
+                    ),
                     pending,
                     shimmer,
                 );
@@ -2005,6 +2026,14 @@ impl Renderer {
         self.size = (0, 0); // Repaint when the reply arrives after the first frame.
     }
 
+    pub fn action_hover_changed(&self, chat: &Chat) -> bool {
+        !has_fullscreen_overlay(chat)
+            && self.viewport.hovered_action_index
+                != self
+                    .viewport
+                    .activity_under_pointer(chat, &self.history, self.size.0)
+    }
+
     // Resolve clicks against the frame the user saw, before processing scroll.
     pub fn copy_target(&self, chat: &mut Chat) -> Option<usize> {
         let latest = std::mem::take(&mut chat.copy_latest);
@@ -2371,8 +2400,9 @@ impl Renderer {
         );
         let first = chat.composer.top;
         let bar = thumb(first, draft.len(), height);
-        let viewport = Viewport {
+        let mut viewport = Viewport {
             exec_epoch: self.history.inspector.epoch,
+            hovered_action_index: None,
             activity_epoch: self.history.activity_epoch,
             top,
             total,
@@ -2386,6 +2416,7 @@ impl Renderer {
             shimmer_tick: self.shimmer_tick,
             pending_epoch: chat.pending_epoch,
         };
+        viewport.hovered_action_index = viewport.activity_under_pointer(chat, &self.history, cols);
         let shimmer = shimmer::ShimmerFrame {
             tick: self.shimmer_tick,
             style: self.shimmer_style,
@@ -5727,6 +5758,34 @@ mod tests {
         assert_eq!(
             crate::team::strip_ansi(&waiting),
             " \u{280b} Reading output cmd-3"
+        );
+
+        // A resolved reference names the command and keeps the id in view when
+        // the row runs out of room.
+        let named = Activity {
+            actions: vec![Action {
+                edit_ops: None,
+                at_ms: None,
+                exec: None,
+                mcp: None,
+                diff: None,
+                name: "command_output".into(),
+                target: crate::commands::reference(
+                    "cmd-3",
+                    Some("cargo test --all-targets --all-features"),
+                ),
+                state: ActionState::Running,
+            }],
+            failures: 0,
+        };
+        assert_eq!(
+            crate::team::strip_ansi(&render_row(&named, 0, 70, 0, ColorLevel::NoColor)),
+            " \u{280b} Reading output cargo test --all-targets --all-features (cmd-3)"
+        );
+        let narrow = crate::team::strip_ansi(&render_row(&named, 0, 34, 0, ColorLevel::NoColor));
+        assert!(
+            narrow.contains('\u{2026}') && narrow.ends_with("(cmd-3)"),
+            "{narrow}"
         );
 
         // Grouped activity with non-tail Running action: header and succeeded/failed siblings stay static.

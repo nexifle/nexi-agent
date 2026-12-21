@@ -692,7 +692,7 @@ impl<'a> Panel<'a> {
 
 fn action_label(action: &Action) -> String {
     if action.name == "exec" && !action.target.is_empty() {
-        return label(super::exec::command_preview(&action.target));
+        return label(crate::commands::command_preview(&action.target));
     }
     let name = match action.name.as_str() {
         "" => "Preparing tool",

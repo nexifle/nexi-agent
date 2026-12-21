@@ -84,7 +84,7 @@ impl Panel<'_> {
                     2,
                 );
             }
-            let command = safe(super::super::exec::command_preview(&info.command));
+            let command = safe(crate::commands::command_preview(&info.command));
             let space = self.width.saturating_sub(line.used + state.width() + 3);
             let owner = info.owner.rsplit('/').next().unwrap_or_default();
             let owner = fit(&safe(owner), space / 2);

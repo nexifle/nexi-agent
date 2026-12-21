@@ -1387,10 +1387,9 @@ impl Team {
                         cmd.owner == child_path && cmd.status == crate::commands::Status::Running
                     });
                 for cmd in running {
-                    let label: String = cmd.command.chars().take(120).collect();
                     notice.push_str(&format!(
-                        "\nBackground command still running: {} ({label:?})",
-                        cmd.id
+                        "\nBackground command still running: {}",
+                        crate::commands::reference(&cmd.id, Some(&cmd.command))
                     ));
                 }
             }
