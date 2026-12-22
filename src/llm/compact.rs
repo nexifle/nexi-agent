@@ -4,6 +4,7 @@ use crate::config::{AutoCompactScope, Config};
 
 const MIN_BYTES_PER_TOKEN: u128 = 2;
 const MAX_BYTES_PER_TOKEN: u128 = 12;
+const MAX_POST_TURN_REMOTE_COMPACTION_RETRIES: u32 = 2;
 
 /// Deterministic 64-bit FNV-1a hash scoping a [`Calibration`] to one endpoint and model.
 pub(super) fn scope_hash(endpoint: &str, model: &str) -> u64 {
@@ -256,11 +257,19 @@ impl Llm {
             // Negotiate remote compaction optimistically. Unsupported Responses
             // endpoints transparently fall back to local handoff generation.
             let mut remote_usage = Usage::default();
+            let remote_limit = if target.post_turn {
+                self.max_retries
+                    .min(MAX_POST_TURN_REMOTE_COMPACTION_RETRIES)
+            } else {
+                self.max_retries
+            };
             let remote = remote::summarize(
                 self,
                 tools,
                 snapshot.clone(),
                 target.prefix,
+                remote_limit,
+                progress,
                 &mut |text, reported, output| {
                     remote_usage = reported;
                     live(text, reported, output)
@@ -1166,5 +1175,71 @@ mod tests {
         let policy = Policy::new(&config, &settings);
         assert_eq!(policy.hard, 2_500);
         assert_eq!(policy.limit, 2_500);
+    }
+
+    #[test]
+    fn post_turn_remote_compaction_caps_retries_at_two_before_local_fallback() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api":"responses", "models":["test"],
+            "base_url":format!("http://{}/v1", server.server_addr()),
+            "settings":{"test":{"advanced":{"max_retries":5}}}
+        }))
+        .unwrap();
+        let worker = std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let tools = Tools::new(dir.path()).unwrap();
+            let client = Llm::new(&provider, "test").unwrap();
+            let base = json!({"model":"test","input":[],"stream":true});
+            client
+                .auto_compact(
+                    &tools,
+                    &Rewrite {
+                        base: &base,
+                        prefix: 0,
+                        mode: Tristate::Auto,
+                        post_turn: true,
+                        manual: false,
+                    },
+                    &mut |_| Ok(()),
+                    &mut |_, _| Ok(()),
+                    &mut |_, _, _| Ok(()),
+                )
+                .unwrap();
+        });
+        for attempt in 1..=3 {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            assert_eq!(
+                body["input"].as_array().unwrap().last().unwrap()["type"],
+                "compaction_trigger",
+                "attempt {attempt} should still be remote compaction"
+            );
+            req.respond(
+                Response::from_string(r#"{"error":{"message":"temporarily unavailable"}}"#)
+                    .with_status_code(503),
+            )
+            .unwrap();
+        }
+        let mut fallback = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let body: Value = serde_json::from_reader(fallback.as_reader()).unwrap();
+        assert!(
+            body["input"]
+                .to_string()
+                .contains("CONTEXT CHECKPOINT COMPACTION")
+        );
+        fallback
+            .respond(Response::from_string(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"local fallback summary\"}\n\n\
+                 data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":5}}}\n\n",
+            ))
+            .unwrap();
+        worker.join().unwrap();
     }
 }

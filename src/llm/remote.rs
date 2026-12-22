@@ -8,6 +8,8 @@ pub(super) fn summarize(
     tools: &Tools,
     mut body: Value,
     prefix: usize,
+    max_retries: u32,
+    progress: &mut dyn FnMut(Progress) -> Result<()>,
     live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
 ) -> Result<(Vec<Value>, Reply)> {
     ensure!(
@@ -19,27 +21,70 @@ pub(super) fn summarize(
         .context("Expected Responses input")?;
     ensure!(prefix <= input.len(), "Invalid compaction prefix");
     input.push(json!({"type":"compaction_trigger"}));
-    let session = http::Session::new(&client.runtime, &tools.cancel);
-    let response = session.wait(client.post(&body))??;
-    let status = response.status();
-    if !status.is_success() {
-        let error = session.wait(response.json::<Value>())?.unwrap_or_default();
-        bail!(
-            "HTTP {status}: {}",
-            error["error"]["message"]
-                .as_str()
-                .unwrap_or("Remote compaction failed")
-        );
-    }
-    let result = collect(BufReader::new(session.reader(response)), live);
-    session.check()?;
-    let (checkpoint, mut reply) = result?;
+    let mut retries = 0;
+    let (checkpoint, mut reply) = loop {
+        ensure!(!tools.cancelled(), "Stopped by user");
+        if let Some(member) = &tools.member {
+            member.check()?;
+        }
+        match summarize_once(client, &body, &tools.cancel, live) {
+            Ok(done) => break done,
+            Err(error) => {
+                ensure!(!tools.cancelled(), "Stopped by user");
+                let Some(delay) = retry::delay(&error, retries).filter(|_| retries < max_retries)
+                else {
+                    return Err(error);
+                };
+                retries += 1;
+                progress(Progress::Retrying(format!(
+                    "Retry {retries}/{max_retries} · {}s delay · {error}",
+                    delay.as_secs()
+                )))?;
+                let start = std::time::Instant::now();
+                while let Some(left) = delay.checked_sub(start.elapsed()) {
+                    ensure!(!tools.cancelled(), "Stopped by user");
+                    std::thread::sleep(left.min(Duration::from_millis(25)));
+                }
+            }
+        }
+    };
     reply.effort = reply.effort.or_else(|| client.effort.clone());
     let input = body["input"].as_array_mut().unwrap();
     input.pop(); // The trigger never enters durable history.
     let mut history = retain(input.drain(prefix..), RETAINED_TOKENS);
     history.push(checkpoint);
     Ok((history, reply))
+}
+
+fn summarize_once(
+    client: &Llm,
+    body: &Value,
+    cancel: &std::sync::atomic::AtomicBool,
+    live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
+) -> Result<(Value, Reply)> {
+    let session = http::Session::new(&client.runtime, cancel);
+    let response = session.wait(client.post(body))??;
+    let status = response.status();
+    if !status.is_success() {
+        let after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let raw = session.wait(response.text())?.unwrap_or_default();
+        let error = serde_json::from_str::<Value>(&raw).unwrap_or_default();
+        let message = http_error_message(&raw, &error, "Remote compaction failed");
+        if retry::status(status.as_u16()) {
+            return Err(retry::failure(
+                format!("HTTP {status}: {message}"),
+                after.as_deref(),
+            ));
+        }
+        bail!("HTTP {status}: {message}");
+    }
+    let result = collect(BufReader::new(session.reader(response)), live);
+    session.check()?;
+    result
 }
 
 // Unlike a normal turn, a successful compaction needs no text. Never execute
@@ -112,6 +157,12 @@ fn collect(
                         .into_iter()
                         .find_map(Value::as_str)
                         .unwrap_or("Incomplete response");
+                        if retry::stream_error(&chunk, reason) {
+                            return Err(retry::failure(
+                                format!("Remote compaction failed: {reason}"),
+                                None,
+                            ));
+                        }
                         bail!("Remote compaction failed: {reason}");
                     }
                     _ => {}
@@ -120,11 +171,26 @@ fn collect(
                 event.clear();
             }
         }
-        (
-            completed.context("Compaction stream ended before response.completed")?,
-            accumulated_usage,
-        )
+        let completed = match completed {
+            Some(response) => response,
+            None => {
+                return Err(retry::failure(
+                    "Compaction stream ended before response.completed".into(),
+                    None,
+                ));
+            }
+        };
+        (completed, accumulated_usage)
     };
+    if !response["error"].is_null() && retry::provider_error(&response["error"]) {
+        return Err(retry::failure(
+            response["error"]["message"]
+                .as_str()
+                .unwrap_or("Remote compaction failed")
+                .to_owned(),
+            None,
+        ));
+    }
     if let Some(message) = response["error"]["message"].as_str() {
         bail!("{message}");
     }
@@ -456,10 +522,18 @@ mod tests {
             ))).unwrap();
         });
         let mut live = Vec::new();
-        let (items, reply) = summarize(&client, &tools, body, 1, &mut |text, usage, output| {
-            live.push((text.to_owned(), usage, output));
-            Ok(())
-        })
+        let (items, reply) = summarize(
+            &client,
+            &tools,
+            body,
+            1,
+            client.max_retries,
+            &mut |_| Ok(()),
+            &mut |text, usage, output| {
+                live.push((text.to_owned(), usage, output));
+                Ok(())
+            },
+        )
         .unwrap();
         worker.join().unwrap();
         assert_eq!(live.len(), 2);
@@ -477,5 +551,183 @@ mod tests {
         assert_eq!(reply.usage.total, Some(123));
         assert_eq!(reply.usage.output, Some(23));
         assert!(reply.text.is_empty());
+    }
+
+    #[test]
+    fn retries_transient_failures_without_duplicating_compaction_trigger() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let client = client(&format!("http://{}/v1", server.server_addr()));
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let body = json!({
+            "model":"test",
+            "stream":true,
+            "store":false,
+            "input":[{"role":"user","content":"prefix"},{"role":"user","content":"last"}]
+        });
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let result = summarize(
+                &client,
+                &tools,
+                body,
+                1,
+                3,
+                &mut |event| {
+                    events.push(event);
+                    Ok(())
+                },
+                &mut |_, _, _| Ok(()),
+            );
+            (result, events)
+        });
+        let responses = [
+            (502, "<html>Bad Gateway</html>"),
+            (
+                503,
+                r#"{"error":{"message":"Service temporarily unavailable"}}"#,
+            ),
+            (
+                200,
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"partial\"}}\n\n",
+            ),
+            (
+                200,
+                concat!(
+                    "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"final\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"total_tokens\":42}}}\n\n"
+                ),
+            ),
+        ];
+        for (status, payload) in responses {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            let actual: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            let triggers = actual["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["type"] == "compaction_trigger")
+                .count();
+            assert_eq!(triggers, 1, "expected exactly one trigger per attempt");
+            request
+                .respond(tiny_http::Response::from_string(payload).with_status_code(status))
+                .unwrap();
+        }
+        let (result, events) = worker.join().unwrap();
+        let (items, reply) = result.unwrap();
+        assert_eq!(reply.usage.total, Some(42));
+        assert_eq!(
+            items.last().unwrap(),
+            &json!({"type":"compaction","encrypted_content":"final"})
+        );
+        assert_eq!(events.len(), 3);
+        assert!(matches!(&events[0], Progress::Retrying(msg) if msg.starts_with("Retry 1/3")));
+        assert!(matches!(&events[1], Progress::Retrying(msg) if msg.starts_with("Retry 2/3")));
+        assert!(matches!(&events[2], Progress::Retrying(msg) if msg.starts_with("Retry 3/3")));
+    }
+
+    #[test]
+    fn skips_retry_for_permanent_errors_unsupported_checkpoints_and_zero_budget() {
+        let cases = [
+            (
+                3,
+                400,
+                r#"{"error":{"message":"invalid compaction request"}}"#,
+                "HTTP 400 Bad Request: invalid compaction request",
+            ),
+            (
+                3,
+                404,
+                r#"{"error":{"message":"not found"}}"#,
+                "HTTP 404 Not Found: not found",
+            ),
+            (
+                3,
+                200,
+                r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"no checkpoint"}]}]}"#,
+                "Expected exactly one compaction item",
+            ),
+            (
+                0,
+                503,
+                r#"{"error":{"message":"temporarily unavailable"}}"#,
+                "HTTP 503 Service Unavailable: temporarily unavailable",
+            ),
+        ];
+        for (limit, status, payload, expected_err) in cases {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let client = client(&format!("http://{}/v1", server.server_addr()));
+            let dir = tempfile::tempdir().unwrap();
+            let tools = Tools::new(dir.path()).unwrap();
+            let body = json!({"model":"test","input":[{"role":"user","content":"hi"}]});
+            let worker = std::thread::spawn(move || {
+                summarize(
+                    &client,
+                    &tools,
+                    body,
+                    0,
+                    limit,
+                    &mut |_| Ok(()),
+                    &mut |_, _, _| Ok(()),
+                )
+            });
+            let req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            req.respond(tiny_http::Response::from_string(payload).with_status_code(status))
+                .unwrap();
+            assert!(
+                server.recv_timeout(Duration::from_millis(100)).is_err()
+                    || server
+                        .recv_timeout(Duration::from_millis(10))
+                        .ok()
+                        .flatten()
+                        .is_none(),
+                "unexpected retry for status {status} / limit {limit}"
+            );
+            let error = worker.join().unwrap().err().unwrap().to_string();
+            assert!(error.contains(expected_err), "{error}");
+        }
+    }
+
+    #[test]
+    fn cancellation_during_retry_backoff_stops_promptly() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let client = client(&format!("http://{}/v1", server.server_addr()));
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let cancel = tools.cancel.clone();
+        let body = json!({"model":"test","input":[{"role":"user","content":"hi"}]});
+        let worker = std::thread::spawn(move || {
+            summarize(
+                &client,
+                &tools,
+                body,
+                0,
+                3,
+                &mut |event| {
+                    if matches!(event, Progress::Retrying(_)) {
+                        cancel.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    Ok(())
+                },
+                &mut |_, _, _| Ok(()),
+            )
+        });
+        let req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req.respond(
+            tiny_http::Response::from_string(r#"{"error":{"message":"busy"}}"#)
+                .with_status_code(503),
+        )
+        .unwrap();
+        let error = worker.join().unwrap().err().unwrap().to_string();
+        assert_eq!(error, "Stopped by user");
     }
 }

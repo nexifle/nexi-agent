@@ -35,6 +35,8 @@ pub(super) const EMPTY_REPLY: &str = "The provider returned no text";
 const EMPTY_REPLY_NUDGE: &str = "The last response was empty: it carried no answer text and no tool call. Pick up where you left off - either run the next tool call you need, or send the user your reply.";
 /// Nudges allowed per turn before the empty reply fails it.
 const EMPTY_REPLY_NUDGES: u8 = 2;
+/// Default `User-Agent` header sent when a provider does not configure one.
+const USER_AGENT: &str = concat!("nexi-agent/", env!("CARGO_PKG_VERSION"));
 use crate::usage::{Reply, RequestKind, Usage};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -499,8 +501,13 @@ impl Llm {
             .and_then(|advanced| advanced.max_retries)
             .unwrap_or(config.max_retries);
         // One retry budget covers transport, HTTP and stream failures.
+        let idle_timeout = Duration::from_secs(timeout);
         let http = Client::builder()
-            .timeout(Duration::from_secs(timeout))
+            .connect_timeout(idle_timeout.min(Duration::from_secs(30)))
+            .read_timeout(idle_timeout)
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(45))
+            .cookie_store(true)
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .build()?;
@@ -1409,16 +1416,7 @@ impl Llm {
                 .map(str::to_owned);
             let raw = session.wait(response.text())?.unwrap_or_default();
             let error = serde_json::from_str::<Value>(&raw).unwrap_or_default();
-            let message = error["error"]["message"]
-                .as_str()
-                .or_else(|| error["message"].as_str())
-                .or_else(|| error["error"].as_str())
-                .or_else(|| error["detail"].as_str())
-                .or_else(|| {
-                    (error.is_null() && !raw.trim_start().starts_with('<')).then_some(raw.trim())
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Request failed");
+            let message = http_error_message(&raw, &error, "Request failed");
             if error["error"]["code"] == "context_length_exceeded" {
                 bail!("HTTP {status}: context_length_exceeded: {message}");
             }
@@ -1515,15 +1513,38 @@ impl Llm {
     }
 
     async fn post(&self, body: &Value) -> reqwest::Result<reqwest::Response> {
-        let mut request = self
-            .http
-            .post(self.endpoint.clone())
-            .headers(self.headers.clone());
+        let mut headers = self.headers.clone();
+        if !headers.contains_key(reqwest::header::USER_AGENT) {
+            headers.insert(
+                reqwest::header::USER_AGENT,
+                HeaderValue::from_static(USER_AGENT),
+            );
+        }
+        if !headers.contains_key(reqwest::header::ACCEPT) {
+            let accept = if body.get("stream").and_then(Value::as_bool) == Some(true) {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            headers.insert(reqwest::header::ACCEPT, HeaderValue::from_static(accept));
+        }
+        let mut request = self.http.post(self.endpoint.clone()).headers(headers);
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
         request.json(body).send().await
     }
+}
+
+pub(super) fn http_error_message<'a>(raw: &'a str, error: &'a Value, fallback: &'a str) -> &'a str {
+    error["error"]["message"]
+        .as_str()
+        .or_else(|| error["message"].as_str())
+        .or_else(|| error["error"].as_str())
+        .or_else(|| error["detail"].as_str())
+        .or_else(|| (error.is_null() && !raw.trim_start().starts_with('<')).then_some(raw.trim()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
 }
 
 struct PreparedTurn {
@@ -4371,6 +4392,243 @@ thinking.mapping = {{ off = "omit", high = "deep" }}
             &events[4],
             Progress::Finished { error: Some(_), .. }
         ));
+    }
+
+    #[test]
+    fn default_user_agent_and_accept_headers_respect_streaming_and_custom_overrides() {
+        let expected_ua = concat!("nexi-agent/", env!("CARGO_PKG_VERSION"));
+
+        // Default streaming request sends User-Agent and Accept: text/event-stream.
+        let streaming = captured_headers(&bare_provider());
+        assert_eq!(header_value(&streaming, "user-agent"), Some(expected_ua));
+        assert_eq!(count_of(&streaming, "user-agent"), 1);
+        assert_eq!(
+            header_value(&streaming, "accept"),
+            Some("text/event-stream")
+        );
+        assert_eq!(count_of(&streaming, "accept"), 1);
+
+        // Non-streaming request sends Accept: application/json.
+        let mut non_streaming = bare_provider();
+        non_streaming.settings.insert(
+            "test".into(),
+            serde_json::from_value(json!({"capabilities":{"streaming":"disabled"}})).unwrap(),
+        );
+        let headers = captured_headers(&non_streaming);
+        assert_eq!(header_value(&headers, "user-agent"), Some(expected_ua));
+        assert_eq!(header_value(&headers, "accept"), Some("application/json"));
+        assert_eq!(count_of(&headers, "accept"), 1);
+
+        // Custom headers override defaults without duplicating.
+        let mut custom = bare_provider();
+        custom.headers = std::collections::BTreeMap::from([
+            ("User-Agent".to_owned(), "custom-agent/2.0".to_owned()),
+            (
+                "Accept".to_owned(),
+                "application/vnd.custom+json".to_owned(),
+            ),
+        ]);
+        let headers = captured_headers(&custom);
+        assert_eq!(
+            header_value(&headers, "user-agent"),
+            Some("custom-agent/2.0")
+        );
+        assert_eq!(count_of(&headers, "user-agent"), 1);
+        assert_eq!(
+            header_value(&headers, "accept"),
+            Some("application/vnd.custom+json")
+        );
+        assert_eq!(count_of(&headers, "accept"), 1);
+    }
+
+    #[test]
+    fn cookie_store_persists_cookies_across_requests() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = bare_provider();
+        provider.base_url = format!("http://{}/v1", server.server_addr());
+        let client = Llm::new(&provider, "test").unwrap();
+        let worker = std::thread::spawn(move || {
+            let first = client.complete(&[]).unwrap();
+            let second = client.complete(&[]).unwrap();
+            (first.text, second.text)
+        });
+
+        let req1 = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        req1.respond(
+            Response::from_string(json!({"choices":[{"message":{"content":"one"}}]}).to_string())
+                .with_header(
+                    tiny_http::Header::from_bytes(
+                        &b"Set-Cookie"[..],
+                        &b"__cflb=affinity-token; Path=/; HttpOnly"[..],
+                    )
+                    .unwrap(),
+                ),
+        )
+        .unwrap();
+
+        let req2 = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let cookie = req2
+            .headers()
+            .iter()
+            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("cookie"))
+            .map(|h| h.value.as_str().to_owned());
+        req2.respond(Response::from_string(
+            json!({"choices":[{"message":{"content":"two"}}]}).to_string(),
+        ))
+        .unwrap();
+
+        assert_eq!(worker.join().unwrap(), ("one".into(), "two".into()));
+        assert!(
+            cookie
+                .as_deref()
+                .is_some_and(|value| value.contains("__cflb=affinity-token")),
+            "expected persisted cookie, got {cookie:?}"
+        );
+    }
+
+    #[test]
+    fn decompresses_gzip_responses() {
+        // gzip -n of `{"choices":[{"message":{"content":"gzip-ok"}}]}`
+        const GZIP_BODY: &[u8] = &[
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab, 0x56, 0x4a, 0xce,
+            0xc8, 0xcf, 0x4c, 0x4e, 0x2d, 0x56, 0xb2, 0x8a, 0xae, 0x56, 0xca, 0x4d, 0x2d, 0x2e,
+            0x4e, 0x4c, 0x4f, 0x55, 0xb2, 0xaa, 0x56, 0x4a, 0xce, 0xcf, 0x2b, 0x49, 0xcd, 0x2b,
+            0x51, 0xb2, 0x52, 0x4a, 0xaf, 0xca, 0x2c, 0xd0, 0xcd, 0xcf, 0x56, 0xaa, 0xad, 0x8d,
+            0xad, 0x05, 0x00, 0x22, 0xb1, 0x7f, 0x2b, 0x2f, 0x00, 0x00, 0x00,
+        ];
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut provider = bare_provider();
+        provider.base_url = format!("http://{}/v1", server.server_addr());
+        let worker = std::thread::spawn(move || Llm::new(&provider, "test").unwrap().complete(&[]));
+
+        let req = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let accept_encoding = req
+            .headers()
+            .iter()
+            .find(|h| {
+                h.field
+                    .as_str()
+                    .as_str()
+                    .eq_ignore_ascii_case("accept-encoding")
+            })
+            .map(|h| h.value.as_str().to_owned());
+        req.respond(
+            Response::from_data(GZIP_BODY)
+                .with_header(
+                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                        .unwrap(),
+                )
+                .with_header(
+                    tiny_http::Header::from_bytes(&b"Content-Encoding"[..], &b"gzip"[..]).unwrap(),
+                ),
+        )
+        .unwrap();
+
+        assert_eq!(worker.join().unwrap().unwrap().text, "gzip-ok");
+        assert!(
+            accept_encoding
+                .as_deref()
+                .is_some_and(|value| value.contains("gzip")),
+            "expected gzip in Accept-Encoding, got {accept_encoding:?}"
+        );
+    }
+
+    #[test]
+    fn read_timeout_allows_active_stream_and_rejects_stalled_stream() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        fn drain_request(socket: &std::net::TcpStream) {
+            let mut reader = BufReader::new(socket);
+            let mut len = 0usize;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    len = value.parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; len]).unwrap();
+        }
+
+        // Active stream: 4 chunks spaced 400ms apart (1.6s total > 1s idle timeout).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut provider = bare_provider();
+        provider.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        provider.settings.insert(
+            "test".into(),
+            ModelSettings {
+                advanced: Some(Advanced {
+                    request_timeout_secs: Some(1),
+                    max_retries: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let client = Llm::new(&provider, "test").unwrap();
+        let active_worker = std::thread::spawn(move || client.complete(&[]));
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        drain_request(&socket);
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        for piece in ["a", "b", "c", "d"] {
+            std::thread::sleep(Duration::from_millis(400));
+            let chunk =
+                format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{piece}\"}}}}]}}\n\n");
+            socket.write_all(chunk.as_bytes()).unwrap();
+            socket.flush().unwrap();
+        }
+        socket.write_all(b"data: [DONE]\n\n").unwrap();
+        drop(socket);
+        assert_eq!(active_worker.join().unwrap().unwrap().text, "abcd");
+
+        // Stalled stream: sends one chunk then pauses past the 1s read timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        provider.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = Llm::new(&provider, "test").unwrap();
+        let stalled_worker = std::thread::spawn(move || client.complete(&[]));
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        drain_request(&socket);
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+            )
+            .unwrap();
+        socket.flush().unwrap();
+        let error = stalled_worker.join().unwrap().err().unwrap();
+        let is_timeout = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+                || cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+        }) || format!("{error:#}")
+            .to_ascii_lowercase()
+            .contains("timed out");
+        assert!(is_timeout, "expected timeout error, got: {error:#}");
+        drop(socket);
     }
 }
 

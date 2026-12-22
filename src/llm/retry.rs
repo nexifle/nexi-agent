@@ -86,7 +86,12 @@ pub(super) fn stream_error(chunk: &Value, reason: &str) -> bool {
 fn interrupted(name: &str) -> bool {
     matches!(
         name.trim(),
-        "after_output" | "idle_timeout" | "idle timeout" | "upstream_timeout"
+        "after_output"
+            | "broke_after_output"
+            | "upstream_broke"
+            | "idle_timeout"
+            | "idle timeout"
+            | "upstream_timeout"
     )
 }
 

@@ -265,6 +265,10 @@ mod tests {
                 true,
             ),
             (
+                r#"{"type":"error","error":{"type":"riksarouter","code":"upstream_broke","message":"broke_after_output"}}"#,
+                true,
+            ),
+            (
                 r#"{"error":{"message":"unexpected after_output field"}}"#,
                 false,
             ),
