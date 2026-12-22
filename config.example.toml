@@ -51,6 +51,10 @@ default_model = "openai/gpt-4.1-mini"
 # an unset, ignored or unsupported level uses the model's default effort.
 # subagent_effort = "high"
 
+# Persistent per-project memory (default: true). Can also be overridden per
+# session in /config.
+# memory_enabled = true
+
 # Optional flat presets shared across providers (no preset chaining, no `effort`).
 # Keys must be lowercase slugs matching [a-z0-9-]+ without leading or trailing dashes.
 # Presets fitting within 120 chars stay inline; longer ones expand to [presets.<name>].

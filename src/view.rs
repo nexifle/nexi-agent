@@ -5942,20 +5942,20 @@ mod tests {
             );
         }
 
-        // At 120x44 (no scroll), click section heading (ignored) and a setting row.
-        let frame = r.render(&mut chat, (120, 44)).to_owned();
+        // At 120x48 (no scroll), click section heading (ignored) and a setting row.
+        let frame = r.render(&mut chat, (120, 48)).to_owned();
         assert!(frame.contains("why is the sky blue?"));
         let divider = chat.composer.area.start;
         // Row +1 = header, +2 = top gap, +3 = "Compaction" heading, +4 = row 0,
         // +5 = row 1 ("Auto-compact scope").
         chat.input(format!("\x1b[<0;5;{}M", divider + 3).as_bytes());
         assert!(
-            r.render(&mut chat, (120, 44))
+            r.render(&mut chat, (120, 48))
                 .contains("› Compaction threshold")
         );
         chat.input(format!("\x1b[<0;5;{}M", divider + 5).as_bytes());
         assert!(
-            r.render(&mut chat, (120, 44))
+            r.render(&mut chat, (120, 48))
                 .contains("› Auto-compact scope")
         );
         // Click above panel and in footer: ignored.
@@ -5969,11 +5969,11 @@ mod tests {
         chat.status = Some("m".into());
         chat.workdir.clear();
         let _ = r.render(&mut chat, (32, 16));
-        assert!(r.render(&mut chat, (32, 16)).contains("2/9"));
+        assert!(r.render(&mut chat, (32, 16)).contains("2/11"));
         let narrow_div = chat.composer.area.start;
         // Header (+1), "Compaction" (+2), row 0 label (+3), row 0 value (+4).
         chat.input(format!("\x1b[<0;4;{}M", narrow_div + 4).as_bytes());
-        assert!(r.render(&mut chat, (32, 16)).contains("1/9"));
+        assert!(r.render(&mut chat, (32, 16)).contains("1/11"));
     }
 
     #[test]

@@ -214,7 +214,7 @@ fn toolbox_streaming_target(raw: &str) -> String {
 
 // Only expose known operation names and counts, never provider-supplied text.
 fn edit_summary(name: &str, args: &Value) -> Option<String> {
-    if name != "edit" {
+    if !matches!(name, "edit" | "edit_memory") {
         return None;
     }
     let mut counts: Vec<(&str, usize)> = Vec::new();
@@ -261,6 +261,10 @@ fn target_spec(name: &str) -> TargetSpec {
         "context_recall" => TargetSpec::Field("ref"),
         "context_record" => TargetSpec::Field("entity"),
         "read_result" => TargetSpec::Field("handle"),
+        "list_memory" => TargetSpec::Literal("memories"),
+        "read_memory" | "write_memory" | "edit_memory" | "delete_memory" => {
+            TargetSpec::Field("path")
+        }
         "spawn_agent" => TargetSpec::Field("name"),
         "send_message" | "stop_agent" => TargetSpec::Field("to"),
         "load_skill" => TargetSpec::Field("name"),
@@ -853,7 +857,7 @@ impl Calls {
                     return "Command failed".to_owned();
                 }
                 match call.name.as_str() {
-                    "read" => match result.content().split(':').next() {
+                    "read" | "read_memory" => match result.content().split(':').next() {
                         Some("AGT_READ_NOT_FOUND") => "Not found",
                         Some("AGT_READ_OUTSIDE_WORKSPACE" | "AGT_READ_UNSAFE_PATH") => {
                             "Path blocked"
@@ -864,8 +868,10 @@ impl Calls {
                         Some("AGT_READ_LIMIT_EXCEEDED") => "Read limit exceeded",
                         _ => "Read failed",
                     },
-                    "write" => "Write failed",
-                    "edit" => "Edit failed",
+                    "write" | "write_memory" => "Write failed",
+                    "edit" | "edit_memory" => "Edit failed",
+                    "delete_memory" => "Delete failed",
+                    "list_memory" => "List failed",
                     _ => "Failed",
                 }
                 .to_owned()
@@ -951,10 +957,12 @@ fn spec_definition(spec: &ToolSpec) -> Value {
 
 pub(super) fn definitions(api: Api, tools: &Tools, fallback: Option<&str>) -> Value {
     let skill = tools.skill_spec();
+    let memory = tools.memory_specs();
     Value::Array(
         tools
             .specs()
             .map(spec_definition)
+            .chain(memory.into_iter().map(spec_definition))
             .chain(skill.iter().map(spec_definition))
             .chain(context::definitions())
             .chain(tools.member.iter().flat_map(|member| {
@@ -2810,5 +2818,53 @@ mod skill_tests {
         assert!(cached.len() < 256, "{}", cached.len());
         assert!(cached.contains("already loaded"), "{cached}");
         assert!(!cached.contains("saved as handle"), "{cached}");
+    }
+
+    #[test]
+    fn memory_tool_definitions_targets_and_edit_summary() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("repo");
+        let project_dir = temp.path().join("sessions").join("repo-123456");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut tools = Tools::new(&workspace).unwrap();
+        tools
+            .attach_memory(crate::memory::Memory::new(project_dir, workspace))
+            .unwrap();
+
+        let defs = definitions(Api::ChatCompletions, &tools, None);
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["function"]["name"].as_str())
+            .collect();
+        for name in [
+            "list_memory",
+            "read_memory",
+            "write_memory",
+            "edit_memory",
+            "delete_memory",
+        ] {
+            assert!(names.contains(&name), "missing {name} in {names:?}");
+        }
+        assert!(matches!(
+            target_spec("list_memory"),
+            TargetSpec::Literal("memories")
+        ));
+        for name in [
+            "read_memory",
+            "write_memory",
+            "edit_memory",
+            "delete_memory",
+        ] {
+            assert!(matches!(target_spec(name), TargetSpec::Field("path")));
+        }
+        assert_eq!(
+            edit_summary(
+                "edit_memory",
+                &json!({"edits": [{"op": "substitute"}, {"op": "insert"}]})
+            ),
+            Some("substitute, insert".to_owned())
+        );
     }
 }

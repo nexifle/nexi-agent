@@ -374,6 +374,10 @@ impl Session {
         // Read budgets are global: apply them before the worker starts.
         tools.set_read_limits(ReadLimits::from(&config))?;
         let team = crate::team::Team::new(client.clone(), tools.root.clone());
+        let memory_enabled = directory
+            .and_then(crate::storage::SessionDir::saved_memory)
+            .unwrap_or(config.memory_enabled);
+        team.set_memory_enabled(memory_enabled);
         tools.commands = team.background().clone();
         tools.results = team.results().clone();
         tools
@@ -386,6 +390,7 @@ impl Session {
             .set_output_limit(config.command_output_limit_bytes as usize);
         if let Some(directory) = directory {
             tools.commands.attach(directory)?;
+            tools.attach_memory(directory.memory())?;
             tools.session_dir = Some(directory.path().to_path_buf());
         }
         team.configure_runtime(Arc::new(runtime), active_canonical.clone(), client.clone());
@@ -449,7 +454,7 @@ impl Session {
         let mut tools = tools;
         let mcp = tools.mcp.clone();
 
-        team.bind_root(&tools);
+        team.bind_root(&mut tools);
         tools.member = Some(team.root());
         let cancel = tools.cancel.clone();
         let steers = tools.steers.clone();
@@ -776,6 +781,10 @@ impl Session {
 
     pub fn reconfigure(&self, config: Config) -> Result<()> {
         self.apply(config, self.pinned.as_deref())
+    }
+
+    pub fn set_memory_enabled(&self, enabled: bool) {
+        self.team.set_memory_enabled(enabled);
     }
 
     fn apply(&self, config: Config, selection: Option<&str>) -> Result<()> {

@@ -109,8 +109,9 @@ impl Observation {
                 "exec" if exit.is_none() => "exec",
                 "exec" => command_kind(command),
                 "context_record" => "decision",
-                "read" | "write" | "edit" | "context_recall" | "load_skill" | "spawn_agent"
-                | "send_message" | "list_agents" | "list_models" | "stop_agent"
+                "read" | "write" | "edit" | "list_memory" | "read_memory" | "write_memory"
+                | "edit_memory" | "delete_memory" | "context_recall" | "load_skill"
+                | "spawn_agent" | "send_message" | "list_agents" | "list_models" | "stop_agent"
                 | "list_commands" | "command_output" | "stop_command" => name,
                 _ => "unknown",
             }
@@ -138,6 +139,7 @@ impl Observation {
                 "exec" => command,
                 "context_record" => args["entity"].as_str().unwrap_or_default(),
                 "load_skill" => args["name"].as_str().unwrap_or_default(),
+                "list_memory" => "memories",
                 _ => args["path"]
                     .as_str()
                     .or_else(|| args["command_id"].as_str())
@@ -4576,5 +4578,46 @@ mod mcp_tests {
         let messages = compact_body["messages"].as_array().unwrap();
         assert!(messages.len() >= 2, "{compact_body}");
         assert!(compact_body.to_string().contains("latest answer"));
+    }
+
+    #[test]
+    fn memory_observations_keep_their_kind_and_do_not_bump_revision() {
+        let (_client, tools, _dir) = fixture();
+        let before = tools.revision().load(Ordering::SeqCst);
+        let list_obs = Observation::capture(
+            &tools,
+            "list_memory",
+            &json!({}),
+            false,
+            None,
+            before,
+            "c1",
+            false,
+        );
+        assert_eq!(list_obs.kind, "list_memory");
+        assert_eq!(list_obs.entity, "memories");
+        assert_eq!(list_obs.revision, before);
+
+        for name in [
+            "read_memory",
+            "write_memory",
+            "edit_memory",
+            "delete_memory",
+        ] {
+            let obs = Observation::capture(
+                &tools,
+                name,
+                &json!({"path": "MEMORY.md"}),
+                false,
+                None,
+                before,
+                "c2",
+                false,
+            );
+            assert_eq!(obs.kind, name);
+            assert_eq!(obs.entity, "MEMORY.md");
+            assert_eq!(obs.revision, before);
+        }
+        assert_eq!(tools.revision().load(Ordering::SeqCst), before);
     }
 }

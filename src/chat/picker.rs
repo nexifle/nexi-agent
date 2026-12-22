@@ -632,7 +632,8 @@ models = ["lab/three"]
         // that same picker: same rows, header, search field and hints.
         chat.input(b"/config\r");
         assert!(chat.composer_panel.is_some());
-        chat.input(b"\x1b[F\x1b[A\r");
+        // End lands on SessionMemory (10); step up three rows to SubagentModel (7).
+        chat.input(b"\x1b[F\x1b[A\x1b[A\x1b[A\r");
         assert!(
             chat.composer_panel.is_none(),
             "the panel parks while picking"

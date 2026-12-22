@@ -724,6 +724,11 @@ fn action_label(action: &Action) -> String {
         "read" => "Read",
         "edit" => "Edit",
         "write" => "Write",
+        "list_memory" => "List memory",
+        "read_memory" => "Read memory",
+        "write_memory" => "Write memory",
+        "edit_memory" => "Edit memory",
+        "delete_memory" => "Delete memory",
         name => name,
     };
     let target = &action.target;
@@ -1955,5 +1960,19 @@ mod tests {
             "{:?}",
             chat.scroll
         );
+    }
+
+    #[test]
+    fn memory_actions_render_friendly_labels_in_sidebar() {
+        for (tool, target, expected) in [
+            ("list_memory", "memories", "List memory memories"),
+            ("read_memory", "MEMORY.md", "Read memory MEMORY.md"),
+            ("write_memory", "topic.md", "Write memory topic.md"),
+            ("edit_memory", "MEMORY.md", "Edit memory MEMORY.md"),
+            ("delete_memory", "topic.md", "Delete memory topic.md"),
+        ] {
+            let action = Action::started(tool.into(), target.into(), None);
+            assert_eq!(action_label(&action), expected);
+        }
     }
 }

@@ -30,6 +30,7 @@ pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
 pub const MIN_REQUEST_TIMEOUT_SECS: u64 = 1;
 pub const MAX_REQUEST_TIMEOUT_SECS: u64 = i64::MAX as u64;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
+pub const DEFAULT_MEMORY_ENABLED: bool = true;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +75,7 @@ pub enum SettingSection {
     Interface,
     Requests,
     Subagents,
+    Memory,
 }
 
 impl SettingSection {
@@ -83,6 +85,7 @@ impl SettingSection {
             Self::Interface => "Interface",
             Self::Requests => "Requests",
             Self::Subagents => "Subagents",
+            Self::Memory => "Memory",
         }
     }
 }
@@ -106,12 +109,15 @@ pub enum SettingId {
     MaxRetries,
     SubagentModel,
     SubagentEffort,
+    MemoryEnabled,
+    SessionMemory,
 }
 
-/// Active model metadata used to compute live `/config` values and previews.
+/// Active model and session metadata used to compute live `/config` values and previews.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SettingContext {
     pub context_window: Option<u64>,
+    pub session_memory: Option<bool>,
 }
 
 impl SettingContext {
@@ -223,6 +229,37 @@ const NOTIFICATION_OPTIONS: &[EnumOption] = &[
         value: Notifications::Always.as_str(),
         label: "Always",
         description: "Notify even while this tab has focus.",
+    },
+];
+
+const MEMORY_ENABLED_OPTIONS: &[EnumOption] = &[
+    EnumOption {
+        value: "on",
+        label: "On",
+        description: "Enable persistent project memory by default in every session.",
+    },
+    EnumOption {
+        value: "off",
+        label: "Off",
+        description: "Disable persistent project memory by default (sessions can still opt in).",
+    },
+];
+
+const SESSION_MEMORY_OPTIONS: &[EnumOption] = &[
+    EnumOption {
+        value: "global",
+        label: "Global",
+        description: "Follow the global memory setting for this session.",
+    },
+    EnumOption {
+        value: "on",
+        label: "On",
+        description: "Enable persistent project memory for this session only.",
+    },
+    EnumOption {
+        value: "off",
+        label: "Off",
+        description: "Disable persistent project memory for this session only.",
     },
 ];
 
@@ -388,6 +425,46 @@ pub const SETTINGS: &[SettingSpec] = &[
         kind: SettingKind::Effort,
         effect: SettingEffect::NextTurn,
     },
+    SettingSpec {
+        id: SettingId::MemoryEnabled,
+        key: "memory_enabled",
+        section: SettingSection::Memory,
+        label: "Memory (global)",
+        description: "Enable persistent per-project memory by default for all sessions.",
+        keywords: &[
+            "memory",
+            "global",
+            "persistent",
+            "remember",
+            "default",
+            "project",
+        ],
+        placeholder: "",
+        input_hint: "Press Space, Enter, or ←/→ to switch.",
+        default_display: "On",
+        kind: SettingKind::Enum(MEMORY_ENABLED_OPTIONS),
+        effect: SettingEffect::NextTurn,
+    },
+    SettingSpec {
+        id: SettingId::SessionMemory,
+        key: "session_memory",
+        section: SettingSection::Memory,
+        label: "Memory (this session)",
+        description: "Override persistent project memory for the current session only.",
+        keywords: &[
+            "memory",
+            "session",
+            "override",
+            "persistent",
+            "remember",
+            "local",
+        ],
+        placeholder: "",
+        input_hint: "Press Space, Enter, or ←/→ to switch.",
+        default_display: "Global",
+        kind: SettingKind::Enum(SESSION_MEMORY_OPTIONS),
+        effect: SettingEffect::NextTurn,
+    },
 ];
 
 impl SettingSpec {
@@ -432,6 +509,8 @@ pub enum SettingPatch {
     MaxRetries(u32),
     SubagentModel(Option<String>),
     SubagentEffort(Option<Effort>),
+    MemoryEnabled(bool),
+    SessionMemory(Option<bool>),
 }
 
 impl SettingId {
@@ -443,6 +522,10 @@ impl SettingId {
             .iter()
             .find(|spec| spec.id == self)
             .expect("every SettingId is declared in SETTINGS")
+    }
+
+    pub fn is_session_only(self) -> bool {
+        self == Self::SessionMemory
     }
 
     fn default_patch(self) -> SettingPatch {
@@ -460,6 +543,8 @@ impl SettingId {
             Self::MaxRetries => SettingPatch::MaxRetries(DEFAULT_MAX_RETRIES),
             Self::SubagentModel => SettingPatch::SubagentModel(None),
             Self::SubagentEffort => SettingPatch::SubagentEffort(None),
+            Self::MemoryEnabled => SettingPatch::MemoryEnabled(DEFAULT_MEMORY_ENABLED),
+            Self::SessionMemory => SettingPatch::SessionMemory(None),
         }
     }
 
@@ -477,6 +562,17 @@ impl SettingId {
                 "body_after_prefix" => Ok(SettingPatch::AutoCompactScope(
                     AutoCompactScope::BodyAfterPrefix,
                 )),
+                _ => Err(enum_options_error(spec)),
+            },
+            Self::MemoryEnabled => match value {
+                "on" => Ok(SettingPatch::MemoryEnabled(true)),
+                "off" => Ok(SettingPatch::MemoryEnabled(false)),
+                _ => Err(enum_options_error(spec)),
+            },
+            Self::SessionMemory => match value {
+                "global" => Ok(SettingPatch::SessionMemory(None)),
+                "on" => Ok(SettingPatch::SessionMemory(Some(true))),
+                "off" => Ok(SettingPatch::SessionMemory(Some(false))),
                 _ => Err(enum_options_error(spec)),
             },
             Self::AutoCompactThresholdPercent
@@ -546,7 +642,9 @@ impl SettingId {
                     | Self::Notifications
                     | Self::AutoCompactScope
                     | Self::SubagentModel
-                    | Self::SubagentEffort => {
+                    | Self::SubagentEffort
+                    | Self::MemoryEnabled
+                    | Self::SessionMemory => {
                         unreachable!("non-integer setting matched SettingKind::Integer")
                     }
                 }
@@ -560,12 +658,29 @@ impl SettingId {
     }
 
     /// Advances an enum setting to its next option; returns `None` for non-enum settings.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "convenience wrapper for tests")]
     pub fn cycle_value(self, config: &Config) -> Option<SettingPatch> {
-        self.step_value(config, 1)
+        self.cycle_value_for(config, SettingContext::default())
+    }
+
+    pub fn cycle_value_for(self, config: &Config, ctx: SettingContext) -> Option<SettingPatch> {
+        self.step_value_for(config, ctx, 1)
     }
 
     /// Moves a selectable setting forward or backward by `delta` options, wrapping around.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "convenience wrapper for tests")]
     pub fn step_value(self, config: &Config, delta: isize) -> Option<SettingPatch> {
+        self.step_value_for(config, SettingContext::default(), delta)
+    }
+
+    pub fn step_value_for(
+        self,
+        config: &Config,
+        ctx: SettingContext,
+        delta: isize,
+    ) -> Option<SettingPatch> {
         let (options, index) = match self.spec().kind {
             SettingKind::Enum(values) => {
                 let options = values
@@ -574,7 +689,7 @@ impl SettingId {
                     .collect::<Vec<_>>();
                 let index = options
                     .iter()
-                    .position(|patch| config.setting_matches(patch))
+                    .position(|patch| config.setting_matches_for(patch, ctx))
                     .unwrap_or(0);
                 (options, index)
             }
@@ -597,7 +712,7 @@ impl SettingId {
             .rem_euclid(len) as usize;
         let patch = options.get(next)?.clone();
         // Stepping onto the value already stored is not a change.
-        (!config.setting_matches(&patch)).then_some(patch)
+        (!config.setting_matches_for(&patch, ctx)).then_some(patch)
     }
 }
 
@@ -606,6 +721,10 @@ impl SettingPatch {
         match self {
             Self::AutoCompactScope(scope) => Some(scope.as_str()),
             Self::Notifications(mode) => Some(mode.as_str()),
+            Self::MemoryEnabled(enabled) => Some(if *enabled { "on" } else { "off" }),
+            Self::SessionMemory(None) => Some("global"),
+            Self::SessionMemory(Some(true)) => Some("on"),
+            Self::SessionMemory(Some(false)) => Some("off"),
             _ => None,
         }
     }
@@ -633,6 +752,8 @@ impl SettingPatch {
             Self::MaxRetries(_) => SettingId::MaxRetries,
             Self::SubagentModel(_) => SettingId::SubagentModel,
             Self::SubagentEffort(_) => SettingId::SubagentEffort,
+            Self::MemoryEnabled(_) => SettingId::MemoryEnabled,
+            Self::SessionMemory(_) => SettingId::SessionMemory,
         }
     }
 
@@ -671,12 +792,15 @@ impl SettingPatch {
                 );
                 Ok(())
             }
-            Self::SubagentEffort(_) => Ok(()),
+            Self::SubagentEffort(_) | Self::MemoryEnabled(_) | Self::SessionMemory(_) => Ok(()),
         }
     }
 
     fn apply(&self, doc: &mut toml_edit::DocumentMut) -> Result<()> {
         self.validate()?;
+        if self.id().is_session_only() {
+            bail!("session_memory is session-only and cannot be saved to config.toml");
+        }
         let key = self.id().spec().key;
         if self.id() == SettingId::AutoCompactThresholdPercent {
             doc.remove("model_auto_compact_token_limit");
@@ -699,6 +823,8 @@ impl SettingPatch {
             Self::SubagentModel(None) => unreachable!("default handled above"),
             Self::SubagentEffort(Some(level)) => toml_edit::Value::from(level.as_str()),
             Self::SubagentEffort(None) => unreachable!("default handled above"),
+            Self::MemoryEnabled(enabled) => toml_edit::Value::from(*enabled),
+            Self::SessionMemory(_) => unreachable!("session-only handled above"),
         };
         set_value_preserving_decor(&mut doc[key], value);
         Ok(())
@@ -1054,6 +1180,14 @@ fn is_default_max_retries(value: &u32) -> bool {
     *value == DEFAULT_MAX_RETRIES
 }
 
+fn default_memory_enabled() -> bool {
+    DEFAULT_MEMORY_ENABLED
+}
+
+fn is_default_memory_enabled(value: &bool) -> bool {
+    *value == DEFAULT_MEMORY_ENABLED
+}
+
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     value == &T::default()
 }
@@ -1135,6 +1269,11 @@ pub struct Config {
         skip_serializing_if = "is_default_max_retries"
     )]
     pub max_retries: u32,
+    #[serde(
+        default = "default_memory_enabled",
+        skip_serializing_if = "is_default_memory_enabled"
+    )]
+    pub memory_enabled: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effort_overrides: BTreeMap<String, Effort>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1173,6 +1312,7 @@ impl Default for Config {
             read_max_image_bytes: default_read_max_image_bytes(),
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
             max_retries: DEFAULT_MAX_RETRIES,
+            memory_enabled: DEFAULT_MEMORY_ENABLED,
             effort_overrides: BTreeMap::new(),
             presets: BTreeMap::new(),
             providers: BTreeMap::new(),
@@ -1204,6 +1344,7 @@ impl PartialEq for Config {
             && self.read_max_image_bytes == other.read_max_image_bytes
             && self.request_timeout_secs == other.request_timeout_secs
             && self.max_retries == other.max_retries
+            && self.memory_enabled == other.memory_enabled
             && self.effort_overrides == other.effort_overrides
             && self.presets == other.presets
             && self.providers == other.providers
@@ -1328,6 +1469,10 @@ impl Config {
     }
 
     fn setting_value(&self, id: SettingId) -> SettingPatch {
+        self.setting_value_for(id, SettingContext::default())
+    }
+
+    fn setting_value_for(&self, id: SettingId, ctx: SettingContext) -> SettingPatch {
         match id {
             SettingId::AutoCompactThresholdPercent => {
                 SettingPatch::AutoCompactThresholdPercent(self.model_auto_compact_threshold_percent)
@@ -1346,6 +1491,8 @@ impl Config {
             SettingId::MaxRetries => SettingPatch::MaxRetries(self.max_retries),
             SettingId::SubagentModel => SettingPatch::SubagentModel(self.subagent_model.clone()),
             SettingId::SubagentEffort => SettingPatch::SubagentEffort(self.subagent_effort),
+            SettingId::MemoryEnabled => SettingPatch::MemoryEnabled(self.memory_enabled),
+            SettingId::SessionMemory => SettingPatch::SessionMemory(ctx.session_memory),
         }
     }
 
@@ -1376,24 +1523,43 @@ impl Config {
             .and_then(|(provider, model)| self.effective_model_settings(provider, model))
             .and_then(|settings| settings.context_window)
             .map(NonZeroU64::get);
-        SettingContext { context_window }
+        SettingContext {
+            context_window,
+            session_memory: None,
+        }
     }
 
     /// Returns the selected option index for an enum setting, or `None` otherwise.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "convenience wrapper for tests")]
     pub fn selected_enum_index(&self, id: SettingId) -> Option<usize> {
+        self.selected_enum_index_for(id, SettingContext::default())
+    }
+
+    pub fn selected_enum_index_for(&self, id: SettingId, ctx: SettingContext) -> Option<usize> {
         let SettingKind::Enum(options) = id.spec().kind else {
             return None;
         };
-        let current = self.setting_value(id).enum_value_str()?;
+        let current = self.setting_value_for(id, ctx).enum_value_str()?;
         options.iter().position(|option| option.value == current)
     }
 
     /// Returns the description of the currently selected option for an enum setting.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "convenience wrapper for tests")]
     pub fn selected_enum_description(&self, id: SettingId) -> Option<&'static str> {
+        self.selected_enum_description_for(id, SettingContext::default())
+    }
+
+    pub fn selected_enum_description_for(
+        &self,
+        id: SettingId,
+        ctx: SettingContext,
+    ) -> Option<&'static str> {
         let SettingKind::Enum(options) = id.spec().kind else {
             return None;
         };
-        self.selected_enum_index(id)
+        self.selected_enum_index_for(id, ctx)
             .and_then(|index| options.get(index))
             .map(|option| option.description)
     }
@@ -1401,7 +1567,7 @@ impl Config {
     /// Formats the current display value of `id` for the `/config` view using `ctx`.
     pub fn format_setting_for(&self, id: SettingId, ctx: SettingContext) -> String {
         let spec = id.spec();
-        match (self.setting_value(id), spec.kind) {
+        match (self.setting_value_for(id, ctx), spec.kind) {
             (SettingPatch::AutoCompactThresholdPercent(percent), _) => {
                 if self.model_auto_compact_token_limit.is_some() {
                     let share = format_window_share(
@@ -1441,7 +1607,7 @@ impl Config {
             SettingEffect::NextTurn => "Applies next turn",
         };
         let win_label = ctx.window_label();
-        match self.setting_value(id) {
+        match self.setting_value_for(id, ctx) {
             SettingPatch::AutoCompactThresholdPercent(_) => {
                 let trigger = format_grouped(self.auto_compact_limit(ctx.context_window));
                 if self.model_auto_compact_token_limit.is_some() {
@@ -1461,8 +1627,16 @@ impl Config {
             | SettingPatch::ScrollLines(_)
             | SettingPatch::PasteCollapseLines(_)
             | SettingPatch::RequestTimeoutSecs(_)
-            | SettingPatch::MaxRetries(_) => {
+            | SettingPatch::MaxRetries(_)
+            | SettingPatch::MemoryEnabled(_) => {
                 format!("Default: {} · {effect}", spec.default_display)
+            }
+            SettingPatch::SessionMemory(None) => {
+                let global = if self.memory_enabled { "On" } else { "Off" };
+                format!("Effective: {global} (from global) · {effect}")
+            }
+            SettingPatch::SessionMemory(Some(_)) => {
+                format!("Overrides global for this session · {effect}")
             }
             SettingPatch::SubagentModel(None) => {
                 format!("Default: {} · {effect}", spec.default_display)
@@ -1511,7 +1685,10 @@ impl Config {
                     ),
                 }
             }
-            SettingPatch::AutoCompactScope(_) | SettingPatch::Notifications(_) => {
+            SettingPatch::AutoCompactScope(_)
+            | SettingPatch::Notifications(_)
+            | SettingPatch::MemoryEnabled(_)
+            | SettingPatch::SessionMemory(_) => {
                 let label = patch.enum_label()?;
                 SettingPreview {
                     text: format!("→ {label}"),
@@ -1550,7 +1727,7 @@ impl Config {
     /// Returns the initial editable text when opening an inline editor for `id`.
     /// Default values start empty so users can type directly against the ghost placeholder.
     pub fn format_setting_input(&self, id: SettingId) -> String {
-        if self.setting_is_default(id) {
+        if self.setting_is_default_for(id, SettingContext::default()) {
             return String::new();
         }
         match self.setting_value(id) {
@@ -1558,6 +1735,10 @@ impl Config {
             SettingPatch::AutoCompactThresholdPercent(Some(percent)) => percent.to_string(),
             SettingPatch::Notifications(mode) => mode.as_str().to_owned(),
             SettingPatch::AutoCompactScope(scope) => scope.as_str().to_owned(),
+            SettingPatch::MemoryEnabled(enabled) => if enabled { "on" } else { "off" }.to_owned(),
+            SettingPatch::SessionMemory(None) => "global".to_owned(),
+            SettingPatch::SessionMemory(Some(true)) => "on".to_owned(),
+            SettingPatch::SessionMemory(Some(false)) => "off".to_owned(),
             SettingPatch::ScrollLines(lines) => lines.to_string(),
             SettingPatch::PasteCollapseLines(lines) => lines.to_string(),
             SettingPatch::RequestTimeoutSecs(secs) => secs.to_string(),
@@ -1568,18 +1749,30 @@ impl Config {
     }
 
     /// Returns `true` when `id` currently equals `patch`.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "convenience wrapper for tests")]
     pub fn setting_matches(&self, patch: &SettingPatch) -> bool {
+        self.setting_matches_for(patch, SettingContext::default())
+    }
+
+    pub fn setting_matches_for(&self, patch: &SettingPatch, ctx: SettingContext) -> bool {
         if patch.id() == SettingId::AutoCompactThresholdPercent
             && self.model_auto_compact_token_limit.is_some()
         {
             return false;
         }
-        self.setting_value(patch.id()) == *patch
+        self.setting_value_for(patch.id(), ctx) == *patch
     }
 
     /// Returns `true` when `id` currently equals its built-in default value.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "convenience wrapper for tests")]
     pub fn setting_is_default(&self, id: SettingId) -> bool {
-        self.setting_matches(&id.default_patch())
+        self.setting_is_default_for(id, SettingContext::default())
+    }
+
+    pub fn setting_is_default_for(&self, id: SettingId, ctx: SettingContext) -> bool {
+        self.setting_matches_for(&id.default_patch(), ctx)
     }
 
     /// Atomically updates a single global setting on disk while preserving
@@ -3490,6 +3683,8 @@ struct RawConfig {
     request_timeout_secs: u64,
     #[serde(default = "default_max_retries")]
     max_retries: u32,
+    #[serde(default = "default_memory_enabled")]
+    memory_enabled: bool,
     #[serde(default)]
     effort_overrides: BTreeMap<String, Effort>,
     #[serde(default)]
@@ -3829,6 +4024,7 @@ impl TryFrom<RawConfig> for Config {
             read_max_image_bytes: raw.read_max_image_bytes,
             request_timeout_secs: raw.request_timeout_secs,
             max_retries: raw.max_retries,
+            memory_enabled: raw.memory_enabled,
             effort_overrides,
             presets: raw.presets,
             providers,
@@ -4945,7 +5141,9 @@ impl Config {
         for spec in SETTINGS {
             if matches!(
                 spec.id,
-                SettingId::AutoCompactThresholdPercent | SettingId::AutoCompactScope
+                SettingId::AutoCompactThresholdPercent
+                    | SettingId::AutoCompactScope
+                    | SettingId::SessionMemory
             ) {
                 continue;
             }
@@ -7728,7 +7926,7 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
 
     #[test]
     fn settings_registry_is_exhaustive_unique_and_round_trips() {
-        const ALL: [SettingId; 9] = [
+        const ALL: [SettingId; 11] = [
             SettingId::AutoCompactThresholdPercent,
             SettingId::AutoCompactScope,
             SettingId::ScrollLines,
@@ -7738,6 +7936,8 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
             SettingId::MaxRetries,
             SettingId::SubagentModel,
             SettingId::SubagentEffort,
+            SettingId::MemoryEnabled,
+            SettingId::SessionMemory,
         ];
         // Compile-time guard: fails if a SettingId variant is added without updating ALL.
         for id in ALL {
@@ -7750,7 +7950,9 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
                 | SettingId::RequestTimeoutSecs
                 | SettingId::MaxRetries
                 | SettingId::SubagentModel
-                | SettingId::SubagentEffort => {}
+                | SettingId::SubagentEffort
+                | SettingId::MemoryEnabled
+                | SettingId::SessionMemory => {}
             }
         }
         assert_eq!(SETTINGS.len(), ALL.len());
@@ -7761,6 +7963,7 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
             SettingSection::Interface => 1,
             SettingSection::Requests => 2,
             SettingSection::Subagents => 3,
+            SettingSection::Memory => 4,
         };
         let mut prev_rank = 0u8;
         for spec in SETTINGS {
@@ -7875,6 +8078,7 @@ providers = { a = { api = "chat-completions", base_url = "http://127.0.0.1:9/v1"
                 SettingId::AutoCompactThresholdPercent,
                 SettingContext {
                     context_window: Some(200_000),
+                    session_memory: None,
                 }
             ),
             "75%"
@@ -8376,6 +8580,7 @@ models = ["shared", "unique"]
         assert_eq!(default_ctx.effective_window(), (128_000, false));
         let model_ctx = SettingContext {
             context_window: Some(200_000),
+            session_memory: None,
         };
         assert_eq!(model_ctx.effective_window(), (200_000, true));
 
@@ -8440,6 +8645,7 @@ models = ["shared", "unique"]
         );
         let odd_ctx = SettingContext {
             context_window: Some(1_001),
+            session_memory: None,
         };
         assert_eq!(
             base.preview_setting_input(SettingId::AutoCompactThresholdPercent, "33", odd_ctx),
@@ -9561,6 +9767,53 @@ models = [\"m1\"]
                 .unwrap_err()
                 .to_string(),
             "Thinking effort 'off' is not supported for 'alpha/override-list'. Supported values: low, high."
+        );
+    }
+
+    #[test]
+    fn memory_enabled_persists_and_session_memory_stays_out_of_config_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(Config::default().memory_enabled);
+
+        let off = SettingId::MemoryEnabled.parse_input("off").unwrap();
+        let saved = Config::save_setting(&path, off).unwrap();
+        assert!(!saved.memory_enabled);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("memory_enabled = false"), "{text}");
+
+        // Session-only setting cannot be saved to config.toml.
+        let session_on = SettingId::SessionMemory.parse_input("on").unwrap();
+        assert!(Config::save_setting(&path, session_on).is_err());
+
+        // Detail notes reflect effective global state when session override is unset.
+        let global_off_ctx = SettingContext {
+            context_window: None,
+            session_memory: None,
+        };
+        assert!(
+            saved
+                .setting_detail_note(SettingId::SessionMemory, global_off_ctx)
+                .contains("Effective: Off (from global)")
+        );
+        let override_ctx = SettingContext {
+            context_window: None,
+            session_memory: Some(true),
+        };
+        assert!(
+            saved
+                .setting_detail_note(SettingId::SessionMemory, override_ctx)
+                .contains("Overrides global for this session")
+        );
+
+        // Resetting MemoryEnabled to On removes the key from config.toml.
+        let on = SettingId::MemoryEnabled.parse_input("on").unwrap();
+        let restored = Config::save_setting(&path, on).unwrap();
+        assert!(restored.memory_enabled);
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("memory_enabled")
         );
     }
 }

@@ -450,7 +450,8 @@ impl ConfigPanel {
                     let spec = &SETTINGS[index];
                     match spec.kind {
                         SettingKind::Enum(_) => {
-                            if let Some(patch) = spec.id.cycle_value(&self.config) {
+                            if let Some(patch) = spec.id.cycle_value_for(&self.config, self.context)
+                            {
                                 self.save_patch(patch);
                             }
                         }
@@ -464,7 +465,7 @@ impl ConfigPanel {
                 if let Some(index) = self.active_selection(&matches) {
                     self.selected = index;
                     let spec = &SETTINGS[index];
-                    if let Some(patch) = spec.id.step_value(&self.config, 1) {
+                    if let Some(patch) = spec.id.step_value_for(&self.config, self.context, 1) {
                         self.save_patch(patch);
                     }
                 }
@@ -474,7 +475,7 @@ impl ConfigPanel {
                 if let Some(index) = self.active_selection(&matches) {
                     self.selected = index;
                     let spec = &SETTINGS[index];
-                    if let Some(patch) = spec.id.step_value(&self.config, -1) {
+                    if let Some(patch) = spec.id.step_value_for(&self.config, self.context, -1) {
                         self.save_patch(patch);
                     }
                 }
@@ -545,7 +546,7 @@ impl ConfigPanel {
                 let spec = &SETTINGS[self.selected];
                 match spec.id.parse_input(self.edit.value()) {
                     Ok(patch) => {
-                        if self.config.setting_matches(&patch) {
+                        if self.config.setting_matches_for(&patch, self.context) {
                             self.mode = Mode::Browse;
                             self.edit.clear();
                             self.status = None;
@@ -600,7 +601,7 @@ impl ConfigPanel {
                     self.request_pick(*index);
                     return;
                 }
-                if let Some(patch) = spec.id.step_value(&self.config, 1) {
+                if let Some(patch) = spec.id.step_value_for(&self.config, self.context, 1) {
                     self.save_patch(patch);
                     return;
                 }
@@ -628,7 +629,7 @@ impl ConfigPanel {
 
     /// Applies the row picked in the shared selector.
     pub(crate) fn apply_pick(&mut self, patch: SettingPatch) {
-        if self.config.setting_matches(&patch) {
+        if self.config.setting_matches_for(&patch, self.context) {
             self.status = None;
             return;
         }
@@ -643,14 +644,29 @@ impl ConfigPanel {
     }
 
     fn save_patch(&mut self, patch: SettingPatch) -> bool {
+        if let SettingPatch::SessionMemory(override_value) = patch {
+            self.context.session_memory = override_value;
+            let prev_affects = self.saved.as_ref().is_some_and(|s| s.affects_client);
+            self.saved = Some(PanelSave {
+                config: self.config.clone(),
+                affects_client: prev_affects,
+                session_memory: Some(override_value),
+            });
+            self.status = Some(Status::Saved(
+                "Updated for this session · applies next turn",
+            ));
+            return true;
+        }
         let affects_client = patch.affects_client();
         match Config::save_setting(&self.path, patch) {
             Ok(updated) => {
                 self.config = updated.clone();
                 let prev_affects = self.saved.as_ref().is_some_and(|s| s.affects_client);
+                let prev_session_memory = self.saved.as_ref().and_then(|s| s.session_memory);
                 self.saved = Some(PanelSave {
                     config: updated,
                     affects_client: prev_affects || affects_client,
+                    session_memory: prev_session_memory,
                 });
                 self.status = Some(Status::Saved(if affects_client {
                     "Saved · applies next turn"
@@ -848,7 +864,7 @@ impl ConfigPanel {
         let primary = match spec.kind {
             SettingKind::Enum(_) => self
                 .config
-                .selected_enum_description(spec.id)
+                .selected_enum_description_for(spec.id, self.context)
                 .map(|description| {
                     let label = self.config.format_setting_for(spec.id, self.context);
                     let prefixed = format!("{label} — {description}");
@@ -992,11 +1008,11 @@ impl ConfigPanel {
             let marker = if focused { "› " } else { "  " };
             let head = format!("{marker}{}", spec.label);
             let value = self.config.format_setting_for(spec.id, self.context);
-            let is_default = self.config.setting_is_default(spec.id);
+            let is_default = self.config.setting_is_default_for(spec.id, self.context);
             let enum_state = match spec.kind {
                 SettingKind::Enum(options) => self
                     .config
-                    .selected_enum_index(spec.id)
+                    .selected_enum_index_for(spec.id, self.context)
                     .map(|selected| (options, selected)),
                 _ => None,
             };
@@ -1604,7 +1620,7 @@ mod tests {
         let plain = strip_sgr(&raw);
 
         assert!(plain.contains("Config"));
-        assert!(plain.contains("1/9"));
+        assert!(plain.contains("1/11"));
         for section in ["Compaction", "Interface", "Requests", "Subagents"] {
             assert!(plain.contains(section), "missing section {section}");
         }
@@ -2089,7 +2105,7 @@ mod tests {
         panel.set_rows(24);
         panel.set_max_height(14);
         let standard = joined_plain(&panel, 76);
-        assert!(standard.contains("1/9"));
+        assert!(standard.contains("1/11"));
         assert!(standard.contains("───"), "80x24 shows hairline divider");
         assert!(standard.contains("● Full request  ○ After initial input"));
         assert!(!standard.contains("  default"));
@@ -2179,6 +2195,7 @@ mod tests {
         let default_ctx = SettingContext::default();
         let model_ctx = SettingContext {
             context_window: Some(200_000),
+            session_memory: None,
         };
         let default_cfg = Config::default();
         let custom_cfg = Config {
@@ -2422,8 +2439,8 @@ mod tests {
         let c0 = value_col("Compaction threshold", "75%");
         let c1 = value_col("Auto-compact scope", "‹ Full request ›");
         assert_eq!(c0, c1, "rows 0 and 1 misaligned: {plain_lines:#?}");
-        // indent (2) + marker (2) + widest label (20) + COMPACT_COLUMN_GAP (2) = 26.
-        assert_eq!(c0, 26);
+        // indent (2) + marker (2) + widest label (21) + COMPACT_COLUMN_GAP (2) = 27.
+        assert_eq!(c0, 27);
 
         // Body layout: row 1 header, 2 Compaction, 3 row 0, 4 row 1, 5 Interface,
         // 6 row 2. Clicking the heading and the detail line are both ignored.
@@ -2457,7 +2474,7 @@ mod tests {
             sb,
             PanelScrollbar {
                 top: 0,
-                total: 13,
+                total: 16,
                 start_row: 1,
                 visible: 9,
             }
@@ -2469,7 +2486,7 @@ mod tests {
             sb_search,
             PanelScrollbar {
                 top: 0,
-                total: 13,
+                total: 16,
                 start_row: 2,
                 visible: 8,
             }
@@ -2673,13 +2690,13 @@ mod tests {
         assert_eq!(panel.filtered_indices(), vec![0, 1]);
 
         let plain = joined_plain(&panel, 76);
-        assert!(plain.contains("2/2 of 9"), "{plain}");
+        assert!(plain.contains("2/2 of 11"), "{plain}");
         assert!(plain.contains("Compaction"));
         assert!(!plain.contains("Interface"));
         assert!(!plain.contains("Requests"));
-        // Narrow header drops ` of 9`.
+        // Narrow header drops ` of 11`.
         assert!(joined_plain(&panel, 28).contains("2/2"));
-        assert!(!joined_plain(&panel, 28).contains("of 9"));
+        assert!(!joined_plain(&panel, 28).contains("of 11"));
 
         // Up/Down/Wheel navigate live while staying in Search.
         panel.input_deferred(b"\x1b[B");
@@ -2769,7 +2786,7 @@ mod tests {
         let raw_lines = panel.lines(76);
         let raw = raw_lines.join("\n");
         let plain = strip_sgr(&raw);
-        assert!(plain.contains("0/9"), "{plain}");
+        assert!(plain.contains("0/11"), "{plain}");
         assert!(plain.contains("No settings match \"nomatch\""), "{plain}");
         assert!(plain.contains(EMPTY_SEARCH_DETAIL), "{plain}");
         for spec in SETTINGS {
@@ -2807,5 +2824,57 @@ mod tests {
         let short = joined_plain(&panel, 76);
         assert!(!short.contains("───"));
         assert!(short.contains("/ nomatch█"));
+    }
+
+    #[test]
+    fn memory_settings_save_globally_or_override_session_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let cfg = Config::default();
+        let mut panel = ConfigPanel::new(cfg, path.clone(), SettingContext::default());
+
+        // Toggle Memory (global) -> Off: writes memory_enabled = false to config.toml.
+        let global_idx = SETTINGS
+            .iter()
+            .position(|spec| spec.id == SettingId::MemoryEnabled)
+            .unwrap();
+        panel.selected = global_idx;
+        panel.input_deferred(b" ");
+        let save = panel.take_saved().expect("global save");
+        assert!(!save.config.memory_enabled);
+        assert!(save.session_memory.is_none());
+        assert!(!Config::load(&path).unwrap().unwrap().memory_enabled);
+        let before_session = std::fs::read_to_string(&path).unwrap();
+
+        // Toggle Memory (this session) -> On: updates PanelSave.session_memory without touching config.toml.
+        let session_idx = SETTINGS
+            .iter()
+            .position(|spec| spec.id == SettingId::SessionMemory)
+            .unwrap();
+        panel.selected = session_idx;
+        panel.input_deferred(b" ");
+        let session_save = panel.take_saved().expect("session save");
+        assert_eq!(session_save.session_memory, Some(Some(true)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before_session);
+        let rendered = joined_plain(&panel, 80);
+        assert!(rendered.contains("Updated for this session"), "{rendered}");
+        assert!(
+            rendered.contains("Overrides global for this session"),
+            "{rendered}"
+        );
+
+        // Step once more -> Off, then back to Global (None).
+        panel.input_deferred(b" ");
+        assert_eq!(
+            panel.take_saved().unwrap().session_memory,
+            Some(Some(false))
+        );
+        panel.input_deferred(b" ");
+        assert_eq!(panel.take_saved().unwrap().session_memory, Some(None));
+        let rendered = joined_plain(&panel, 80);
+        assert!(
+            rendered.contains("Effective: Off (from global)"),
+            "{rendered}"
+        );
     }
 }

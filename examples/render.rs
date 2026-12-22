@@ -12,6 +12,8 @@ mod llm;
 mod markdown;
 #[path = "../src/mcp/mod.rs"]
 mod mcp;
+#[path = "../src/memory.rs"]
+mod memory;
 #[path = "../src/session.rs"]
 mod session;
 #[path = "../src/skills.rs"]

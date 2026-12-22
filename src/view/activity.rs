@@ -168,10 +168,10 @@ pub(super) fn draw(
                 let mut counts = [0usize; 5];
                 for action in &group.actions {
                     let category = match action.name.as_str() {
-                        "read" => 0,
+                        "read" | "read_memory" => 0,
                         "exec" => 1,
-                        "write" => 2,
-                        "edit" => 3,
+                        "write" | "write_memory" => 2,
+                        "edit" | "edit_memory" => 3,
                         _ => 4,
                     };
                     counts[category] += 1;
@@ -318,6 +318,11 @@ pub(super) fn action_label(action: &Action) -> &str {
         "stop_command" => ("Stopping command", "Stopped command"),
         "write" => ("Writing", "Wrote"),
         "edit" => ("Editing", "Edited"),
+        "list_memory" => ("Listing memory", "Listed memory"),
+        "read_memory" => ("Reading memory", "Read memory"),
+        "write_memory" => ("Writing memory", "Wrote memory"),
+        "edit_memory" => ("Editing memory", "Edited memory"),
+        "delete_memory" => ("Deleting memory", "Deleted memory"),
         "context_recall" => ("Recalling", "Recalled"),
         "context_record" => ("Recording", "Recorded"),
         "spawn_agent" => ("Starting", "Started"),
@@ -386,6 +391,11 @@ mod tests {
             "wait_command",
             "write",
             "edit",
+            "list_memory",
+            "read_memory",
+            "write_memory",
+            "edit_memory",
+            "delete_memory",
             "context_recall",
             "context_record",
             "load_skill",

@@ -256,6 +256,8 @@ pub struct Summary {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_memory: Option<bool>,
     #[serde(skip)]
     pub path: PathBuf,
 }
@@ -320,7 +322,11 @@ impl SessionDir {
         &self.path
     }
 
-    pub fn saved_model(&self) -> Option<String> {
+    pub fn memory(&self) -> crate::memory::Memory {
+        crate::memory::Memory::new(self.project.clone(), self.cwd.clone())
+    }
+
+    fn saved_summary(&self) -> Option<Summary> {
         use std::io::{BufRead, BufReader};
         let metadata = self.path.join("metadata.json");
         let path = if metadata.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -333,7 +339,15 @@ impl SessionDir {
         }
         let file = fs::File::open(path).ok()?;
         let line = BufReader::new(file).lines().next()?.ok()?;
-        serde_json::from_str::<Summary>(&line).ok()?.session_model
+        serde_json::from_str::<Summary>(&line).ok()
+    }
+
+    pub fn saved_model(&self) -> Option<String> {
+        self.saved_summary()?.session_model
+    }
+
+    pub fn saved_memory(&self) -> Option<bool> {
+        self.saved_summary()?.session_memory
     }
 
     pub fn list(&self) -> Result<Vec<Summary>> {

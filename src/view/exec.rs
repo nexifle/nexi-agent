@@ -173,7 +173,7 @@ fn detail(action: &Action) -> Option<Detail<'_>> {
     if action.name == "exec" {
         return action.exec.as_ref().map(Detail::Exec);
     }
-    if action.name == "edit" {
+    if matches!(action.name.as_str(), "edit" | "edit_memory") {
         return action.diff.as_deref().map(Detail::Edit);
     }
     if is_mcp_tool(&action.name) {

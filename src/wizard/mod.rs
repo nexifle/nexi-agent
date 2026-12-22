@@ -707,6 +707,7 @@ impl fmt::Debug for Wizard {
 pub(crate) struct PanelSave {
     pub(crate) config: Config,
     pub(crate) affects_client: bool,
+    pub(crate) session_memory: Option<Option<bool>>,
 }
 
 /// Outcome of routing input through a composer-swapping panel.
@@ -907,6 +908,7 @@ impl ComposerPanel {
             Self::Provider(wizard) => wizard.take_saved().map(|config| PanelSave {
                 config,
                 affects_client: true,
+                session_memory: None,
             }),
             Self::Config(panel) => panel.take_saved(),
             Self::Mcp(_) => None,

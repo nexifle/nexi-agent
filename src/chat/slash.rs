@@ -89,7 +89,7 @@ impl Default for Registry {
                 .split_once(char::is_whitespace)
                 .map_or("", |(_, rest)| rest.trim())
                 .replace('\n', " ");
-            let context = chat.config.setting_context(chat.model_override.as_deref());
+            let context = chat.setting_context();
             let mut panel =
                 ComposerPanel::config(chat.config.clone(), chat.config_path.clone(), context);
             if !query.is_empty() {

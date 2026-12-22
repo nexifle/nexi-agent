@@ -186,6 +186,7 @@ impl Chat {
                 .model_override
                 .clone()
                 .or_else(|| self.active_model_id()),
+            session_memory: self.memory_override,
             path: Default::default(),
         };
         let usage = SavedUsage::Current(
@@ -397,6 +398,7 @@ impl Chat {
             };
             self.manual_title = summary.manual_title.then_some(summary.title);
             self.model_override = summary.session_model;
+            self.memory_override = summary.session_memory;
             self.messages = messages;
             self.activities = activities;
             self.mcp_details.clear();
@@ -416,6 +418,8 @@ impl Chat {
             self.retry = None;
             self.streaming = None;
             self.running_agents = 0;
+        } else {
+            self.memory_override = None;
         }
         self.directory = Some(dir);
         Ok(())
@@ -1370,5 +1374,34 @@ mod tests {
         chat.switch_chat(SessionDir::resume(dir_one).unwrap())
             .unwrap();
         assert_eq!(chat.model_override.as_deref(), Some("acme/alpha"));
+    }
+
+    #[test]
+    fn session_memory_persists_per_session_and_resets_on_new() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.memory_override = Some(false);
+        assert!(!chat.effective_memory_enabled());
+        chat.input(b"memory off session\r");
+        chat.save_chat().unwrap();
+        let dir_off = chat.directory.as_ref().unwrap().path().to_owned();
+        assert_eq!(chat.directory.as_ref().unwrap().saved_memory(), Some(false));
+
+        // Subsequent metadata.json updates preserve session_memory.
+        chat.messages.push(('●', "reply".into()));
+        chat.save_chat().unwrap();
+        assert_eq!(chat.directory.as_ref().unwrap().saved_memory(), Some(false));
+
+        // New session resets override to None (follows global config).
+        let fresh = SessionDir::pending(root.path(), chrono::Local::now().date_naive());
+        chat.switch_chat(fresh).unwrap();
+        assert_eq!(chat.memory_override, None);
+        assert!(chat.effective_memory_enabled());
+
+        // Resuming restores the saved override.
+        chat.switch_chat(SessionDir::resume(dir_off).unwrap())
+            .unwrap();
+        assert_eq!(chat.memory_override, Some(false));
+        assert!(!chat.effective_memory_enabled());
     }
 }

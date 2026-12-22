@@ -762,6 +762,10 @@ pub struct Chat {
     /// `main` drains it with [`Chat::take_config_change`] and hands it to the
     /// live session, which is what makes a save apply without a restart.
     saved_config: Option<Config>,
+    /// Per-session override for persistent project memory (`None` follows global config).
+    pub memory_override: Option<bool>,
+    /// Set when either the global or per-session memory setting changed.
+    memory_change: bool,
     /// Where `config` is loaded from and saved to.
     pub config_path: PathBuf,
     /// MCP backend installed by the host. `None` in unit tests and when the
@@ -1453,8 +1457,9 @@ impl Chat {
                     .and_then(|(&id, group)| {
                         let index = group.actions.len().checked_sub(1)?;
                         let action = &group.actions[index];
-                        (action.name == "edit" && matches!(action.state, ActionState::Running))
-                            .then_some((id, index))
+                        (matches!(action.name.as_str(), "edit" | "edit_memory")
+                            && matches!(action.state, ActionState::Running))
+                        .then_some((id, index))
                     });
                 if let Some((id, index)) = target {
                     self.journal.changed(id);
@@ -1943,6 +1948,13 @@ impl Chat {
     }
 
     fn apply_panel_save(&mut self, save: PanelSave) {
+        if let Some(override_value) = save.session_memory {
+            self.memory_override = override_value;
+            self.memory_change = true;
+        }
+        if self.config.memory_enabled != save.config.memory_enabled {
+            self.memory_change = true;
+        }
         self.config = save.config.clone();
         if save.affects_client {
             self.saved_config = Some(save.config);
@@ -2036,6 +2048,23 @@ impl Chat {
     /// of requiring a restart.
     pub fn take_config_change(&mut self) -> Option<Config> {
         self.saved_config.take()
+    }
+
+    /// Effective persistent memory setting for this session.
+    pub fn effective_memory_enabled(&self) -> bool {
+        self.memory_override.unwrap_or(self.config.memory_enabled)
+    }
+
+    /// Returns `true` once after the global or per-session memory toggle changes.
+    pub fn take_memory_change(&mut self) -> bool {
+        std::mem::take(&mut self.memory_change)
+    }
+
+    /// Live `/config` metadata including the active model window and session memory override.
+    pub(crate) fn setting_context(&self) -> crate::config::SettingContext {
+        let mut ctx = self.config.setting_context(self.model_override.as_deref());
+        ctx.session_memory = self.memory_override;
+        ctx
     }
 
     pub fn has_composer_panel(&self) -> bool {
@@ -2140,9 +2169,7 @@ impl Chat {
                             && let Some(save) = panel.take_saved()
                         {
                             self.apply_panel_save(save);
-                            panel.set_context(
-                                self.config.setting_context(self.model_override.as_deref()),
-                            );
+                            panel.set_context(self.setting_context());
                         }
                         if let Some(id) = panel.take_pick_request() {
                             // Hand the screen to the same selector `/models` uses.
@@ -4682,6 +4709,13 @@ models = [{ id = "m", context_window = 200000 }]
             target: None,
         };
         chat.progress(finish());
+        chat.progress(start("edit_memory"));
+        chat.progress(Progress::EditDiff("memory diff".into()));
+        assert_eq!(
+            chat.activities[&1].actions[1].diff.as_deref(),
+            Some("memory diff")
+        );
+        chat.progress(finish());
         for n in 0..=MAX_RETAINED_EDIT_DIFFS {
             chat.progress(start("edit"));
             chat.progress(Progress::EditDiff(format!("private diff {n}")));
@@ -4694,7 +4728,7 @@ models = [{ id = "m", context_window = 200000 }]
         chat.restore_chat(dir.clone()).unwrap();
         assert_eq!(
             chat.activities[&1].actions[1].diff.as_deref(),
-            Some("private diff 0")
+            Some("memory diff")
         );
         // A newer row turns the first one into history, so its diffs leave memory.
         chat.messages.push(('›', "next".into()));
@@ -4704,7 +4738,8 @@ models = [{ id = "m", context_window = 200000 }]
         let actions = &chat.activities[&1].actions;
         assert!(actions[1].diff.is_none());
         assert!(actions[2].diff.is_none());
-        assert_eq!(actions[3].diff.as_deref(), Some("private diff 2"));
+        assert!(actions[3].diff.is_none());
+        assert_eq!(actions[4].diff.as_deref(), Some("private diff 2"));
         assert_eq!(chat.edit_diffs.len(), MAX_RETAINED_EDIT_DIFFS);
         assert_eq!(
             chat.activities[&3].actions[0].diff.as_deref(),
@@ -4717,7 +4752,7 @@ models = [{ id = "m", context_window = 200000 }]
         let mut reloaded = Chat::default();
         reloaded.restore_chat(dir).unwrap();
         assert_eq!(
-            reloaded.activities[&1].actions[3].diff.as_deref(),
+            reloaded.activities[&1].actions[4].diff.as_deref(),
             Some("private diff 2")
         );
     }

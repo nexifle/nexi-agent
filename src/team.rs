@@ -478,6 +478,7 @@ impl Agent {
 struct State {
     directory: Option<crate::storage::SessionDir>,
     guide: Option<String>,
+    memory_snapshot: Option<String>,
     save: bool,
     saved_state: Vec<u8>,
     agents: Vec<Agent>,
@@ -630,6 +631,7 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     revision: std::sync::atomic::AtomicU64,
+    memory_enabled: Arc<std::sync::atomic::AtomicBool>,
     root: PathBuf,
 }
 
@@ -650,9 +652,11 @@ impl Team {
             root,
             changed: Condvar::new(),
             revision: Default::default(),
+            memory_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             state: Mutex::new(State {
                 directory: None,
                 guide: None,
+                memory_snapshot: None,
                 save: false,
                 saved_state: Vec::new(),
                 agents: vec![Agent::new(ROOT_NAME.into(), None)],
@@ -671,6 +675,10 @@ impl Team {
         // store, so children inherit the handle namespace and the cap.
         self.0.results.attach(directory)?;
         tools.results = self.0.results.clone();
+        if tools.memory.is_none() {
+            tools.attach_memory(directory.memory())?;
+        }
+        tools.memory_enabled = self.0.memory_enabled.clone();
         let path = directory.path().join("agents.json");
         let mut s = self.0.state.lock().unwrap();
         let snapshot = directory.path().join("workspace-guide.json");
@@ -681,6 +689,18 @@ impl Team {
             || directory.path().join("chat.jsonl").try_exists()?
         {
             // Pre-snapshot sessions never had a guide in their prefix.
+            Some(String::new())
+        } else {
+            None
+        };
+        let memory_file = directory.path().join("project-memory.json");
+        s.memory_snapshot = if memory_file.try_exists()? {
+            Some(serde_json::from_reader(std::fs::File::open(memory_file)?)?)
+        } else if path.try_exists()?
+            || directory.path().join("context-0.jsonl").try_exists()?
+            || directory.path().join("chat.jsonl").try_exists()?
+        {
+            // Pre-snapshot sessions never had project memory in their prefix.
             Some(String::new())
         } else {
             None
@@ -747,6 +767,8 @@ impl Team {
             }
             let mut tools = Tools::new(&self.0.root)?;
             tools.set_read_limits(s.read_limits())?;
+            tools.attach_memory(directory.memory())?;
+            tools.memory_enabled = self.0.memory_enabled.clone();
             tools.results = self.0.results.clone();
             restore(id, &mut tools)?;
             s.agents[id].cancel = tools.cancel.clone();
@@ -882,7 +904,20 @@ impl Team {
         !s.closed && !s.agents[0].inbox_kinds.is_empty()
     }
 
-    pub fn bind_root(&self, tools: &Tools) {
+    pub fn set_memory_enabled(&self, enabled: bool) {
+        self.0
+            .memory_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn memory_enabled(&self) -> bool {
+        self.0
+            .memory_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn bind_root(&self, tools: &mut Tools) {
+        tools.memory_enabled = self.0.memory_enabled.clone();
         let mut state = self.0.state.lock().unwrap();
         state.agents[0].cancel = tools.cancel.clone();
         state.agents[0].steers = tools.steers.clone();
@@ -1099,6 +1134,8 @@ impl Team {
         tools.set_read_limits(s.read_limits())?;
         tools.results = self.0.results.clone();
         if let Some(dir) = &s.directory {
+            tools.attach_memory(dir.memory())?;
+            tools.memory_enabled = self.0.memory_enabled.clone();
             tools
                 .context
                 .get_mut()
@@ -1509,6 +1546,30 @@ impl Member {
             s.guide = Some(guide);
         }
         text.push_str(s.guide.as_deref().unwrap());
+        let memory_active = self.team.memory_enabled();
+        if s.memory_snapshot.is_none() {
+            let memory = if memory_active {
+                s.directory
+                    .as_ref()
+                    .map(|dir| dir.memory().initial_block())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if let Some(dir) = &s.directory {
+                crate::storage::atomic_write(
+                    &dir.writable_path()?.join("project-memory.json"),
+                    |out| {
+                        serde_json::to_writer(out, &memory)?;
+                        Ok(())
+                    },
+                )?;
+            }
+            s.memory_snapshot = Some(memory);
+        }
+        if memory_active {
+            text.push_str(s.memory_snapshot.as_deref().unwrap());
+        }
         if self.id == 0 {
             text.push_str(&format!("\nYou are {ROOT_NAME}. Your invoker is the user."));
         } else {
@@ -1530,6 +1591,17 @@ impl Member {
             .lock()
             .unwrap()
             .guide
+            .clone()
+            .unwrap_or_default()
+    }
+    /// Frozen `<project_memory>` snapshot this session delivered, empty when none applied.
+    pub fn memory_snapshot(&self) -> String {
+        self.team
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .memory_snapshot
             .clone()
             .unwrap_or_default()
     }
@@ -1677,7 +1749,10 @@ impl Member {
                 return Ok(());
             }
             Progress::EditDiff(diff) => {
-                if let Some(action) = agent.running_action().filter(|a| a.name == "edit") {
+                if let Some(action) = agent
+                    .running_action()
+                    .filter(|a| matches!(a.name.as_str(), "edit" | "edit_memory"))
+                {
                     action.diff = Some(diff);
                     s.dirty = true;
                 }
@@ -2474,7 +2549,12 @@ mod tests {
                 .unwrap()
                 .expect("provider request");
             let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-            assert_eq!(body["tools"].as_array().unwrap().len(), 15);
+            let expected_tools = if self.team.0.state.lock().unwrap().directory.is_some() {
+                17
+            } else {
+                15
+            };
+            assert_eq!(body["tools"].as_array().unwrap().len(), expected_tools);
             assert!(
                 body[if self.chat { "messages" } else { "input" }]
                     .to_string()
@@ -7068,5 +7148,98 @@ thinking.support = "disabled"
             "{result}"
         );
         assert_eq!(f.team.snapshot(1)[1].status, Status::Idle);
+    }
+
+    #[test]
+    fn subagents_have_read_only_memory_access_and_sessions_snapshot_memory() {
+        let f = Fixture::new(true);
+        let sessions_root = f._dir.path().join("sessions");
+        let session =
+            crate::storage::SessionDir::pending(&sessions_root, chrono::Local::now().date_naive());
+        let mem = session.memory();
+        futures_executor::block_on(rust_agent_tool::WriteSink::write(
+            &mem,
+            "MEMORY.md",
+            "# Team Memory\n- remember cargo test\n",
+        ))
+        .unwrap();
+
+        let mut root_tools = Tools::new(f._dir.path()).unwrap();
+        f.team.attach(&session, &mut root_tools).unwrap();
+        assert!(root_tools.memory.is_some());
+        let mut initial = String::new();
+        f.team.root().append_context(&mut initial).unwrap();
+        assert!(initial.contains("<project_memory>"), "{initial}");
+        assert!(initial.contains("remember cargo test"), "{initial}");
+        assert!(session.path().join("project-memory.json").is_file());
+
+        // Spawn a subagent and verify it sees read-only memory instructions,
+        // only list_memory/read_memory specs, and refuses write/edit/delete at runtime.
+        let sub_id = f
+            .team
+            .spawn(0, "reader", "check memory", None, None)
+            .unwrap();
+        let (req, body) = f.capture("check memory");
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            system.contains("read-only access to persistent per-project memory"),
+            "{system}"
+        );
+        assert!(system.contains("Memory suggestions:"), "{system}");
+        let tool_names: Vec<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["function"]["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"list_memory"), "{tool_names:?}");
+        assert!(tool_names.contains(&"read_memory"), "{tool_names:?}");
+        assert!(!tool_names.contains(&"write_memory"), "{tool_names:?}");
+        assert!(!tool_names.contains(&"edit_memory"), "{tool_names:?}");
+        assert!(!tool_names.contains(&"delete_memory"), "{tool_names:?}");
+        f.answer(req, "done reading");
+        let _ = f.wait();
+
+        // Direct runtime enforcement check on a subagent-bound Tools instance.
+        let mut sub_tools = Tools::new(f._dir.path()).unwrap();
+        sub_tools.attach_memory(mem).unwrap();
+        sub_tools.member = Some(Member {
+            team: f.team.clone(),
+            id: sub_id,
+        });
+        assert!(!sub_tools.call("l1", "list_memory", "{}").is_error());
+        assert!(
+            !sub_tools
+                .call("r1", "read_memory", r#"{"path":"MEMORY.md"}"#)
+                .is_error()
+        );
+        for (name, args) in [
+            ("write_memory", r#"{"path":"MEMORY.md","content":"nope"}"#),
+            (
+                "edit_memory",
+                r#"{"path":"MEMORY.md","rev":"x","edits":[]}"#,
+            ),
+            ("delete_memory", r#"{"path":"topic.md"}"#),
+        ] {
+            let out = sub_tools.call("blocked", name, args);
+            assert!(out.is_error(), "{name} should be rejected for subagent");
+            assert!(
+                out.content().contains("read-only memory access"),
+                "{name}: {}",
+                out.content()
+            );
+        }
+
+        // Disabling memory on Team propagates immediately to existing subagent Tools handles.
+        sub_tools.memory_enabled = f.team.0.memory_enabled.clone();
+        f.team.set_memory_enabled(false);
+        assert!(!sub_tools.memory_active());
+        assert!(sub_tools.memory_specs().is_empty());
+        assert!(
+            sub_tools
+                .call("off", "list_memory", "{}")
+                .content()
+                .contains("disabled for this session")
+        );
     }
 }

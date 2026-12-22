@@ -910,6 +910,16 @@ impl Llm {
                 &[],
             )?;
         }
+        // Only external updates to MEMORY.md (e.g. from another session in the
+        // same cwd) trigger an update block; self-writes update memory_seen directly.
+        if let Some(update) = tools.refresh_memory()? {
+            archive_exchange(
+                self,
+                tools,
+                vec![json!({"role":"user","content":update})],
+                &[],
+            )?;
+        }
         for message in incoming {
             if let Message::User { text, .. } = message
                 && let Some(name) = crate::chat::skill_name(text)

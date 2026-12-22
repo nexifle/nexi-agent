@@ -4,6 +4,7 @@ mod config;
 mod llm;
 mod markdown;
 mod mcp;
+mod memory;
 mod session;
 mod skills;
 mod storage;
@@ -187,6 +188,9 @@ fn sync_session_state(chat: &mut Chat, session: Option<&session::Session>) -> an
     chat.status = session.map(|s| s.status());
     chat.effort = session.and_then(|s| s.effort());
     chat.context_window = session.and_then(|s| s.context_window());
+    if let Some(active) = session {
+        active.set_memory_enabled(chat.effective_memory_enabled());
+    }
     chat.team = session.map(|s| s.team.clone());
     chat.command_registry = session
         .map(|s| s.team.background().clone())
@@ -395,6 +399,13 @@ fn main() -> anyhow::Result<()> {
             if let Some(handle) = current_mcp(session.as_ref(), &local_mcp) {
                 handle.reconcile();
             }
+            previous_size = None;
+        }
+        if chat.take_memory_change() {
+            if let Some(active) = &session {
+                active.set_memory_enabled(chat.effective_memory_enabled());
+            }
+            chat.save_chat()?;
             previous_size = None;
         }
         // A wizard save applies to the running session without a restart: the
