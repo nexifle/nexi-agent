@@ -745,13 +745,15 @@ impl Llm {
             .exceeds_budget(self, tools, base_body)
     }
 
-    /// Run immediate compaction while idle if the active context exceeds the
-    /// client's current compaction policy or shrunk input budget. Returns
-    /// `Ok(true)` when compaction ran, or `Ok(false)` when nothing needed to be
-    /// compacted.
+    /// Run immediate compaction while idle. When `manual` is `false`, compact
+    /// only if the active context exceeds the client's current compaction
+    /// policy or shrunk input budget; when `manual` is `true`, always compact
+    /// when there is compactable history. Returns `Ok(true)` when compaction
+    /// ran, or `Ok(false)` when nothing needed to be compacted.
     pub(crate) fn compact_now(
         &self,
         tools: &Tools,
+        manual: bool,
         mut emit: impl FnMut(&str, Usage, u64) -> Result<()>,
         mut progress: impl FnMut(Progress) -> Result<()>,
         mut on_intermediate: impl FnMut(RequestKind, Usage, u64) -> Result<()>,
@@ -762,16 +764,21 @@ impl Llm {
         tools.freeze_mcp();
         let result = (|| -> Result<bool> {
             let prepared = self.prepare_request(tools)?;
-            if !self.needs_compaction(tools, &prepared.body) {
+            if !manual && !self.needs_compaction(tools, &prepared.body) {
                 return Ok(false);
             }
             let start = tools.context.borrow().len();
             let window = tools.context.borrow().window;
+            let trigger = if manual {
+                CompactTrigger::Manual
+            } else {
+                CompactTrigger::Auto
+            };
             let outcome = run_compact(
                 self,
                 tools,
                 &prepared,
-                false,
+                trigger,
                 &mut progress,
                 &mut on_intermediate,
                 &mut emit,
@@ -892,7 +899,7 @@ impl Llm {
                 self,
                 tools,
                 &prepared,
-                false,
+                CompactTrigger::Auto,
                 &mut progress,
                 &mut on_intermediate,
                 &mut emit,
@@ -964,7 +971,7 @@ impl Llm {
                     self,
                     tools,
                     &prepared,
-                    false,
+                    CompactTrigger::Auto,
                     &mut progress,
                     &mut on_intermediate,
                     &mut emit,
@@ -1014,7 +1021,7 @@ impl Llm {
                         self,
                         tools,
                         &prepared,
-                        false,
+                        CompactTrigger::Auto,
                         &mut progress,
                         &mut on_intermediate,
                         &mut emit,
@@ -1046,7 +1053,7 @@ impl Llm {
                     self,
                     tools,
                     &prepared,
-                    false,
+                    CompactTrigger::Auto,
                     &mut progress,
                     &mut on_intermediate,
                     &mut emit,
@@ -1097,7 +1104,7 @@ impl Llm {
                                 self,
                                 tools,
                                 &prepared,
-                                false,
+                                CompactTrigger::Auto,
                                 &mut progress,
                                 &mut on_intermediate,
                                 &mut emit,
@@ -1346,7 +1353,7 @@ impl Llm {
                                 self,
                                 tools,
                                 &prepared,
-                                true,
+                                CompactTrigger::PostTurn,
                                 &mut progress,
                                 &mut on_intermediate,
                                 &mut emit,
@@ -1566,11 +1573,18 @@ impl PreparedTurn {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CompactTrigger {
+    Auto,
+    PostTurn,
+    Manual,
+}
+
 fn run_compact(
     active: &Llm,
     tools: &Tools,
     prepared: &PreparedTurn,
-    post_turn: bool,
+    trigger: CompactTrigger,
     progress: &mut dyn FnMut(Progress) -> Result<()>,
     usage: &mut dyn FnMut(RequestKind, Usage, u64) -> Result<()>,
     live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
@@ -1579,7 +1593,8 @@ fn run_compact(
         base: &prepared.body,
         prefix: prepared.prefix,
         mode: prepared.mode,
-        post_turn,
+        post_turn: matches!(trigger, CompactTrigger::PostTurn),
+        manual: matches!(trigger, CompactTrigger::Manual),
     };
     active.auto_compact(
         tools,

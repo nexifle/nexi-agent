@@ -1325,22 +1325,32 @@ impl Chat {
                 before,
                 after,
                 post_turn,
+                manual,
             } => {
-                if !post_turn {
+                if !post_turn && !manual {
                     self.remember_context();
                     self.checkpoint_notices.push(self.messages.len());
                 }
                 self.compacting = false;
                 self.totals.last_input = Some(after);
                 self.totals.last_input_estimated = true;
-                self.messages.push((
-                    '·',
+                let label = if manual {
+                    format!(
+                        "Context compacted · {} → ~{} tokens",
+                        crate::config::format_context(before),
+                        crate::config::format_context(after)
+                    )
+                } else {
                     format!(
                         "Context compacted automatically · {} → ~{} tokens",
                         crate::config::format_context(before),
                         crate::config::format_context(after)
-                    ),
-                ));
+                    )
+                };
+                self.messages.push(('·', label));
+                if manual {
+                    self.scroll.push(Scroll::Bottom);
+                }
             }
             Progress::CompactionFailed(error) => {
                 self.in_flight = SessionUsage::default();
@@ -1625,21 +1635,47 @@ impl Chat {
             }
     }
 
-    pub fn finish_compaction(&mut self, result: anyhow::Result<()>) {
+    pub fn start_compaction(&mut self) {
+        self.compacting = true;
+        self.stopping = false;
+        self.in_flight = SessionUsage::default();
+        self.estimate.elapsed = std::time::Duration::ZERO;
+        self.scroll.push(Scroll::Bottom);
+    }
+
+    pub fn cancel_compaction(&mut self) {
+        self.compacting = false;
+        self.in_flight = SessionUsage::default();
+    }
+
+    pub fn finish_compaction(&mut self, manual: bool, result: anyhow::Result<bool>) {
         self.compacting = false;
         self.stopping = false;
         self.in_flight = SessionUsage::default();
         self.context_before_turn = None;
         self.checkpoint_notices.clear();
-        if let Err(error) = result {
-            if error.to_string() == "Stopped by user" {
-                self.messages.push(('!', "Stopped by user".into()));
-            } else {
-                self.messages.push((
-                    '!',
-                    clean(&format!("Automatic context compaction failed: {error}")),
-                ));
-                self.scroll.push(Scroll::Bottom);
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                if manual {
+                    self.messages.push(('·', "Nothing to compact.".into()));
+                    self.scroll.push(Scroll::Bottom);
+                }
+            }
+            Err(error) => {
+                if error.to_string() == "Stopped by user" {
+                    self.messages.push(('!', "Stopped by user".into()));
+                } else if manual {
+                    self.messages
+                        .push(('!', clean(&format!("Could not compact context: {error}"))));
+                    self.scroll.push(Scroll::Bottom);
+                } else {
+                    self.messages.push((
+                        '!',
+                        clean(&format!("Automatic context compaction failed: {error}")),
+                    ));
+                    self.scroll.push(Scroll::Bottom);
+                }
             }
         }
     }
@@ -3163,6 +3199,7 @@ mod tests {
             before: 120_000,
             after: 24_000,
             post_turn: true,
+            manual: false,
         });
         assert!(!chat.compacting);
         assert_eq!(
@@ -3240,6 +3277,7 @@ mod tests {
                     before: 120_000,
                     after: 24_000,
                     post_turn: true,
+                    manual: false,
                 },
                 (
                     '·',
@@ -3292,6 +3330,7 @@ mod tests {
             before: 120_000,
             after: 24_000,
             post_turn: true,
+            manual: false,
         });
         assert_eq!(chat.messages.len(), 2);
 

@@ -1224,6 +1224,7 @@ impl Engine {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn compact(&mut self) -> Result<bool> {
         if self.recent.len() < 2 {
             return Ok(false);

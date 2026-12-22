@@ -554,13 +554,13 @@ fn main() -> anyhow::Result<()> {
                             chat.effort = session.effort();
                         }
                         if let Some(prompt) = chat.submission.take() {
-                            chat.compacting = false;
+                            chat.cancel_compaction();
                             session.send(prompt)?;
                         }
                         save = true;
                     }
-                    session::Event::CompactionFinished(result) => {
-                        chat.finish_compaction(result);
+                    session::Event::CompactionFinished { manual, result } => {
+                        chat.finish_compaction(manual, result);
                         save = true;
                     }
                 }
@@ -569,7 +569,7 @@ fn main() -> anyhow::Result<()> {
             // The worker consumes mail at protocol boundaries while busy. When
             // idle, start one turn for any pending subagent updates or
             // background command completions without interrupting the draft.
-            if !chat.waiting && session.team.pending_mail() {
+            if !chat.waiting && !chat.compacting && session.team.pending_mail() {
                 session.wake_for_mail()?;
                 chat.waiting = true;
                 previous_size = None;
@@ -730,18 +730,21 @@ fn main() -> anyhow::Result<()> {
                 let switch = || -> anyhow::Result<()> {
                     let path = match action {
                         SessionAction::Compact => {
-                            let message = match session.as_ref().map(session::Session::compact) {
-                                None => ('!', "No active model context to compact.".into()),
-                                Some(Ok(false)) => ('·', "Nothing to compact.".into()),
-                                Some(Ok(true)) => {
-                                    ('·', "Context compacted. Chat history preserved.".into())
+                            match session.as_ref().map(session::Session::compact) {
+                                None => {
+                                    chat.messages
+                                        .push(('!', "No active model context to compact.".into()));
+                                    chat.scroll.push(chat::Scroll::Bottom);
                                 }
+                                Some(Ok(())) => chat.start_compaction(),
                                 Some(Err(e)) => {
-                                    ('!', chat::clean(&format!("Could not compact context: {e}")))
+                                    chat.messages.push((
+                                        '!',
+                                        chat::clean(&format!("Could not compact context: {e}")),
+                                    ));
+                                    chat.scroll.push(chat::Scroll::Bottom);
                                 }
-                            };
-                            chat.messages.push(message);
-                            chat.scroll.push(chat::Scroll::Bottom);
+                            }
                             return Ok(());
                         }
                         SessionAction::New => None,
@@ -876,7 +879,7 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 if let Some(prompt) = chat.submission.take() {
-                    chat.compacting = false;
+                    chat.cancel_compaction();
                     session.send(prompt)?;
                 }
                 if !chat.stop_requested {

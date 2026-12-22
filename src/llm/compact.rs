@@ -212,12 +212,14 @@ impl Policy {
 
 /// The request a compaction rewrites: the static prefix every request of a turn
 /// shares (instructions and tool schemas), the protocol mode used to summarize,
-/// and whether the compaction runs after a completed answer.
+/// whether the compaction runs after a completed answer, and whether it was
+/// requested manually via `/compact`.
 pub(super) struct Rewrite<'a> {
     pub base: &'a Value,
     pub prefix: usize,
     pub mode: Tristate,
     pub post_turn: bool,
+    pub manual: bool,
 }
 impl Llm {
     pub(crate) fn with_compaction(mut self, config: &Config) -> Self {
@@ -234,20 +236,22 @@ impl Llm {
         live: &mut dyn FnMut(&str, Usage, u64) -> Result<()>,
     ) -> Result<()> {
         ensure!(!tools.cancelled(), "Stopped by user");
-        let before = {
-            let context = tools.context.borrow();
-            if context.window.active > 0 {
-                context.window.active
-            } else {
-                context.estimate.unwrap_or(0)
-            }
-        };
         progress(Progress::Compacting)?;
         let mut snapshot = target.base.clone();
         tools
             .context
             .borrow_mut()
             .project_for_compaction(self, tools, &mut snapshot)?;
+        let before = {
+            let context = tools.context.borrow();
+            if context.window.active > 0 {
+                context.window.active
+            } else {
+                context
+                    .estimate
+                    .unwrap_or_else(|| context::cost(&snapshot).div_ceil(4))
+            }
+        };
         let result = if self.api == Api::Responses {
             // Negotiate remote compaction optimistically. Unsupported Responses
             // endpoints transparently fall back to local handoff generation.
@@ -321,6 +325,7 @@ impl Llm {
             before,
             after,
             post_turn: target.post_turn,
+            manual: target.manual,
         })
     }
 }
@@ -506,10 +511,13 @@ mod tests {
                                 before,
                                 after,
                                 post_turn,
-                            } => seen
-                                .lock()
-                                .unwrap()
-                                .push(format!("compacted {before} {after} {post_turn}")),
+                                manual,
+                            } => {
+                                assert!(!manual);
+                                seen.lock()
+                                    .unwrap()
+                                    .push(format!("compacted {before} {after} {post_turn}"));
+                            }
                             _ => {}
                         }
                         Ok(())
@@ -701,6 +709,7 @@ mod tests {
                         prefix: 0,
                         mode: Tristate::Auto,
                         post_turn: false,
+                        manual: false,
                     },
                     &mut |_| Ok(()),
                     &mut |usage, output| {
@@ -790,6 +799,7 @@ mod tests {
                         prefix: 0,
                         mode: Tristate::Disabled,
                         post_turn: false,
+                        manual: false,
                     },
                     &mut |event| {
                         progress.push(event);
@@ -957,8 +967,10 @@ mod tests {
                             before,
                             after,
                             post_turn,
+                            manual,
                         } = event
                         {
+                            assert!(!manual);
                             compacted_events.push((before, after, post_turn));
                         }
                         Ok(())

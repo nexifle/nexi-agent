@@ -40,14 +40,16 @@ pub enum Progress {
     },
     /// Automatic compaction started: the active history is being summarized.
     Compacting,
-    /// Automatic compaction replaced the active history. `before` and `after`
-    /// count the active request on each side of the boundary; `after` is an
-    /// estimate until the next request reports its usage. `post_turn` marks the
-    /// optional compaction that follows a completed answer.
+    /// Compaction replaced the active history. `before` and `after` count the
+    /// active request on each side of the boundary; `after` is an estimate
+    /// until the next request reports its usage. `post_turn` marks the optional
+    /// compaction that follows a completed answer, and `manual` marks an
+    /// explicit `/compact` command.
     Compacted {
         before: u64,
         after: u64,
         post_turn: bool,
+        manual: bool,
     },
     /// A failed turn restored the context from before its required checkpoints.
     CompactionRolledBack,

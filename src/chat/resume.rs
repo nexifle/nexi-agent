@@ -467,6 +467,7 @@ mod tests {
                 before: 70_000,
                 after,
                 post_turn: false,
+                manual: false,
             });
             chat.save_chat().unwrap();
         }
@@ -519,6 +520,7 @@ mod tests {
                 before: 70_000,
                 after: 4_000,
                 post_turn,
+                manual: false,
             });
             let output_only = Usage {
                 output: Some(10),

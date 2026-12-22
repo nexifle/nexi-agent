@@ -60,6 +60,9 @@ impl Default for Registry {
             chat.draft.clear();
             chat.cursor = 0;
             chat.attachments.clear();
+            if chat.compacting {
+                return;
+            }
             chat.session_action = Some(SessionAction::Compact);
         });
         commands.register("/exit", "Exit Nexi", |chat| {
@@ -1828,12 +1831,13 @@ mod tests {
             before: 10_000,
             after: 2_000,
             post_turn: false,
+            manual: false,
         });
         chat.compacting = true;
         chat.input(b"\x1b");
         assert!(chat.expire_escape());
         assert!(chat.stop_requested);
-        chat.finish_compaction(Err(anyhow::anyhow!("Stopped by user")));
+        chat.finish_compaction(false, Err(anyhow::anyhow!("Stopped by user")));
         assert!(!chat.compacting);
         assert!(!chat.stopping);
         assert_eq!(chat.messages.last().unwrap().1, "Stopped by user");
@@ -1843,6 +1847,49 @@ mod tests {
             chat.messages
                 .iter()
                 .any(|(_, text)| text.contains("compacted automatically"))
+        );
+    }
+
+    #[test]
+    fn manual_compaction_messages_and_busy_guard() {
+        let mut chat = Chat {
+            status: Some("model".into()),
+            compacting: true,
+            ..Default::default()
+        };
+
+        // Invoking /compact while already compacting must not queue a second action.
+        chat.input(b"/compact\r");
+        assert!(chat.session_action.is_none());
+        assert!(chat.draft.is_empty());
+
+        chat.progress(crate::llm::Progress::Compacted {
+            before: 12_000,
+            after: 2_000,
+            post_turn: false,
+            manual: true,
+        });
+        assert!(!chat.compacting);
+        assert_eq!(
+            chat.messages.last().unwrap(),
+            &('·', "Context compacted · 12K → ~2K tokens".to_owned())
+        );
+
+        // Manual compaction is not tied to a turn rollback.
+        chat.progress(crate::llm::Progress::CompactionRolledBack);
+        assert!(
+            chat.messages
+                .iter()
+                .any(|(_, text)| text == "Context compacted · 12K → ~2K tokens")
+        );
+
+        chat.finish_compaction(true, Ok(false));
+        assert_eq!(chat.messages.last().unwrap().1, "Nothing to compact.");
+
+        chat.finish_compaction(true, Err(anyhow::anyhow!("boom")));
+        assert_eq!(
+            chat.messages.last().unwrap().1,
+            "Could not compact context: boom"
         );
     }
 }

@@ -5430,6 +5430,7 @@ mod tests {
             before: 100_000,
             after: 5_605,
             post_turn: false,
+            manual: false,
         });
         assert!(
             renderer
@@ -7377,6 +7378,7 @@ mod tests {
             before: 120_000,
             after: 24_000,
             post_turn: true,
+            manual: false,
         });
         chat.finish(Ok(Reply {
             estimate: Estimate::default(),
@@ -7440,6 +7442,7 @@ mod tests {
             before: 65_000,
             after: 5_611,
             post_turn: false,
+            manual: false,
         });
         chat.messages.push(('●', "second answer".into()));
         let mut renderer = Renderer::default();

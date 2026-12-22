@@ -22,12 +22,14 @@ use std::{
 
 /// One message to the worker thread.
 enum Command {
-    Compact(Sender<Result<bool>>),
+    Compact(u64),
     Prompt(u64, Option<Prompt>),
     /// Drain queued root notifications while no turn is active.
     Notify,
     /// Drain the latest queued client and compact immediately if idle and over budget.
     SyncClient(u64),
+    #[cfg(test)]
+    Barrier(Sender<()>),
 }
 
 /// Values the composer footer reads. Kept on the main thread and refreshed by
@@ -47,7 +49,7 @@ pub enum Event {
     Delta(String, Usage, Estimate),
     RequestUsage(RequestKind, Usage, Estimate),
     Finished(Result<Reply>),
-    CompactionFinished(Result<()>),
+    CompactionFinished { manual: bool, result: Result<bool> },
 }
 
 impl Drop for Session {
@@ -470,8 +472,9 @@ impl Session {
             let mut client = client;
             for command in requests {
                 let (id, prompt) = match command {
-                    Command::Compact(reply) => {
-                        let _ = reply.send(tools.context.get_mut().compact());
+                    #[cfg(test)]
+                    Command::Barrier(reply) => {
+                        let _ = reply.send(());
                         continue;
                     }
                     Command::Notify => {
@@ -490,74 +493,81 @@ impl Session {
                         }
                         continue;
                     }
-                    Command::SyncClient(id) => {
+                    Command::Compact(id) | Command::SyncClient(id) => {
+                        let manual = matches!(command, Command::Compact(_));
                         if let Some(next) = tools.take_pending_client() {
                             client = next;
                         }
+                        let applied_revision = &tools.applied_client_revision;
+                        let publish = |event| {
+                            responses
+                                .send((id, applied_revision.get(), event))
+                                .map_err(|_| ())
+                        };
                         let is_current = *current.lock().unwrap() == id;
-                        if is_current {
-                            tools
-                                .cancel
-                                .store(false, std::sync::atomic::Ordering::Release);
-                            let applied_revision = &tools.applied_client_revision;
-                            let publish = |event| {
-                                responses
-                                    .send((id, applied_revision.get(), event))
-                                    .map_err(|_| ())
-                            };
-                            let context = &tools.context;
-                            let first = std::cell::Cell::new(None);
-                            let last_output = std::cell::Cell::new(0u64);
-                            let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
-                            let outcome = client.compact_now(
-                                &tools,
-                                |delta, usage, output| {
-                                    if !delta.is_empty() || last_output.get() != output {
-                                        let now = std::time::Instant::now();
-                                        let start = first.get().unwrap_or(now);
-                                        first.set(Some(start));
-                                        elapsed.set(now.duration_since(start));
-                                        last_output.set(output);
-                                    }
-                                    let estimate =
-                                        Estimate::fallback(usage, None, output, elapsed.get());
-                                    publish(Event::Delta(delta.to_owned(), usage, estimate))
-                                        .map_err(|_| anyhow::anyhow!("Session closed"))
-                                },
-                                |progress| {
-                                    if matches!(progress, crate::llm::Progress::Compacting) {
-                                        first.set(None);
-                                        last_output.set(0);
-                                        elapsed.set(std::time::Duration::ZERO);
-                                    }
-                                    publish(Event::Progress(progress))
-                                        .map_err(|_| anyhow::anyhow!("Session closed"))
-                                },
-                                |kind, usage, output| {
-                                    let estimate = Estimate::fallback(
-                                        usage,
-                                        context.borrow().estimate,
-                                        output,
-                                        elapsed.get(),
-                                    );
+                        if !is_current {
+                            if manual
+                                && publish(Event::CompactionFinished {
+                                    manual: true,
+                                    result: Err(anyhow::anyhow!("Stopped by user")),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        tools
+                            .cancel
+                            .store(false, std::sync::atomic::Ordering::Release);
+                        let context = &tools.context;
+                        let first = std::cell::Cell::new(None);
+                        let last_output = std::cell::Cell::new(0u64);
+                        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+                        let outcome = client.compact_now(
+                            &tools,
+                            manual,
+                            |delta, usage, output| {
+                                if !delta.is_empty() || last_output.get() != output {
+                                    let now = std::time::Instant::now();
+                                    let start = first.get().unwrap_or(now);
+                                    first.set(Some(start));
+                                    elapsed.set(now.duration_since(start));
+                                    last_output.set(output);
+                                }
+                                let estimate =
+                                    Estimate::fallback(usage, None, output, elapsed.get());
+                                publish(Event::Delta(delta.to_owned(), usage, estimate))
+                                    .map_err(|_| anyhow::anyhow!("Session closed"))
+                            },
+                            |progress| {
+                                if matches!(progress, crate::llm::Progress::Compacting) {
                                     first.set(None);
                                     last_output.set(0);
                                     elapsed.set(std::time::Duration::ZERO);
-                                    publish(Event::RequestUsage(kind, usage, estimate))
-                                        .map_err(|_| anyhow::anyhow!("Session closed"))
-                                },
-                            );
-                            match outcome {
-                                Ok(false) => {}
-                                Ok(true) => {
-                                    if publish(Event::CompactionFinished(Ok(()))).is_err() {
-                                        break;
-                                    }
                                 }
-                                Err(error) => {
-                                    if publish(Event::CompactionFinished(Err(error))).is_err() {
-                                        break;
-                                    }
+                                publish(Event::Progress(progress))
+                                    .map_err(|_| anyhow::anyhow!("Session closed"))
+                            },
+                            |kind, usage, output| {
+                                let estimate = Estimate::fallback(
+                                    usage,
+                                    context.borrow().estimate,
+                                    output,
+                                    elapsed.get(),
+                                );
+                                first.set(None);
+                                last_output.set(0);
+                                elapsed.set(std::time::Duration::ZERO);
+                                publish(Event::RequestUsage(kind, usage, estimate))
+                                    .map_err(|_| anyhow::anyhow!("Session closed"))
+                            },
+                        );
+                        match outcome {
+                            Ok(false) if !manual => {}
+                            result => {
+                                if publish(Event::CompactionFinished { manual, result }).is_err() {
+                                    break;
                                 }
                             }
                         }
@@ -827,13 +837,26 @@ impl Session {
         Ok(())
     }
 
-    // Only requested while idle. Wait for the journal append before reporting success.
-    pub fn compact(&self) -> Result<bool> {
-        let (tx, rx) = mpsc::channel();
+    /// Request an immediate manual LLM compaction while idle.
+    pub fn compact(&self) -> Result<()> {
+        let mut generation = self.generation.lock().unwrap();
+        *generation += 1;
+        let id = *generation;
+        self.stopping.set(false);
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(generation);
+        self.team.wake();
         self.commands
-            .send(Command::Compact(tx))
-            .context("Session closed")?;
-        rx.recv().context("Session closed")?
+            .send(Command::Compact(id))
+            .context("Lost connection to the LLM")
+    }
+
+    #[cfg(test)]
+    fn drain_worker(&self) {
+        let (tx, rx) = mpsc::channel();
+        self.commands.send(Command::Barrier(tx)).unwrap();
+        rx.recv().unwrap();
     }
 
     pub fn send(&self, prompt: Prompt) -> Result<()> {
@@ -955,12 +978,13 @@ impl Session {
                         "Stopped by user"
                     )))));
                 }
-                Ok((id, _, Event::CompactionFinished(_)))
+                Ok((id, _, Event::CompactionFinished { manual, .. }))
                     if self.stopping.get() && id + 1 == generation =>
                 {
-                    return Ok(Some(Event::CompactionFinished(Err(anyhow::anyhow!(
-                        "Stopped by user"
-                    )))));
+                    return Ok(Some(Event::CompactionFinished {
+                        manual,
+                        result: Err(anyhow::anyhow!("Stopped by user")),
+                    }));
                 }
                 Ok(_) => continue,
                 Err(TryRecvError::Empty) => return Ok(None),
@@ -1144,6 +1168,7 @@ mod tests {
                 before: 70_000,
                 after: 4_000,
                 post_turn: true,
+                manual: false,
             }),
             Event::Finished(Err(anyhow::anyhow!("Interrupted request"))),
         ] {
@@ -1161,6 +1186,7 @@ mod tests {
                 before: 70_000,
                 after: 4_000,
                 post_turn: true,
+                manual: false,
             }))
         ));
         assert!(matches!(
@@ -2005,7 +2031,9 @@ data: [DONE]
                     }
                 }
                 Event::Progress(event) => chat.progress(event),
-                Event::CompactionFinished(result) => chat.finish_compaction(result),
+                Event::CompactionFinished { manual, result } => {
+                    chat.finish_compaction(manual, result);
+                }
             }
         }
         assert_eq!(saw_request_usage, 1);
@@ -2049,8 +2077,8 @@ data: [DONE]
                             chat.finish(result);
                             return ok;
                         }
-                        Event::CompactionFinished(result) => {
-                            chat.finish_compaction(result);
+                        Event::CompactionFinished { manual, result } => {
+                            chat.finish_compaction(manual, result);
                         }
                     }
                 }
@@ -2192,10 +2220,60 @@ data: [DONE]
         assert_eq!(chat.totals.output, Some(1_000));
         assert_eq!(chat.displayed_totals(), chat.totals);
 
-        // 3. Compaction preserves cumulative totals while ctx % drops on the next request.
-        let _ = session.compact().unwrap();
-        assert_eq!(chat.totals.input, Some(180_000));
-        assert_eq!(chat.totals.output, Some(1_000));
+        // 3. Manual compaction runs through the LLM, preserves cumulative totals,
+        //    and ctx % drops on the next request.
+        session.compact().unwrap();
+        let mut compact_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let compact_body: serde_json::Value =
+            serde_json::from_reader(compact_req.as_reader()).unwrap();
+        assert!(
+            compact_body["messages"]
+                .to_string()
+                .contains("CONTEXT CHECKPOINT COMPACTION")
+        );
+        compact_req
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "choices": [{"message": {"content": "checkpoint summary"}}],
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 100, "total_tokens": 600}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(event) = session.poll().unwrap() {
+                match event {
+                    Event::Progress(progress) => chat.progress(progress),
+                    Event::Delta(text, usage, estimate) => {
+                        chat.update_usage(usage, estimate);
+                        if !text.is_empty() {
+                            chat.append_delta(&text);
+                        }
+                    }
+                    Event::RequestUsage(kind, usage, estimate) => {
+                        chat.commit_request_usage(kind, usage, estimate);
+                    }
+                    Event::CompactionFinished { manual, result } => {
+                        assert!(manual);
+                        assert!(result.unwrap());
+                        chat.finish_compaction(manual, Ok(true));
+                        break;
+                    }
+                    Event::Finished(Ok(_)) => panic!("unexpected Finished(Ok) during compaction"),
+                    Event::Finished(Err(err)) => {
+                        panic!("unexpected Finished(Err) during compaction: {err}")
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(chat.totals.input, Some(180_500));
+        assert_eq!(chat.totals.output, Some(1_100));
         session
             .send(Prompt {
                 text: "after compact".into(),
@@ -2219,7 +2297,7 @@ data: [DONE]
         crate::view::footer(&mut frame, &chat, 180, 24);
         let plain = crate::team::strip_ansi(&frame);
         assert!(plain.contains(" 9.8%"), "{plain}");
-        assert!(plain.contains("↑ 199.5K · ↓ 1.5K · 201K tokens"), "{plain}");
+        assert!(plain.contains("↑ 200K · ↓ 1.6K · 201.6K tokens"), "{plain}");
     }
 
     #[test]
@@ -2712,7 +2790,7 @@ data: [DONE]
             thread::sleep(Duration::from_millis(5));
         }
         // Wait for the worker to drain both queued Command::Client messages behind the turn.
-        let _ = session.compact().unwrap();
+        session.drain_worker();
         assert_eq!(
             list_models(&session),
             [
@@ -3024,8 +3102,8 @@ data: [DONE]
         let session = started.session.unwrap();
         let notice = model_notice(&["epsilon"], &[]);
         session.notify_skills(notice.clone()).unwrap();
-        // One recent entry makes compact a FIFO barrier without compacting it.
-        assert!(!session.compact().unwrap());
+        // One recent entry makes the barrier flush the queued notice without compacting.
+        session.drain_worker();
         drop(session);
 
         let started =
@@ -3079,7 +3157,7 @@ data: [DONE]
         session.notify_skills(notice.clone()).unwrap();
         // FIFO barrier: the idle notification was handled without creating the
         // pending session directory.
-        assert!(!session.compact().unwrap());
+        session.drain_worker();
         assert!(
             !dir.path().try_exists().unwrap(),
             "idle notification must not materialize the pending session"
@@ -3426,6 +3504,300 @@ data: [DONE]
         assert_eq!(reply2.effort, None);
         assert_eq!(session.effort().as_deref(), Some("low"));
     }
+
+    #[test]
+    fn manual_compact_calls_llm_below_threshold_and_skips_when_already_compacted() {
+        use crate::llm::Progress;
+        use std::time::{Duration, Instant};
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let config = http_config(&format!("http://{}/v1", server.server_addr()));
+        let session = Session::from_parts(config, None).unwrap();
+
+        // Tiny turn well below auto-compact threshold.
+        session
+            .send(Prompt {
+                text: "remember alpha".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let req1 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req1.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"noted alpha"}}],"usage":{"prompt_tokens":150,"completion_tokens":50,"total_tokens":200}}"#,
+        ))
+        .unwrap();
+        finish_turn(&session).unwrap();
+
+        session.compact().unwrap();
+        let mut compact_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let compact_body: serde_json::Value =
+            serde_json::from_reader(compact_req.as_reader()).unwrap();
+        assert!(
+            compact_body["messages"]
+                .to_string()
+                .contains("CONTEXT CHECKPOINT COMPACTION"),
+            "{compact_body}"
+        );
+        compact_req
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"handoff checkpoint alpha"}}],"usage":{"prompt_tokens":180,"completion_tokens":30,"total_tokens":210}}"#,
+            ))
+            .unwrap();
+
+        let mut saw_compacting = false;
+        let mut saw_compaction_usage = false;
+        let mut saw_compacted = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(event) = session.poll().unwrap() {
+                match event {
+                    Event::Progress(Progress::Compacting) => saw_compacting = true,
+                    Event::RequestUsage(RequestKind::Compaction, usage, _) => {
+                        assert_eq!(usage.input, Some(180));
+                        assert_eq!(usage.output, Some(30));
+                        saw_compaction_usage = true;
+                    }
+                    Event::Progress(Progress::Compacted {
+                        before,
+                        after,
+                        post_turn,
+                        manual,
+                    }) => {
+                        assert!(before > 0 && after > 0);
+                        assert!(!post_turn);
+                        assert!(manual);
+                        saw_compacted = true;
+                    }
+                    Event::CompactionFinished { manual, result } => {
+                        assert!(manual);
+                        assert!(result.unwrap());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_compacting && saw_compaction_usage && saw_compacted);
+
+        // Second immediate manual compaction finds only the checkpoint and skips HTTP.
+        session.compact().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(event) = session.poll().unwrap() {
+                match event {
+                    Event::CompactionFinished { manual, result } => {
+                        assert!(manual);
+                        assert!(!result.unwrap());
+                        break;
+                    }
+                    _ => panic!("unexpected event on second compact"),
+                }
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(server.try_recv().unwrap().is_none());
+
+        // Next turn includes the returned checkpoint summary.
+        session
+            .send(Prompt {
+                text: "next question".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut req2 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body2: serde_json::Value = serde_json::from_reader(req2.as_reader()).unwrap();
+        assert!(
+            body2["messages"]
+                .to_string()
+                .contains("handoff checkpoint alpha"),
+            "{body2}"
+        );
+        req2.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+        ))
+        .unwrap();
+        finish_turn(&session).unwrap();
+    }
+
+    #[test]
+    fn manual_compact_on_empty_session_returns_false_without_materializing() {
+        use std::time::{Duration, Instant};
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let config = http_config(&format!("http://{}/v1", server.server_addr()));
+        let root = tempfile::tempdir().unwrap();
+        let dir =
+            crate::storage::SessionDir::pending(root.path(), chrono::Local::now().date_naive());
+        assert!(!dir.path().try_exists().unwrap());
+        let started =
+            Session::start_in(config, PathBuf::new(), None, Vec::new(), Some(&dir)).unwrap();
+        let session = started.session.unwrap();
+
+        session.compact().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::CompactionFinished { manual, result }) = session.poll().unwrap() {
+                assert!(manual);
+                assert!(!result.unwrap());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(server.try_recv().unwrap().is_none());
+        assert!(
+            !dir.path().try_exists().unwrap(),
+            "empty manual compaction must not materialize the pending session"
+        );
+    }
+
+    #[test]
+    fn manual_compact_stop_cancels_and_rolls_back_history() {
+        use std::time::{Duration, Instant};
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let config = http_config(&format!("http://{}/v1", server.server_addr()));
+        let session = Session::from_parts(config, None).unwrap();
+
+        session
+            .send(Prompt {
+                text: "keep original fact".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let req1 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req1.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"original answer"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}"#,
+        ))
+        .unwrap();
+        finish_turn(&session).unwrap();
+
+        session.compact().unwrap();
+        let compact_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        session.stop();
+        drop(compact_req);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::CompactionFinished { manual, result }) = session.poll().unwrap() {
+                assert!(manual);
+                assert_eq!(result.unwrap_err().to_string(), "Stopped by user");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Original history must still be intact on the next turn.
+        session
+            .send(Prompt {
+                text: "follow up after cancel".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut req2 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body2: serde_json::Value = serde_json::from_reader(req2.as_reader()).unwrap();
+        let rendered = body2["messages"].to_string();
+        assert!(rendered.contains("keep original fact"), "{rendered}");
+        assert!(rendered.contains("original answer"), "{rendered}");
+        req2.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"still here"}}]}"#,
+        ))
+        .unwrap();
+        finish_turn(&session).unwrap();
+    }
+
+    #[test]
+    fn manual_compact_error_rolls_back_and_reports_failure() {
+        use std::time::{Duration, Instant};
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let config = http_config(&format!("http://{}/v1", server.server_addr()));
+        let session = Session::from_parts(config, None).unwrap();
+
+        session
+            .send(Prompt {
+                text: "keep fact on error".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let req1 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req1.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"answer before error"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}"#,
+        ))
+        .unwrap();
+        finish_turn(&session).unwrap();
+
+        session.compact().unwrap();
+        let compact_req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        compact_req
+            .respond(
+                tiny_http::Response::from_string(
+                    r#"{"error":{"message":"Compaction backend rejected"}}"#,
+                )
+                .with_status_code(400),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(Event::CompactionFinished { manual, result }) = session.poll().unwrap() {
+                assert!(manual);
+                assert!(result.is_err());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Original history must remain intact after a failed compaction.
+        session
+            .send(Prompt {
+                text: "follow up after error".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut req2 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body2: serde_json::Value = serde_json::from_reader(req2.as_reader()).unwrap();
+        let rendered = body2["messages"].to_string();
+        assert!(rendered.contains("keep fact on error"), "{rendered}");
+        assert!(rendered.contains("answer before error"), "{rendered}");
+        req2.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"message":{"content":"recovered"}}]}"#,
+        ))
+        .unwrap();
+        finish_turn(&session).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -3550,12 +3922,15 @@ mod mcp_tests {
             if let Some(event) = session.poll().unwrap() {
                 match event {
                     Event::Progress(Progress::Compacting) => saw_compacting = true,
-                    Event::Progress(Progress::Compacted { post_turn, .. }) => {
-                        assert!(!post_turn);
+                    Event::Progress(Progress::Compacted {
+                        post_turn, manual, ..
+                    }) => {
+                        assert!(!post_turn && !manual);
                         saw_compacted = true;
                     }
-                    Event::CompactionFinished(result) => {
-                        result.unwrap();
+                    Event::CompactionFinished { manual, result } => {
+                        assert!(!manual);
+                        assert!(result.unwrap());
                         break;
                     }
                     _ => {}
@@ -3617,12 +3992,15 @@ mod mcp_tests {
         loop {
             if let Some(event) = session.poll().unwrap() {
                 match event {
-                    Event::Progress(Progress::Compacted { post_turn, .. }) => {
-                        assert!(!post_turn);
+                    Event::Progress(Progress::Compacted {
+                        post_turn, manual, ..
+                    }) => {
+                        assert!(!post_turn && !manual);
                         saw_compacted2 = true;
                     }
-                    Event::CompactionFinished(result) => {
-                        result.unwrap();
+                    Event::CompactionFinished { manual, result } => {
+                        assert!(!manual);
+                        assert!(result.unwrap());
                         break;
                     }
                     _ => {}
