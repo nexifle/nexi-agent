@@ -65,12 +65,12 @@ impl Drop for Session {
 pub struct Session {
     pub team: crate::team::Team,
     commands: Sender<Command>,
-    replies: Receiver<(u64, Event)>,
+    replies: Receiver<(u64, u64, Event)>,
     generation: std::sync::Arc<std::sync::Mutex<u64>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     steers: std::sync::Arc<std::sync::Mutex<crate::llm::tools::SteerQueue>>,
     notifications: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    pending_client: std::sync::Arc<std::sync::Mutex<Option<Llm>>>,
+    pending_client: std::sync::Arc<std::sync::Mutex<crate::llm::tools::PendingClient>>,
     notice_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// The session's own MCP manager handle, kept for the UI and for shutdown.
     mcp: Option<crate::mcp::manager::Handle>,
@@ -499,7 +499,12 @@ impl Session {
                             tools
                                 .cancel
                                 .store(false, std::sync::atomic::Ordering::Release);
-                            let publish = |event| responses.send((id, event)).map_err(|_| ());
+                            let applied_revision = &tools.applied_client_revision;
+                            let publish = |event| {
+                                responses
+                                    .send((id, applied_revision.get(), event))
+                                    .map_err(|_| ())
+                            };
                             let context = &tools.context;
                             let first = std::cell::Cell::new(None);
                             let last_output = std::cell::Cell::new(0u64);
@@ -575,7 +580,12 @@ impl Session {
                             .store(false, std::sync::atomic::Ordering::Release);
                     }
                 }
-                let publish = |event| responses.send((id, event)).map_err(|_| ());
+                let applied_revision = &tools.applied_client_revision;
+                let publish = |event| {
+                    responses
+                        .send((id, applied_revision.get(), event))
+                        .map_err(|_| ())
+                };
                 // Materialized session directories flush queued notices before
                 // the incoming prompt so they persist and stay ordered first.
                 let ready = session_dir
@@ -700,9 +710,6 @@ impl Session {
                     },
                 );
                 if let Ok(reply) = &mut result {
-                    if tools.has_pending_client() {
-                        reply.effort = None;
-                    }
                     // Buffered replies and final Responses events may have no text deltas.
                     reply.estimate = Estimate::fallback(
                         reply.usage,
@@ -920,10 +927,18 @@ impl Session {
         let generation = *self.generation.lock().unwrap();
         loop {
             match self.replies.try_recv() {
-                Ok((id, event)) if id == generation => return Ok(Some(event)),
+                Ok((id, rev, mut event)) if id == generation => {
+                    if let Event::Finished(Ok(reply)) = &mut event
+                        && rev != self.pending_client.lock().unwrap().revision
+                    {
+                        reply.effort = None;
+                    }
+                    return Ok(Some(event));
+                }
                 // Forward usage and transcript updates already committed before Esc.
                 Ok((
                     id,
+                    _,
                     event @ (Event::RequestUsage(..)
                     | Event::Progress(
                         crate::llm::Progress::AnswerReady { .. }
@@ -935,12 +950,12 @@ impl Session {
                 )) if self.stopping.get() && id + 1 == generation => {
                     return Ok(Some(event));
                 }
-                Ok((id, Event::Finished(_))) if self.stopping.get() && id + 1 == generation => {
+                Ok((id, _, Event::Finished(_))) if self.stopping.get() && id + 1 == generation => {
                     return Ok(Some(Event::Finished(Err(anyhow::anyhow!(
                         "Stopped by user"
                     )))));
                 }
-                Ok((id, Event::CompactionFinished(_)))
+                Ok((id, _, Event::CompactionFinished(_)))
                     if self.stopping.get() && id + 1 == generation =>
                 {
                     return Ok(Some(Event::CompactionFinished(Err(anyhow::anyhow!(
@@ -1132,7 +1147,7 @@ mod tests {
             }),
             Event::Finished(Err(anyhow::anyhow!("Interrupted request"))),
         ] {
-            events.send((0, event)).unwrap();
+            events.send((0, 0, event)).unwrap();
         }
         session.stop();
 
@@ -1183,7 +1198,7 @@ mod tests {
             Event::RequestUsage(RequestKind::Compaction, summary, Estimate::default()),
             Event::Finished(Err(anyhow::anyhow!("Interrupted request"))),
         ] {
-            events.send((0, event)).unwrap();
+            events.send((0, 0, event)).unwrap();
         }
         session.stop();
 
@@ -1295,7 +1310,7 @@ mod tests {
 
         let mut compacting = false;
         loop {
-            let (_, event) = session
+            let (_, _, event) = session
                 .replies
                 .recv_timeout(Duration::from_secs(3))
                 .unwrap();
@@ -1957,7 +1972,7 @@ data: [DONE]
                 .replies
                 .recv_timeout(Duration::from_secs(3))
                 .unwrap()
-                .1
+                .2
             {
                 Event::Finished(result) => {
                     chat.finish(Ok(result.unwrap()));
@@ -3152,6 +3167,264 @@ data: [DONE]
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn mid_turn_effort_change_applies_to_next_tool_round_without_handoff() {
+        use crate::config::Effort;
+        use crate::llm::Progress;
+        use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut cfg = Config {
+            default_model: "a/m1".into(),
+            providers: std::collections::BTreeMap::from([(
+                "a".to_owned(),
+                Provider {
+                    name: Some("A".to_owned()),
+                    api: crate::llm::Api::ChatCompletions,
+                    base_url: format!("http://{}/v1", server.server_addr()),
+                    api_key: Some("sk-a".to_owned()),
+                    api_key_env: None,
+                    models: vec!["m1".to_owned()],
+                    headers: std::collections::BTreeMap::new(),
+                    settings: std::collections::BTreeMap::new(),
+                },
+            )]),
+            ..Config::default()
+        };
+        cfg.model_settings_mut("a", "m1").thinking = Some(
+            toml::from_str(
+                r#"
+                default_effort = "low"
+                efforts = ["low", "medium", "high"]
+                "#,
+            )
+            .unwrap(),
+        );
+        let session = Session::from_parts(cfg.clone(), None).unwrap();
+        assert_eq!(session.effort().as_deref(), Some("low"));
+        session
+            .send(Prompt {
+                text: "run two tools".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut req1 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body1: Value = serde_json::from_reader(req1.as_reader()).unwrap();
+        assert_eq!(body1["reasoning_effort"], "low");
+        req1.respond(tiny_http::Response::from_string(
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{
+                            "id": "c1",
+                            "type": "function",
+                            "function": {
+                                "name": "exec",
+                                "arguments": json!({"command": "sleep 0.25 && echo first"}).to_string()
+                            }
+                        }]
+                    }
+                }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Progress(Progress::Started { name, .. })) = session.poll().unwrap()
+                && name == "exec"
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Change effort twice while tool 1 is running: high -> medium.
+        let mut cfg_high = cfg.clone();
+        cfg_high
+            .effort_overrides
+            .insert("a/m1".into(), Effort::High);
+        session.reconfigure(cfg_high).unwrap();
+        assert_eq!(session.effort().as_deref(), Some("high"));
+
+        let mut cfg_medium = cfg.clone();
+        cfg_medium
+            .effort_overrides
+            .insert("a/m1".into(), Effort::Medium);
+        session.reconfigure(cfg_medium).unwrap();
+        assert_eq!(session.effort().as_deref(), Some("medium"));
+
+        let mut req2 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body2: Value = serde_json::from_reader(req2.as_reader()).unwrap();
+        assert_eq!(body2["reasoning_effort"], "medium");
+        assert!(!body2["messages"].to_string().contains("turn_handoff"));
+        req2.respond(tiny_http::Response::from_string(
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{
+                            "id": "c2",
+                            "type": "function",
+                            "function": {
+                                "name": "exec",
+                                "arguments": json!({"command": "sleep 0.25 && echo second"}).to_string()
+                            }
+                        }]
+                    }
+                }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Progress(Progress::Started { name, .. })) = session.poll().unwrap()
+                && name == "exec"
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Reset effort back to Default while tool 2 is running.
+        session.reconfigure(cfg).unwrap();
+        assert_eq!(session.effort().as_deref(), Some("low"));
+
+        let mut req3 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body3: Value = serde_json::from_reader(req3.as_reader()).unwrap();
+        assert_eq!(body3["reasoning_effort"], "low");
+        assert!(!body3["messages"].to_string().contains("turn_handoff"));
+        req3.respond(tiny_http::Response::from_string(
+            json!({"choices": [{"message": {"content": "all done"}}]}).to_string(),
+        ))
+        .unwrap();
+
+        let reply = finish_turn(&session).unwrap();
+        assert_eq!(reply.text, "all done");
+        assert_eq!(reply.effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn late_mid_turn_effort_reset_clears_stale_reply_effort() {
+        use crate::config::Effort;
+        use serde_json::{Value, json};
+        use std::time::Duration;
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut base_cfg = Config {
+            default_model: "a/m1".into(),
+            providers: std::collections::BTreeMap::from([(
+                "a".to_owned(),
+                Provider {
+                    name: Some("A".to_owned()),
+                    api: crate::llm::Api::Responses,
+                    base_url: format!("http://{}/v1", server.server_addr()),
+                    api_key: Some("sk-a".to_owned()),
+                    api_key_env: None,
+                    models: vec!["m1".to_owned()],
+                    headers: std::collections::BTreeMap::new(),
+                    settings: std::collections::BTreeMap::new(),
+                },
+            )]),
+            ..Config::default()
+        };
+        base_cfg.model_settings_mut("a", "m1").thinking = Some(
+            toml::from_str(
+                r#"
+                default_effort = "low"
+                efforts = ["low", "high"]
+                "#,
+            )
+            .unwrap(),
+        );
+        let mut high_cfg = base_cfg.clone();
+        high_cfg
+            .effort_overrides
+            .insert("a/m1".into(), Effort::High);
+
+        // Case 1: reconfigure while the final request is in flight (hits post_swap).
+        let session = Session::from_parts(high_cfg.clone(), None).unwrap();
+        session
+            .send(Prompt {
+                text: "one shot".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut req1 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body1: Value = serde_json::from_reader(req1.as_reader()).unwrap();
+        assert_eq!(body1["reasoning"]["effort"], "high");
+
+        session.reconfigure(base_cfg.clone()).unwrap();
+        assert_eq!(session.effort().as_deref(), Some("low"));
+        req1.respond(tiny_http::Response::from_string(
+            json!({
+                "output": [{
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "done 1"}]
+                }],
+                "reasoning": {"effort": "high"}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let reply1 = finish_turn(&session).unwrap();
+        assert_eq!(reply1.text, "done 1");
+        assert_eq!(reply1.effort, None);
+        assert_eq!(session.effort().as_deref(), Some("low"));
+
+        // Case 2: reconfigure after Event::Finished is queued, before poll() drains it.
+        session.reconfigure(high_cfg).unwrap();
+        session
+            .send(Prompt {
+                text: "second shot".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut req2 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body2: Value = serde_json::from_reader(req2.as_reader()).unwrap();
+        assert_eq!(body2["reasoning"]["effort"], "high");
+        req2.respond(tiny_http::Response::from_string(
+            json!({
+                "output": [{
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "done 2"}]
+                }],
+                "reasoning": {"effort": "high"}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        // Give the worker time to finish and queue Event::Finished before reconfiguring.
+        thread::sleep(Duration::from_millis(100));
+        session.reconfigure(base_cfg).unwrap();
+        assert_eq!(session.effort().as_deref(), Some("low"));
+        let reply2 = finish_turn(&session).unwrap();
+        assert_eq!(reply2.text, "done 2");
+        assert_eq!(reply2.effort, None);
+        assert_eq!(session.effort().as_deref(), Some("low"));
     }
 }
 

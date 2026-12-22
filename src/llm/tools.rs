@@ -287,6 +287,19 @@ impl ReadLimits {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PendingClient {
+    pub(crate) revision: u64,
+    pub(crate) client: Option<super::Llm>,
+}
+
+impl PendingClient {
+    pub(crate) fn replace(&mut self, client: super::Llm) {
+        self.revision += 1;
+        self.client = Some(client);
+    }
+}
+
 pub struct Tools {
     pub(crate) root: PathBuf,
     pub(crate) member: Option<crate::team::Member>,
@@ -298,8 +311,9 @@ pub struct Tools {
     pub(crate) steers: Arc<std::sync::Mutex<SteerQueue>>,
     /// Pending host notices, shared with the session so each is consumed once.
     pub(crate) notifications: Arc<std::sync::Mutex<Vec<String>>>,
-    /// Latest client queued by a live `/models` or `/provider` change.
-    pub(crate) pending_client: Arc<std::sync::Mutex<Option<super::Llm>>>,
+    /// Latest client queued by a live `/models`, `/effort`, or `/provider` change.
+    pub(crate) pending_client: Arc<std::sync::Mutex<PendingClient>>,
+    pub(crate) applied_client_revision: std::cell::Cell<u64>,
     /// Session directory path, when attached, used to defer pending notices.
     pub(crate) session_dir: Option<PathBuf>,
     guide: std::cell::OnceCell<String>,
@@ -496,6 +510,7 @@ impl Tools {
             steers: Default::default(),
             notifications: Default::default(),
             pending_client: Default::default(),
+            applied_client_revision: std::cell::Cell::new(0),
             session_dir: None,
             guide: Default::default(),
             guide_seen: Default::default(),
@@ -767,15 +782,18 @@ impl Tools {
 
     #[cfg(test)]
     pub(crate) fn set_pending_client(&self, client: super::Llm) {
-        *self.pending_client.lock().unwrap() = Some(client);
+        self.pending_client.lock().unwrap().replace(client);
     }
 
     pub(crate) fn take_pending_client(&self) -> Option<super::Llm> {
-        self.pending_client.lock().unwrap().take()
+        let mut pending = self.pending_client.lock().unwrap();
+        let client = pending.client.take()?;
+        self.applied_client_revision.set(pending.revision);
+        Some(client)
     }
 
     pub(crate) fn has_pending_client(&self) -> bool {
-        self.pending_client.lock().unwrap().is_some()
+        self.pending_client.lock().unwrap().client.is_some()
     }
 
     pub(crate) fn finish_if_idle(&self) -> Vec<Steer> {

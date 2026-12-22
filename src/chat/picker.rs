@@ -250,6 +250,7 @@ impl Chat {
     }
 
     pub(super) fn open_effort(&mut self) {
+        self.reload_config_from_disk();
         let Some(id) = self.active_model_id() else {
             self.open_picker(Source::Efforts(Vec::new()));
             return;

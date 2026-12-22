@@ -1878,6 +1878,7 @@ impl Chat {
                         command,
                         "/agents"
                             | "/config"
+                            | "/effort"
                             | "/exit"
                             | "/new"
                             | "/clear"
@@ -1886,7 +1887,7 @@ impl Chat {
                     )
                     && !matches!(
                         self.slash_token(),
-                        Some("/config" | "/mcp" | "/models" | "/provider")
+                        Some("/config" | "/effort" | "/mcp" | "/models" | "/provider")
                     )
                     && !mcp
                 {

@@ -1757,6 +1757,66 @@ mod tests {
     }
 
     #[test]
+    fn effort_opens_and_reopens_while_waiting_without_stopping_or_steering() {
+        use crate::chat::picker::Selection;
+        use crate::config::{Config, Effort};
+
+        let config: Config = toml::from_str(
+            r#"
+            default_model = "alpha/one"
+            [providers.alpha]
+            api = "chat-completions"
+            base_url = "https://example.com/v1"
+            models = ["one"]
+            [providers.alpha.settings.one.thinking]
+            default_effort = "low"
+            efforts = ["low", "medium", "high"]
+        "#,
+        )
+        .unwrap();
+
+        for enter in ["\r", "\x1b[13u", "\x1b[27;1;13~"] {
+            let mut chat = Chat {
+                config: config.clone(),
+                status: Some("model".into()),
+                waiting: true,
+                ..Default::default()
+            };
+            // Tab completion + query while waiting.
+            chat.input(b"/ef\t");
+            assert_eq!(chat.draft, "/effort");
+            chat.input(format!(" high{enter}").as_bytes());
+            assert!(chat.picker.is_some());
+            assert_eq!(chat.picker.as_ref().unwrap().query, "high");
+            assert!(chat.waiting && !chat.stop_requested && chat.steers.is_empty());
+            chat.input(enter.as_bytes());
+            assert_eq!(
+                chat.selection.take(),
+                Some(Selection::Effort(Some(Effort::High)))
+            );
+            chat.close_picker();
+            assert!(chat.waiting && !chat.stop_requested && chat.steers.is_empty());
+
+            // Direct prefix `/ef` + Enter while waiting.
+            chat.input(format!("/ef{enter}").as_bytes());
+            assert!(chat.picker.is_some());
+            assert!(chat.waiting && !chat.stop_requested && chat.steers.is_empty());
+            chat.input(b"\x1b");
+            assert!(chat.expire_escape());
+            assert!(chat.picker.is_none());
+            assert!(chat.waiting && !chat.stop_requested);
+
+            // Re-open with `/effort` + Enter and dismiss via Kitty Esc.
+            chat.input(format!("/effort{enter}").as_bytes());
+            assert!(chat.picker.is_some());
+            assert!(chat.waiting && !chat.stop_requested && chat.steers.is_empty());
+            chat.input(b"\x1b[27u");
+            assert!(chat.picker.is_none());
+            assert!(chat.waiting && !chat.stop_requested && chat.steers.is_empty());
+        }
+    }
+
+    #[test]
     fn escape_during_idle_compaction_requests_stop_and_finish_clears_state() {
         let mut chat = Chat {
             status: Some("model".into()),

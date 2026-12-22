@@ -1065,7 +1065,7 @@ impl Llm {
                     .project(self, tools, &mut prepared.body)?;
             }
             let mut retries = 0;
-            let (reply, calls) = loop {
+            let (mut reply, calls) = loop {
                 if let Some(member) = &tools.member {
                     member.check()?;
                 }
@@ -1318,6 +1318,9 @@ impl Llm {
                             .ingest(&Message::Assistant(reply.text.clone()), &[])?;
                         let post_swap =
                             apply_pending_client(self, tools, &mut prepared, &mut last_handoff)?;
+                        if post_swap {
+                            reply.effort = None;
+                        }
                         let should_compact = if post_swap {
                             self.needs_compaction(tools, &prepared.body)
                         } else {
@@ -5140,7 +5143,7 @@ mod mcp_tests {
             .unwrap();
 
         // Queue switch right as round 1's tool call completes.
-        *pending.lock().unwrap() = Some(client_b);
+        pending.lock().unwrap().replace(client_b);
 
         let mut req_b = server_b
             .recv_timeout(Duration::from_secs(5))
