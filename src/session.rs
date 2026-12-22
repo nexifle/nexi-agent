@@ -1001,6 +1001,13 @@ mod tests {
     use std::collections::BTreeMap;
     use std::num::NonZeroU64;
 
+    pub(super) fn gated_exec_command(gate: &std::path::Path, tail: &str) -> String {
+        let quoted = gate.to_string_lossy().replace('\'', "'\\''");
+        format!(
+            "i=0; while [ ! -e '{quoted}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; {tail}"
+        )
+    }
+
     fn provider(models: &[&str]) -> Provider {
         Provider {
             name: Some("Acme".to_owned()),
@@ -1490,7 +1497,9 @@ mod tests {
 
             session.send(prompt("initial task")).unwrap();
             let (req1, _) = receive();
-            let first_cmd = "sleep 0.2 && printf done-first";
+            let gate_dir = tempfile::tempdir().unwrap();
+            let gate = gate_dir.path().join("gate");
+            let first_cmd = gated_exec_command(&gate, "printf done-first");
             let second_cmd = "printf done-second";
             let response1 = match api {
                 Api::ChatCompletions => json!({
@@ -1517,6 +1526,7 @@ mod tests {
             assert!(session.steer(3, prompt("cancel me")));
             assert!(session.cancel_steer(3));
             assert!(!session.cancel_steer(3));
+            std::fs::write(&gate, "go").unwrap();
 
             until(&|event| {
                 matches!(
@@ -3255,6 +3265,9 @@ data: [DONE]
         use std::time::{Duration, Instant};
 
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let gate_dir = tempfile::tempdir().unwrap();
+        let gate1 = gate_dir.path().join("gate1");
+        let gate2 = gate_dir.path().join("gate2");
         let mut cfg = Config {
             default_model: "a/m1".into(),
             providers: std::collections::BTreeMap::from([(
@@ -3305,7 +3318,7 @@ data: [DONE]
                             "type": "function",
                             "function": {
                                 "name": "exec",
-                                "arguments": json!({"command": "sleep 0.25 && echo first"}).to_string()
+                                "arguments": json!({"command": gated_exec_command(&gate1, "echo first")}).to_string()
                             }
                         }]
                     }
@@ -3340,6 +3353,7 @@ data: [DONE]
             .insert("a/m1".into(), Effort::Medium);
         session.reconfigure(cfg_medium).unwrap();
         assert_eq!(session.effort().as_deref(), Some("medium"));
+        std::fs::write(&gate1, "go").unwrap();
 
         let mut req2 = server
             .recv_timeout(Duration::from_secs(3))
@@ -3357,7 +3371,7 @@ data: [DONE]
                             "type": "function",
                             "function": {
                                 "name": "exec",
-                                "arguments": json!({"command": "sleep 0.25 && echo second"}).to_string()
+                                "arguments": json!({"command": gated_exec_command(&gate2, "echo second")}).to_string()
                             }
                         }]
                     }
@@ -3381,6 +3395,7 @@ data: [DONE]
         // Reset effort back to Default while tool 2 is running.
         session.reconfigure(cfg).unwrap();
         assert_eq!(session.effort().as_deref(), Some("low"));
+        std::fs::write(&gate2, "go").unwrap();
 
         let mut req3 = server
             .recv_timeout(Duration::from_secs(3))
@@ -4056,6 +4071,7 @@ mod mcp_tests {
         let server_b = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let note = dir.path().join("switch-note.txt");
+        let gate = dir.path().join("gate");
         std::fs::write(&note, "session-mid-turn-42").unwrap();
         let cfg = Config {
             default_model: "a/m1".into(),
@@ -4111,7 +4127,7 @@ mod mcp_tests {
                                 "type": "function",
                                 "function": {
                                     "name": "exec",
-                                    "arguments": json!({"command": "sleep 0.25 && echo ok"}).to_string()
+                                    "arguments": json!({"command": super::tests::gated_exec_command(&gate, "echo ok")}).to_string()
                                 }
                             }]
                         }
@@ -4134,6 +4150,7 @@ mod mcp_tests {
 
         // Switch model mid-turn while the tool call is running.
         session.switch_model(cfg, "b/m2").unwrap();
+        std::fs::write(&gate, "go").unwrap();
 
         let mut req_b = server_b
             .recv_timeout(Duration::from_secs(3))

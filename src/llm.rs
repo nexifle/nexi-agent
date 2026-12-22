@@ -5411,12 +5411,12 @@ mod mcp_tests {
                 }
             }]
         });
+        // Queue the switch while round 1 is still in flight so round 2's
+        // apply_pending_client is guaranteed to observe client_b.
+        pending.lock().unwrap().replace(client_b);
         req_a
             .respond(Response::from_string(tool_reply.to_string()))
             .unwrap();
-
-        // Queue switch right as round 1's tool call completes.
-        pending.lock().unwrap().replace(client_b);
 
         let mut req_b = server_b
             .recv_timeout(Duration::from_secs(5))
