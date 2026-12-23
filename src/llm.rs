@@ -161,7 +161,12 @@ impl Api {
     }
 
     fn user_message(self, text: &str, images: &[Image]) -> Value {
-        if images.is_empty() {
+        let urls: Vec<String> = images.iter().map(|Image(url)| url.clone()).collect();
+        self.user_message_urls(text, &urls)
+    }
+
+    pub(super) fn user_message_urls(self, text: &str, image_urls: &[String]) -> Value {
+        if image_urls.is_empty() {
             return json!({"role":"user","content":text});
         }
         let mut content = Vec::new();
@@ -171,7 +176,7 @@ impl Api {
                 Self::Responses => json!({"type":"input_text","text":text}),
             });
         }
-        for Image(url) in images {
+        for url in image_urls {
             content.push(match self {
                 Self::ChatCompletions => {
                     json!({"type":"image_url","image_url":{"url":url}})
@@ -630,7 +635,6 @@ impl Llm {
         let result = self.run_turn(
             incoming,
             tools,
-            start,
             &mut emit,
             |event| {
                 match event {
@@ -884,7 +888,6 @@ impl Llm {
         &mut self,
         incoming: &[Message],
         tools: &Tools,
-        turn_start: usize,
         mut emit: impl FnMut(&str, Usage, u64) -> Result<()>,
         mut progress: impl FnMut(Progress) -> Result<()>,
         mut on_intermediate: impl FnMut(RequestKind, Usage, u64) -> Result<()>,
@@ -896,8 +899,7 @@ impl Llm {
         // observations read the same snapshot, including across retries.
         tools.freeze_mcp();
         let mut prepared = self.prepare_request(tools)?;
-        let mut last_handoff = turn_start;
-        let initial_swap = apply_pending_client(self, tools, &mut prepared, &mut last_handoff)?;
+        let initial_swap = apply_pending_client(self, tools, &mut prepared)?;
         let mut pre_compacted = false;
         if (initial_swap && self.needs_compaction(tools, &prepared.body))
             || self.policy.due(tools.context.borrow().window)
@@ -957,7 +959,7 @@ impl Llm {
             if tools.cancelled() {
                 bail!("Stopped by user");
             }
-            let swapped = apply_pending_client(self, tools, &mut prepared, &mut last_handoff)?;
+            let swapped = apply_pending_client(self, tools, &mut prepared)?;
             // Reconcile before the next provider request; a revocation retires
             // aliases immediately even while an older prefix is in flight.
             tools.reconcile_mcp();
@@ -1330,8 +1332,7 @@ impl Llm {
                             .context
                             .borrow_mut()
                             .ingest(&Message::Assistant(reply.text.clone()), &[])?;
-                        let post_swap =
-                            apply_pending_client(self, tools, &mut prepared, &mut last_handoff)?;
+                        let post_swap = apply_pending_client(self, tools, &mut prepared)?;
                         if post_swap {
                             reply.effort = None;
                         }
@@ -1741,36 +1742,28 @@ fn deliver_steers_for(
     Ok(())
 }
 
+impl Llm {
+    pub(crate) fn apply_pending(&mut self, tools: &Tools) -> bool {
+        let Some(next) = tools.take_pending_client() else {
+            return false;
+        };
+        let scope_changed = (self.endpoint.as_str(), self.model.as_str())
+            != (next.endpoint.as_str(), next.model.as_str());
+        *self = next;
+        if scope_changed {
+            tools.context.borrow_mut().clear_pending();
+        }
+        true
+    }
+}
+
 fn apply_pending_client(
     active: &mut Llm,
     tools: &Tools,
     prepared: &mut PreparedTurn,
-    last_handoff: &mut usize,
 ) -> Result<bool> {
-    let Some(next) = tools.take_pending_client() else {
+    if !active.apply_pending(tools) {
         return Ok(false);
-    };
-    let scope_changed = (active.endpoint.as_str(), active.model.as_str())
-        != (next.endpoint.as_str(), next.model.as_str());
-    if scope_changed {
-        let old_scope = (active.endpoint.to_string(), active.model.clone());
-        let handoff = tools
-            .context
-            .borrow()
-            .turn_handoff_since(*last_handoff, &old_scope)?;
-        *active = next;
-        tools.context.borrow_mut().clear_pending();
-        if let Some(handoff) = handoff {
-            archive_exchange(
-                active,
-                tools,
-                vec![active.api.user_message(&handoff, &[])],
-                &[],
-            )?;
-            *last_handoff = tools.context.borrow().len();
-        }
-    } else {
-        *active = next;
     }
     *prepared = active.prepare_request(tools)?;
     Ok(true)
@@ -1968,7 +1961,26 @@ mod tests {
             Message::Exchange {
                 endpoint: client.endpoint.to_string(),
                 model: client.model.clone(),
-                items: vec![json!({"role":"user","content":"Team updates\nPrivate note"})],
+                items: vec![
+                    json!({
+                        "role": "assistant",
+                        "content": "Checking note",
+                        "reasoning_content": "secret-chain-of-thought",
+                        "tool_calls": [{
+                            "id": "call-a",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": "{\"path\":\"note.txt\"}"
+                            }
+                        }]
+                    }),
+                    json!({
+                        "role": "tool",
+                        "tool_call_id": "call-a",
+                        "content": "note-payload-99"
+                    }),
+                ],
             },
             Message::Assistant("Summary".into()),
         ];
@@ -1985,14 +1997,33 @@ mod tests {
             body
         };
         let original = projected(&client);
+        assert_eq!(original["messages"][2]["tool_calls"][0]["id"], "call-a");
         assert_eq!(
-            original["messages"][2]["content"],
-            "Team updates\nPrivate note"
+            original["messages"][2]["reasoning_content"],
+            "secret-chain-of-thought"
         );
+        assert_eq!(original["messages"][3]["role"], "tool");
+        assert_eq!(original["messages"][3]["tool_call_id"], "call-a");
+        assert_eq!(original["messages"][3]["content"], "note-payload-99");
+        assert_eq!(original["messages"][4]["content"], "Summary");
+
         client.model = "other".into();
         let switched = projected(&client);
-        assert_eq!(switched["messages"].as_array().unwrap().len(), 3);
-        assert_eq!(switched["messages"][2]["content"], "Summary");
+        let switched_json = switched["messages"].to_string();
+        assert_eq!(switched["messages"].as_array().unwrap().len(), 4);
+        assert!(!switched_json.contains("tool_calls"));
+        assert!(!switched_json.contains("tool_call_id"));
+        assert!(!switched_json.contains("reasoning_content"));
+        assert!(!switched_json.contains("secret-chain-of-thought"));
+        assert!(!switched_json.contains(r#""role":"tool""#));
+        let handoff = switched["messages"][2]["content"].as_str().unwrap();
+        assert!(handoff.starts_with("<turn_handoff>\n"), "{handoff}");
+        assert!(handoff.ends_with("\n</turn_handoff>"), "{handoff}");
+        assert!(handoff.contains("Checking note"), "{handoff}");
+        assert!(handoff.contains("Tool call read:"), "{handoff}");
+        assert!(handoff.contains("note-payload-99"), "{handoff}");
+        assert_eq!(switched["messages"][3]["content"], "Summary");
+
         client.model = "test".into();
         client.endpoint = Url::parse("https://example.org/v1/chat/completions").unwrap();
         assert_eq!(projected(&client)["messages"], switched["messages"]);

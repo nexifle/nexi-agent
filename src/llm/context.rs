@@ -1067,6 +1067,144 @@ impl Engine {
             .is_some_and(|e| !e.aborted && e.scope.as_ref().is_none_or(|s| s == &self.scope))
     }
 
+    fn is_foreign_exchange(&self, id: Id) -> bool {
+        self.entries
+            .get(id.wrapping_sub(1))
+            .is_some_and(|e| !e.aborted && e.scope.as_ref().is_some_and(|s| s != &self.scope))
+    }
+
+    fn render_foreign(&self, client: &Llm, id: Id) -> Result<Vec<Value>> {
+        let (message, _) = self.read(id)?;
+        let Message::Exchange { items, .. } = message else {
+            return Ok(Vec::new());
+        };
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Case 1: Plain user-role harness exchange (skills, guide/memory updates,
+        // team updates, or existing handoff blocks).
+        let plain_user_exchange = items
+            .iter()
+            .all(|item| item["role"] == "user" && item["content"].as_str().is_some());
+        if plain_user_exchange {
+            let mut rendered = Vec::new();
+            for item in &items {
+                let Some(text) = item["content"].as_str() else {
+                    continue;
+                };
+                if text == super::EMPTY_REPLY_NUDGE || text.trim().is_empty() {
+                    continue;
+                }
+                if text.starts_with("<skill name=\"") && text.ends_with("</skill>") {
+                    rendered.push(match client.api {
+                        super::Api::Responses => {
+                            json!({"type": "message", "role": "user", "content": text})
+                        }
+                        super::Api::ChatCompletions => json!({"role": "user", "content": text}),
+                    });
+                } else {
+                    rendered.push(client.api.user_message(text, &[]));
+                }
+            }
+            return Ok(rendered);
+        }
+        // Case 2: Tool exchanges, assistant commentary, Responses items, or tool images.
+        let mut sections = Vec::new();
+        let mut image_urls = Vec::new();
+        for item in &items {
+            if let Some(calls) = item["tool_calls"].as_array() {
+                if let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                    sections.push(format!("Assistant:\n{}", text.trim()));
+                }
+                for call in calls {
+                    let name = call["function"]["name"].as_str().unwrap_or("tool");
+                    let args = call["function"]["arguments"].as_str().unwrap_or("");
+                    sections.push(format!("Tool call {name}: {args}"));
+                }
+            } else if item["type"] == "function_call" {
+                let name = item["name"].as_str().unwrap_or("tool");
+                let args = item["arguments"].as_str().unwrap_or("");
+                sections.push(format!("Tool call {name}: {args}"));
+            } else if item["role"] == "tool" {
+                let raw = match &item["content"] {
+                    Value::String(s) => s.clone(),
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                sections.push(format!("Tool result:\n{raw}"));
+            } else if item["type"] == "function_call_output" {
+                let raw = match &item["output"] {
+                    Value::String(s) => s.clone(),
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                sections.push(format!("Tool result:\n{raw}"));
+            } else if item["type"] == "reasoning" {
+                continue;
+            } else if item["role"] == "assistant"
+                || (item["type"] == "message" && item["role"].is_null())
+            {
+                if let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                    sections.push(format!("Assistant:\n{}", text.trim()));
+                } else if let Some(parts) = item["content"].as_array() {
+                    let mut text_parts = Vec::new();
+                    for part in parts {
+                        if matches!(part["type"].as_str(), Some("output_text" | "text"))
+                            && let Some(text) = part["text"].as_str()
+                            && !text.trim().is_empty()
+                        {
+                            text_parts.push(text.trim());
+                        }
+                    }
+                    if !text_parts.is_empty() {
+                        sections.push(format!("Assistant:\n{}", text_parts.join("\n")));
+                    }
+                }
+            } else if item["role"] == "user" {
+                if let Some(text) = item["content"].as_str() {
+                    if text != super::EMPTY_REPLY_NUDGE && !text.trim().is_empty() {
+                        sections.push(text.trim().to_owned());
+                    }
+                } else if let Some(parts) = item["content"].as_array() {
+                    for part in parts {
+                        match part["type"].as_str() {
+                            Some("image_url") => {
+                                if let Some(url) = part["image_url"]["url"].as_str() {
+                                    image_urls.push(url.to_owned());
+                                }
+                            }
+                            Some("input_image") => {
+                                if let Some(url) = part["image_url"].as_str() {
+                                    image_urls.push(url.to_owned());
+                                }
+                            }
+                            Some("text" | "input_text") => {
+                                if let Some(text) = part["text"].as_str()
+                                    && text != super::EMPTY_REPLY_NUDGE
+                                    && !text.trim().is_empty()
+                                {
+                                    sections.push(text.trim().to_owned());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if sections.is_empty() && image_urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let handoff_text = if sections.is_empty() {
+            String::new()
+        } else {
+            super::tools::tagged_block("turn_handoff", &sections.join("\n\n"))
+        };
+        Ok(vec![
+            client.api.user_message_urls(&handoff_text, &image_urls),
+        ])
+    }
+
     // Failed turns do not enter the next prompt. Keep their IDs reserved.
     pub(super) fn abort(&mut self, start: usize) -> Result<()> {
         for entry in &mut self.entries[start..] {
@@ -1364,10 +1502,17 @@ impl Engine {
             "CONTEXT_OVERFLOW: no input budget available for compaction"
         );
         // Gather visible non-aborted entries from recent history and pins,
-        // grouping split tool batches by their first event id.
+        // grouping same-scope split tool batches by their first event id and
+        // keeping foreign-scope exchanges individual.
         let mut ids = Vec::new();
         let mut seen = BTreeSet::new();
         for &id in self.pins.iter().chain(self.recent.iter()) {
+            if self.is_foreign_exchange(id) {
+                if seen.insert(id) {
+                    ids.push(id);
+                }
+                continue;
+            }
             if !self.visible(id) {
                 continue;
             }
@@ -1380,7 +1525,13 @@ impl Engine {
         let mut chosen: Vec<(Id, Vec<Value>)> = Vec::new();
         let mut used = 0u64;
         for id in ids.iter().copied().rev() {
-            let items = if let Some(batch) = self.entries[id - 1].batch {
+            let items = if self.is_foreign_exchange(id) {
+                let rendered = self.render_foreign(client, id)?;
+                if rendered.is_empty() {
+                    continue;
+                }
+                rendered
+            } else if let Some(batch) = self.entries[id - 1].batch {
                 let mut selected = BTreeMap::new();
                 for member in batch.first..=batch.last {
                     if self.visible(member) {
@@ -1404,20 +1555,37 @@ impl Engine {
             && let Some(&id) = ids.last()
             && let Ok((message, _)) = self.read(id)
         {
-            let role = if matches!(message, Message::Assistant(_)) {
-                "assistant"
+            let (role, text) = if self.is_foreign_exchange(id) {
+                let rendered = self.render_foreign(client, id)?;
+                let text = rendered.iter().find_map(|item| {
+                    item["content"].as_str().map(str::to_owned).or_else(|| {
+                        item["content"].as_array().and_then(|parts| {
+                            parts
+                                .iter()
+                                .find_map(|part| part["text"].as_str().map(str::to_owned))
+                        })
+                    })
+                });
+                ("user", text)
             } else {
-                "user"
-            };
-            let text = match message {
-                Message::User { text, .. } | Message::Notice(text) | Message::Assistant(text) => {
-                    Some(text)
-                }
-                Message::Checkpoint { items, .. } | Message::Exchange { items, .. } => items
-                    .iter()
-                    .filter_map(|item| item["content"].as_str().or_else(|| item["output"].as_str()))
-                    .next()
-                    .map(str::to_owned),
+                let role = if matches!(message, Message::Assistant(_)) {
+                    "assistant"
+                } else {
+                    "user"
+                };
+                let text = match message {
+                    Message::User { text, .. }
+                    | Message::Notice(text)
+                    | Message::Assistant(text) => Some(text),
+                    Message::Checkpoint { items, .. } | Message::Exchange { items, .. } => items
+                        .iter()
+                        .filter_map(|item| {
+                            item["content"].as_str().or_else(|| item["output"].as_str())
+                        })
+                        .next()
+                        .map(str::to_owned),
+                };
+                (role, text)
             };
             if let Some(text) = text {
                 let excerpt = truncate_head_tail(&text, available.saturating_sub(128) as usize);
@@ -1433,8 +1601,14 @@ impl Engine {
         let input = body[client.api.input_key()]
             .as_array_mut()
             .context("Expected a message list")?;
-        for (_, items) in chosen {
-            input.extend(items);
+        let mut last_was_handoff = false;
+        for (id, items) in chosen {
+            if self.is_foreign_exchange(id) {
+                push_projected_items(input, items, &mut last_was_handoff);
+            } else {
+                last_was_handoff = false;
+                input.extend(items);
+            }
         }
         let actual = cost(body);
         ensure!(
@@ -1449,53 +1623,6 @@ impl Engine {
             body[key] = json!(maximum.min(remaining));
         }
         Ok(())
-    }
-
-    pub(super) fn turn_handoff_since(
-        &self,
-        start: usize,
-        from_scope: &(String, String),
-    ) -> Result<Option<String>> {
-        let mut sections = Vec::new();
-        for id in (start + 1)..=self.len() {
-            let entry = &self.entries[id - 1];
-            if entry.aborted {
-                continue;
-            }
-            if entry
-                .scope
-                .as_ref()
-                .is_some_and(|scope| scope != from_scope)
-            {
-                continue;
-            }
-            let message = if let Some(batch) = entry.batch {
-                if id != batch.first {
-                    continue;
-                }
-                batch.read(&self.archive)?
-            } else {
-                self.read(id)?.0
-            };
-            match message {
-                Message::Assistant(text) => {
-                    if !text.trim().is_empty() {
-                        sections.push(format!("Assistant:\n{}", text.trim()));
-                    }
-                }
-                Message::Exchange { items, .. } => {
-                    for item in items {
-                        format_handoff_item(&item, &mut sections);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if sections.is_empty() {
-            return Ok(None);
-        }
-        let body = sections.join("\n\n");
-        Ok(Some(super::tools::tagged_block("turn_handoff", &body)))
     }
 
     pub(super) fn project(
@@ -1583,8 +1710,21 @@ impl Engine {
             .is_some_and(|id| self.entries[id - 1].compact_before);
         let mut possible = used;
         let mut all = batches.clone();
+        let mut foreign_rendered = HashMap::new();
         for &id in &self.recent {
-            if !self.visible(id) || mandatory.contains(&id) {
+            if mandatory.contains(&id) {
+                continue;
+            }
+            if self.is_foreign_exchange(id) {
+                let items = self.render_foreign(client, id)?;
+                if !items.is_empty() {
+                    possible += items_cost(&items);
+                    foreign_rendered.insert(id, items);
+                    candidates.push(id);
+                }
+                continue;
+            }
+            if !self.visible(id) {
                 continue;
             }
             possible += all.adjust(&self.entries[id - 1], true);
@@ -1650,6 +1790,16 @@ impl Engine {
             if selected.contains_key(&id) {
                 continue;
             }
+            if let Some(items) = foreign_rendered.remove(&id) {
+                let size = items_cost(&items);
+                if size <= limit.saturating_sub(used) {
+                    selected.insert(id, items);
+                    used += size;
+                } else {
+                    evicted = true;
+                }
+                continue;
+            }
             let bundle = self.closure([id]);
             let missing: Vec<_> = bundle
                 .into_iter()
@@ -1677,11 +1827,19 @@ impl Engine {
         if let Some(checkpoint) = state.checkpoint {
             input.push(checkpoint);
         }
+        let mut last_was_handoff = false;
         while let Some((&id, _)) = selected.first_key_value() {
-            if let Some(batch) = self.entries[id - 1].batch {
-                input.extend(batch.render(&self.archive, &mut selected)?);
+            if self.is_foreign_exchange(id) {
+                let items = selected.pop_first().unwrap().1;
+                push_projected_items(input, items, &mut last_was_handoff);
+            } else if let Some(batch) = self.entries[id - 1].batch {
+                let items = batch.render(&self.archive, &mut selected)?;
+                last_was_handoff = false;
+                input.extend(items);
             } else {
-                input.extend(selected.pop_first().unwrap().1);
+                let items = selected.pop_first().unwrap().1;
+                last_was_handoff = false;
+                input.extend(items);
             }
         }
         if let Some(trailing) = state.trailing {
@@ -1732,38 +1890,30 @@ fn truncate_head_tail(text: &str, max_bytes: usize) -> String {
     format!("{}{MARKER}{}", &text[..head_len], &text[tail_start..])
 }
 
-const MAX_HANDOFF_OUTPUT_BYTES: usize = 32 * 1024;
+fn handoff_body(item: &Value) -> Option<&str> {
+    if item["role"] != "user" || item.get("type").is_some() {
+        return None;
+    }
+    let content = item["content"].as_str()?;
+    content
+        .strip_prefix("<turn_handoff>\n")?
+        .strip_suffix("\n</turn_handoff>")
+}
 
-fn format_handoff_item(item: &Value, sections: &mut Vec<String>) {
-    if let Some(calls) = item["tool_calls"].as_array() {
-        if let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty()) {
-            sections.push(format!("Assistant:\n{}", text.trim()));
+fn push_projected_items(input: &mut Vec<Value>, items: Vec<Value>, last_was_handoff: &mut bool) {
+    for item in items {
+        if *last_was_handoff
+            && let Some(next_body) = handoff_body(&item)
+            && let Some(prev) = input.last_mut()
+            && let Some(prev_body) = handoff_body(prev)
+        {
+            let merged = format!("<turn_handoff>\n{prev_body}\n\n{next_body}\n</turn_handoff>");
+            prev["content"] = Value::String(merged);
+            *last_was_handoff = true;
+            continue;
         }
-        for call in calls {
-            let name = call["function"]["name"].as_str().unwrap_or("tool");
-            let args = call["function"]["arguments"].as_str().unwrap_or("");
-            sections.push(format!("Tool call {name}: {args}"));
-        }
-    } else if item["type"] == "function_call" {
-        let name = item["name"].as_str().unwrap_or("tool");
-        let args = item["arguments"].as_str().unwrap_or("");
-        sections.push(format!("Tool call {name}: {args}"));
-    } else if item["role"] == "tool" {
-        let raw = item["content"].as_str().unwrap_or("");
-        let output = truncate_head_tail(raw, MAX_HANDOFF_OUTPUT_BYTES);
-        sections.push(format!("Tool result:\n{output}"));
-    } else if item["type"] == "function_call_output" {
-        let raw = item["output"].as_str().unwrap_or("");
-        let output = truncate_head_tail(raw, MAX_HANDOFF_OUTPUT_BYTES);
-        sections.push(format!("Tool result:\n{output}"));
-    } else if item["role"] == "assistant"
-        && let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty())
-    {
-        sections.push(format!("Assistant:\n{}", text.trim()));
-    } else if item["role"] == "user"
-        && let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty())
-    {
-        sections.push(text.trim().to_owned());
+        *last_was_handoff = handoff_body(&item).is_some();
+        input.push(item);
     }
 }
 
@@ -4620,5 +4770,266 @@ mod mcp_tests {
             assert_eq!(obs.revision, before);
         }
         assert_eq!(tools.revision().load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn cross_scope_projection_preserves_multiturn_tools_images_and_harness_blocks() {
+        let (mut client_a, tools, _dir) = fixture();
+        client_a.api = super::super::Api::ChatCompletions;
+        client_a.endpoint = reqwest::Url::parse("http://provider-a/v1/chat/completions").unwrap();
+        client_a.model = "model-a".into();
+        let mut client_b = client_a.clone();
+        client_b.api = super::super::Api::Responses;
+        client_b.endpoint = reqwest::Url::parse("http://provider-b/v1/responses").unwrap();
+        client_b.model = "model-b".into();
+        let mut engine = tools.context.borrow_mut();
+
+        // Turn 1 on A: user + split parallel tool batch (with image) + assistant.
+        engine.ingest(&user("turn 1 prompt"), &[]).unwrap();
+        let obs_a = Observation::capture(
+            &tools,
+            "read",
+            &json!({"path": "a.rs"}),
+            false,
+            None,
+            0,
+            "ca",
+            false,
+        );
+        let mut obs_b = Observation::capture(
+            &tools,
+            "read",
+            &json!({"path": "img.png"}),
+            false,
+            None,
+            0,
+            "cb",
+            false,
+        );
+        obs_b.images = 1;
+        engine
+            .ingest(
+                &Message::Exchange {
+                    endpoint: client_a.endpoint.to_string(),
+                    model: client_a.model.clone(),
+                    items: vec![
+                        json!({
+                            "role": "assistant",
+                            "content": "reading both files",
+                            "reasoning_content": "hidden-a-thought",
+                            "tool_calls": [
+                                {"id": "ca", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.rs\"}"}},
+                                {"id": "cb", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"img.png\"}"}}
+                            ]
+                        }),
+                        json!({"role": "tool", "tool_call_id": "ca", "content": "fn alpha() {}"}),
+                        json!({"role": "tool", "tool_call_id": "cb", "content": "loaded image"}),
+                        json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}),
+                    ],
+                },
+                &[obs_a, obs_b],
+            )
+            .unwrap();
+        // Adjacent plain harness exchanges + empty reply nudge.
+        engine
+            .ingest(
+                &Message::Exchange {
+                    endpoint: client_a.endpoint.to_string(),
+                    model: client_a.model.clone(),
+                    items: vec![
+                        json!({"role": "user", "content": super::super::EMPTY_REPLY_NUDGE}),
+                    ],
+                },
+                &[],
+            )
+            .unwrap();
+        for block in [
+            "<workspace_instructions updated=\"true\">\nrule-a\n</workspace_instructions>",
+            "<project_memory updated=\"true\">\nmem-a\n</project_memory>",
+            "<team_updates>\nworker finished\n</team_updates>",
+            "<skill name=\"demo\">\nskill body\n</skill>",
+        ] {
+            engine
+                .ingest(
+                    &Message::Exchange {
+                        endpoint: client_a.endpoint.to_string(),
+                        model: client_a.model.clone(),
+                        items: vec![json!({"role": "user", "content": block})],
+                    },
+                    &[],
+                )
+                .unwrap();
+        }
+        // Adjacent tool exchange on A (should coalesce with any adjacent handoff).
+        engine
+            .ingest(
+                &Message::Exchange {
+                    endpoint: client_a.endpoint.to_string(),
+                    model: client_a.model.clone(),
+                    items: vec![
+                        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "exec", "arguments": "{\"command\":\"ls\"}"}}]}),
+                        json!({"role": "tool", "tool_call_id": "c2", "content": "src/main.rs"}),
+                    ],
+                },
+                &[],
+            )
+            .unwrap();
+        engine
+            .ingest(
+                &Message::Exchange {
+                    endpoint: client_a.endpoint.to_string(),
+                    model: client_a.model.clone(),
+                    items: vec![
+                        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "exec", "arguments": "{\"command\":\"pwd\"}"}}]}),
+                        json!({"role": "tool", "tool_call_id": "c3", "content": "/workspace"}),
+                    ],
+                },
+                &[],
+            )
+            .unwrap();
+        // Real user message must never merge into <turn_handoff>.
+        engine.ingest(&user("lanjut"), &[]).unwrap();
+        drop(engine);
+
+        // Project onto B (Responses).
+        let body_b = frame(&client_b, &tools);
+        let items_b = body_b["input"].as_array().unwrap();
+        let json_b = body_b["input"].to_string();
+        assert!(!json_b.contains("tool_calls"));
+        assert!(!json_b.contains("tool_call_id"));
+        assert!(!json_b.contains("reasoning_content"));
+        assert!(!json_b.contains("hidden-a-thought"));
+        assert!(!json_b.contains(super::super::EMPTY_REPLY_NUDGE));
+        assert!(json_b.contains("fn alpha() {}"));
+        assert!(json_b.contains("loaded image"));
+        assert!(json_b.contains("input_image"));
+        assert!(json_b.contains("data:image/png;base64,AAAA"));
+        assert!(json_b.contains("rule-a"));
+        assert!(json_b.contains("mem-a"));
+        assert!(json_b.contains("worker finished"));
+        assert!(json_b.contains("skill body"));
+        assert!(json_b.contains("src/main.rs"));
+        assert!(json_b.contains("/workspace"));
+
+        // Skill block keeps explicit message type for Responses remote compaction.
+        assert!(items_b.iter().any(|item| {
+            item["type"] == "message"
+                && item["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("<skill name=\"demo\">"))
+        }));
+
+        // The two adjacent exec exchanges coalesced into a single <turn_handoff>;
+        // the earlier a.rs handoff stays separate across the image and harness blocks.
+        let handoff_items: Vec<_> = items_b
+            .iter()
+            .filter(|item| {
+                item["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("<turn_handoff>\n"))
+            })
+            .collect();
+        assert_eq!(handoff_items.len(), 2, "{items_b:?}");
+        assert!(
+            handoff_items[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("fn alpha() {}")
+        );
+        let merged = handoff_items[1]["content"].as_str().unwrap();
+        assert!(merged.contains("src/main.rs") && merged.contains("/workspace"));
+        assert!(!merged.contains("lanjut"));
+        assert_eq!(items_b.last().unwrap()["content"], "lanjut");
+
+        // Now add a Responses exchange on B with reasoning + roleless message commentary +
+        // explicit assistant output_text + function_call + image.
+        tools
+            .context
+            .borrow_mut()
+            .ingest(
+                &Message::Exchange {
+                    endpoint: client_b.endpoint.to_string(),
+                    model: client_b.model.clone(),
+                    items: vec![
+                        json!({"type": "reasoning", "encrypted_content": "opaque-b"}),
+                        json!({"type": "message", "content": [{"type": "output_text", "text": "b roleless commentary"}]}),
+                        json!({"role": "assistant", "content": [{"type": "output_text", "text": "b commentary"}]}),
+                        json!({"type": "function_call", "call_id": "rb", "name": "read", "arguments": "{\"path\":\"b.rs\"}"}),
+                        json!({"type": "function_call_output", "call_id": "rb", "output": "fn beta() {}"}),
+                        json!({"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,BBBB"}]}),
+                    ],
+                },
+                &[],
+            )
+            .unwrap();
+
+        // Round-trip back to A: A's own wire items remain native and B's are portable.
+        let body_a = frame(&client_a, &tools);
+        let json_a = body_a["messages"].to_string();
+        assert!(json_a.contains(r#""tool_calls""#));
+        assert!(json_a.contains("hidden-a-thought"));
+        assert!(!json_a.contains("opaque-b"));
+        assert!(!json_a.contains("function_call_output"));
+        assert!(json_a.contains("b roleless commentary"));
+        assert!(json_a.contains("b commentary"));
+        assert!(json_a.contains("fn beta() {}"));
+        assert!(json_a.contains("data:image/png;base64,BBBB"));
+        assert!(
+            body_a["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|part| part["type"] == "image_url"
+                    && part["image_url"]["url"] == "data:image/png;base64,BBBB")
+        );
+    }
+
+    #[test]
+    fn project_for_compaction_includes_foreign_exchanges_on_overflow() {
+        let (mut client_a, tools, _dir) = fixture();
+        client_a.model = "model-a".into();
+        let mut client_b = client_a.clone();
+        client_b.model = "model-b".into();
+        client_b.settings.context_window = std::num::NonZeroU64::new(2_000);
+        let literal_user_handoff = "<turn_handoff>\nuser literal note\n</turn_handoff>";
+        {
+            let mut engine = tools.context.borrow_mut();
+            engine
+                .ingest(&user(&"long initial prompt ".repeat(400)), &[])
+                .unwrap();
+            engine
+                .ingest(
+                    &Message::Exchange {
+                        endpoint: client_a.endpoint.to_string(),
+                        model: client_a.model.clone(),
+                        items: vec![
+                            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"big.txt\"}"}}]}),
+                            json!({"role": "tool", "tool_call_id": "c1", "content": format!("BIG-SENTINEL {}", "data ".repeat(120))}),
+                        ],
+                    },
+                    &[],
+                )
+                .unwrap();
+            engine.ingest(&user(literal_user_handoff), &[]).unwrap();
+        }
+        let mut body = client_b.request(&tools).unwrap();
+        tools
+            .context
+            .borrow_mut()
+            .project_for_compaction(&client_b, &tools, &mut body)
+            .unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let rendered = body["messages"].to_string();
+        assert!(!rendered.contains("tool_calls"), "{rendered}");
+        assert!(rendered.contains("BIG-SENTINEL"), "{rendered}");
+        assert!(rendered.contains("<turn_handoff>"), "{rendered}");
+        // Literal user message shaped like <turn_handoff> must stay separate from the foreign handoff.
+        assert_eq!(messages.last().unwrap()["content"], literal_user_handoff);
+        assert!(
+            messages.iter().any(|m| m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("BIG-SENTINEL") && !s.contains("user literal note"))),
+            "{messages:?}"
+        );
     }
 }

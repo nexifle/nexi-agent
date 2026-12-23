@@ -263,6 +263,9 @@ fn is_non_user_carryover(item: &Value) -> bool {
     {
         return true;
     }
+    if content.starts_with("<turn_handoff>\n") && content.ends_with("\n</turn_handoff>") {
+        return true;
+    }
     let state = super::tools::STATE_TAG;
     if content.starts_with(&format!("<{state} ")) && content.ends_with(&format!("\n</{state}>")) {
         return true;
@@ -458,12 +461,14 @@ mod tests {
         let guide_update =
             "<workspace_instructions updated=\"true\">\nNew rule\n</workspace_instructions>";
         let inline_mention = "Why did <team_updates> appear in the transcript?";
+        let inline_handoff = "What does <turn_handoff> mean in logs?";
         let history = [
             user("first real prompt"),
             user("<team_updates>\nFrom supervisor/worker · done\n</team_updates>"),
             user(
                 "<skill_catalog_update>\n{\"added\":[\"a\"],\"removed\":[]}\n</skill_catalog_update>",
             ),
+            user("<turn_handoff>\nTool result:\nprior output\n</turn_handoff>"),
             user(
                 "<workspace_state kind=\"checkpoint\" through=\"event:5\">\n[]\n</workspace_state>",
             ),
@@ -479,6 +484,7 @@ mod tests {
             // Mid-session AGENTS.md update and ordinary text mentioning a tag stay kept.
             user(guide_update),
             user(inline_mention),
+            user(inline_handoff),
         ];
         assert_eq!(
             retain(history.into_iter(), RETAINED_TOKENS),
@@ -487,6 +493,7 @@ mod tests {
                 user("why is this broken?"),
                 user(guide_update),
                 user(inline_mention),
+                user(inline_handoff),
             ]
         );
     }
