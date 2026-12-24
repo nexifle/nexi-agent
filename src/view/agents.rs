@@ -264,6 +264,7 @@ fn draw_snapshot_selected(
     }
     if rows < 7 || cols < 20 {
         p.roster = RosterLayout::default();
+        p.roster_drag = None;
         put(2, 2, BASE, "Resize to view agents");
         put(rows, 2, MUTED, "Esc back");
         return panel;
@@ -276,20 +277,66 @@ fn draw_snapshot_selected(
     } else {
         (rows / 4).min(count).min(rows - 6)
     };
+    let bottom = rows - 2;
     let selected_pos = order
         .iter()
         .position(|&(id, _)| id == p.selected)
         .unwrap_or(0);
-    let start = selected_pos
-        .saturating_sub(list_rows / 2)
-        .min(count.saturating_sub(list_rows));
+    let max_start = count.saturating_sub(list_rows);
+    if p.roster_selected_seen.is_none() {
+        p.roster_start = selected_pos.saturating_sub(list_rows / 2).min(max_start);
+        p.roster_manual = false;
+    } else {
+        p.roster_start = p.roster_start.min(max_start);
+        if !p.roster_manual || p.roster_selected_seen != Some(p.selected) {
+            if list_rows > 0 {
+                if selected_pos < p.roster_start {
+                    p.roster_start = selected_pos;
+                } else if selected_pos >= p.roster_start + list_rows {
+                    p.roster_start = selected_pos + 1 - list_rows;
+                }
+            }
+            p.roster_start = p.roster_start.min(max_start);
+        }
+    }
+    p.roster_selected_seen = Some(p.selected);
+    let start = p.roster_start;
+    let bottom_row = if wide { bottom } else { 2 + list_rows };
+    let track_rows = if wide {
+        bottom.saturating_sub(2)
+    } else {
+        list_rows
+    };
+    let overflows = count > list_rows && list_rows > 0 && track_rows > 0;
+    let scrollbar_col = if overflows {
+        if wide { left + 2 } else { cols }
+    } else {
+        0
+    };
+    let (thumb_start, thumb_len) = if overflows {
+        let size = (track_rows * list_rows / count).max(1).min(track_rows);
+        let travel = track_rows - size;
+        let top = if travel == 0 {
+            0
+        } else {
+            (travel * start + max_start / 2) / max_start
+        };
+        (top, size)
+    } else {
+        (0, 0)
+    };
     p.roster = RosterLayout {
         left,
         stride,
         list_rows,
         start,
+        count,
+        bottom_row,
+        scrollbar_col,
+        track_rows,
+        thumb_start,
+        thumb_len,
     };
-    let bottom = rows - 2;
     put(2, 2, MUTED, &"─".repeat(width));
     if count == 0 {
         put(3, 2, "\x1b[1m", "No agents yet");
@@ -340,7 +387,12 @@ fn draw_snapshot_selected(
     if let Some(a) = selected_agent {
         let (top, x) = if wide {
             for row in 3..=bottom {
-                put(row, left + 2, MUTED, "│");
+                let track_idx = row - 3;
+                if overflows && track_idx >= thumb_start && track_idx < thumb_start + thumb_len {
+                    put(row, left + 2, ACCENT, "┃");
+                } else {
+                    put(row, left + 2, MUTED, "│");
+                }
             }
             (3, left + 4)
         } else {
@@ -488,6 +540,16 @@ fn draw_snapshot_selected(
             "Esc ↑↓ m msg x stop"
         };
         put(rows, 2, BASE, hints);
+    }
+    if overflows && !wide {
+        for track_idx in 0..track_rows {
+            let glyph = if track_idx >= thumb_start && track_idx < thumb_start + thumb_len {
+                "\x1b[33m┃\x1b[0m"
+            } else {
+                "\x1b[2m│\x1b[0m"
+            };
+            write!(frame, "\x1b[{};{cols}H{glyph}", 3 + track_idx).unwrap();
+        }
     }
     panel
 }
@@ -1711,6 +1773,238 @@ mod tests {
         assert!(inspector_copy.contains("sub-line-1"), "{inspector_copy:?}");
         assert!(inspector_copy.contains("sub-line-2"), "{inspector_copy:?}");
         assert!(!inspector_copy.contains("done"), "{inspector_copy:?}");
+        team.close();
+    }
+
+    #[test]
+    fn roster_scrolls_independently_with_wheel_scrollbar_and_keyboard() {
+        use crate::{
+            config::Provider,
+            llm::{Llm, tools::Tools},
+            storage::SessionDir,
+            team::Team,
+        };
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::pending(temp.path(), chrono::Local::now().date_naive());
+        let mut entries = vec![json!({
+            "name": "supervisor",
+            "parent": null,
+            "status": "Running",
+            "log": [],
+            "inbox": [],
+            "draft": ""
+        })];
+        for i in 1..=20 {
+            let log: Vec<String> = if i == 1 {
+                (1..=30).map(|n| format!("line {n}")).collect()
+            } else {
+                vec![format!("Result · worker {i}")]
+            };
+            entries.push(json!({
+                "name": format!("w{i:02}"),
+                "parent": 0,
+                "status": "Idle",
+                "log": log,
+                "inbox": [],
+                "draft": ""
+            }));
+        }
+        std::fs::write(
+            dir.writable_path().unwrap().join("agents.json"),
+            serde_json::Value::Array(entries).to_string(),
+        )
+        .unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "api": "responses",
+            "base_url": "http://127.0.0.1:1/v1",
+            "models": ["test"]
+        }))
+        .unwrap();
+        let team = Team::new(Llm::new(&provider, "test").unwrap(), temp.path().into());
+        team.attach(&dir, &mut Tools::new(temp.path()).unwrap())
+            .unwrap();
+
+        let mut chat = Chat::default();
+        chat.team = Some(team.clone());
+        chat.input(b"/agents\r");
+        let mut renderer = Renderer::default();
+
+        // Wide layout: 100x20 -> left = 33, stride = 2, list_rows = 8, max_start = 12,
+        // scrollbar_col = 35 (left + 2), track_rows = 16.
+        let wide = (100, 20);
+        let initial = renderer.render(&mut chat, wide).to_owned();
+        let roster = chat.panel.as_ref().unwrap().roster;
+        assert_eq!(roster.left, 33);
+        assert_eq!(roster.stride, 2);
+        assert_eq!(roster.list_rows, 8);
+        assert_eq!(roster.count, 20);
+        assert_eq!(roster.start, 0);
+        assert_eq!(roster.max_start(), 12);
+        assert_eq!(roster.scrollbar_col, 35);
+        assert_eq!(roster.track_rows, 16);
+        assert_eq!(roster.thumb_start, 0);
+        assert!(roster.thumb_len > 0 && roster.thumb_len < roster.track_rows);
+        assert!(
+            initial.contains(&format!("\x1b[3;35H{ACCENT}┃{RESET}")),
+            "{initial:?}"
+        );
+        assert!(
+            initial.contains(&format!("\x1b[18;35H{MUTED}│{RESET}")),
+            "{initial:?}"
+        );
+        let initial_plain = crate::team::strip_ansi(&initial);
+        assert!(initial_plain.contains("w01") && !initial_plain.contains("w20"));
+
+        // Wheel down over roster moves start by 1 per notch without changing selected or log offset.
+        for expected in 1..=3 {
+            chat.input(b"\x1b[<65;10;5M");
+            let frame = renderer.render(&mut chat, wide);
+            let p = chat.panel.as_ref().unwrap();
+            assert_eq!(p.roster.start, expected);
+            assert_eq!(p.roster_start, expected);
+            assert!(p.roster_manual);
+            assert_eq!(p.selected, 1);
+            assert_eq!(p.offset, 0);
+            assert!(!frame.is_empty());
+        }
+        // Clamp at 0 when scrolling up past the top, and no-op render at bound.
+        for _ in 0..5 {
+            chat.input(b"\x1b[<64;10;5M");
+            renderer.render(&mut chat, wide);
+        }
+        assert_eq!(chat.panel.as_ref().unwrap().roster.start, 0);
+        chat.input(b"\x1b[<64;10;5M");
+        assert!(renderer.render(&mut chat, wide).is_empty());
+
+        // Clamp at max_start when scrolling down past the bottom, and no-op render at bound.
+        for _ in 0..20 {
+            chat.input(b"\x1b[<65;10;5M");
+            renderer.render(&mut chat, wide);
+        }
+        let at_bottom = renderer.render(&mut chat, wide);
+        assert!(at_bottom.is_empty());
+        let p = chat.panel.as_ref().unwrap();
+        assert_eq!(p.roster.start, 12);
+        assert_eq!(p.selected, 1);
+        assert_eq!(p.offset, 0);
+        let bottom_frame = {
+            let mut tmp_r = Renderer::default();
+            tmp_r.render(&mut chat, wide).to_owned()
+        };
+        assert!(
+            bottom_frame.contains(&format!("\x1b[18;35H{ACCENT}┃{RESET}")),
+            "{bottom_frame:?}"
+        );
+        let bottom_plain = crate::team::strip_ansi(&bottom_frame);
+        assert!(bottom_plain.contains("w20") && bottom_plain.contains("w13"));
+
+        // Clicking a visible agent in the scrolled roster selects it without jumping roster_start.
+        chat.input(b"\x1b[<0;10;3M\x1b[<0;10;3m");
+        renderer.render(&mut chat, wide);
+        let p = chat.panel.as_ref().unwrap();
+        assert_eq!(p.selected, 13);
+        assert_eq!(p.roster.start, 12);
+        assert!(!p.roster_manual);
+
+        // Scroll away manually to the top while agent 13 stays selected, then press j to re-follow.
+        for _ in 0..12 {
+            chat.input(b"\x1b[<64;10;5M");
+            renderer.render(&mut chat, wide);
+        }
+        assert_eq!(chat.panel.as_ref().unwrap().roster.start, 0);
+        assert_eq!(chat.panel.as_ref().unwrap().selected, 13);
+        assert!(chat.panel.as_ref().unwrap().roster_manual);
+        chat.input(b"j");
+        renderer.render(&mut chat, wide);
+        let p = chat.panel.as_ref().unwrap();
+        assert_eq!(p.selected, 14);
+        assert!(!p.roster_manual);
+        assert!(
+            p.roster.start <= 13 && 13 < p.roster.start + p.roster.list_rows,
+            "selected index 13 not revealed in {}..{}",
+            p.roster.start,
+            p.roster.start + p.roster.list_rows
+        );
+
+        // Clicking and dragging the scrollbar jumps/scrubs without triggering text selection.
+        chat.input(b"\x1b[<0;35;3M\x1b[<32;35;18M\x1b[<0;35;18m");
+        renderer.render(&mut chat, wide);
+        let p = chat.panel.as_ref().unwrap();
+        assert_eq!(p.roster.start, 12);
+        assert!(p.roster_drag.is_none());
+        assert!(renderer.selection.is_none());
+        chat.input(b"\x1b[<0;35;3M\x1b[<0;35;3m");
+        renderer.render(&mut chat, wide);
+        assert_eq!(chat.panel.as_ref().unwrap().roster.start, 0);
+        assert!(renderer.selection.is_none());
+
+        // Dragging from inside the thumb scrubs back to the bottom.
+        chat.input(b"\x1b[<0;35;3M\x1b[<32;35;18M\x1b[<0;35;18m");
+        renderer.render(&mut chat, wide);
+        assert_eq!(chat.panel.as_ref().unwrap().roster.start, 12);
+
+        // Wheel over the right-hand detail pane scrolls the detail log without moving roster.start
+        // and without clearing the screen.
+        chat.input(b"\x1b[<0;10;3M\x1b[<0;10;3m");
+        // Select agent 1 via keyboard Home/Up so we have the 30-line log.
+        for _ in 0..20 {
+            chat.input(b"k");
+        }
+        renderer.render(&mut chat, wide);
+        assert_eq!(chat.panel.as_ref().unwrap().selected, 1);
+        let before_roster = chat.panel.as_ref().unwrap().roster.start;
+        chat.input(b"\x1b[<64;80;5M");
+        let detail_update = renderer.render(&mut chat, wide);
+        assert!(!detail_update.contains("\x1b[2J"), "detail scroll cleared");
+        let p = chat.panel.as_ref().unwrap();
+        assert!(p.offset > 0);
+        assert_eq!(p.roster.start, before_roster);
+
+        // Narrow layout: 50x15 -> left = 48, stride = 1, list_rows = 3, scrollbar_col = 50 (cols).
+        let narrow = (50, 15);
+        let narrow_frame = renderer.render(&mut chat, narrow).to_owned();
+        let nr = chat.panel.as_ref().unwrap().roster;
+        assert_eq!(nr.left, 48);
+        assert_eq!(nr.stride, 1);
+        assert_eq!(nr.list_rows, 3);
+        assert_eq!(nr.bottom_row, 5);
+        assert_eq!(nr.scrollbar_col, 50);
+        assert_eq!(nr.track_rows, 3);
+        assert!(
+            narrow_frame.contains("\x1b[3;50H\x1b[33m┃\x1b[0m"),
+            "{narrow_frame:?}"
+        );
+        assert!(
+            narrow_frame.contains("\x1b[5;50H\x1b[2m│\x1b[0m"),
+            "{narrow_frame:?}"
+        );
+
+        // Wheel over narrow roster (1-based row 3) scrolls roster without changing log offset.
+        let prev_offset = chat.panel.as_ref().unwrap().offset;
+        let prev_start = chat.panel.as_ref().unwrap().roster.start;
+        chat.input(b"\x1b[<65;10;3M");
+        renderer.render(&mut chat, narrow);
+        assert_eq!(chat.panel.as_ref().unwrap().roster.start, prev_start + 1);
+        assert_eq!(chat.panel.as_ref().unwrap().offset, prev_offset);
+
+        // Wheel below narrow roster (1-based row 10) scrolls the detail log, not roster.
+        let start_before_detail = chat.panel.as_ref().unwrap().roster.start;
+        chat.input(b"\x1b[<65;10;10M");
+        renderer.render(&mut chat, narrow);
+        assert_eq!(
+            chat.panel.as_ref().unwrap().roster.start,
+            start_before_detail
+        );
+        assert!(chat.panel.as_ref().unwrap().offset < prev_offset);
+
+        // Clicking below narrow roster (1-based row 10) is not swallowed by roster selection.
+        let selected_before = chat.panel.as_ref().unwrap().selected;
+        chat.input(b"\x1b[<0;10;10M\x1b[<0;10;10m");
+        renderer.render(&mut chat, narrow);
+        assert_eq!(chat.panel.as_ref().unwrap().selected, selected_before);
+
         team.close();
     }
 }

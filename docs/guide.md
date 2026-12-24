@@ -228,7 +228,7 @@ Only `supervisor` and its subagents can create subagents. Open **/agents** to mo
 
 | Key | Action |
 | --- | --- |
-| ↑ / ↓ or j / k | Select an agent (or click a roster row) |
+| ↑ / ↓ or j / k | Select an agent (or click a roster row; scroll the roster with the mouse wheel or scrollbar) |
 | PgUp / PgDn, Home / End | Scroll the log or jump to its beginning or end |
 | m or Enter | Message the selected agent, including an idle one; failed and stopped agents reject the message |
 | Enter / Ctrl+J | Send the draft or insert a newline |

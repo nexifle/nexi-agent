@@ -16,6 +16,48 @@ pub(crate) struct RosterLayout {
     pub(crate) stride: usize,
     pub(crate) list_rows: usize,
     pub(crate) start: usize,
+    pub(crate) count: usize,
+    /// Exclusive 0-based screen row where the roster region ends.
+    pub(crate) bottom_row: usize,
+    /// 1-based column of the roster scrollbar when overflowing, or 0.
+    pub(crate) scrollbar_col: usize,
+    /// Number of terminal rows spanned by the scrollbar track (starting at 0-based row 2).
+    pub(crate) track_rows: usize,
+    /// Thumb start and length within `0..track_rows`.
+    pub(crate) thumb_start: usize,
+    pub(crate) thumb_len: usize,
+}
+
+impl RosterLayout {
+    pub(crate) fn max_start(&self) -> usize {
+        self.count.saturating_sub(self.list_rows)
+    }
+
+    pub(crate) fn contains_wheel(&self, col: usize, row: usize) -> bool {
+        self.stride > 0
+            && self.list_rows > 0
+            && row >= 2
+            && row < self.bottom_row
+            && col <= self.left + 2
+    }
+
+    pub(crate) fn hit_scrollbar(&self, col: usize, row: usize) -> Option<usize> {
+        (self.scrollbar_col > 0
+            && self.track_rows > 0
+            && col == self.scrollbar_col
+            && row >= 2
+            && row < 2 + self.track_rows)
+            .then(|| row - 2)
+    }
+
+    pub(crate) fn scroll_target(&self, track_row: usize, grab: usize) -> usize {
+        let max = self.max_start();
+        let travel = self.track_rows.saturating_sub(self.thumb_len);
+        if max == 0 || travel == 0 {
+            return 0;
+        }
+        (track_row.saturating_sub(grab).min(travel) * max + travel / 2) / travel
+    }
 }
 
 pub(crate) fn resolve_selected(selected: usize, order: &[(usize, usize)]) -> usize {
@@ -35,6 +77,10 @@ pub struct Panel {
     pub cursor: usize,
     pub error: String,
     pub(crate) roster: RosterLayout,
+    pub(crate) roster_start: usize,
+    pub(crate) roster_manual: bool,
+    pub(crate) roster_selected_seen: Option<usize>,
+    pub(crate) roster_drag: Option<usize>,
     pub(crate) transcript_key: Option<ExecKey>,
     pub(crate) transcript_copy: bool,
     pub(crate) transcript_scroll: Vec<Scroll>,
@@ -86,6 +132,8 @@ impl Panel {
         self.transcript_scroll.clear();
     }
     fn move_selection(&mut self, delta: isize, order: &[(usize, usize)]) {
+        self.roster_manual = false;
+        self.roster_drag = None;
         if order.is_empty() {
             self.selected = 1;
             self.offset = 0;
@@ -126,6 +174,8 @@ impl Panel {
                     let order = tree_order(&agents);
                     self.move_selection(n, &order);
                 } else {
+                    self.roster_manual = false;
+                    self.roster_drag = None;
                     let prev = self.selected;
                     self.selected = if self.selected == 0 || self.selected > count {
                         1
@@ -175,6 +225,10 @@ impl Chat {
             cursor: 0,
             error: String::new(),
             roster: RosterLayout::default(),
+            roster_start: 0,
+            roster_manual: false,
+            roster_selected_seen: None,
+            roster_drag: None,
             transcript_key: None,
             transcript_copy: false,
             transcript_scroll: Vec::new(),
@@ -203,6 +257,7 @@ impl Chat {
     pub(super) fn panel_escape(&mut self) {
         self.selection_events.push(SelectionEvent::Clear);
         let Some(p) = &mut self.panel else { return };
+        p.roster_drag = None;
         if p.mode != Mode::Browse {
             p.mode = Mode::Browse;
             p.text.clear();
@@ -216,6 +271,19 @@ impl Chat {
         let Some(p) = &mut self.panel else { return };
         p.sync_team(self.team.as_ref());
         match action {
+            Some(Scroll::Wheel { col, row, delta }) if p.roster.contains_wheel(col, row) => {
+                let max = p.roster.max_start();
+                if max > 0 {
+                    let next = p
+                        .roster_start
+                        .min(max)
+                        .saturating_add_signed(delta.signum())
+                        .min(max);
+                    p.roster_start = next;
+                    p.roster.start = next;
+                    p.roster_manual = true;
+                }
+            }
             Some(event @ Scroll::Wheel { .. }) if p.mode == Mode::Browse => {
                 p.transcript_scroll.push(event);
             }
@@ -224,13 +292,34 @@ impl Chat {
                 col,
                 row,
                 ctrl: false,
+            }) if let Some(track_row) = p.roster.hit_scrollbar(col, row) => {
+                self.selection_events.push(SelectionEvent::Clear);
+                let in_thumb = track_row >= p.roster.thumb_start
+                    && track_row < p.roster.thumb_start + p.roster.thumb_len;
+                if in_thumb {
+                    p.roster_drag = Some(track_row - p.roster.thumb_start);
+                } else {
+                    let grab = p.roster.thumb_len / 2;
+                    let next = p.roster.scroll_target(track_row, grab);
+                    p.roster_start = next;
+                    p.roster.start = next;
+                    p.roster_manual = true;
+                    p.roster_drag = Some(grab);
+                }
+            }
+            Some(Scroll::Press {
+                col,
+                row,
+                ctrl: false,
             }) if p.mode == Mode::Browse
                 && p.roster.stride > 0
                 && p.roster.list_rows > 0
                 && row >= 2
+                && row < p.roster.bottom_row
                 && (2..=p.roster.left).contains(&col) =>
             {
                 self.selection_events.push(SelectionEvent::Clear);
+                p.roster_drag = None;
                 let visual = (row - 2) / p.roster.stride;
                 if visual < p.roster.list_rows
                     && let Some(team) = &self.team
@@ -243,11 +332,13 @@ impl Chat {
                         .checked_add(visual)
                         .and_then(|i| order.get(i))
                         && slot_id > 0
-                        && slot_id != p.selected
                     {
-                        p.selected = slot_id;
-                        p.offset = 0;
-                        p.reset_transcript_input();
+                        p.roster_manual = false;
+                        if slot_id != p.selected {
+                            p.selected = slot_id;
+                            p.offset = 0;
+                            p.reset_transcript_input();
+                        }
                     }
                 }
             }
@@ -258,16 +349,24 @@ impl Chat {
                     ctrl: false,
                 },
             ) => {
+                p.roster_drag = None;
                 if p.mode == Mode::Browse {
                     p.transcript_scroll.push(event);
                 }
                 self.selection_events
                     .push(SelectionEvent::Press { col, row });
             }
+            Some(Scroll::Drag { row, .. }) if let Some(grab) = p.roster_drag => {
+                let next = p.roster.scroll_target(row.saturating_sub(2), grab);
+                p.roster_start = next;
+                p.roster.start = next;
+                p.roster_manual = true;
+            }
             Some(Scroll::Drag { col, row }) => {
                 self.selection_events
                     .push(SelectionEvent::Drag { col, row });
             }
+            Some(Scroll::Release { .. }) if p.roster_drag.take().is_some() => {}
             Some(Scroll::Release { col, row }) => {
                 self.selection_events
                     .push(SelectionEvent::Release { col, row });
@@ -366,6 +465,7 @@ impl Chat {
                     {
                         p.flush_transcript_scroll();
                         p.reset_transcript_input();
+                        p.roster_drag = None;
                         p.mode = if key == b'x' {
                             Mode::Stop
                         } else {
@@ -399,6 +499,10 @@ mod tests {
             cursor: 0,
             error: String::new(),
             roster: RosterLayout::default(),
+            roster_start: 0,
+            roster_manual: false,
+            roster_selected_seen: None,
+            roster_drag: None,
             transcript_key: None,
             transcript_copy: false,
             transcript_scroll: Vec::new(),
