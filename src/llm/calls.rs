@@ -1869,7 +1869,7 @@ mod tests {
     #[test]
     fn parallel_reads_mix_workspace_and_external_files() {
         let ws = tempfile::tempdir().unwrap();
-        let sess = tempfile::tempdir().unwrap();
+        let sess = crate::llm::tools::external_tempdir();
         let agents = sess.path().join("agents");
         std::fs::create_dir(&agents).unwrap();
         std::fs::write(ws.path().join("note.txt"), "workspace body\n").unwrap();

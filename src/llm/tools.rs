@@ -643,7 +643,7 @@ impl Tools {
             "## Workspace\n",
             "Use the launch directory in the initial context as the workspace root for read, write, edit and exec. ",
             "Relative paths resolve from this root. Read accepts any accessible regular file, including absolute paths, .. and links. ",
-            "Keep write, edit and exec cwd inside the workspace without links or parent components. Each exec starts here unless you specify cwd.\n",
+            "Keep write and edit inside the workspace or /tmp, and exec cwd inside the workspace, without links or parent components. Each exec starts here unless you specify cwd.\n",
             "Use exec with background=true for long-running work (or foreground when you need the result immediately). A running command is not a successful result. ",
             "If the user moves a command to the background, keep its command_id; do not restart it. ",
             "After starting one, continue independent work or end your turn noting it is still running; completion notifies you even when idle—do not poll with list_commands, command_output, or sleep. ",
@@ -1653,13 +1653,35 @@ impl ReadSource for PreparedRead {
     }
 }
 
+fn tmp_root() -> Option<PathBuf> {
+    Path::new("/tmp").canonicalize().ok()
+}
+
+// Reject links in every path component, including dangling links on create.
+fn resolve_under(base: &Path, relative: &Path) -> io::Result<PathBuf> {
+    let mut file = base.to_path_buf();
+    for part in relative.components() {
+        match part {
+            Component::CurDir => continue,
+            Component::Normal(name) => file.push(name),
+            _ => return Err(io::ErrorKind::PermissionDenied.into()),
+        }
+        match file.symlink_metadata() {
+            Ok(m) if m.is_symlink() || (!m.is_dir() && (!m.is_file() || m.nlink() != 1)) => {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(file)
+}
+
 #[derive(Clone)]
 struct Workspace(PathBuf);
 
 impl Workspace {
-    // Reject links in every path component, including dangling links on create.
-    fn resolve(&self, path: &str) -> io::Result<PathBuf> {
-        let mut file = self.0.clone();
+    pub(super) fn resolve_workspace(&self, path: &str) -> io::Result<PathBuf> {
         let path = Path::new(path);
         let relative = if path.is_absolute() {
             path.strip_prefix(&self.0)
@@ -1667,21 +1689,29 @@ impl Workspace {
         } else {
             path
         };
-        for part in relative.components() {
-            match part {
-                Component::CurDir => continue,
-                Component::Normal(name) => file.push(name),
-                _ => return Err(io::ErrorKind::PermissionDenied.into()),
+        resolve_under(&self.0, relative)
+    }
+
+    fn resolve_with_root(&self, path: &str) -> io::Result<(PathBuf, PathBuf)> {
+        let path = Path::new(path);
+        if path.is_absolute() {
+            if let Ok(relative) = path.strip_prefix(&self.0) {
+                return Ok((self.0.clone(), resolve_under(&self.0, relative)?));
             }
-            match file.symlink_metadata() {
-                Ok(m) if m.is_symlink() || (!m.is_dir() && (!m.is_file() || m.nlink() != 1)) => {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
+            if let Some(tmp) = tmp_root()
+                && let Ok(relative) = path
+                    .strip_prefix("/tmp")
+                    .or_else(|_| path.strip_prefix(&tmp))
+            {
+                return Ok((tmp.clone(), resolve_under(&tmp, relative)?));
             }
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(file)
+        Ok((self.0.clone(), resolve_under(&self.0, path)?))
+    }
+
+    fn resolve(&self, path: &str) -> io::Result<PathBuf> {
+        self.resolve_with_root(path).map(|(_, file)| file)
     }
 
     // Nexi writers sharing this workspace coordinate through the directory inode.
@@ -1693,10 +1723,12 @@ impl Workspace {
     ) -> Result<FileVersion, ApplyError> {
         let lock = File::open(&self.0).map_err(|_| ApplyError::Io)?;
         lock.lock().map_err(|_| ApplyError::Io)?;
-        let file = self.resolve(path).map_err(|_| ApplyError::UnsafePath)?;
+        let (root, file) = self
+            .resolve_with_root(path)
+            .map_err(|_| ApplyError::UnsafePath)?;
         let parent = file
             .parent()
-            .filter(|_| file != self.0)
+            .filter(|_| file != root)
             .ok_or(ApplyError::UnsafePath)?;
         if expected.is_none() {
             fs::create_dir_all(parent).map_err(|_| ApplyError::Io)?;
@@ -1860,6 +1892,16 @@ impl EditSink for Workspace {
     ) -> Result<FileVersion, ApplyError> {
         self.commit(path, Some((expected, before)), after)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn external_tempdir() -> tempfile::TempDir {
+    let exe = std::env::current_exe().expect("test executable path");
+    let parent = exe.parent().expect("test executable parent");
+    tempfile::Builder::new()
+        .prefix("nexi-ext-")
+        .tempdir_in(parent)
+        .expect("create external tempdir")
 }
 
 #[cfg(test)]
@@ -2031,6 +2073,9 @@ mod tests {
             "Never declare a task done while subagents or background commands are still running"
         ));
         assert!(base.contains("do not acknowledge or narrate them"));
+        assert!(base.contains(
+            "Keep write and edit inside the workspace or /tmp, and exec cwd inside the workspace, without links or parent components."
+        ));
         assert!(base.contains("<workspace_instructions>"));
         assert!(base.contains("<workspace_state>"));
         assert!(base.contains("<team_updates>"));
@@ -2163,7 +2208,7 @@ models = ["m"]
 
     #[test]
     fn reads_follow_absolute_relative_and_linked_paths() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = external_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let tools = Tools::new(&root).unwrap();
         fs::write(root.join("README.md"), "project").unwrap();
@@ -2395,8 +2440,8 @@ models = ["m"]
 
     #[test]
     fn unsafe_paths_and_invalid_calls() {
-        let dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
+        let dir = external_tempdir();
+        let other = external_tempdir();
         std::os::unix::fs::symlink(other.path(), dir.path().join("link")).unwrap();
         let tools = Tools::new(dir.path()).unwrap();
         let missing = other.path().join("missing");
@@ -2461,7 +2506,7 @@ models = ["m"]
     #[test]
     fn external_reads_allow_regular_files_without_granting_writes() {
         let ws_dir = tempfile::tempdir().unwrap();
-        let sess_base = tempfile::tempdir().unwrap();
+        let sess_base = external_tempdir();
         let real_home = sess_base.path().join("real-home");
         let link_home = sess_base.path().join("link-home");
         let real_session = real_home.join("session");
@@ -2616,6 +2661,203 @@ models = ["m"]
             "x",
             "exec",
             &json!({"cwd": real_agents, "command": "pwd"}).to_string(),
+        );
+        assert!(exec_out.is_error(), "{}", exec_out.content());
+    }
+
+    #[test]
+    fn tmp_directory_allows_read_write_and_edit_with_safety_checks() {
+        let ws_dir = external_tempdir();
+        let tmp_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let tools = Tools::new(ws_dir.path()).unwrap();
+
+        let nested = tmp_dir.path().join("nested/note.txt");
+        let write_out = tools.call(
+            "w1",
+            "write",
+            &json!({"path": nested, "content": "hello\nworld\n"}).to_string(),
+        );
+        assert!(!write_out.is_error(), "{}", write_out.content());
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "hello\nworld\n");
+
+        // Overwrite works in /tmp.
+        let overwrite_out = tools.call(
+            "w2",
+            "write",
+            &json!({"path": nested, "content": "alpha\nbeta\n"}).to_string(),
+        );
+        assert!(!overwrite_out.is_error(), "{}", overwrite_out.content());
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "alpha\nbeta\n");
+
+        // Read returns a Revision header for both direct and /tmp/./ paths.
+        let read_rev = |path: &str| {
+            let out = tools.call("r1", "read", &json!({"path": path}).to_string());
+            assert!(!out.is_error(), "{path}: {}", out.content());
+            out.content()
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("Revision: ")
+                .unwrap_or_else(|| panic!("expected Revision header for {path}: {}", out.content()))
+                .to_owned()
+        };
+        let rev = read_rev(nested.to_str().unwrap());
+        let dotted = format!(
+            "/tmp/./{}",
+            nested.strip_prefix("/tmp").unwrap().to_string_lossy()
+        );
+        assert_eq!(read_rev(&dotted), rev);
+
+        // Edit succeeds using the revision, returns a fresh rev, and produces edit_diff.
+        let edited = tools.execute(
+            "e1",
+            "edit",
+            &json!({
+                "path": nested,
+                "rev": rev,
+                "edits": [{"op": "replace", "range": [1, 1], "text": "ALPHA"}]
+            })
+            .to_string(),
+            0,
+        );
+        assert!(!edited.output.is_error(), "{}", edited.output.content());
+        let parsed: serde_json::Value = serde_json::from_str(edited.output.content()).unwrap();
+        let next_rev = parsed["rev"].as_str().unwrap();
+        assert_ne!(next_rev, rev);
+        assert!(
+            edited
+                .edit_diff
+                .as_deref()
+                .is_some_and(|diff| diff.contains("-alpha") && diff.contains("+ALPHA")),
+            "{:?}",
+            edited.edit_diff
+        );
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "ALPHA\nbeta\n");
+
+        // Stale revision after external modification is rejected.
+        fs::write(&nested, "external\n").unwrap();
+        let stale_edit = tools.call(
+            "e2",
+            "edit",
+            &json!({
+                "path": nested,
+                "rev": next_rev,
+                "edits": [{"op": "replace", "range": [1, 1], "text": "stale"}]
+            })
+            .to_string(),
+        );
+        assert!(stale_edit.is_error(), "{}", stale_edit.content());
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "external\n");
+
+        // Reject writing or editing /tmp itself, /tmp/., and parent traversal.
+        let parent_escape = tmp_dir.path().join("nested/../escape.txt");
+        let root_escape = "/tmp/../nexi-should-not-exist";
+        for bad in [
+            "/tmp",
+            "/tmp/.",
+            parent_escape.to_str().unwrap(),
+            root_escape,
+        ] {
+            let w = tools.call(
+                "wb",
+                "write",
+                &json!({"path": bad, "content": "nope"}).to_string(),
+            );
+            assert!(w.is_error(), "expected write rejection for {bad}");
+            let e = tools.call(
+                "eb",
+                "edit",
+                &json!({
+                    "path": bad,
+                    "rev": next_rev,
+                    "edits": [{"op": "replace", "range": [1, 1], "text": "nope"}]
+                })
+                .to_string(),
+            );
+            assert!(e.is_error(), "expected edit rejection for {bad}");
+        }
+        assert!(!tmp_dir.path().join("escape.txt").exists());
+
+        // Reject symlinks (existing and dangling) for write/edit; read stays revision-less.
+        let outside = ws_dir.path().join("target.txt");
+        fs::write(&outside, "target\n").unwrap();
+        let symlink_file = tmp_dir.path().join("sym.txt");
+        std::os::unix::fs::symlink(&outside, &symlink_file).unwrap();
+        let dangling_link = tmp_dir.path().join("dangling.txt");
+        std::os::unix::fs::symlink(tmp_dir.path().join("missing.txt"), &dangling_link).unwrap();
+        let sym_read = tools.call("rs", "read", &json!({"path": symlink_file}).to_string());
+        assert!(!sym_read.is_error(), "{}", sym_read.content());
+        assert!(sym_read.content().contains("target"));
+        assert!(!sym_read.content().contains("Revision: "));
+        for link in [&symlink_file, &dangling_link] {
+            assert!(
+                tools
+                    .call(
+                        "wl",
+                        "write",
+                        &json!({"path": link, "content": "nope"}).to_string()
+                    )
+                    .is_error(),
+                "expected write rejection for symlink {link:?}"
+            );
+            assert!(
+                tools
+                    .call(
+                        "el",
+                        "edit",
+                        &json!({
+                            "path": link,
+                            "rev": next_rev,
+                            "edits": [{"op": "replace", "range": [1, 1], "text": "nope"}]
+                        })
+                        .to_string()
+                    )
+                    .is_error(),
+                "expected edit rejection for symlink {link:?}"
+            );
+        }
+        assert!(!tmp_dir.path().join("missing.txt").exists());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "target\n");
+
+        // Reject hard-linked files for write/edit; read stays revision-less.
+        let hard_src = tmp_dir.path().join("hard-a.txt");
+        let hard_dst = tmp_dir.path().join("hard-b.txt");
+        fs::write(&hard_src, "shared\n").unwrap();
+        fs::hard_link(&hard_src, &hard_dst).unwrap();
+        let hard_read = tools.call("rh", "read", &json!({"path": hard_src}).to_string());
+        assert!(!hard_read.is_error(), "{}", hard_read.content());
+        assert!(hard_read.content().contains("shared"));
+        assert!(!hard_read.content().contains("Revision: "));
+        assert!(
+            tools
+                .call(
+                    "wh",
+                    "write",
+                    &json!({"path": hard_src, "content": "nope"}).to_string()
+                )
+                .is_error()
+        );
+        assert!(
+            tools
+                .call(
+                    "eh",
+                    "edit",
+                    &json!({
+                        "path": hard_src,
+                        "rev": next_rev,
+                        "edits": [{"op": "replace", "range": [1, 1], "text": "nope"}]
+                    })
+                    .to_string()
+                )
+                .is_error()
+        );
+        assert_eq!(fs::read_to_string(&hard_src).unwrap(), "shared\n");
+
+        // exec cwd remains restricted to the workspace.
+        let exec_out = tools.call(
+            "x",
+            "exec",
+            &json!({"cwd": tmp_dir.path(), "command": "pwd"}).to_string(),
         );
         assert!(exec_out.is_error(), "{}", exec_out.content());
     }

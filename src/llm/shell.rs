@@ -254,7 +254,7 @@ impl Tools {
                     .context("Expected a non-empty command")?;
                 let cwd = arg::<String>(input, "cwd")?;
                 let directory = Workspace(self.root.clone())
-                    .resolve(cwd.as_deref().unwrap_or("."))
+                    .resolve_workspace(cwd.as_deref().unwrap_or("."))
                     .ok()
                     .filter(|path| path.is_dir())
                     .context("Use a directory inside the workspace")?;

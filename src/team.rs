@@ -6235,7 +6235,7 @@ thinking.support = "disabled"
 
         // With an attached SessionDir outside the workspace root.
         let f = Fixture::new(false);
-        let sess_tmp = tempfile::tempdir().unwrap();
+        let sess_tmp = crate::llm::tools::external_tempdir();
         let dir =
             crate::storage::SessionDir::pending(sess_tmp.path(), chrono::Local::now().date_naive());
         let mut root_tools = Tools::new(f._dir.path()).unwrap();
