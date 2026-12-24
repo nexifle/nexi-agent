@@ -10,6 +10,8 @@ pub mod mention;
 pub mod picker;
 #[path = "chat/resume.rs"]
 pub mod resume;
+#[path = "chat/shell.rs"]
+mod shell;
 #[path = "chat/slash.rs"]
 mod slash;
 pub(crate) use self::slash::skill_name;
@@ -802,6 +804,9 @@ pub struct Chat {
     undo: History,
     redo: History,
     typing: bool,
+    shell: shell::Runner,
+    shell_dirty: Option<usize>,
+    shell_save_needed: bool,
 }
 
 impl Chat {
@@ -1213,6 +1218,7 @@ impl Chat {
             || self.is_thinking()
             || self.compacting
             || !self.pending_calls.is_empty()
+            || self.has_running_shell()
     }
 
     fn clear_pending_calls(&mut self) {
@@ -1907,6 +1913,10 @@ impl Chat {
     }
 
     fn submit(&mut self) {
+        if self.draft.trim_start().starts_with('!') {
+            self.run_shell();
+            return;
+        }
         if self.draft.trim_start().starts_with('/') {
             if self.waiting {
                 let suggestion = self
@@ -2061,6 +2071,7 @@ impl Chat {
         }
         redraw |= self.tick_mention();
         redraw |= self.tick_skills();
+        redraw |= self.tick_shell();
         redraw
     }
 
@@ -2171,6 +2182,7 @@ impl Chat {
         } else if self.browsing() {
             // Esc drops the recalled prompt and the draft comes back.
             self.restore_browse();
+        } else if self.stop_running_shells() {
         } else if self.waiting || self.compacting {
             self.stop_requested = true;
             self.stopping = true;

@@ -375,6 +375,7 @@ impl Chat {
         // Prompt history is global: it outlives the conversation, so `/new`
         // and `/resume` keep the prompts of every session and stay persistent.
         next.history = std::mem::take(&mut self.history);
+        next.shell.set_cwd(self.shell.cwd().cloned());
         next.backspace_is_bs = self.backspace_is_bs;
         next.background = self.background;
         next.unfocused = self.unfocused;
@@ -460,11 +461,16 @@ impl Chat {
                 // A crash before the first metadata commit may leave extra rows.
                 bytes = bytes.min(base_bytes as u64);
             }
-            for Row((mark, text), items, group, _legacy_submission_time) in rows {
+            for Row((mark, mut text), items, group, _legacy_submission_time) in rows {
                 ensure!(
                     clean(&text) == text && !mark.is_control(),
                     "Invalid session text"
                 );
+                if mark == '$'
+                    && let Some(prefix) = text.strip_suffix("\nRunning…")
+                {
+                    text = format!("{prefix}\nInterrupted");
+                }
                 if let Some(items) = items {
                     let mut end = 0;
                     for item in &items {

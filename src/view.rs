@@ -54,6 +54,7 @@ fn history_scrollbar_column(cols: usize, gutter: usize) -> usize {
 
 const BASE: &str = RESET;
 const COMMAND: &str = "\x1b[1;32m";
+const SHELL: &str = "\x1b[1;33m";
 pub(crate) const ACCENT: &str = "\x1b[22;33m";
 pub(crate) const MUTED: &str = "\x1b[39;2m";
 const RESET: &str = "\x1b[0m";
@@ -866,7 +867,7 @@ struct History {
 }
 
 fn has_padding(role: char) -> bool {
-    matches!(role, '›' | '●' | '!' | '◆' | '·')
+    matches!(role, '›' | '●' | '!' | '◆' | '·' | '$')
 }
 
 impl History {
@@ -1239,7 +1240,7 @@ impl History {
         let Some((role, source)) = chat.messages.get(id) else {
             return false;
         };
-        if !matches!(role, '›' | '●') {
+        if !matches!(role, '›' | '●') && !(*role == '$' && !chat.is_shell_running(id)) {
             return false;
         }
         if self.padded {
@@ -1279,7 +1280,7 @@ impl History {
         if chat.activities.contains_key(&id) {
             return self.padded && start == 0;
         }
-        if !self.padded || !matches!(mark, '●' | '!' | '·') {
+        if !self.padded || !matches!(mark, '●' | '!' | '·' | '$') {
             return false;
         }
         let text = self
@@ -1605,6 +1606,18 @@ impl Viewport {
                 }
             } else {
                 let (id, start) = history.start(index);
+                if chat.is_shell_running(id) && start == usize::from(history.padded) {
+                    let (_, text) = history.line(chat, index);
+                    write!(frame, "\x1b[{};{left}H{BASE}", row + 1).unwrap();
+                    write_gutter(frame, ACCENT, spinner_glyph(shimmer));
+                    write!(frame, "{STRONG}{}{RESET}", text.trim_end_matches(' ')).unwrap();
+                    frame.push_str("\x1b[K");
+                    if !bar.is_empty() {
+                        draw_bar_cell(frame, scrollbar, bar.contains(&row));
+                    }
+                    painted = true;
+                    continue;
+                }
                 let Some(group) = chat.activities.get(&id) else {
                     continue;
                 };
@@ -1950,7 +1963,7 @@ impl History {
             return None;
         }
         let text = text.trim_end_matches(' ');
-        if text.is_empty() && !matches!(mark, '›' | '●' | '!' | '·') {
+        if text.is_empty() && !matches!(mark, '›' | '●' | '!' | '·' | '$') {
             return None;
         }
         let doc = self.documents.get(&id);
@@ -2080,6 +2093,51 @@ impl History {
                 msg_sel,
             );
             frame.push_str(RESET);
+        } else if chat.messages[id].0 == '$' {
+            let body = &chat.messages[id].1;
+            let header_end = body.find('\n').unwrap_or(body.len());
+            let last_line_start = body.rfind('\n').map_or(0, |i| i + 1);
+            let last_line = &body[last_line_start..];
+            let running = chat.is_shell_running(id);
+            let error_status = last_line.starts_with("Exited with status ")
+                || last_line.starts_with("Terminated by signal ")
+                || last_line.starts_with("Failed to start shell:");
+            let failed = error_status || last_line == "Stopped" || last_line == "Interrupted";
+            if mark == '$' {
+                if running {
+                    write_gutter(frame, ACCENT, spinner_glyph(shimmer));
+                } else if failed {
+                    write_gutter(frame, "\x1b[31m", "$");
+                } else {
+                    write_gutter(frame, ACCENT, "$");
+                }
+            } else {
+                frame.push_str("   ");
+            }
+            let line_style = if offset < header_end {
+                STRONG
+            } else if error_status && offset >= last_line_start {
+                "\x1b[31m"
+            } else if (offset >= last_line_start
+                && matches!(
+                    last_line,
+                    "(no output)" | "Running…" | "Stopped" | "Interrupted"
+                ))
+                || (offset == header_end + 1 && text == "[Output truncated; showing last 32 KB]")
+            {
+                MUTED
+            } else {
+                BASE
+            };
+            let msg_region = if agent {
+                selection::RegionId::AgentMessage(id)
+            } else {
+                selection::RegionId::Message(id)
+            };
+            let msg_sel =
+                selection.and_then(|s| s.row_slice(msg_region, 0, offset, offset + text.len()));
+            selection::draw_selected_plain(frame, text, line_style, BASE, msg_sel, sel_style);
+            frame.push_str(RESET);
         } else {
             let commentary = chat.activities.contains_key(&(id + 1));
             let (mark, color) = match mark {
@@ -2113,6 +2171,7 @@ struct ChromeCache {
     suggestion: usize,
     suggestion_count: usize,
     empty_providers: bool,
+    running_shell: bool,
     draft_images: Vec<(Range<usize>, PathBuf)>,
 }
 
@@ -2130,6 +2189,7 @@ impl ChromeCache {
             && self.suggestion == suggestion
             && self.suggestion_count == suggestion_count
             && self.empty_providers == chat.config.providers.is_empty()
+            && self.running_shell == chat.has_running_shell()
             && self
                 .steers
                 .iter()
@@ -2155,6 +2215,7 @@ impl ChromeCache {
         self.suggestion = suggestion;
         self.suggestion_count = suggestion_count;
         self.empty_providers = chat.config.providers.is_empty();
+        self.running_shell = chat.has_running_shell();
         self.steers.clear();
         self.steers
             .extend(chat.steers.iter().map(|steer| steer.draft.clone()));
@@ -3149,6 +3210,10 @@ impl Renderer {
                 ..Default::default()
             };
         }
+        if let Some(id) = chat.take_shell_dirty() {
+            self.history.activity_dirty =
+                Some(self.history.activity_dirty.map_or(id, |prev| prev.min(id)));
+        }
         self.history
             .layout_exec(chat, chat_cols, visible, chat_width);
         self.history
@@ -3449,6 +3514,12 @@ impl Renderer {
             return frame;
         }
         let command = chat.command_range();
+        let shell_prefix = chat.shell_prefix_range();
+        let running_shell = chat.has_running_shell();
+        let highlight = command
+            .as_ref()
+            .map(|token| (token, COMMAND))
+            .or_else(|| shell_prefix.as_ref().map(|token| (token, SHELL)));
         // While the composer browses the global prompt history the hint shows
         // how far back the visible prompt is.
         let browsing = chat
@@ -3457,21 +3528,50 @@ impl Renderer {
         let browsing_hint = [browsing.as_deref().unwrap_or_default()];
         let hints: &[&str] = if browsing.is_some() {
             &browsing_hint
+        } else if shell_prefix.is_some() {
+            match (running_shell, chat.waiting) {
+                (true, _) => &[
+                    "Enter run shell · Esc stop shell · Ctrl+J newline",
+                    "Enter run shell · Esc stop shell",
+                    "Enter run shell",
+                ],
+                (false, true) => &[
+                    "Enter run shell · Esc stop · Ctrl+J newline",
+                    "Enter run shell · Esc stop",
+                    "Enter run shell",
+                ],
+                (false, false) => &["Enter run shell · Ctrl+J newline", "Enter run shell"],
+            }
         } else {
-            match (chat.waiting, chat.steers.is_empty()) {
-                (true, false) => &[
+            match (running_shell, chat.waiting, chat.steers.is_empty()) {
+                (true, true, false) => &[
+                    "Enter steer · Alt+↑ cancel · Esc stop shell · Ctrl+J newline",
+                    "Enter steer · Esc stop shell",
+                    "Esc stop shell",
+                ],
+                (true, true, true) => &[
+                    "Enter steer · Esc stop shell · Ctrl+J newline",
+                    "Enter steer · Esc stop shell",
+                    "Esc stop shell",
+                ],
+                (true, false, _) => &[
+                    "Enter send · Esc stop shell · Ctrl+J newline",
+                    "Enter send · Esc stop shell",
+                    "Esc stop shell",
+                ],
+                (false, true, false) => &[
                     "Enter steer · Alt+↑ cancel · Esc stop · Ctrl+J newline",
                     "Enter steer · Alt+↑ cancel · Esc stop",
                     "Enter steer · Esc stop",
                     "Esc stop",
                 ],
-                (true, true) => &[
+                (false, true, true) => &[
                     "Enter steer · Esc stop · Ctrl+J newline",
                     "Enter steer · Esc stop",
                     "Esc stop",
                 ],
-                (false, _) if command.is_some() || count > 0 => &[],
-                (false, _) => &[
+                (false, false, _) if command.is_some() || count > 0 => &[],
+                (false, false, _) => &[
                     "Enter send · Ctrl+J newline",
                     "Ctrl+J newline",
                     "Enter send",
@@ -3508,10 +3608,10 @@ impl Renderer {
                     occupied = placeholder.width();
                 }
             } else {
-                // Only leading whitespace can precede a command. Keep the rest
-                // of the row on the normal attachment/link rendering path.
+                // Only leading whitespace can precede a command or shell prefix.
+                // Keep the rest of the row on the normal attachment/link path.
                 let mut consumed = 0;
-                if let Some(token) = &command
+                if let Some((token, _)) = highlight
                     && token.start < draft[i] + text.len()
                     && token.end > draft[i]
                 {
@@ -3533,9 +3633,9 @@ impl Renderer {
                 if let Some(sel_range) = composer_sel {
                     let s = selection::clamp_char_boundary(text, sel_range.start);
                     let e = selection::clamp_char_boundary(text, sel_range.end);
-                    let cmd_start = command
-                        .as_ref()
-                        .map_or(0, |token| token.start.saturating_sub(draft[i]));
+                    let cmd_start =
+                        highlight.map_or(0, |(token, _)| token.start.saturating_sub(draft[i]));
+                    let cmd_style = highlight.map_or(COMMAND, |(_, style)| style);
                     let draw_slice =
                         |frame: &mut String, links: &mut Vec<LinkHit>, slice: Range<usize>| {
                             if slice.is_empty() {
@@ -3548,12 +3648,12 @@ impl Renderer {
                                     let pre_end = cmd_start.min(cmd_seg_end);
                                     frame.push_str(&text[slice.start..pre_end]);
                                     if pre_end < cmd_seg_end {
-                                        frame.push_str(COMMAND);
+                                        frame.push_str(cmd_style);
                                         frame.push_str(&text[pre_end..cmd_seg_end]);
                                         frame.push_str(surface);
                                     }
                                 } else {
-                                    frame.push_str(COMMAND);
+                                    frame.push_str(cmd_style);
                                     frame.push_str(&text[slice.start..cmd_seg_end]);
                                     frame.push_str(surface);
                                 }
@@ -3587,12 +3687,12 @@ impl Renderer {
                     }
                     draw_slice(frame, &mut self.links, e..text.len());
                 } else {
-                    if let Some(token) = &command
+                    if let Some((token, style)) = highlight
                         && consumed > 0
                     {
                         let start = token.start.saturating_sub(draft[i]);
                         frame.push_str(&text[..start]);
-                        frame.push_str(COMMAND);
+                        frame.push_str(style);
                         frame.push_str(&text[start..consumed]);
                         frame.push_str(surface);
                     }
@@ -8257,5 +8357,74 @@ mod tests {
             short_text.as_deref().is_some_and(|t| t.contains("gpt-5")),
             "{short_text:?}"
         );
+    }
+
+    #[test]
+    fn composer_highlights_shell_prefix_and_updates_hints_while_waiting_or_running() {
+        let mut chat = Chat::default();
+        chat.status = Some("model".into());
+        chat.waiting = true;
+        let mut r = Renderer::default();
+        r.set_color_level(shimmer::ColorLevel::TrueColor);
+        r.set_background([0; 3]);
+        let size = (90, 20);
+        chat.input(b"!git status");
+        let frame = r.render(&mut chat, size);
+        assert!(frame.contains(&format!("{SHELL}!{COMPOSER_SURFACE}git status")));
+        assert!(!frame.contains(&format!("{COMMAND}!")));
+        assert!(frame.contains("Enter run shell · Esc stop · Ctrl+J newline"));
+
+        chat.draft.clear();
+        chat.cursor = 0;
+        chat.input(b"!sleep 5\r");
+        let running_frame = r.render(&mut chat, size);
+        assert!(running_frame.contains("Esc stop shell"));
+        assert_eq!(running_frame.matches('⧉').count(), 0);
+        assert!(running_frame.contains("Running…"));
+
+        // Clear draft after shell stops; ChromeCache must refresh the hint.
+        chat.input(b"\x1b");
+        chat.expire_escape();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while chat.has_running_shell() {
+            assert!(std::time::Instant::now() < deadline);
+            chat.tick();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let stopped_frame = r.render(&mut chat, size);
+        assert!(!stopped_frame.contains("Esc stop shell"));
+        assert!(stopped_frame.contains("Stopped"));
+        assert_eq!(stopped_frame.matches('⧉').count(), 1);
+    }
+
+    #[test]
+    fn renders_shell_states_and_refreshes_dirty_entry_after_later_message() {
+        let mut chat = Chat::default();
+        chat.messages.push(('$', "true\n(no output)".into()));
+        chat.messages
+            .push(('$', "false\nExited with status 1".into()));
+        chat.input(b"!sleep 0.05 && echo done-value && echo extra-line\r");
+        chat.messages.push(('●', "later reply".into()));
+        let mut r = Renderer::default();
+        let size = (80, 24);
+        let initial = crate::team::strip_ansi(r.render(&mut chat, size));
+        assert!(initial.contains("true"));
+        assert!(initial.contains("(no output)"));
+        assert!(initial.contains("Exited with status 1"));
+        assert!(initial.contains("Running…"));
+        assert!(initial.contains("later reply"));
+
+        // Wait for the shell job to complete after a later message was already appended.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while chat.has_running_shell() {
+            assert!(std::time::Instant::now() < deadline);
+            chat.tick();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let updated = crate::team::strip_ansi(r.render(&mut chat, size));
+        assert!(updated.contains("done-value"), "{updated}");
+        assert!(updated.contains("extra-line"), "{updated}");
+        assert!(!updated.contains("Running…"), "{updated}");
+        assert!(updated.contains("later reply"), "{updated}");
     }
 }

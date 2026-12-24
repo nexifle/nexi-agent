@@ -388,6 +388,7 @@ fn main() -> anyhow::Result<()> {
     chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
     let cwd = std::env::current_dir()?;
     chat.attach_skill_root(&cwd);
+    chat.attach_shell_cwd(&cwd);
     let mention_cache =
         std::env::home_dir().map(|home| home.join(storage::ROOT).join("file-index"));
     chat.attach_mention_workspace(&cwd, mention_cache.as_deref());
@@ -433,6 +434,9 @@ fn main() -> anyhow::Result<()> {
         // repaint without waiting for the next keystroke.
         if chat.tick() {
             previous_size = None;
+        }
+        if chat.take_shell_save_needed() {
+            chat.save_chat()?;
         }
         // `/mcp` saves and reloads reconcile the store without granting trust.
         if chat.take_mcp_change().is_some() {
@@ -690,6 +694,7 @@ fn main() -> anyhow::Result<()> {
             || chat.waiting
             || chat.compacting
             || chat.running_agents > 0
+            || chat.has_running_shell()
             || chat.escape_pending()
             || chat.composer_panel_busy()
             || chat.mcp_busy()
