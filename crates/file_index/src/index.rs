@@ -100,6 +100,7 @@ enum GenerationState {
     Ready,
     Failed,
     Canceled,
+    Unchanged,
 }
 
 impl GenerationState {
@@ -109,6 +110,7 @@ impl GenerationState {
             GenerationState::Ready => 1,
             GenerationState::Failed => 2,
             GenerationState::Canceled => 3,
+            GenerationState::Unchanged => 4,
         }
     }
 
@@ -117,6 +119,7 @@ impl GenerationState {
             0 => GenerationState::Loading,
             1 => GenerationState::Ready,
             2 => GenerationState::Failed,
+            4 => GenerationState::Unchanged,
             _ => GenerationState::Canceled,
         }
     }
@@ -350,6 +353,9 @@ impl ChunkBuilder {
 struct Generation {
     id: u64,
     scope_epoch: u64,
+    roots: Vec<String>,
+    /// Stamps captured from the scanned trees that populated this generation.
+    stamps: Mutex<Option<Vec<indexer::TreeStamps>>>,
     /// Cache-sourced generations publish fast from the persisted index and
     /// always trigger one real scan behind them.
     from_cache: AtomicBool,
@@ -367,6 +373,8 @@ impl Generation {
         Arc::new(Generation {
             id,
             scope_epoch: 0,
+            roots: Vec::new(),
+            stamps: Mutex::new(None),
             from_cache: AtomicBool::new(false),
             chunks: Mutex::new(Vec::new()),
             runs: Mutex::new(Vec::new()),
@@ -1001,9 +1009,17 @@ impl FileIndex {
             Some(loading) => match loading.current_state() {
                 GenerationState::Loading => State::Loading,
                 GenerationState::Ready => State::Ready,
-                GenerationState::Failed | GenerationState::Canceled => State::Failed,
+                GenerationState::Failed
+                | GenerationState::Canceled
+                | GenerationState::Unchanged => State::Failed,
             },
         }
+    }
+
+    /// Whether a background load or refresh thread is running or waiting to be
+    /// reaped by [`FileIndex::join_thread_if_done`].
+    pub fn is_loading(&self) -> bool {
+        self.loading.is_some() || self.thread.is_some()
     }
 
     /// The revision of the generation a search would read now.
@@ -1039,7 +1055,9 @@ impl FileIndex {
         let loading = self.loading.as_ref()?;
         match loading.current_state() {
             GenerationState::Loading | GenerationState::Ready => Some(loading),
-            GenerationState::Failed | GenerationState::Canceled => None,
+            GenerationState::Failed | GenerationState::Canceled | GenerationState::Unchanged => {
+                None
+            }
         }
     }
 
@@ -1081,7 +1099,27 @@ impl FileIndex {
         let mut generation = generation;
         if let Some(inner) = Arc::get_mut(&mut generation) {
             inner.scope_epoch = self.scope_epoch;
+            inner.roots = self.roots.clone();
         }
+        // Only reuse active stamps for a non-cache generation of the same scope;
+        // a cache-painted generation must always be replaced by a real scan.
+        let active_stamps = if !allow_cache {
+            self.active.as_ref().and_then(|active| {
+                if active.from_cache.load(Ordering::Acquire)
+                    || active.scope_epoch != self.scope_epoch
+                    || active.roots != self.roots
+                {
+                    return None;
+                }
+                active
+                    .stamps
+                    .lock()
+                    .expect("generation stamps lock")
+                    .clone()
+            })
+        } else {
+            None
+        };
         self.loading = Some(Arc::clone(&generation));
         self.initial_failed = false;
         let roots = self.roots.clone();
@@ -1089,8 +1127,16 @@ impl FileIndex {
         let stop = Arc::clone(&self.stop_requested);
         match std::thread::Builder::new()
             .name("nexi-file-index".to_owned())
-            .spawn(move || loader_thread(generation, roots, cache_dir, stop, allow_cache))
-        {
+            .spawn(move || {
+                loader_thread(
+                    generation,
+                    roots,
+                    cache_dir,
+                    stop,
+                    allow_cache,
+                    active_stamps,
+                )
+            }) {
             Ok(handle) => {
                 self.thread = Some(handle);
                 true
@@ -1132,6 +1178,9 @@ impl FileIndex {
                 self.loading = None;
                 self.initial_failed = false;
                 visible_changed = true;
+            }
+            GenerationState::Unchanged => {
+                self.loading = None;
             }
             GenerationState::Failed | GenerationState::Canceled => {
                 self.loading = None;
@@ -1315,8 +1364,16 @@ fn loader_thread(
     cache_dir: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     allow_cache: bool,
+    active_stamps: Option<Vec<indexer::TreeStamps>>,
 ) {
-    let outcome = load_generation(&generation, &roots, cache_dir, &stop, allow_cache);
+    let outcome = load_generation(
+        &generation,
+        &roots,
+        cache_dir,
+        &stop,
+        allow_cache,
+        active_stamps,
+    );
     generation.finish(outcome);
 }
 
@@ -1326,9 +1383,33 @@ fn load_generation(
     cache_dir: Option<PathBuf>,
     stop: &Arc<AtomicBool>,
     allow_cache: bool,
+    active_stamps: Option<Vec<indexer::TreeStamps>>,
 ) -> GenerationState {
     if stop.load(Ordering::Acquire) {
         return GenerationState::Canceled;
+    }
+    if !allow_cache
+        && let Some(stamps) = active_stamps.as_ref()
+        && stamps.len() == roots.len()
+    {
+        let mut all_current = true;
+        for (root, tree_stamps) in roots.iter().zip(stamps.iter()) {
+            if stop.load(Ordering::Acquire) {
+                return GenerationState::Canceled;
+            }
+            if !indexer::stamps_are_current(
+                tree_stamps,
+                Path::new(root),
+                &DEFAULT_SKIPPED_NAMES,
+                None,
+            ) {
+                all_current = false;
+                break;
+            }
+        }
+        if all_current {
+            return GenerationState::Unchanged;
+        }
     }
     let snapshot_file = cache_dir.as_ref().map(|dir| snapshot_path(dir, roots));
 
@@ -1351,6 +1432,10 @@ fn load_generation(
         Err(GenerationState::Canceled) => return GenerationState::Canceled,
         Err(state) => return state,
     };
+    if trees.len() == roots.len() {
+        *generation.stamps.lock().expect("generation stamps lock") =
+            Some(trees.iter().map(Tree::stamps).collect());
+    }
     // Persist before the fill so even a canceled publish leaves a warm
     // snapshot. A scope with an unavailable root is not saved, so its next
     // load scans again.
@@ -1994,5 +2079,111 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(failing.search("a", &[]).is_empty());
+    }
+
+    #[test]
+    fn refresh_reports_loading_picks_up_new_files_and_updates_snapshot() {
+        let tmp = TempDir::new("refresh-new");
+        let cache = TempDir::new("refresh-new-cache");
+        let root = fs::canonicalize(tmp.path()).expect("canonicalize");
+        write_file(&root, "soredemo-tsuma/B20A_00.WARNING_BASE.png", "");
+        write_file(&root, "tomoe/translation/batch/translated/0001.jsonl", "");
+        let scope = AccessScope::primary_only(root.to_str().expect("utf-8 root"));
+
+        let mut index = FileIndex::with_cache_dir(cache.path());
+        index.ensure_scope(&scope);
+        wait_ready(&mut index);
+        assert!(!index.is_loading());
+        assert_ne!(
+            index.search("rinsen", &[]).first().map(|r| r.path.as_str()),
+            Some("rinsen")
+        );
+
+        write_file(&root, "rinsen/disc/RINSEN.mdf", "");
+        index.refresh();
+        assert_eq!(index.state(), State::Ready);
+        assert!(index.is_loading());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while index.is_loading() {
+            index.join_thread_if_done();
+            if index.is_loading() {
+                assert!(Instant::now() < deadline, "refresh did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let results = index.search("rinsen", &[]);
+        assert_eq!(results.first().map(|r| r.path.as_str()), Some("rinsen"));
+
+        let snapshot = snapshot_path(cache.path(), &scope.roots());
+        let loaded = crate::indexer::load_snapshot(&snapshot, &[root.to_str().unwrap()])
+            .expect("updated snapshot");
+        assert!(
+            loaded.trees[0]
+                .entries
+                .iter()
+                .any(|entry| entry.path == "rinsen")
+        );
+    }
+
+    #[test]
+    fn unchanged_stamps_fast_path_keeps_active_generation_id() {
+        let tmp = TempDir::new("refresh-unchanged");
+        let root = fs::canonicalize(tmp.path()).expect("canonicalize");
+        let meta = fs::metadata(&root).expect("metadata");
+        let fields = crate::indexer::identity(&meta);
+        let scan_started_ns = fields
+            .mtime_ns
+            .max(fields.ctime_ns)
+            .saturating_add(crate::indexer::tree::GRANULARITY_MARGIN_NS + 1);
+        let root_str = root.to_string_lossy().into_owned();
+        let folder = crate::indexer::tree::folder_stamp("", &meta, scan_started_ns);
+        assert!(folder.reusable);
+        let stamps = crate::indexer::TreeStamps {
+            root: root_str.clone(),
+            root_inode: fields.inode,
+            scan_started_ns,
+            incomplete: false,
+            skipped_names: crate::indexer::DEFAULT_SKIPPED_NAMES
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            folders: vec![folder],
+            sources: Vec::new(),
+        };
+
+        let mut index = FileIndex::new();
+        index.roots = vec![root_str.clone()];
+        index.cache_attempted_digest = Some(super::roots_digest(&index.roots));
+        let mut generation = super::Generation::create(1);
+        if let Some(inner) = std::sync::Arc::get_mut(&mut generation) {
+            inner.roots = vec![root_str];
+            *inner.stamps.lock().expect("stamps lock") = Some(vec![stamps]);
+        }
+        generation
+            .fill(
+                &[candidate("keep.txt", CandidateKind::File)],
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("fill");
+        generation.finish(super::GenerationState::Ready);
+        index.active = Some(generation);
+        index.generation = 1;
+
+        index.refresh();
+        assert!(index.is_loading());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while index.is_loading() {
+            assert!(
+                !index.join_thread_if_done(),
+                "unchanged refresh must not mark visible_changed"
+            );
+            if index.is_loading() {
+                assert!(Instant::now() < deadline, "refresh did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(index.active.as_ref().expect("active").id, 1);
+        assert_eq!(index.search("keep", &[])[0].path, "keep.txt");
     }
 }

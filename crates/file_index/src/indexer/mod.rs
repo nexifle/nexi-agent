@@ -34,4 +34,7 @@ pub use scan::{
 };
 pub use snapshot::{Snapshot, load as load_snapshot, save as save_snapshot};
 pub use sources::Unavailable;
-pub use tree::{Entry, FolderStamp, Kind, SourceStamp, Tree, identity, is_current};
+pub use tree::{
+    Entry, FolderStamp, Kind, SourceStamp, Tree, TreeStamps, identity, is_current,
+    stamps_are_current,
+};

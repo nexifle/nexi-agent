@@ -49,7 +49,7 @@ pub struct Entry {
     pub kind: Kind,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FolderStamp {
     /// Relative to the root; empty for the root itself.
     pub rel: String,
@@ -63,7 +63,7 @@ pub struct FolderStamp {
     pub excluded: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SourceStamp {
     /// Absolute path of a file the rules read or looked for.
     pub path: String,
@@ -101,6 +101,45 @@ pub struct Tree {
     pub entries: Vec<Entry>,
     pub folders: Vec<FolderStamp>,
     pub sources: Vec<SourceStamp>,
+}
+
+/// The stamps of a scanned [`Tree`] without its entries or skipped paths, so
+/// a generation can check whether it is still current without cloning the file
+/// list.
+#[derive(Clone, Debug)]
+pub struct TreeStamps {
+    pub root: String,
+    pub root_inode: u64,
+    pub scan_started_ns: i64,
+    pub incomplete: bool,
+    pub skipped_names: Vec<String>,
+    pub folders: Vec<FolderStamp>,
+    pub sources: Vec<SourceStamp>,
+}
+
+impl Tree {
+    /// Clones only the metadata stamps needed to revalidate this tree later.
+    pub fn stamps(&self) -> TreeStamps {
+        TreeStamps {
+            root: self.root.clone(),
+            root_inode: self.root_inode,
+            scan_started_ns: self.scan_started_ns,
+            incomplete: self.incomplete,
+            skipped_names: self.skipped_names.clone(),
+            folders: self.folders.clone(),
+            sources: self.sources.clone(),
+        }
+    }
+}
+
+struct StampView<'a> {
+    root: &'a str,
+    root_inode: u64,
+    scan_started_ns: i64,
+    incomplete: bool,
+    skipped_names: &'a [String],
+    folders: &'a [FolderStamp],
+    sources: &'a [SourceStamp],
 }
 
 pub fn now_ns() -> i64 {
@@ -248,13 +287,51 @@ fn same_source(recorded: &SourceStamp, now: &SourceStamp) -> bool {
 /// answered from without a new scan. With `subtree` (relative to the root),
 /// only the folders at, below or above it are checked; every source always is.
 pub fn is_current(tree: &Tree, root: &Path, skipped_names: &[&str], subtree: Option<&str>) -> bool {
-    if tree.incomplete || tree.root != root.to_string_lossy() {
+    let view = StampView {
+        root: &tree.root,
+        root_inode: tree.root_inode,
+        scan_started_ns: tree.scan_started_ns,
+        incomplete: tree.incomplete,
+        skipped_names: &tree.skipped_names,
+        folders: &tree.folders,
+        sources: &tree.sources,
+    };
+    view_is_current(&view, root, skipped_names, subtree)
+}
+
+/// Whether `stamps` still describe `root` under the same options, without
+/// requiring the full [`Tree`] entries.
+pub fn stamps_are_current(
+    stamps: &TreeStamps,
+    root: &Path,
+    skipped_names: &[&str],
+    subtree: Option<&str>,
+) -> bool {
+    let view = StampView {
+        root: &stamps.root,
+        root_inode: stamps.root_inode,
+        scan_started_ns: stamps.scan_started_ns,
+        incomplete: stamps.incomplete,
+        skipped_names: &stamps.skipped_names,
+        folders: &stamps.folders,
+        sources: &stamps.sources,
+    };
+    view_is_current(&view, root, skipped_names, subtree)
+}
+
+fn view_is_current(
+    view: &StampView<'_>,
+    root: &Path,
+    skipped_names: &[&str],
+    subtree: Option<&str>,
+) -> bool {
+    if view.incomplete || view.root != root.to_string_lossy() {
         return false;
     }
-    if tree.skipped_names.len() != skipped_names.len() {
+    if view.skipped_names.len() != skipped_names.len() {
         return false;
     }
-    for (recorded, expected) in tree.skipped_names.iter().zip(skipped_names) {
+    for (recorded, expected) in view.skipped_names.iter().zip(skipped_names) {
         if recorded != expected {
             return false;
         }
@@ -264,11 +341,11 @@ pub fn is_current(tree: &Tree, root: &Path, skipped_names: &[&str], subtree: Opt
         Ok(meta) => meta,
         Err(_) => return false,
     };
-    if !root_meta.is_dir() || identity(&root_meta).inode != tree.root_inode {
+    if !root_meta.is_dir() || identity(&root_meta).inode != view.root_inode {
         return false;
     }
 
-    for source in &tree.sources {
+    for source in view.sources {
         if !source.reusable {
             return false;
         }
@@ -276,7 +353,7 @@ pub fn is_current(tree: &Tree, root: &Path, skipped_names: &[&str], subtree: Opt
             Path::new(&source.path),
             source.identity_only,
             source.follow_symlinks,
-            tree.scan_started_ns,
+            view.scan_started_ns,
         );
         if !same_source(source, &current) {
             return false;
@@ -285,7 +362,7 @@ pub fn is_current(tree: &Tree, root: &Path, skipped_names: &[&str], subtree: Opt
             return false;
         }
     }
-    for folder in &tree.folders {
+    for folder in view.folders {
         if let Some(sub) = subtree
             && !sub.is_empty()
             && !on_subtree_path(&folder.rel, sub)
@@ -307,7 +384,7 @@ pub fn is_current(tree: &Tree, root: &Path, skipped_names: &[&str], subtree: Opt
         if !meta.is_dir() {
             return false;
         }
-        let current = folder_stamp(&folder.rel, &meta, tree.scan_started_ns);
+        let current = folder_stamp(&folder.rel, &meta, view.scan_started_ns);
         if current.inode != folder.inode
             || current.mtime_ns != folder.mtime_ns
             || current.ctime_ns != folder.ctime_ns
@@ -410,6 +487,48 @@ mod tests {
             assert!(!unfollowed.follow_symlinks);
             assert_eq!(through_link.size, followed.size);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stamps_are_current_matches_is_current_on_current_and_modified_dirs() {
+        let dir = temp_dir("stamps-current");
+        let root = fs::canonicalize(&dir).expect("canonicalize");
+        let meta = fs::metadata(&root).expect("metadata");
+        let fields = super::identity(&meta);
+        // Place scan_started_ns past the granularity margin so the freshly
+        // created temp directory has reusable stamps without sleeping or
+        // backdating ctime.
+        let scan_started_ns = fields
+            .mtime_ns
+            .max(fields.ctime_ns)
+            .saturating_add(GRANULARITY_MARGIN_NS + 1);
+        let root_str = root.to_string_lossy().into_owned();
+        let skipped_names = vec![".git".to_owned()];
+        let folder = super::folder_stamp("", &meta, scan_started_ns);
+        assert!(folder.reusable);
+        let tree = super::Tree {
+            root: root_str,
+            root_inode: fields.inode,
+            scan_started_ns,
+            repository: false,
+            incomplete: false,
+            cap_reached: false,
+            skipped_overlong: 0,
+            skipped_names,
+            skipped: Vec::new(),
+            entries: Vec::new(),
+            folders: vec![folder],
+            sources: Vec::new(),
+        };
+        let stamps = tree.stamps();
+        assert!(super::is_current(&tree, &root, &[".git"], None));
+        assert!(super::stamps_are_current(&stamps, &root, &[".git"], None));
+        assert!(!super::stamps_are_current(&stamps, &root, &[], None));
+
+        fs::write(root.join("new.txt"), "hello").expect("write");
+        assert!(!super::is_current(&tree, &root, &[".git"], None));
+        assert!(!super::stamps_are_current(&stamps, &root, &[".git"], None));
         let _ = fs::remove_dir_all(&dir);
     }
 }

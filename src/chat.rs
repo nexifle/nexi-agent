@@ -1710,6 +1710,7 @@ impl Chat {
         self.stopping = false;
         self.cancel_steer_requested = 0;
         let partial = self.detach_turn();
+        self.mention.refresh_workspace();
         let completed = self.completed_answer.take();
         if let Some((usage, estimate)) = completed {
             self.in_flight = SessionUsage::default();
@@ -2134,6 +2135,14 @@ impl Chat {
         self.workspace.as_ref().is_some_and(|pane| pane.focused)
     }
 
+    fn set_unfocused(&mut self, unfocused: bool) {
+        let regained = self.unfocused && !unfocused;
+        self.unfocused = unfocused;
+        if regained {
+            self.mention.refresh_workspace();
+        }
+    }
+
     pub fn composer_panel_busy(&self) -> bool {
         self.composer_panel
             .as_ref()
@@ -2218,7 +2227,7 @@ impl Chat {
                 panel.set_backspace_is_bs(self.backspace_is_bs);
                 let (outcome, consumed) = panel.input_bytes(bytes);
                 if let Some(unfocused) = panel.take_unfocused() {
-                    self.unfocused = unfocused;
+                    self.set_unfocused(unfocused);
                 }
                 if panel.take_mcp_change() {
                     self.mcp_change = Some(mcp::McpChange::Reload);
@@ -2335,7 +2344,7 @@ impl Chat {
                     }
                     let seq = self.pending.as_slice();
                     if matches!(seq, b"\x1b[I" | b"\x1b[O") {
-                        self.unfocused = byte == b'O';
+                        self.set_unfocused(byte == b'O');
                         self.pending.clear();
                         continue;
                     }

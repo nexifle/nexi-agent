@@ -106,6 +106,10 @@ pub struct Mention {
     view: Option<PanelView>,
     /// Row index held down by the pointer. Selection happens on release.
     pressed: Option<usize>,
+    /// Avoids scheduling repeated refreshes on every keystroke while open.
+    refreshed_this_open: bool,
+    /// Tracks whether the user moved selection manually since the query changed.
+    selection_moved: bool,
 }
 
 impl Default for Mention {
@@ -134,6 +138,8 @@ impl Default for Mention {
             recent_key: None,
             view: None,
             pressed: None,
+            refreshed_this_open: false,
+            selection_moved: false,
         }
     }
 }
@@ -203,7 +209,17 @@ impl Mention {
         self.pending = false;
         self.view = None;
         self.pressed = None;
+        self.refreshed_this_open = false;
+        self.selection_moved = false;
         self.episode = self.episode.wrapping_add(1);
+    }
+
+    /// Requests a background refresh of the attached workspace index when idle.
+    pub(crate) fn refresh_workspace(&mut self) {
+        if !self.attached || self.index.is_loading() {
+            return;
+        }
+        self.index.refresh();
     }
 
     /// Drops transient editor state after a session switch; the workspace
@@ -211,6 +227,7 @@ impl Mention {
     pub fn reset_editor(&mut self) {
         self.close();
         self.dismissed = None;
+        self.refresh_workspace();
     }
 
     pub fn is_open(&self) -> bool {
@@ -368,6 +385,7 @@ impl Mention {
         self.source = Source::Folder;
         self.rows = rows;
         self.pressed = None;
+        self.selection_moved = false;
         self.error.clear();
         self.pending = false;
         let folder_self = self
@@ -387,6 +405,7 @@ impl Mention {
         self.error.clear();
         self.pending = false;
         self.selected = 0;
+        self.selection_moved = false;
         self.source = Source::Folder;
         self.rows.clear();
         self.pressed = None;
@@ -714,10 +733,7 @@ impl Chat {
 
     /// Whether the loop must keep waking to poll an open picker.
     pub fn mention_busy(&self) -> bool {
-        self.mention.open
-            && (self.mention.pending
-                || (self.mention.source == Source::Index
-                    && self.mention.index.state() == State::Loading))
+        (self.mention.open && self.mention.pending) || self.mention.index.is_loading()
     }
 
     /// Keeps the picker in step with the draft and the cursor. Called after
@@ -770,6 +786,7 @@ impl Chat {
         self.mention.open = true;
         self.mention.error.clear();
         self.mention.selected = 0;
+        self.mention.selection_moved = false;
         self.mention.episode = self.mention.episode.wrapping_add(1);
         self.start_mention_lookup();
     }
@@ -778,6 +795,10 @@ impl Chat {
         self.mention.cancel_job();
         let query = self.mention.query.clone();
         if query_mode(&query) == QueryMode::WorkspaceIndex {
+            if !self.mention.refreshed_this_open {
+                self.mention.refreshed_this_open = true;
+                self.mention.refresh_workspace();
+            }
             let recent = self.mention.recent_paths(&self.history);
             self.mention.refresh_index(recent, false);
             return;
@@ -790,6 +811,10 @@ impl Chat {
             Ok(rows) => self.mention.apply_folder_rows(rows),
             Err(PathCompletionError::FolderMissing) => {
                 // A query that names no folder falls back to the index.
+                if !self.mention.refreshed_this_open {
+                    self.mention.refreshed_this_open = true;
+                    self.mention.refresh_workspace();
+                }
                 let recent = self.mention.recent_paths(&self.history);
                 self.mention.refresh_index(recent, false);
             }
@@ -847,10 +872,11 @@ impl Chat {
         let revision = self.mention.index.revision();
         if self.mention.revision != Some(revision) {
             self.mention.revision = Some(revision);
-            redraw = true;
             if self.mention.open && self.mention.source == Source::Index {
                 let recent = self.mention.recent_paths(&self.history);
-                self.mention.refresh_index(recent, true);
+                let preserve = self.mention.selection_moved;
+                self.mention.refresh_index(recent, preserve);
+                redraw = true;
             }
         }
         if self.poll_mention_job() {
@@ -867,6 +893,7 @@ impl Chat {
         }
         let last = self.mention.rows.len().saturating_sub(1);
         self.mention.selected = self.mention.selected.saturating_add_signed(step).min(last);
+        self.mention.selection_moved = true;
         self.mention.clear_pressed();
         self.mention.error.clear();
         true
@@ -1010,6 +1037,9 @@ impl Chat {
                 .is_current_candidate_kind(&row.path, row.kind),
         };
         if !current {
+            if self.mention.source == Source::Index {
+                self.mention.index.refresh();
+            }
             self.mention.error = "That path is no longer available.".to_owned();
             return false;
         }
@@ -1440,5 +1470,144 @@ mod tests {
         assert!(!chat.mention.is_open());
         chat.input(b"\x03mail foo@bar");
         assert!(!chat.mention.is_open());
+    }
+
+    #[test]
+    fn picker_refreshes_stale_workspace_index_on_open_and_selects_new_top_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in [
+            "soredemo-tsuma/B20A_00.WARNING_BASE.png",
+            "tomoe/translation/batch/translated/0001.jsonl",
+        ] {
+            let file = root.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let mut chat = attached(&dir, true);
+        wait_for(&mut chat, |chat| !chat.mention_busy());
+
+        // Create `rinsen/disc/RINSEN.mdf` after initial indexing finished.
+        let rinsen_file = root.join("rinsen/disc/RINSEN.mdf");
+        std::fs::create_dir_all(rinsen_file.parent().unwrap()).unwrap();
+        std::fs::write(rinsen_file, "").unwrap();
+
+        chat.input(b"tolong install game @rinsen");
+        assert!(chat.mention.is_open());
+        assert!(chat.mention_busy(), "opening @ must schedule a refresh");
+        wait_for(&mut chat, |chat| !chat.mention_busy());
+
+        assert_eq!(
+            chat.mention.rows.first().map(|row| row.path.as_str()),
+            Some("rinsen")
+        );
+        assert_eq!(chat.mention.selected, 0);
+        chat.input(b"\r");
+        assert_eq!(chat.draft, "tolong install game @rinsen/");
+        assert!(chat.mention.is_open());
+    }
+
+    #[test]
+    fn background_refresh_preserves_manual_selection_after_navigation() {
+        let dir = workspace();
+        let mut chat = attached(&dir, true);
+        wait_for(&mut chat, |chat| !chat.mention_busy());
+
+        chat.input(b"@");
+        wait_for(&mut chat, |chat| !chat.mention_busy());
+        assert!(chat.mention.rows.len() >= 2);
+        chat.input(b"\x1b[B");
+        let chosen = chat.mention.rows[chat.mention.selected].path.clone();
+        assert_ne!(chat.mention.selected, 0);
+
+        std::fs::write(dir.path().join("000-new-top.txt"), "").unwrap();
+        // Lose and regain focus to trigger a background refresh while open.
+        chat.input(b"\x1b[O\x1b[I");
+        assert!(chat.mention_busy());
+        wait_for(&mut chat, |chat| !chat.mention_busy());
+
+        assert_eq!(
+            chat.mention.rows[chat.mention.selected].path, chosen,
+            "manual selection must stay on the chosen row across refresh"
+        );
+    }
+
+    #[test]
+    fn focus_in_turn_finish_and_reset_editor_refresh_the_mention_index() {
+        let dir = workspace();
+        let mut chat = attached(&dir, true);
+        wait_for(&mut chat, |chat| !chat.mention_busy());
+
+        // Focus regain triggers a refresh.
+        std::fs::write(dir.path().join("focus-added.txt"), "").unwrap();
+        chat.input(b"\x1b[O\x1b[I");
+        assert!(chat.mention_busy());
+        wait_for(&mut chat, |chat| !chat.mention_busy());
+        assert!(
+            chat.mention
+                .index
+                .search("focus-added", &[])
+                .iter()
+                .any(|row| row.path == "focus-added.txt")
+        );
+
+        // Turn finish triggers a refresh.
+        std::fs::write(dir.path().join("turn-added.txt"), "").unwrap();
+        chat.finish(Err(anyhow::anyhow!("done")));
+        assert!(chat.mention_busy());
+        wait_for(&mut chat, |chat| !chat.mention_busy());
+        assert!(
+            chat.mention
+                .index
+                .search("turn-added", &[])
+                .iter()
+                .any(|row| row.path == "turn-added.txt")
+        );
+
+        // Editor reset (used by session switch) triggers a refresh.
+        std::fs::write(dir.path().join("reset-added.txt"), "").unwrap();
+        chat.mention.reset_editor();
+        assert!(chat.mention_busy());
+        wait_for(&mut chat, |chat| !chat.mention_busy());
+        assert!(
+            chat.mention
+                .index
+                .search("reset-added", &[])
+                .iter()
+                .any(|row| row.path == "reset-added.txt")
+        );
+    }
+
+    #[test]
+    fn stale_row_refusal_triggers_refresh_and_prunes_deleted_file() {
+        let dir = workspace();
+        let mut chat = attached(&dir, true);
+        wait_for(&mut chat, |chat| !chat.mention_busy());
+
+        chat.input(b"@main");
+        wait_for(&mut chat, |chat| !chat.mention_busy());
+        let target = chat
+            .mention
+            .rows
+            .iter()
+            .position(|row| row.path == "src/main.rs")
+            .expect("indexed file");
+        for _ in 0..target {
+            chat.input(b"\x1b[B");
+        }
+        std::fs::remove_file(Path::new(&chat.mention.workspace_root).join("src/main.rs")).unwrap();
+        chat.input(b"\r");
+        assert!(chat.mention.is_open());
+        assert!(chat.mention.error.contains("no longer available"));
+        assert!(chat.mention_busy());
+        wait_for(&mut chat, |chat| !chat.mention_busy());
+        assert!(
+            !chat
+                .mention
+                .rows
+                .iter()
+                .any(|row| row.path == "src/main.rs"),
+            "deleted row should be pruned after refresh"
+        );
     }
 }
