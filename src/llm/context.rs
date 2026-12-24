@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::File,
     io::Write,
@@ -1067,6 +1068,73 @@ impl Engine {
             .is_some_and(|e| !e.aborted && e.scope.as_ref().is_none_or(|s| s == &self.scope))
     }
 
+    fn recallable(&self, id: Id) -> bool {
+        self.entries
+            .get(id.wrapping_sub(1))
+            .is_some_and(|e| !e.aborted)
+    }
+
+    fn recall_entity_id(&self, entity: &str, key: &(String, String), back: usize) -> Option<Id> {
+        let first_file = self
+            .scopes
+            .values()
+            .filter_map(|index| index.files.get(entity).copied())
+            .min();
+        if let Some(first) = first_file {
+            let checks: BTreeSet<Id> = self
+                .scopes
+                .values()
+                .filter_map(|index| index.checks.get(&key.1))
+                .flatten()
+                .copied()
+                .collect();
+            if !checks.is_empty() {
+                return checks.into_iter().rev().nth(back).filter(|id| *id >= first);
+            }
+        }
+        let versions: BTreeSet<Id> = self
+            .scopes
+            .values()
+            .filter_map(|index| index.versions.get(key))
+            .flatten()
+            .copied()
+            .collect();
+        versions.into_iter().rev().nth(back)
+    }
+
+    fn recall_bytes(&self, id: Id) -> Result<Cow<'_, [u8]>> {
+        let raw = self.raw(id)?;
+        if self.is_foreign_exchange(id) {
+            let (message, observations) = self.read(id)?;
+            if let Message::Exchange { model, items, .. } = message {
+                let sanitized = Message::Exchange {
+                    endpoint: String::new(),
+                    model,
+                    items: sanitize_foreign_items(&items),
+                };
+                return Ok(Cow::Owned(serde_json::to_vec(&(sanitized, observations))?));
+            }
+        } else if raw.starts_with(b"[{\"Checkpoint\":") {
+            let (message, observations) = self.read(id)?;
+            if let Message::Checkpoint {
+                endpoint,
+                model,
+                mut items,
+            } = message
+                && (endpoint != self.scope.0 || model != self.scope.1)
+            {
+                items.retain(|item| item["content"].is_string());
+                let sanitized = Message::Checkpoint {
+                    endpoint: String::new(),
+                    model,
+                    items,
+                };
+                return Ok(Cow::Owned(serde_json::to_vec(&(sanitized, observations))?));
+            }
+        }
+        Ok(Cow::Borrowed(raw))
+    }
+
     fn is_foreign_exchange(&self, id: Id) -> bool {
         self.entries
             .get(id.wrapping_sub(1))
@@ -1277,28 +1345,11 @@ impl Engine {
                 "previous" => 1,
                 _ => anyhow::bail!("Expected latest or previous"),
             };
-            self.scopes.get(&self.scope).and_then(|index| {
-                if let Some(first) = index.files.get(entity)
-                    && let Some(checks) = index.checks.get(&key.1)
-                {
-                    return checks
-                        .iter()
-                        .rev()
-                        .nth(back)
-                        .filter(|id| *id >= first)
-                        .copied();
-                }
-                index
-                    .versions
-                    .get(&key)
-                    .and_then(|ids| ids.iter().rev().nth(back))
-                    .copied()
-            })
+            self.recall_entity_id(entity, &key, back)
         }
-        .filter(|id| self.visible(*id))
+        .filter(|id| self.recallable(*id))
         .context("Unknown context event")?;
-        let entry = &self.entries[id - 1];
-        let data = &self.archive[entry.slot];
+        let data = self.recall_bytes(id)?;
         let start = match args.get("offset") {
             Some(value) => usize::try_from(value.as_u64().context("Invalid byte offset")?)?,
             None => 0,
@@ -1868,6 +1919,110 @@ impl Engine {
         );
         Ok(Projection { evicted })
     }
+}
+
+fn sanitize_foreign_items(items: &[Value]) -> Vec<Value> {
+    let mut sanitized = Vec::new();
+    for item in items {
+        if item["type"] == "reasoning" {
+            continue;
+        }
+        if let Some(calls) = item["tool_calls"].as_array() {
+            let clean_calls: Vec<Value> = calls
+                .iter()
+                .map(|call| {
+                    json!({
+                        "name": call["function"]["name"],
+                        "arguments": call["function"]["arguments"],
+                    })
+                })
+                .collect();
+            let mut obj = json!({
+                "role": "assistant",
+                "tool_calls": clean_calls,
+            });
+            if let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                obj["content"] = json!(text);
+            }
+            sanitized.push(obj);
+        } else if item["type"] == "function_call" {
+            sanitized.push(json!({
+                "type": "function_call",
+                "name": item["name"],
+                "arguments": item["arguments"],
+            }));
+        } else if item["role"] == "tool" {
+            sanitized.push(json!({
+                "role": "tool",
+                "content": item["content"],
+            }));
+        } else if item["type"] == "function_call_output" {
+            sanitized.push(json!({
+                "type": "function_call_output",
+                "output": item["output"],
+            }));
+        } else if item["role"] == "assistant"
+            || (item["type"] == "message" && item["role"].is_null())
+        {
+            let text = if let Some(s) = item["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                s.trim().to_owned()
+            } else if let Some(parts) = item["content"].as_array() {
+                parts
+                    .iter()
+                    .filter_map(|part| {
+                        matches!(part["type"].as_str(), Some("output_text" | "text"))
+                            .then(|| part["text"].as_str())
+                            .flatten()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                String::new()
+            };
+            if !text.is_empty() {
+                sanitized.push(json!({
+                    "role": "assistant",
+                    "content": text,
+                }));
+            }
+        } else if item["role"] == "user" {
+            if let Some(text) = item["content"].as_str() {
+                if text != super::EMPTY_REPLY_NUDGE && !text.trim().is_empty() {
+                    sanitized.push(json!({
+                        "role": "user",
+                        "content": text,
+                    }));
+                }
+            } else if let Some(parts) = item["content"].as_array() {
+                let mut collected = Vec::new();
+                for part in parts {
+                    match part["type"].as_str() {
+                        Some("text" | "input_text") => {
+                            if let Some(text) = part["text"].as_str()
+                                && text != super::EMPTY_REPLY_NUDGE
+                                && !text.trim().is_empty()
+                            {
+                                collected.push(text.trim());
+                            }
+                        }
+                        Some("image_url" | "input_image") => {
+                            collected.push("[image]");
+                        }
+                        _ => {}
+                    }
+                }
+                if !collected.is_empty() {
+                    sanitized.push(json!({
+                        "role": "user",
+                        "content": collected.join("\n"),
+                    }));
+                }
+            }
+        }
+    }
+    sanitized
 }
 
 enum JournalLine {
@@ -3202,9 +3357,10 @@ mod tests {
     }
 
     #[test]
-    fn large_result_is_paged_losslessly_and_scoped() {
+    fn large_result_is_paged_losslessly_and_recallable_across_scopes() {
         let (mut client, tools, _dir) = fixture();
         client.settings.max_input_tokens = NonZeroU64::new(500);
+        let original_endpoint = client.endpoint.to_string();
         round(
             &client,
             &tools,
@@ -3237,13 +3393,324 @@ mod tests {
         assert_eq!(assembled.as_bytes(), tools.context.borrow().raw(1).unwrap());
         client.model = "different".into();
         frame(&client, &tools);
-        assert!(
-            tools
+        let mut foreign_offset = 0;
+        let mut foreign_assembled = String::new();
+        loop {
+            let text = tools
                 .context
                 .borrow()
-                .query("context_recall", &json!({"ref":"event:1"}))
-                .is_err()
-        );
+                .query(
+                    "context_recall",
+                    &json!({"ref":"event:1","offset":foreign_offset,"limit":173}),
+                )
+                .unwrap();
+            let page: Value = serde_json::from_str(&text).unwrap();
+            foreign_assembled.push_str(page["data"].as_str().unwrap());
+            let Some(next) = page["next_offset"].as_u64() else {
+                break;
+            };
+            foreign_offset = next;
+        }
+        assert!(foreign_assembled.contains(&"Δ🙂".repeat(10)));
+        assert!(!foreign_assembled.contains(&original_endpoint));
+    }
+
+    #[test]
+    fn cross_scope_context_recall_resolves_refs_entities_versions_and_strips_opaque_state() {
+        let (mut client_a, tools, _dir) = fixture();
+        client_a.api = super::super::Api::ChatCompletions;
+        client_a.endpoint = reqwest::Url::parse("http://provider-a/v1/chat/completions").unwrap();
+        client_a.model = "model-a".into();
+        let endpoint_a = client_a.endpoint.to_string();
+
+        let mut client_b = client_a.clone();
+        client_b.api = super::super::Api::Responses;
+        client_b.endpoint = reqwest::Url::parse("http://provider-b/v1/responses").unwrap();
+        client_b.model = "model-b".into();
+
+        let (read_id, img_id, test_id, checkpoint_id, aborted_id) = {
+            let mut engine = tools.context.borrow_mut();
+            let read_obs = Observation::capture(
+                &tools,
+                "read",
+                &json!({"path": "foo.rs"}),
+                false,
+                None,
+                0,
+                "ca",
+                false,
+            );
+            let read_id = engine
+                .ingest(
+                    &Message::Exchange {
+                        endpoint: endpoint_a.clone(),
+                        model: client_a.model.clone(),
+                        items: vec![
+                            json!({
+                                "role": "assistant",
+                                "content": "reading foo",
+                                "reasoning_content": "secret-a-thought",
+                                "tool_calls": [
+                                    {"id": "ca", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"foo.rs\"}"}}
+                                ]
+                            }),
+                            json!({"role": "tool", "tool_call_id": "ca", "content": "fn foo_v1() {}"}),
+                        ],
+                    },
+                    &[read_obs],
+                )
+                .unwrap();
+
+            let mut img_obs = Observation::capture(
+                &tools,
+                "read",
+                &json!({"path": "shot.png"}),
+                false,
+                None,
+                0,
+                "cimg",
+                false,
+            );
+            img_obs.images = 1;
+            let img_id = engine
+                .ingest(
+                    &Message::Exchange {
+                        endpoint: endpoint_a.clone(),
+                        model: client_a.model.clone(),
+                        items: vec![
+                            json!({
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {"id": "cimg", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"shot.png\"}"}}
+                                ]
+                            }),
+                            json!({"role": "tool", "tool_call_id": "cimg", "content": "image loaded"}),
+                            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}),
+                        ],
+                    },
+                    &[img_obs],
+                )
+                .unwrap();
+
+            let test_obs = Observation::capture(
+                &tools,
+                "exec",
+                &json!({"command": "cargo test"}),
+                false,
+                Some(0),
+                0,
+                "ctest",
+                false,
+            );
+            let test_id = engine
+                .ingest(
+                    &Message::Exchange {
+                        endpoint: endpoint_a.clone(),
+                        model: client_a.model.clone(),
+                        items: vec![
+                            json!({
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {"id": "ctest", "type": "function", "function": {"name": "exec", "arguments": "{\"command\":\"cargo test\"}"}}
+                                ]
+                            }),
+                            json!({"role": "tool", "tool_call_id": "ctest", "content": "test result: ok"}),
+                        ],
+                    },
+                    &[test_obs],
+                )
+                .unwrap();
+
+            let checkpoint_id = engine
+                .ingest(
+                    &Message::Checkpoint {
+                        endpoint: endpoint_a.clone(),
+                        model: client_a.model.clone(),
+                        items: vec![
+                            json!({"role": "user", "content": "checkpoint user summary"}),
+                            json!({"encrypted_content": "opaque-checkpoint"}),
+                        ],
+                    },
+                    &[],
+                )
+                .unwrap();
+
+            let aborted_id = engine
+                .ingest(
+                    &Message::Exchange {
+                        endpoint: endpoint_a.clone(),
+                        model: client_a.model.clone(),
+                        items: vec![
+                            json!({
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {"id": "cabort", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"dead.rs\"}"}}
+                                ]
+                            }),
+                            json!({"role": "tool", "tool_call_id": "cabort", "content": "never visible"}),
+                        ],
+                    },
+                    &[],
+                )
+                .unwrap();
+            engine.abort(aborted_id - 1).unwrap();
+            (read_id, img_id, test_id, checkpoint_id, aborted_id)
+        };
+
+        // Switch to Scope B before Scope B records any events.
+        tools
+            .context
+            .borrow_mut()
+            .set_scope(client_b.endpoint.as_str(), &client_b.model);
+
+        {
+            let engine = tools.context.borrow();
+            let recalled_foo: Value = serde_json::from_str(
+                &engine
+                    .query("context_recall", &json!({"entity": "foo.rs"}))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(recalled_foo["ref"], format!("event:{read_id}"));
+            let data = recalled_foo["data"].as_str().unwrap();
+            assert!(data.contains("fn foo_v1() {}"));
+            assert!(!data.contains("secret-a-thought"));
+            assert!(!data.contains(&endpoint_a));
+
+            let recalled_img: Value = serde_json::from_str(
+                &engine
+                    .query("context_recall", &json!({"ref": format!("event:{img_id}")}))
+                    .unwrap(),
+            )
+            .unwrap();
+            let img_data = recalled_img["data"].as_str().unwrap();
+            assert!(img_data.contains("[image]"));
+            assert!(!img_data.contains("data:image/png;base64,AAAA"));
+
+            let recalled_test: Value = serde_json::from_str(
+                &engine
+                    .query(
+                        "context_recall",
+                        &json!({"entity": "foo.rs", "type": "test"}),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(recalled_test["ref"], format!("event:{test_id}"));
+            assert!(
+                recalled_test["data"]
+                    .as_str()
+                    .unwrap()
+                    .contains("test result: ok")
+            );
+
+            let recalled_cp: Value = serde_json::from_str(
+                &engine
+                    .query(
+                        "context_recall",
+                        &json!({"ref": format!("event:{checkpoint_id}")}),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            let cp_data = recalled_cp["data"].as_str().unwrap();
+            assert!(cp_data.contains("checkpoint user summary"));
+            assert!(!cp_data.contains("opaque-checkpoint"));
+
+            let err = engine
+                .query(
+                    "context_recall",
+                    &json!({"ref": format!("event:{aborted_id}")}),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("Unknown context event"));
+        }
+
+        // Scope B records a new edit on foo.rs with Responses opaque reasoning.
+        let edit_id = {
+            let mut engine = tools.context.borrow_mut();
+            let edit_obs = Observation::capture(
+                &tools,
+                "edit",
+                &json!({"path": "foo.rs"}),
+                false,
+                None,
+                0,
+                "rb",
+                false,
+            );
+            engine
+                .ingest(
+                    &Message::Exchange {
+                        endpoint: client_b.endpoint.to_string(),
+                        model: client_b.model.clone(),
+                        items: vec![
+                            json!({"type": "reasoning", "encrypted_content": "opaque-b"}),
+                            json!({"type": "function_call", "call_id": "rb", "name": "edit", "arguments": "{\"path\":\"foo.rs\"}"}),
+                            json!({"type": "function_call_output", "call_id": "rb", "output": "fn foo_v2() {}"}),
+                        ],
+                    },
+                    &[edit_obs],
+                )
+                .unwrap()
+        };
+
+        // From Scope B: latest is Scope B lossless, previous is Scope A sanitized.
+        {
+            let engine = tools.context.borrow();
+            let latest: Value = serde_json::from_str(
+                &engine
+                    .query(
+                        "context_recall",
+                        &json!({"entity": "foo.rs", "version": "latest"}),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(latest["ref"], format!("event:{edit_id}"));
+            assert_eq!(
+                latest["data"].as_str().unwrap().as_bytes(),
+                engine.raw(edit_id).unwrap()
+            );
+
+            let previous: Value = serde_json::from_str(
+                &engine
+                    .query(
+                        "context_recall",
+                        &json!({"entity": "foo.rs", "version": "previous"}),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(previous["ref"], format!("event:{read_id}"));
+            let prev_data = previous["data"].as_str().unwrap();
+            assert!(prev_data.contains("fn foo_v1() {}"));
+            assert!(!prev_data.contains("secret-a-thought"));
+        }
+
+        // Switch back to Scope A: latest is Scope B sanitized.
+        {
+            let mut engine = tools.context.borrow_mut();
+            engine.set_scope(&endpoint_a, &client_a.model);
+            let latest: Value = serde_json::from_str(
+                &engine
+                    .query(
+                        "context_recall",
+                        &json!({"entity": "foo.rs", "version": "latest"}),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(latest["ref"], format!("event:{edit_id}"));
+            let latest_data = latest["data"].as_str().unwrap();
+            assert!(latest_data.contains("function_call"));
+            assert!(latest_data.contains("function_call_output"));
+            assert!(latest_data.contains("fn foo_v2() {}"));
+            assert!(!latest_data.contains("opaque-b"));
+        }
     }
 
     #[test]
