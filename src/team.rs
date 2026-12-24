@@ -402,6 +402,88 @@ fn write_detail_snapshot(
     Some(std::fs::canonicalize(&file_path).unwrap_or(file_path))
 }
 
+/// Duplicate persisted team state (snapshots, agent logs, agents.json, and
+/// subagent context journals) into `dst_dir` so a Latest fork runs independently
+/// of `src_dir`.
+pub(crate) fn copy_team_state(src_dir: &std::path::Path, dst_dir: &std::path::Path) -> Result<()> {
+    use std::io::{BufRead, Write};
+    let src_agents_dir = src_dir.join(AGENTS_DIR);
+    if src_agents_dir
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_dir())
+    {
+        let dst_agents_dir = dst_dir.join(AGENTS_DIR);
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dst_agents_dir)?;
+        for entry in std::fs::read_dir(&src_agents_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let data = std::fs::read(entry.path())?;
+            crate::storage::atomic_write(&dst_agents_dir.join(entry.file_name()), |out| {
+                Ok(out.write_all(&data)?)
+            })?;
+        }
+    }
+    let agents_path = src_dir.join("agents.json");
+    if !agents_path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_file())
+    {
+        return Ok(());
+    }
+    let mut agents: Vec<Agent> = serde_json::from_reader(std::fs::File::open(&agents_path)?)?;
+    ensure!(!agents.is_empty(), "Invalid session team");
+    if let Some(bytes) = agents[0].log_bytes
+        && bytes > 0
+    {
+        let src_log = src_dir.join("agent-log.jsonl");
+        let mut dst_data = Vec::new();
+        for line in crate::storage::journal_reader(&src_log, bytes)?.lines() {
+            let (id, entries): (usize, Vec<String>) =
+                crate::storage::record::decode(src_dir, line?.as_bytes())?;
+            dst_data.extend(crate::storage::record::encode(dst_dir, &(id, entries))?);
+            dst_data.push(b'\n');
+        }
+        crate::storage::atomic_write(&dst_dir.join("agent-log.jsonl"), |out| {
+            Ok(out.write_all(&dst_data)?)
+        })?;
+        agents[0].log_bytes = Some(dst_data.len() as u64);
+    }
+    let canon_src = std::fs::canonicalize(src_dir).ok();
+    for agent in &mut agents {
+        if let Some((_, detail_path)) = &mut agent.detail {
+            let rel = detail_path
+                .strip_prefix(src_dir)
+                .ok()
+                .or_else(|| {
+                    canon_src
+                        .as_deref()
+                        .and_then(|canon| detail_path.strip_prefix(canon).ok())
+                })
+                .map(std::path::Path::to_path_buf);
+            if let Some(rel) = rel {
+                *detail_path = dst_dir.join(rel);
+            }
+        }
+    }
+    let encoded = serde_json::to_vec(&agents)?;
+    crate::storage::atomic_write(&dst_dir.join("agents.json"), |out| {
+        Ok(out.write_all(&encoded)?)
+    })?;
+    for id in 1..agents.len() {
+        crate::llm::context::copy_journal(src_dir, dst_dir, &format!("context-{id}.jsonl"), None)?;
+    }
+    Ok(())
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Agent {
     name: String,
@@ -7241,5 +7323,90 @@ thinking.support = "disabled"
                 .content()
                 .contains("disabled for this session")
         );
+    }
+
+    #[test]
+    fn copy_team_state_duplicates_logs_blobs_details_and_subagent_contexts() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let src_dir =
+            crate::storage::SessionDir::pending(root.path(), chrono::Local::now().date_naive());
+        let src_path = src_dir.writable_path().unwrap().to_owned();
+        let dst_dir = src_dir.sibling();
+        let dst_path = dst_dir.writable_path().unwrap().to_owned();
+
+        let agents_dir = src_path.join(AGENTS_DIR);
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let detail_file = agents_dir.join("worker-1.json");
+        std::fs::write(&detail_file, r#"{"outcome":"completed"}"#).unwrap();
+
+        let large_log = "agent-log-entry-".repeat(1_500);
+        let mut log_bytes = Vec::new();
+        log_bytes.extend(
+            crate::storage::record::encode(&src_path, &(0usize, vec!["root note".to_owned()]))
+                .unwrap(),
+        );
+        log_bytes.push(b'\n');
+        log_bytes.extend(
+            crate::storage::record::encode(&src_path, &(1usize, vec![large_log.clone()])).unwrap(),
+        );
+        log_bytes.push(b'\n');
+        std::fs::write(src_path.join("agent-log.jsonl"), &log_bytes).unwrap();
+
+        let mut supervisor = Agent::new(ROOT_NAME.into(), None);
+        supervisor.status = Status::Idle;
+        supervisor.log_bytes = Some(log_bytes.len() as u64);
+        let mut worker = Agent::new("worker".into(), Some(0));
+        worker.status = Status::Idle;
+        worker.detail = Some((1, std::fs::canonicalize(&detail_file).unwrap()));
+        let agents_json = serde_json::to_vec(&vec![supervisor, worker]).unwrap();
+        std::fs::write(src_path.join("agents.json"), agents_json).unwrap();
+
+        let sub_ctx = serde_json::json!([{
+            "split": false,
+            "message": Message::User { text: "subagent task".into(), images: Vec::new() },
+            "observations": [],
+            "aborted": false,
+            "compact_before": false
+        }]);
+        let mut ctx_line = crate::storage::record::encode(&src_path, &sub_ctx).unwrap();
+        ctx_line.push(b'\n');
+        let mut ctx_file = std::fs::File::create(src_path.join("context-1.jsonl")).unwrap();
+        ctx_file.write_all(&ctx_line).unwrap();
+
+        copy_team_state(&src_path, &dst_path).unwrap();
+        std::fs::remove_dir_all(&src_path).unwrap();
+
+        // Copied agents.json rewrites detail path to dst_path.
+        let copied_agents: Vec<Agent> =
+            serde_json::from_reader(std::fs::File::open(dst_path.join("agents.json")).unwrap())
+                .unwrap();
+        assert_eq!(copied_agents.len(), 2);
+        let copied_detail = copied_agents[1].detail.as_ref().unwrap().1.clone();
+        assert_eq!(
+            copied_detail,
+            dst_path.join(AGENTS_DIR).join("worker-1.json")
+        );
+        assert!(copied_detail.is_file());
+
+        // Team::attach loads the duplicated state without src_path existing.
+        let provider = crate::config::Provider {
+            name: None,
+            api: crate::llm::Api::ChatCompletions,
+            base_url: "https://example.com/v1".into(),
+            api_key: Some("sk-test".into()),
+            api_key_env: None,
+            models: vec!["test".into()],
+            headers: BTreeMap::new(),
+            settings: BTreeMap::new(),
+        };
+        let client = Llm::new(&provider, "test").unwrap();
+        let team = Team::new(client, root.path().to_owned());
+        let mut tools = Tools::new(root.path()).unwrap();
+        team.attach(&dst_dir, &mut tools).unwrap();
+        let snap = team.snapshot(1);
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[1].log, vec![large_log]);
+        team.close();
     }
 }

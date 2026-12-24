@@ -409,13 +409,13 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 
 // Only these ranges represent attachments. Typed text that looks like a
 // label stays literal, even when several attachments have identical labels.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Attachment {
     range: Range<usize>,
     body: Body,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum Body {
     Text(String),
     Image(PathBuf),
@@ -596,7 +596,7 @@ impl Action {
         self.at_ms = Some(chrono::Utc::now().timestamp_millis());
     }
 }
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Activity {
     pub actions: Vec<Action>,
     pub failures: usize,
@@ -614,10 +614,20 @@ impl Activity {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkTarget {
+    BeforePrompt {
+        prompt_index: usize,
+        message_index: usize,
+    },
+    Latest,
+}
+
 pub enum SessionAction {
     Compact,
     New,
     Resume(PathBuf),
+    Fork(ForkTarget),
     Exit,
 }
 
@@ -740,6 +750,7 @@ pub struct Chat {
     pub submission: Option<Prompt>,
     pub directory: Option<SessionDir>,
     manual_title: Option<String>,
+    pub forked: bool,
     pub draft: String,
     pub cursor: usize,
     pub composer: Composer,

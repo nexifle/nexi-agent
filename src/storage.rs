@@ -249,6 +249,8 @@ pub struct Summary {
     pub title: String,
     #[serde(default)]
     pub manual_title: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forked: bool,
     #[serde(default)]
     pub opening: String,
     pub messages: usize,
@@ -320,6 +322,26 @@ pub fn atomic_write(
 impl SessionDir {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Create a new unmaterialized session directory in the same project.
+    pub fn sibling(&self) -> Self {
+        let today = Local::now().date_naive();
+        Self {
+            path: self
+                .project
+                .join(today.to_string())
+                .join(Uuid::new_v4().to_string()),
+            project: self.project.clone(),
+            cwd: self.cwd.clone(),
+            lock: Default::default(),
+            images: 0,
+        }
+    }
+
+    /// Record an existing copied image number so new pastes never overwrite it.
+    pub(crate) fn note_image_number(&mut self, number: usize) {
+        self.images = self.images.max(number);
     }
 
     pub fn memory(&self) -> crate::memory::Memory {
@@ -770,5 +792,37 @@ mod tests {
             fs::read_to_string(root.join(".layout")).unwrap().trim(),
             "2"
         );
+    }
+
+    #[test]
+    fn sibling_creates_distinct_unmaterialized_dir_and_tracks_image_counter() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let project = temp.path().join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let original = SessionDir::pending_for(&root, &project, today);
+        let mut sibling = original.sibling();
+        assert_eq!(sibling.project, original.project);
+        assert_eq!(sibling.cwd, original.cwd);
+        assert_ne!(sibling.path, original.path);
+        assert!(!sibling.path.exists());
+        assert_eq!(sibling.images, 0);
+
+        sibling.note_image_number(3);
+        sibling.note_image_number(1);
+        assert_eq!(sibling.images, 3);
+        let Paste::Image { number, path } = sibling
+            .save_image(ImageData {
+                width: 1,
+                height: 1,
+                bytes: vec![1, 2, 3, 255].into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected image paste");
+        };
+        assert_eq!(number, 4);
+        assert_eq!(path, sibling.path.join("image-4.png"));
     }
 }

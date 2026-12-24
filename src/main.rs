@@ -233,9 +233,9 @@ fn apply_selection(
             chat.model_override = Some(id);
             return Ok(());
         }
-        // `/config` selector results never reach this point: the picker applies
-        // them to the parked panel inside `Chat`.
-        Selection::Setting(_) => return Ok(()),
+        // `/config` selector and `/fork` results never reach this point: they
+        // are handled inside `Chat` / `SessionAction::Fork`.
+        Selection::Setting(_) | Selection::Fork(_) => return Ok(()),
         Selection::Effort(level) => {
             let active = session.as_ref().context("Select a model first")?;
             let id = chat.active_model_id().context("Select a model first")?;
@@ -260,6 +260,46 @@ fn apply_selection(
         ));
         chat.scroll.push(chat::Scroll::Bottom);
     }
+    Ok(())
+}
+
+fn fork_session(
+    chat: &mut Chat,
+    session: &mut Option<session::Session>,
+    target: chat::ForkTarget,
+) -> anyhow::Result<()> {
+    if let Some(team) = &chat.team {
+        team.save(chat.waiting || chat.running_agents > 0)?;
+    }
+    let forked = chat.prepare_fork(target)?;
+    let next_config = config::Config::load(&chat.config_path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| chat.config.clone());
+    let requested = forked
+        .model_override
+        .clone()
+        .filter(|id| session::can_build_client(&next_config, id));
+    let next = match session::Session::start_in(
+        next_config.clone(),
+        chat.config_path.clone(),
+        requested,
+        Vec::new(),
+        Some(&forked.dir),
+    ) {
+        Ok(next) => next,
+        Err(error) => {
+            if forked.dir.path().exists() {
+                let _ = std::fs::remove_dir_all(forked.dir.path());
+            }
+            return Err(error);
+        }
+    };
+    chat.apply_fork(forked)?;
+    chat.config = next_config;
+    chat.model_override = next.pinned;
+    *session = next.session;
+    sync_session_state(chat, session.as_ref())?;
     Ok(())
 }
 
@@ -753,6 +793,14 @@ fn main() -> anyhow::Result<()> {
                                 return Ok(());
                             }
                             Some(path)
+                        }
+                        SessionAction::Fork(target) => {
+                            fork_session(&mut chat, &mut session, target)?;
+                            replaced = true;
+                            renderer.reset_session(false);
+                            shimmer_clock.reset();
+                            feedback_until = None;
+                            return Ok(());
                         }
                         SessionAction::Exit => unreachable!("Exit is handled by the input loop"),
                     };
@@ -1352,5 +1400,183 @@ mod tests {
         assert_eq!(seq, "\x1b]52;c;aGVsbG8g55WM\x1b\\");
         assert!(osc52_sequence(&"a".repeat(OSC52_MAX_BYTES)).is_some());
         assert!(osc52_sequence(&"a".repeat(OSC52_MAX_BYTES + 1)).is_none());
+    }
+
+    #[test]
+    fn fork_end_to_end_sends_only_history_before_chosen_prompt() {
+        use config::{Config, Provider};
+        use llm::Api;
+        use std::collections::BTreeMap;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_server = captured.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for reply_text in ["reply A", "reply B", "reply C", "reply C v2"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break 0;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                    .into_owned();
+                captured_server.lock().unwrap().push(body);
+                let payload = serde_json::json!({
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": reply_text},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let sessions_root = temp.path().join("sessions");
+        let cfg = Config {
+            default_model: "mock/m1".into(),
+            providers: BTreeMap::from([(
+                "mock".into(),
+                Provider {
+                    name: Some("Mock".into()),
+                    api: Api::ChatCompletions,
+                    base_url: format!("http://{addr}/v1"),
+                    api_key: Some("sk-test".into()),
+                    api_key_env: None,
+                    models: vec!["m1".into()],
+                    headers: BTreeMap::new(),
+                    settings: BTreeMap::new(),
+                },
+            )]),
+            ..Config::default()
+        };
+        cfg.save(&config_path).unwrap();
+
+        let dir = storage::SessionDir::pending(&sessions_root, chrono::Local::now().date_naive());
+        let mut session =
+            session::Session::start_in(cfg.clone(), config_path.clone(), None, vec![], Some(&dir))
+                .unwrap()
+                .session;
+        let mut chat = Chat::default();
+        chat.config = cfg;
+        chat.config_path = config_path;
+        chat.restore_chat(dir).unwrap();
+        sync_session_state(&mut chat, session.as_ref()).unwrap();
+
+        let run_turn = |chat: &mut Chat, session: &Option<session::Session>, prompt: &[u8]| {
+            chat.input(prompt);
+            let submitted = chat.submission.take().unwrap();
+            session.as_ref().unwrap().send(submitted).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while chat.waiting && std::time::Instant::now() < deadline {
+                if let Some(event) = session.as_ref().unwrap().poll().unwrap() {
+                    match event {
+                        session::Event::Progress(p) => chat.progress(p),
+                        session::Event::Delta(t, u, e) => {
+                            chat.update_usage(u, e);
+                            if !t.is_empty() {
+                                chat.append_delta(&t);
+                            }
+                        }
+                        session::Event::RequestUsage(k, u, e) => chat.commit_request_usage(k, u, e),
+                        session::Event::Finished(r) => chat.finish(r),
+                        session::Event::CompactionFinished { manual, result } => {
+                            chat.finish_compaction(manual, result);
+                        }
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            assert!(!chat.waiting, "turn timed out");
+            chat.save_chat().unwrap();
+        };
+
+        run_turn(&mut chat, &session, b"prompt A\r");
+        run_turn(&mut chat, &session, b"prompt B\r");
+        run_turn(&mut chat, &session, b"prompt C\r");
+        let orig_path = chat.directory.as_ref().unwrap().path().to_owned();
+
+        // Fork before prompt C (index 2, message_index 4).
+        fork_session(
+            &mut chat,
+            &mut session,
+            chat::ForkTarget::BeforePrompt {
+                prompt_index: 2,
+                message_index: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(chat.draft, "prompt C");
+        assert_eq!(chat.messages.len(), 5);
+
+        // Edit the forked composer draft and send it.
+        run_turn(&mut chat, &session, b" v2\r");
+        server.join().unwrap();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        let fork_body = &requests[3];
+        assert!(fork_body.contains("prompt A"), "{fork_body}");
+        assert!(fork_body.contains("reply A"), "{fork_body}");
+        assert!(fork_body.contains("prompt B"), "{fork_body}");
+        assert!(fork_body.contains("reply B"), "{fork_body}");
+        assert!(fork_body.contains("prompt C v2"), "{fork_body}");
+        assert!(!fork_body.contains("\"prompt C\""), "{fork_body}");
+        assert!(!fork_body.contains("reply C"), "{fork_body}");
+
+        // Original session on disk still contains A, B, and C unchanged.
+        drop(session);
+        drop(chat);
+        let mut reopened = Chat::default();
+        reopened
+            .restore_chat(storage::SessionDir::resume(orig_path).unwrap())
+            .unwrap();
+        assert_eq!(reopened.messages.len(), 6);
+        assert_eq!(reopened.messages[4].1, "prompt C");
+        assert_eq!(reopened.messages[5].1, "reply C");
     }
 }

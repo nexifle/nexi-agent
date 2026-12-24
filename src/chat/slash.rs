@@ -69,6 +69,11 @@ impl Default for Registry {
             chat.session_action = Some(SessionAction::Exit);
         });
         commands.register(
+            "/fork",
+            "Fork the current session from a chosen prompt",
+            Chat::open_fork,
+        );
+        commands.register(
             "/resume",
             "Search and resume sessions in this directory",
             Chat::open_resume,
@@ -729,6 +734,7 @@ mod tests {
                 "/config",
                 "/effort",
                 "/exit",
+                "/fork",
                 "/mcp",
                 "/models",
                 "/name",

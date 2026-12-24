@@ -1870,6 +1870,229 @@ impl Engine {
     }
 }
 
+enum JournalLine {
+    Compact,
+    Turn(Vec<SavedEvent>),
+}
+
+enum PromptTarget {
+    Before(usize),
+    At(usize),
+    InsideCombined {
+        user_idx: usize,
+        earlier_text: String,
+    },
+}
+
+fn combine_prompt_texts(parts: &[String]) -> String {
+    let mut combined = String::new();
+    for part in parts {
+        if !part.is_empty() {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            combined.push_str(part);
+        }
+    }
+    combined
+}
+
+fn match_combined_end(chat_prompts: &[String], start: usize, target: &str) -> Option<usize> {
+    let mut combined = String::new();
+    for (idx, part) in chat_prompts.iter().enumerate().skip(start) {
+        if !part.is_empty() {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            combined.push_str(part);
+        }
+        if idx > start && combined == target {
+            return Some(idx);
+        }
+        if combined.len() > target.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn align_prompts(
+    chat_prompts: &[String],
+    ctx_users: &[(usize, usize, String)],
+) -> Vec<PromptTarget> {
+    let mut mapping = Vec::with_capacity(chat_prompts.len());
+    let mut c = 0usize;
+    let mut u = 0usize;
+    while c < chat_prompts.len() {
+        if u >= ctx_users.len() {
+            mapping.push(PromptTarget::Before(ctx_users.len()));
+            c += 1;
+            continue;
+        }
+        let target = &ctx_users[u].2;
+        if chat_prompts[c] == *target {
+            mapping.push(PromptTarget::At(u));
+            c += 1;
+            u += 1;
+            continue;
+        }
+        if let Some(end) = match_combined_end(chat_prompts, c, target) {
+            mapping.push(PromptTarget::At(u));
+            for j in (c + 1)..=end {
+                mapping.push(PromptTarget::InsideCombined {
+                    user_idx: u,
+                    earlier_text: combine_prompt_texts(&chat_prompts[c..j]),
+                });
+            }
+            c = end + 1;
+            u += 1;
+            continue;
+        }
+        let later_chat_matches = (c + 1 < chat_prompts.len())
+            && (chat_prompts[c + 1] == *target
+                || match_combined_end(chat_prompts, c + 1, target).is_some());
+        if later_chat_matches {
+            mapping.push(PromptTarget::Before(u));
+            c += 1;
+            continue;
+        }
+        let later_ctx_matches = ctx_users[u + 1..].iter().any(|(_, _, text)| {
+            *text == chat_prompts[c] || match_combined_end(chat_prompts, c, text).is_some()
+        });
+        if later_ctx_matches {
+            u += 1;
+            continue;
+        }
+        mapping.push(PromptTarget::At(u));
+        c += 1;
+        u += 1;
+    }
+    mapping
+}
+
+fn event_loads_skill(event: &SavedEvent, skill: &str) -> bool {
+    event.observations.iter().any(|obs| obs.loads_skill(skill))
+}
+
+/// Copy a context journal into `dst_dir`, re-encoding shared blob records and
+/// optionally truncating before a chosen user prompt index.
+pub(crate) fn copy_journal(
+    src_dir: &std::path::Path,
+    dst_dir: &std::path::Path,
+    file_name: &str,
+    cut: Option<(&[String], usize)>,
+) -> Result<()> {
+    use std::io::BufRead;
+    let src_path = src_dir.join(file_name);
+    if !src_path.try_exists()? {
+        return Ok(());
+    }
+    if cut.is_some_and(|(_, target_idx)| target_idx == 0) {
+        return Ok(());
+    }
+    let file = File::open(&src_path)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut lines = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        if !buf.ends_with(b"\n") {
+            break;
+        }
+        if buf == COMPACT {
+            lines.push(JournalLine::Compact);
+        } else {
+            let turn: Vec<SavedEvent> = crate::storage::record::decode(src_dir, &buf)?;
+            lines.push(JournalLine::Turn(turn));
+        }
+    }
+    if let Some((chat_prompts, target_idx)) = cut {
+        let mut ctx_users = Vec::new();
+        for (line_idx, line) in lines.iter().enumerate() {
+            if let JournalLine::Turn(events) = line {
+                for (event_idx, event) in events.iter().enumerate() {
+                    if let Message::User { text, .. } = &event.message {
+                        ctx_users.push((line_idx, event_idx, text.clone()));
+                    }
+                }
+            }
+        }
+        let mapping = align_prompts(chat_prompts, &ctx_users);
+        if let Some(target) = mapping.get(target_idx) {
+            match target {
+                PromptTarget::Before(u) if *u >= ctx_users.len() => {}
+                PromptTarget::Before(u) | PromptTarget::At(u) => {
+                    let (cut_line, cut_event, cut_text) = &ctx_users[*u];
+                    let has_earlier_user = match &lines[*cut_line] {
+                        JournalLine::Turn(events) => events[..*cut_event]
+                            .iter()
+                            .any(|event| matches!(event.message, Message::User { .. })),
+                        JournalLine::Compact => false,
+                    };
+                    if !has_earlier_user {
+                        lines.truncate(*cut_line);
+                    } else {
+                        lines.truncate(*cut_line + 1);
+                        if let Some(JournalLine::Turn(events)) = lines.last_mut() {
+                            let mut steer_cut = *cut_event;
+                            if let Some(skill) = crate::chat::skill_name(cut_text)
+                                && steer_cut > 0
+                                && event_loads_skill(&events[steer_cut - 1], skill)
+                            {
+                                steer_cut -= 1;
+                            }
+                            events.truncate(steer_cut);
+                            if let Some(last) = events.last_mut() {
+                                last.window = None;
+                            }
+                        }
+                        if matches!(lines.last(), Some(JournalLine::Turn(events)) if events.is_empty())
+                        {
+                            lines.pop();
+                        }
+                    }
+                }
+                PromptTarget::InsideCombined {
+                    user_idx,
+                    earlier_text,
+                } => {
+                    let (cut_line, cut_event, _) = &ctx_users[*user_idx];
+                    lines.truncate(*cut_line + 1);
+                    if let Some(JournalLine::Turn(events)) = lines.last_mut() {
+                        events.truncate(*cut_event + 1);
+                        if let Some(last) = events.last_mut() {
+                            last.message = Message::User {
+                                text: earlier_text.clone(),
+                                images: Vec::new(),
+                            };
+                            last.window = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut out = Vec::new();
+    for line in &lines {
+        match line {
+            JournalLine::Compact => out.extend_from_slice(COMPACT),
+            JournalLine::Turn(events) => {
+                out.extend(crate::storage::record::encode(dst_dir, events)?);
+                out.push(b'\n');
+            }
+        }
+    }
+    crate::storage::atomic_write(&dst_dir.join(file_name), |writer| {
+        Ok(writer.write_all(&out)?)
+    })
+}
+
 /// Ephemeral state block. The tag makes the boundary explicit, and the payload is
 /// escaped so a fact can never close it early.
 fn truncate_head_tail(text: &str, max_bytes: usize) -> String {
@@ -5030,6 +5253,325 @@ mod mcp_tests {
                 .as_str()
                 .is_some_and(|s| s.contains("BIG-SENTINEL") && !s.contains("user literal note"))),
             "{messages:?}"
+        );
+    }
+
+    fn skill_obs(name: &str, revision: u64) -> Observation {
+        Observation {
+            kind: "load_skill".into(),
+            entity: name.into(),
+            failed: false,
+            exit: Some(0),
+            revision,
+            note: None,
+            resolved: false,
+            dependencies: Vec::new(),
+            images: 0,
+            call: None,
+        }
+    }
+
+    fn write_turn_line(dir: &std::path::Path, file_name: &str, events: &[SavedEvent]) {
+        let mut line = crate::storage::record::encode(dir, &events).unwrap();
+        line.push(b'\n');
+        let mut file = File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join(file_name))
+            .unwrap();
+        file.write_all(&line).unwrap();
+    }
+
+    fn saved_user(text: &str) -> SavedEvent {
+        SavedEvent {
+            window: None,
+            split: false,
+            message: user(text),
+            observations: Vec::new(),
+            aborted: false,
+            compact_before: false,
+        }
+    }
+
+    fn saved_assistant(text: &str, window: Option<super::super::compact::Window>) -> SavedEvent {
+        SavedEvent {
+            window,
+            split: false,
+            message: Message::Assistant(text.into()),
+            observations: Vec::new(),
+            aborted: false,
+            compact_before: false,
+        }
+    }
+
+    #[test]
+    fn copy_journal_latest_reencodes_blobs_and_preserves_compact_markers() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let large = "big-payload-".repeat(2_000);
+        let mut win = super::super::compact::Window::default();
+        win.observe(
+            &crate::usage::Reply {
+                usage: crate::usage::Usage {
+                    input: Some(1_234),
+                    ..Default::default()
+                },
+                estimate: crate::usage::Estimate::default(),
+                text: String::new(),
+                effort: None,
+            },
+            1_234,
+        );
+        write_turn_line(
+            src.path(),
+            "context-0.jsonl",
+            &[saved_user("prompt A"), saved_assistant(&large, Some(win))],
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(src.path().join("context-0.jsonl"))
+            .unwrap()
+            .write_all(COMPACT)
+            .unwrap();
+        write_turn_line(
+            src.path(),
+            "context-0.jsonl",
+            &[saved_user("prompt B"), saved_assistant("reply B", None)],
+        );
+        // Simulate a partial trailing line without newline.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(src.path().join("context-0.jsonl"))
+            .unwrap()
+            .write_all(b"[{\"partial\":true}")
+            .unwrap();
+
+        copy_journal(src.path(), dst.path(), "context-0.jsonl", None).unwrap();
+        let src_path = src.path().to_owned();
+        drop(src);
+        assert!(!src_path.exists());
+
+        let mut engine = Engine::new().unwrap();
+        engine.attach(&dst.path().join("context-0.jsonl")).unwrap();
+        assert_eq!(engine.len(), 4);
+        assert!(engine.entries[1].compact_before);
+        assert!(matches!(engine.read(2).unwrap().0, Message::Assistant(text) if text == large));
+        assert!(
+            matches!(engine.read(3).unwrap().0, Message::User { text, .. } if text == "prompt B")
+        );
+    }
+
+    #[test]
+    fn copy_journal_cuts_before_prompt_and_drops_preturn_events() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let mut win_a = super::super::compact::Window::default();
+        win_a.observe(
+            &crate::usage::Reply {
+                usage: crate::usage::Usage {
+                    input: Some(420),
+                    ..Default::default()
+                },
+                estimate: crate::usage::Estimate::default(),
+                text: String::new(),
+                effort: None,
+            },
+            420,
+        );
+        write_turn_line(
+            src.path(),
+            "context-0.jsonl",
+            &[
+                saved_user("prompt A"),
+                saved_assistant("reply A", Some(win_a)),
+            ],
+        );
+        let preturn_exchange = SavedEvent {
+            window: None,
+            split: false,
+            message: Message::Exchange {
+                endpoint: "https://example.com".into(),
+                model: "m1".into(),
+                items: vec![json!({"role": "user", "content": "guide update"})],
+            },
+            observations: vec![skill_obs("demo", 7)],
+            aborted: false,
+            compact_before: true,
+        };
+        write_turn_line(
+            src.path(),
+            "context-0.jsonl",
+            &[
+                preturn_exchange,
+                saved_user("/demo prompt B"),
+                saved_assistant("reply B", None),
+            ],
+        );
+        write_turn_line(
+            src.path(),
+            "context-0.jsonl",
+            &[saved_user("prompt C"), saved_assistant("reply C", None)],
+        );
+        let prompts = vec![
+            "prompt A".to_owned(),
+            "/demo prompt B".to_owned(),
+            "prompt C".to_owned(),
+        ];
+
+        // Cutting before prompt 0 creates no journal file.
+        copy_journal(
+            src.path(),
+            dst.path(),
+            "context-0.jsonl",
+            Some((&prompts, 0)),
+        )
+        .unwrap();
+        assert!(!dst.path().join("context-0.jsonl").exists());
+
+        // Cutting before prompt 1 drops pre-turn compaction, guide update, and skill load.
+        copy_journal(
+            src.path(),
+            dst.path(),
+            "context-0.jsonl",
+            Some((&prompts, 1)),
+        )
+        .unwrap();
+        let mut engine = Engine::new().unwrap();
+        let rev = engine.attach(&dst.path().join("context-0.jsonl")).unwrap();
+        assert_eq!(rev, 0);
+        assert_eq!(engine.len(), 2);
+        assert_eq!(
+            serde_json::to_value(engine.window).unwrap(),
+            serde_json::to_value(win_a).unwrap()
+        );
+        assert!(
+            matches!(engine.read(1).unwrap().0, Message::User { text, .. } if text == "prompt A")
+        );
+        assert!(matches!(engine.read(2).unwrap().0, Message::Assistant(text) if text == "reply A"));
+    }
+
+    #[test]
+    fn copy_journal_handles_mid_turn_steers_combined_steers_aborts_and_local_prompts() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let mut win = super::super::compact::Window::default();
+        win.observe(
+            &crate::usage::Reply {
+                usage: crate::usage::Usage {
+                    input: Some(900),
+                    ..Default::default()
+                },
+                estimate: crate::usage::Estimate::default(),
+                text: String::new(),
+                effort: None,
+            },
+            900,
+        );
+        // Turn 1: prompt A followed by a mid-turn skill load and steer B.
+        let skill_event = SavedEvent {
+            window: None,
+            split: false,
+            message: Message::Exchange {
+                endpoint: "https://example.com".into(),
+                model: "m1".into(),
+                items: vec![json!({"role": "user", "content": "<skill name=\"lint\">x</skill>"})],
+            },
+            observations: vec![skill_obs("lint", 3)],
+            aborted: false,
+            compact_before: false,
+        };
+        write_turn_line(
+            src.path(),
+            "context-0.jsonl",
+            &[
+                saved_user("prompt A"),
+                saved_assistant("working on A", None),
+                skill_event,
+                saved_user("/lint steer B"),
+                saved_assistant("reply after B", Some(win)),
+            ],
+        );
+        // Aborted turn representing prompt C.
+        let mut aborted_c = saved_user("prompt C");
+        aborted_c.aborted = true;
+        write_turn_line(src.path(), "context-0.jsonl", &[aborted_c]);
+        // Combined steer D + E.
+        write_turn_line(
+            src.path(),
+            "context-0.jsonl",
+            &[
+                saved_user("prompt D\n\nprompt E"),
+                saved_assistant("reply DE", None),
+            ],
+        );
+
+        let prompts = vec![
+            "prompt A".to_owned(),
+            "local note".to_owned(),
+            "/lint steer B".to_owned(),
+            "prompt C".to_owned(),
+            "prompt D".to_owned(),
+            "prompt E".to_owned(),
+        ];
+
+        // Cutting before mid-turn steer B drops the steer's preceding skill load and clears window.
+        copy_journal(
+            src.path(),
+            dst.path(),
+            "context-0.jsonl",
+            Some((&prompts, 2)),
+        )
+        .unwrap();
+        let mut engine = Engine::new().unwrap();
+        engine.attach(&dst.path().join("context-0.jsonl")).unwrap();
+        assert_eq!(engine.len(), 2);
+        assert!(
+            matches!(engine.read(1).unwrap().0, Message::User { text, .. } if text == "prompt A")
+        );
+        assert!(
+            matches!(engine.read(2).unwrap().0, Message::Assistant(text) if text == "working on A")
+        );
+        assert_eq!(
+            serde_json::to_value(engine.window).unwrap(),
+            serde_json::to_value(super::super::compact::Window::default()).unwrap()
+        );
+
+        // Cutting before local-mode prompt (index 1) also stops before steer B (mapped Before(u)).
+        let dst_local = tempfile::tempdir().unwrap();
+        copy_journal(
+            src.path(),
+            dst_local.path(),
+            "context-0.jsonl",
+            Some((&prompts, 1)),
+        )
+        .unwrap();
+        let mut local_engine = Engine::new().unwrap();
+        local_engine
+            .attach(&dst_local.path().join("context-0.jsonl"))
+            .unwrap();
+        assert_eq!(local_engine.len(), 2);
+
+        // Cutting inside combined steer (before prompt E, index 5) keeps prompt D only.
+        let dst_combined = tempfile::tempdir().unwrap();
+        copy_journal(
+            src.path(),
+            dst_combined.path(),
+            "context-0.jsonl",
+            Some((&prompts, 5)),
+        )
+        .unwrap();
+        let mut combined_engine = Engine::new().unwrap();
+        combined_engine
+            .attach(&dst_combined.path().join("context-0.jsonl"))
+            .unwrap();
+        assert_eq!(combined_engine.len(), 7);
+        assert!(
+            matches!(combined_engine.read(7).unwrap().0, Message::User { text, .. } if text == "prompt D")
+        );
+        // Turn 1's window remains intact; turn 3's window was cleared on truncation.
+        assert_eq!(
+            serde_json::to_value(combined_engine.window).unwrap(),
+            serde_json::to_value(win).unwrap()
         );
     }
 }

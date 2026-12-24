@@ -1,7 +1,7 @@
 #[path = "llm/calls.rs"]
 mod calls;
 #[path = "llm/context.rs"]
-mod context;
+pub(crate) mod context;
 #[path = "llm/diff.rs"]
 mod diff;
 #[path = "llm/http.rs"]

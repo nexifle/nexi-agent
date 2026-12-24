@@ -11,6 +11,7 @@ pub enum Selection {
     Effort(Option<Effort>),
     /// Patch for a `/config` `Model`/`Effort` row, applied to the parked panel.
     Setting(SettingPatch),
+    Fork(ForkTarget),
 }
 
 pub struct Choice {
@@ -25,6 +26,7 @@ enum Source {
     Sessions(Vec<Summary>),
     Models(Vec<Choice>),
     Efforts(Vec<Choice>),
+    Fork(Vec<Choice>),
     /// Rows of one `/config` setting, opened from the panel.
     Setting {
         id: SettingId,
@@ -47,8 +49,21 @@ impl Picker {
             Source::Sessions(_) => None,
             Source::Models(_) => Some("/models"),
             Source::Efforts(_) => Some("/effort"),
+            Source::Fork(_) => Some("/fork"),
             Source::Setting { .. } => Some("/config"),
         }
+    }
+
+    pub fn truncate_name_end(&self) -> bool {
+        matches!(self.source, Source::Fork(_))
+    }
+
+    pub fn show_active_mark(&self) -> bool {
+        !matches!(self.source, Source::Fork(_))
+    }
+
+    pub fn wide_panel(&self) -> bool {
+        matches!(self.source, Source::Fork(_))
     }
 
     /// Rows whose value column holds a payload rather than a provider label.
@@ -67,6 +82,7 @@ impl Picker {
         let (long, short) = match &self.source {
             Source::Models(_) => (" Select model ", " Models "),
             Source::Efforts(_) => (" Thinking effort ", " Effort "),
+            Source::Fork(_) => (" Fork session ", " Fork "),
             Source::Setting { id, .. } => match id {
                 SettingId::SubagentModel => (" Subagent model ", " Model "),
                 SettingId::SubagentEffort => (" Subagent effort ", " Effort "),
@@ -82,6 +98,7 @@ impl Picker {
             Source::Models(items) if items.is_empty() => "Use /provider to enable models",
             Source::Efforts(items) if items.is_empty() => "Use /models to select a model",
             Source::Efforts(_) => "No matching efforts",
+            Source::Fork(_) => "No matching prompts",
             Source::Setting { .. } => "No matching options",
             _ => "No matching models",
         }
@@ -89,7 +106,9 @@ impl Picker {
 
     pub fn choice(&self, index: usize) -> Option<&Choice> {
         match &self.source {
-            Source::Models(items) | Source::Efforts(items) => items.get(*self.matches.get(index)?),
+            Source::Models(items) | Source::Efforts(items) | Source::Fork(items) => {
+                items.get(*self.matches.get(index)?)
+            }
             Source::Setting { choices, .. } => choices.get(*self.matches.get(index)?),
             Source::Sessions(_) => None,
         }
@@ -123,13 +142,14 @@ impl Picker {
                     s.title.to_lowercase().contains(&q)
                         || s.opening.to_lowercase().contains(&q)
                         || s.id().contains(&q)
+                        || (s.forked && !q.is_empty() && "[fork]".contains(&q))
                         || s.model
                             .as_ref()
                             .is_some_and(|m| m.to_lowercase().contains(&q))
                 })
                 .map(|(i, _)| i)
                 .collect(),
-            Source::Models(items) | Source::Efforts(items) => matches(items),
+            Source::Models(items) | Source::Efforts(items) | Source::Fork(items) => matches(items),
             Source::Setting { choices, .. } => matches(choices),
         };
         self.selected = 0;
@@ -181,6 +201,78 @@ impl Chat {
                 .unwrap_or(0);
         }
         self.picker = Some(picker);
+    }
+
+    pub(super) fn open_fork(&mut self) {
+        if self.waiting || self.compacting {
+            self.draft.clear();
+            self.cursor = 0;
+            self.attachments.clear();
+            self.messages.push((
+                '!',
+                "Wait for the current response to finish before running /fork.".into(),
+            ));
+            self.scroll.push(Scroll::Bottom);
+            return;
+        }
+        let prompts: Vec<(usize, &str)> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(msg_idx, (mark, text))| {
+                (*mark == '›').then_some((msg_idx, text.as_str()))
+            })
+            .collect();
+        if prompts.is_empty() {
+            self.draft.clear();
+            self.cursor = 0;
+            self.attachments.clear();
+            self.messages
+                .push(('!', "No prompts in this session to fork.".into()));
+            self.scroll.push(Scroll::Bottom);
+            return;
+        }
+        let mut choices = Vec::with_capacity(prompts.len() + 1);
+        for (prompt_idx, (msg_idx, text)) in prompts.iter().enumerate() {
+            let num = prompt_idx + 1;
+            let collapsed = clean(text)
+                .replace('\n', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let preview = if collapsed.is_empty() {
+                "(empty prompt)".to_owned()
+            } else {
+                collapsed.chars().take(500).collect()
+            };
+            let detail = match prompt_idx {
+                0 => "Start before prompt #1 · load prompt #1 into composer".to_owned(),
+                1 => "Keep prompt #1 · load prompt #2 into composer".to_owned(),
+                _ => format!("Keep prompts #1–#{prompt_idx} · load prompt #{num} into composer"),
+            };
+            choices.push(Choice {
+                selection: Selection::Fork(ForkTarget::BeforePrompt {
+                    prompt_index: prompt_idx,
+                    message_index: *msg_idx,
+                }),
+                name: format!("{num}. {preview}"),
+                value: format!("{prompt_idx} kept"),
+                detail,
+                active: false,
+            });
+        }
+        let total = prompts.len();
+        choices.push(Choice {
+            selection: Selection::Fork(ForkTarget::Latest),
+            name: format!("{}. Latest", total + 1),
+            value: format!("{total} kept"),
+            detail: format!(
+                "Duplicate full session ({total} {})",
+                if total == 1 { "prompt" } else { "prompts" }
+            ),
+            active: true,
+        });
+        self.open_picker(Source::Fork(choices));
     }
 
     pub(super) fn open_resume(&mut self) {
@@ -354,6 +446,9 @@ impl Chat {
         }
         match picked {
             Some(Selection::Setting(patch)) => self.apply_setting_pick(patch),
+            Some(Selection::Fork(target)) => {
+                self.session_action = Some(SessionAction::Fork(target))
+            }
             Some(selection) => self.selection = Some(selection),
             None => {}
         }
@@ -852,5 +947,135 @@ models = ["lab/three"]
         let p = chat.picker.as_ref().unwrap();
         assert_eq!(p.matches.len(), 1);
         assert!(p.error.contains("No selectable efforts"), "{}", p.error);
+    }
+
+    #[test]
+    fn fork_picker_lists_prompts_defaults_to_latest_filters_and_handles_keys() {
+        let mut chat = Chat::default();
+        // Empty session shows notice and does not open a picker.
+        chat.input(b"/fork\r");
+        assert!(chat.picker.is_none());
+        assert!(
+            chat.messages
+                .last()
+                .unwrap()
+                .1
+                .contains("No prompts in this session to fork.")
+        );
+
+        // Busy session refuses /fork cleanly (direct call simulates compacting).
+        chat.compacting = true;
+        chat.open_fork();
+        assert!(chat.picker.is_none());
+        assert!(
+            chat.messages
+                .last()
+                .unwrap()
+                .1
+                .contains("Wait for the current response to finish")
+        );
+        chat.compacting = false;
+
+        chat.messages.clear();
+        chat.input(b"prompt A\r");
+        chat.messages.push(('●', "reply A".into()));
+        chat.input(b"prompt B\r");
+        chat.messages.push(('●', "reply B".into()));
+        chat.input(b"prompt C with a very long description that should truncate cleanly on the right side\r");
+        chat.messages.push(('●', "reply C".into()));
+
+        // Waiting blocks /fork in submit so it never becomes a steer.
+        chat.waiting = true;
+        chat.input(b"/fork\r");
+        assert!(chat.picker.is_none());
+        assert!(chat.steers.is_empty());
+        assert_eq!(chat.draft, "/fork");
+        chat.draft.clear();
+        chat.cursor = 0;
+        chat.waiting = false;
+
+        for (up, enter, escape) in [
+            ("\x1b[A", "\r", "\x1b"),
+            ("\x1bOA", "\x1b[13u", "\x1b[27u"),
+            ("\x1b[57352u", "\x1b[27;1;13~", "\x1b[27;1;27~"),
+        ] {
+            chat.session_action = None;
+            chat.input(b"/fork\r");
+            let p = chat.picker.as_ref().unwrap();
+            assert_eq!(p.inline_command(), Some("/fork"));
+            assert_eq!(p.heading(true), " Fork session ");
+            assert_eq!(p.matches.len(), 4);
+            // Latest is pre-selected by default.
+            assert_eq!(p.selected, 3);
+            assert_eq!(p.choice(0).unwrap().name, "1. prompt A");
+            assert_eq!(p.choice(1).unwrap().name, "2. prompt B");
+            assert!(p.choice(2).unwrap().name.starts_with("3. prompt C"));
+            assert_eq!(p.choice(3).unwrap().name, "4. Latest");
+            assert_eq!(
+                p.choice(3).unwrap().selection,
+                Selection::Fork(ForkTarget::Latest)
+            );
+            assert_eq!(p.choice(0).unwrap().value, "0 kept");
+            assert_eq!(p.choice(2).unwrap().value, "2 kept");
+
+            // Render across narrow and wide sizes; right-truncation preserves "3. ".
+            let mut renderer = Renderer::default();
+            for cols in [8, 20, 40, 60, 80, 100] {
+                for rows in [3, 8, 12, 20, 24] {
+                    let frame = renderer.render(&mut chat, (cols, rows));
+                    if cols >= 40 && rows >= 12 {
+                        assert!(frame.contains("Fork session"), "{frame}");
+                        assert!(frame.contains("4. Latest"), "{frame}");
+                        assert!(!frame.contains("✓"), "{frame}");
+                    }
+                }
+            }
+            let wide_frame = renderer.render(&mut chat, (60, 20));
+            assert!(wide_frame.contains("3. prompt C"), "{wide_frame}");
+
+            // Esc cancels cleanly.
+            chat.input(escape.as_bytes());
+            if escape == "\x1b" {
+                assert!(chat.expire_escape());
+            }
+            assert!(chat.picker.is_none());
+            assert!(chat.session_action.is_none());
+
+            // Navigate up from Latest (3) to prompt C (2) and confirm.
+            chat.input(b"/fork\r");
+            chat.input(up.as_bytes());
+            assert_eq!(chat.picker.as_ref().unwrap().selected, 2);
+            chat.input(enter.as_bytes());
+            assert!(matches!(
+                chat.session_action,
+                Some(SessionAction::Fork(ForkTarget::BeforePrompt {
+                    prompt_index: 2,
+                    message_index: 4,
+                }))
+            ));
+            chat.close_picker();
+        }
+
+        // Filtering by number, text, and "latest".
+        chat.input(b"/fork 2.\r");
+        assert_eq!(chat.picker.as_ref().unwrap().matches.len(), 1);
+        assert_eq!(
+            chat.picker.as_ref().unwrap().choice(0).unwrap().name,
+            "2. prompt B"
+        );
+        chat.close_picker();
+        chat.input(b"/fork latest\r");
+        assert_eq!(chat.picker.as_ref().unwrap().matches.len(), 1);
+        assert_eq!(
+            chat.picker.as_ref().unwrap().choice(0).unwrap().name,
+            "4. Latest"
+        );
+        chat.close_picker();
+        chat.input(b"/fork zzz-no-match\r");
+        assert!(chat.picker.as_ref().unwrap().matches.is_empty());
+        assert_eq!(
+            chat.picker.as_ref().unwrap().empty_message(),
+            "No matching prompts"
+        );
     }
 }

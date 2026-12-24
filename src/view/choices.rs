@@ -82,8 +82,18 @@ pub(super) fn draw(frame: &mut String, p: &mut Picker, cols: usize, rows: usize)
         };
         let selected = i == p.selected;
         let arrow = if selected { "›" } else { " " };
-        let mark = if choice.active { "✓" } else { " " };
-        let room = width.saturating_sub(4).min(64);
+        let show_mark = p.show_active_mark();
+        let mark_prefix = if show_mark {
+            if choice.active { "✓ " } else { "  " }
+        } else {
+            ""
+        };
+        let prefix_width = 2 + usize::from(show_mark) * 2;
+        let room = if p.wide_panel() {
+            width.saturating_sub(prefix_width)
+        } else {
+            width.saturating_sub(4).min(64)
+        };
         let value = if wide_value && room >= 12 {
             fit(&choice.value, room - 8)
         } else if room >= 16 {
@@ -91,19 +101,26 @@ pub(super) fn draw(frame: &mut String, p: &mut Picker, cols: usize, rows: usize)
         } else {
             String::new()
         };
-        let name = compact(
-            &choice.name,
-            room.saturating_sub(value.width() + 2 * usize::from(!value.is_empty())),
-        );
+        let name_budget = room.saturating_sub(value.width() + 2 * usize::from(!value.is_empty()));
+        let name = if p.truncate_name_end() {
+            fit(&clean(&choice.name).replace('\n', " "), name_budget)
+        } else {
+            compact(&choice.name, name_budget)
+        };
         let gap = room.saturating_sub(name.width() + value.width());
         put(
             if selected { FOCUS } else { BASE },
-            &format!("{arrow} {mark} {name}{}{value}", " ".repeat(gap)),
+            &format!("{arrow} {mark_prefix}{name}{}{value}", " ".repeat(gap)),
         );
     }
     if detail {
         let detail = &p.choice(p.selected).unwrap().detail;
-        put(MUTED, &compact(detail, width));
+        let text = if p.truncate_name_end() {
+            fit(&clean(detail).replace('\n', " "), width)
+        } else {
+            compact(detail, width)
+        };
+        put(MUTED, &text);
     }
     if footer {
         if p.error.is_empty() {

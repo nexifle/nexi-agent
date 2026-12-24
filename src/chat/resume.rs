@@ -93,6 +93,110 @@ pub(super) struct Transcript {
     metadata: Vec<u8>,
 }
 
+/// Prepared sibling session produced by [`Chat::prepare_fork`] before the host
+/// switches the live worker to it via [`Chat::apply_fork`].
+pub struct ForkedSession {
+    pub dir: SessionDir,
+    pub empty_history: bool,
+    pub model_override: Option<String>,
+    pub memory_override: Option<bool>,
+    notice: String,
+    draft: String,
+    attachments: Vec<Attachment>,
+}
+
+fn copy_regular_file(src: &Path, dst: &Path) -> Result<()> {
+    if !src
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_file())
+    {
+        return Ok(());
+    }
+    let data = std::fs::read(src)?;
+    atomic_write(dst, |out| Ok(out.write_all(&data)?))
+}
+
+fn copy_tool_results(src_dir: &Path, dst_dir: &Path) -> Result<()> {
+    let src_root = src_dir.join("tool-results");
+    if !src_root
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_dir())
+    {
+        return Ok(());
+    }
+    let dst_root = dst_dir.join("tool-results");
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dst_root)?;
+    for entry in std::fs::read_dir(&src_root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let data = std::fs::read(entry.path())?;
+        atomic_write(&dst_root.join(entry.file_name()), |out| {
+            Ok(out.write_all(&data)?)
+        })?;
+    }
+    Ok(())
+}
+
+fn copy_image_into(target_dir: &mut SessionDir, old_path: &Path) -> Result<PathBuf> {
+    let file_name = old_path
+        .file_name()
+        .context("Image attachment has no file name")?;
+    let dst_root = target_dir.writable_path()?.to_owned();
+    let dst_path = dst_root.join(file_name);
+    if !dst_path.try_exists()?
+        && old_path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_file())
+    {
+        let data = std::fs::read(old_path)?;
+        atomic_write(&dst_path, |out| Ok(out.write_all(&data)?))?;
+    }
+    if let Some(number) = file_name
+        .to_str()
+        .and_then(|name| name.strip_prefix("image-"))
+        .and_then(|name| name.strip_suffix(".png"))
+        .and_then(|num| num.parse::<usize>().ok())
+    {
+        target_dir.note_image_number(number);
+    }
+    Ok(dst_path)
+}
+
+fn copy_attachments_into(
+    target_dir: &mut SessionDir,
+    attachments: &[Attachment],
+) -> Result<Vec<Attachment>> {
+    let mut copied = Vec::with_capacity(attachments.len());
+    for item in attachments {
+        let body = match &item.body {
+            Body::Text(text) => Body::Text(text.clone()),
+            Body::Image(path) => Body::Image(copy_image_into(target_dir, path)?),
+        };
+        copied.push(Attachment {
+            range: item.range.clone(),
+            body,
+        });
+    }
+    Ok(copied)
+}
+
+fn with_fork_suffix(title: &str) -> String {
+    if title.ends_with(" (fork)") {
+        title.to_owned()
+    } else {
+        format!("{title} (fork)")
+    }
+}
+
 impl Transcript {
     pub(super) fn changed(&mut self, index: usize) {
         self.unchanged = self.unchanged.min(index);
@@ -160,10 +264,19 @@ impl Chat {
             }
             prompt.push_str(&text[offset..end]);
             if let Some(title) = topic(&prompt) {
-                return title;
+                return if self.forked {
+                    with_fork_suffix(&crate::wizard::fit(&title, 53))
+                } else {
+                    title
+                };
             }
         }
-        crate::wizard::fit(fallback, 60)
+        let base = crate::wizard::fit(fallback, if self.forked { 53 } else { 60 });
+        if self.forked {
+            with_fork_suffix(&base)
+        } else {
+            base
+        }
     }
 
     pub fn save_chat(&mut self) -> Result<()> {
@@ -178,6 +291,7 @@ impl Chat {
             updated: 0,
             title: self.session_title(&opening),
             manual_title: self.manual_title.is_some(),
+            forked: self.forked,
             opening,
             messages: self.messages.len(),
             agents: self.team.as_ref().map_or(0, |t| t.count()),
@@ -397,6 +511,7 @@ impl Chat {
                 metadata,
             };
             self.manual_title = summary.manual_title.then_some(summary.title);
+            self.forked = summary.forked;
             self.model_override = summary.session_model;
             self.memory_override = summary.session_memory;
             self.messages = messages;
@@ -422,6 +537,186 @@ impl Chat {
             self.memory_override = None;
         }
         self.directory = Some(dir);
+        Ok(())
+    }
+
+    /// Persist a new sibling session copied up to `target` without modifying
+    /// the current session on disk or in memory.
+    pub fn prepare_fork(&mut self, target: ForkTarget) -> Result<ForkedSession> {
+        self.save_chat()?;
+        let source_dir = self
+            .directory
+            .as_ref()
+            .context("Session storage unavailable")?
+            .clone();
+        let prompts: Vec<(usize, String)> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(msg_idx, (mark, text))| {
+                if *mark != '›' {
+                    return None;
+                }
+                let attachments = self
+                    .message_attachments
+                    .get(&msg_idx)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                Some((msg_idx, build_prompt(text, attachments).text))
+            })
+            .collect();
+        ensure!(!prompts.is_empty(), "No prompts in this session to fork.");
+        let expanded_prompts: Vec<String> = prompts.iter().map(|(_, text)| text.clone()).collect();
+        let (is_latest, prompt_index, cut_msg_idx, notice, composer_source) = match target {
+            ForkTarget::Latest => (
+                true,
+                prompts.len(),
+                self.messages.len(),
+                "Forked session from latest".to_owned(),
+                None,
+            ),
+            ForkTarget::BeforePrompt {
+                prompt_index,
+                message_index,
+            } => {
+                let (actual_msg_idx, _) = prompts
+                    .get(prompt_index)
+                    .context("Selected prompt no longer exists")?;
+                ensure!(
+                    *actual_msg_idx == message_index,
+                    "Selected prompt index no longer matches this session"
+                );
+                let cut = if prompt_index == 0 { 0 } else { message_index };
+                (
+                    false,
+                    prompt_index,
+                    cut,
+                    format!("Forked session before prompt #{}", prompt_index + 1),
+                    Some(message_index),
+                )
+            }
+        };
+        let mut target_dir = source_dir.sibling();
+        let model_override = self
+            .model_override
+            .clone()
+            .or_else(|| self.active_model_id());
+        let memory_override = self.memory_override;
+        let build = (|| -> Result<ForkedSession> {
+            let (composer_draft, composer_attachments) = match composer_source {
+                None => (String::new(), Vec::new()),
+                Some(message_index) => {
+                    let draft = self.messages[message_index].1.clone();
+                    let raw_attachments = self
+                        .message_attachments
+                        .get(&message_index)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    let attachments = copy_attachments_into(&mut target_dir, raw_attachments)?;
+                    (draft, attachments)
+                }
+            };
+            if cut_msg_idx > 0 {
+                let dst_root = target_dir.writable_path()?.to_owned();
+                let mut kept_messages = self.messages[..cut_msg_idx].to_vec();
+                kept_messages.push(('·', notice.clone()));
+                let mut kept_attachments = BTreeMap::new();
+                for (&msg_idx, items) in self.message_attachments.range(..cut_msg_idx) {
+                    kept_attachments
+                        .insert(msg_idx, copy_attachments_into(&mut target_dir, items)?);
+                }
+                let kept_activities: BTreeMap<usize, Activity> = self
+                    .activities
+                    .range(..cut_msg_idx)
+                    .map(|(&msg_idx, group)| (msg_idx, group.clone()))
+                    .collect();
+                let manual_title = self.manual_title.as_deref().map(with_fork_suffix);
+                let mut snapshot = Chat {
+                    directory: Some(target_dir.clone()),
+                    messages: kept_messages,
+                    message_attachments: kept_attachments,
+                    activities: kept_activities,
+                    manual_title,
+                    forked: true,
+                    status: self.status.clone(),
+                    model_override: model_override.clone(),
+                    memory_override,
+                    cache_target: self.cache_target.clone(),
+                    usage: if is_latest {
+                        self.usage
+                    } else {
+                        Usage::default()
+                    },
+                    estimate: if is_latest {
+                        self.estimate
+                    } else {
+                        Estimate::default()
+                    },
+                    totals: if is_latest {
+                        self.totals
+                    } else {
+                        SessionUsage::default()
+                    },
+                    team: is_latest.then(|| self.team.clone()).flatten(),
+                    ..Default::default()
+                };
+                snapshot.save_chat()?;
+                crate::llm::context::copy_journal(
+                    source_dir.path(),
+                    &dst_root,
+                    "context-0.jsonl",
+                    if is_latest {
+                        None
+                    } else {
+                        Some((&expanded_prompts, prompt_index))
+                    },
+                )?;
+                for file in ["workspace-guide.json", "project-memory.json"] {
+                    copy_regular_file(&source_dir.path().join(file), &dst_root.join(file))?;
+                }
+                copy_tool_results(source_dir.path(), &dst_root)?;
+                if is_latest {
+                    crate::team::copy_team_state(source_dir.path(), &dst_root)?;
+                }
+            }
+            Ok(ForkedSession {
+                dir: target_dir.clone(),
+                empty_history: cut_msg_idx == 0,
+                model_override,
+                memory_override,
+                notice,
+                draft: composer_draft,
+                attachments: composer_attachments,
+            })
+        })();
+        if build.is_err() && target_dir.path().exists() {
+            let _ = std::fs::remove_dir_all(target_dir.path());
+        }
+        build
+    }
+
+    /// Switch the UI into a prepared forked session and populate the composer
+    /// with the chosen prompt when forking before a prompt.
+    pub fn apply_fork(&mut self, forked: ForkedSession) -> Result<()> {
+        self.switch_chat(forked.dir)?;
+        self.forked = true;
+        if forked.empty_history {
+            self.memory_override = forked.memory_override;
+            self.messages.push(('·', forked.notice));
+            self.scroll.push(Scroll::Bottom);
+        }
+        if !forked.draft.is_empty() || !forked.attachments.is_empty() {
+            self.draft = forked.draft;
+            self.cursor = self.draft.len();
+            self.attachments = forked.attachments;
+            self.menu.dismissed = true;
+            self.composer.manual = false;
+            self.composer.preferred_column = None;
+            self.undo = History::default();
+            self.redo = History::default();
+            self.typing = false;
+            self.browse = None;
+        }
         Ok(())
     }
 }
@@ -1405,5 +1700,285 @@ mod tests {
             .unwrap();
         assert_eq!(chat.memory_override, Some(false));
         assert!(!chat.effective_memory_enabled());
+    }
+
+    #[test]
+    fn fork_before_prompt_c_keeps_a_to_b_loads_c_into_composer_and_keeps_original() {
+        let root = tempfile::tempdir().unwrap();
+        let history = root.path().join("prompt-history.json");
+        let mut chat = new_chat(root.path());
+        chat.history = crate::chat::history::PromptHistory::load(&history);
+        chat.manual_title = Some("Main work".into());
+        chat.input(b"prompt A\r");
+        chat.messages.push(('●', "reply A".into()));
+        chat.input(b"prompt B\r");
+        chat.messages.push(('●', "reply B".into()));
+        chat.input(b"prompt C\r");
+        chat.messages.push(('●', "reply C".into()));
+        chat.save_chat().unwrap();
+        let orig_dir = chat.directory.as_ref().unwrap().path().to_owned();
+        let orig_chat_jsonl = std::fs::read_to_string(orig_dir.join("chat.jsonl")).unwrap();
+
+        let forked = chat
+            .prepare_fork(ForkTarget::BeforePrompt {
+                prompt_index: 2,
+                message_index: 4,
+            })
+            .unwrap();
+        let forked_path = forked.dir.path().to_owned();
+        assert_ne!(forked_path, orig_dir);
+        assert!(!forked.empty_history);
+
+        chat.apply_fork(forked).unwrap();
+        assert_eq!(
+            chat.messages
+                .iter()
+                .map(|(m, t)| (*m, t.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ('›', "prompt A"),
+                ('●', "reply A"),
+                ('›', "prompt B"),
+                ('●', "reply B"),
+                ('·', "Forked session before prompt #3"),
+            ]
+        );
+        assert_eq!(chat.draft, "prompt C");
+        assert_eq!(chat.cursor, "prompt C".len());
+        assert!(chat.forked);
+        assert_eq!(chat.manual_title.as_deref(), Some("Main work (fork)"));
+        assert_eq!(chat.history.entries()[0], "prompt C");
+
+        // Original session is untouched and both appear in list().
+        assert_eq!(
+            std::fs::read_to_string(orig_dir.join("chat.jsonl")).unwrap(),
+            orig_chat_jsonl
+        );
+        assert_eq!(chat.directory.as_ref().unwrap().list().unwrap().len(), 2);
+
+        // Release the session lock before reopening the forked session.
+        drop(chat);
+        let mut reloaded = Chat::default();
+        reloaded
+            .restore_chat(SessionDir::resume(forked_path).unwrap())
+            .unwrap();
+        assert_eq!(reloaded.messages.len(), 5);
+        assert_eq!(reloaded.messages[0].1, "prompt A");
+        assert_eq!(reloaded.messages[3].1, "reply B");
+        assert!(reloaded.forked);
+    }
+
+    #[test]
+    fn fork_copies_image_and_text_attachments_and_updates_image_counter() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        let src_root = chat
+            .directory
+            .as_ref()
+            .unwrap()
+            .writable_path()
+            .unwrap()
+            .to_owned();
+        let img1 = src_root.join("image-1.png");
+        let img2 = src_root.join("image-2.png");
+        std::fs::write(&img1, b"png-one").unwrap();
+        std::fs::write(&img2, b"png-two").unwrap();
+        chat.directory.as_mut().unwrap().note_image_number(2);
+
+        chat.attach_image(1, img1.clone());
+        chat.input(b" first\r");
+        chat.messages.push(('●', "reply 1".into()));
+
+        let big_paste = "line\n".repeat(60);
+        chat.insert_paste(big_paste.as_bytes().to_vec());
+        chat.attach_image(2, img2.clone());
+        chat.input(b" second\r");
+        chat.messages.push(('●', "reply 2".into()));
+        chat.save_chat().unwrap();
+
+        let forked = chat
+            .prepare_fork(ForkTarget::BeforePrompt {
+                prompt_index: 1,
+                message_index: 2,
+            })
+            .unwrap();
+        let dst_root = forked.dir.path().to_owned();
+        chat.apply_fork(forked).unwrap();
+
+        // Kept prompt #1's image points at the forked session dir.
+        let kept_img = chat.images(Some(0)).next().unwrap().1.to_owned();
+        assert_eq!(kept_img, dst_root.join("image-1.png"));
+        assert_eq!(std::fs::read(&kept_img).unwrap(), b"png-one");
+
+        // Composer prompt #2 keeps its text paste and rewritten image-2.png.
+        let composer_img = chat.images(None).next().unwrap().1.to_owned();
+        assert_eq!(composer_img, dst_root.join("image-2.png"));
+        assert_eq!(std::fs::read(&composer_img).unwrap(), b"png-two");
+        assert!(chat.draft.contains("[#60 lines]") && chat.draft.contains("[#image 2]"));
+
+        // Next pasted image number won't overwrite image-1.png or image-2.png.
+        let forked_dir = chat.directory.clone().unwrap();
+        let next = forked_dir.writable_path().unwrap().join("image-3.png");
+        assert!(!next.exists());
+        let expected_path = forked_dir.path().to_owned();
+        drop(forked_dir);
+        drop(chat);
+
+        // Restoring the forked session passes image parent-dir validation.
+        let mut reloaded = Chat::default();
+        reloaded
+            .restore_chat(SessionDir::resume(dst_root.clone()).unwrap())
+            .unwrap();
+        assert_eq!(
+            reloaded.images(Some(0)).next().unwrap().1,
+            dst_root.join("image-1.png")
+        );
+        assert_eq!(reloaded.directory.as_ref().unwrap().path(), expected_path);
+    }
+
+    #[test]
+    fn fork_before_first_prompt_and_latest_preserve_overrides_and_usage() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.model_override = Some("acme/m1".into());
+        chat.memory_override = Some(false);
+        chat.manual_title = Some("Spec (fork)".into());
+        chat.input(b"first prompt\r");
+        chat.messages.push(('●', "first reply".into()));
+        chat.commit_usage(
+            Usage {
+                input: Some(500),
+                output: Some(100),
+                total: Some(600),
+                cached: Some(250),
+            },
+            Estimate::default(),
+        );
+        chat.sync_cache_target(Some(CacheTarget::new(
+            "acme",
+            "m1",
+            crate::llm::Api::ChatCompletions,
+            "https://example.com/v1",
+        )));
+        chat.save_chat().unwrap();
+
+        let orig_path = chat.directory.as_ref().unwrap().path().to_owned();
+        drop(chat);
+
+        // Fork Latest: duplicates full transcript, usage/cache, empty composer, no double "(fork)".
+        let mut latest_chat = new_chat(root.path());
+        latest_chat
+            .switch_chat(SessionDir::resume(orig_path).unwrap())
+            .unwrap();
+        let latest = latest_chat.prepare_fork(ForkTarget::Latest).unwrap();
+        let latest_path = latest.dir.path().to_owned();
+        latest_chat.apply_fork(latest).unwrap();
+        assert!(latest_chat.draft.is_empty());
+        assert_eq!(latest_chat.messages.len(), 3);
+        assert_eq!(
+            latest_chat.messages[2],
+            ('·', "Forked session from latest".into())
+        );
+        assert_eq!(latest_chat.totals.input, Some(500));
+        assert_eq!(latest_chat.totals.cached, Some(250));
+        assert_eq!(latest_chat.manual_title.as_deref(), Some("Spec (fork)"));
+        assert!(latest_path.join("chat.jsonl").is_file());
+
+        // Fork before prompt #1: empty unmaterialized session, notice + prompt in composer, keeps overrides.
+        let before_first = latest_chat
+            .prepare_fork(ForkTarget::BeforePrompt {
+                prompt_index: 0,
+                message_index: 0,
+            })
+            .unwrap();
+        assert!(before_first.empty_history);
+        assert!(!before_first.dir.path().exists());
+        assert_eq!(before_first.model_override.as_deref(), Some("acme/m1"));
+        assert_eq!(before_first.memory_override, Some(false));
+        latest_chat.apply_fork(before_first).unwrap();
+        assert_eq!(
+            latest_chat.messages,
+            vec![('·', "Forked session before prompt #1".into())]
+        );
+        assert_eq!(latest_chat.draft, "first prompt");
+        assert_eq!(latest_chat.memory_override, Some(false));
+        assert!(latest_chat.forked);
+        assert_eq!(latest_chat.workspace_title(), "New session (fork)");
+    }
+
+    #[test]
+    fn forked_auto_title_and_resume_badge_and_search_work_after_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"prompt A\r");
+        chat.messages.push(('●', "reply A".into()));
+        chat.input(b"prompt B\r");
+        chat.messages.push(('●', "reply B".into()));
+        chat.save_chat().unwrap();
+        let orig_dir = chat.directory.as_ref().unwrap().path().to_owned();
+
+        // Auto-titled fork appends "(fork)" and persists forked=true.
+        let forked = chat
+            .prepare_fork(ForkTarget::BeforePrompt {
+                prompt_index: 1,
+                message_index: 2,
+            })
+            .unwrap();
+        let forked_dir = forked.dir.path().to_owned();
+        chat.apply_fork(forked).unwrap();
+        assert!(chat.forked);
+        assert_eq!(chat.workspace_title(), "prompt A (fork)");
+        let listed = chat.directory.as_ref().unwrap().list().unwrap();
+        let forked_summary = listed.iter().find(|s| s.path == forked_dir).unwrap();
+        let orig_summary = listed.iter().find(|s| s.path == orig_dir).unwrap();
+        assert!(forked_summary.forked);
+        assert_eq!(forked_summary.title, "prompt A (fork)");
+        assert!(!orig_summary.forked);
+        assert_eq!(orig_summary.title, "prompt A");
+
+        // /resume renders [Active] [Fork] on the active fork and handles narrow sizes.
+        let mut renderer = Renderer::default();
+        chat.input(b"\x03/resume\r");
+        let frame = renderer.render(&mut chat, (80, 20));
+        assert!(frame.contains("[Active] [Fork] prompt A (fork)"), "{frame}");
+        for cols in [10, 18, 24, 31, 32, 48, 80] {
+            for rows in [5, 10, 14, 20] {
+                let _ = renderer.render(&mut chat, (cols, rows));
+            }
+        }
+        chat.close_picker();
+
+        // Renaming removes "(fork)" from the manual title, yet forked remains true and searchable.
+        chat.input(b"/name Custom Title\r");
+        chat.save_chat().unwrap();
+        chat.input(b"/resume fork\r");
+        let picker = chat.picker.as_ref().unwrap();
+        assert_eq!(picker.matches.len(), 1);
+        assert_eq!(picker.entry(0).unwrap().path, forked_dir);
+        assert_eq!(picker.entry(0).unwrap().title, "Custom Title");
+        chat.close_picker();
+
+        // Fork before prompt #1 keeps workspace_title "New session (fork)" and suffixes after submit.
+        let empty_fork = chat
+            .prepare_fork(ForkTarget::BeforePrompt {
+                prompt_index: 0,
+                message_index: 0,
+            })
+            .unwrap();
+        let empty_dir = empty_fork.dir.path().to_owned();
+        chat.apply_fork(empty_fork).unwrap();
+        assert!(chat.forked);
+        assert_eq!(chat.workspace_title(), "New session (fork)");
+        chat.input(b"\x03fresh branch\r");
+        chat.save_chat().unwrap();
+        let listed = chat.directory.as_ref().unwrap().list().unwrap();
+        let fresh_summary = listed.iter().find(|s| s.path == empty_dir).unwrap();
+        assert!(fresh_summary.forked);
+        assert_eq!(fresh_summary.title, "fresh branch (fork)");
+
+        // Inactive fork still shows [Fork] badge in /resume.
+        chat.input(b"/resume\r");
+        let frame = renderer.render(&mut chat, (80, 20));
+        assert!(frame.contains("[Fork] Custom Title"), "{frame}");
     }
 }

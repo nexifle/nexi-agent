@@ -141,15 +141,20 @@ pub(super) fn draw(frame: &mut String, chat: &mut Chat, cols: usize, rows: usize
     }
     let stride = if rows >= 10 { 2 } else { 1 };
     let is_current = |s: &Summary| chat.directory.as_ref().is_some_and(|d| d.path() == s.path);
-    let badge = |s: &Summary| match (is_current(s), width) {
-        (false, _) => "",
-        (true, 24..) => "[Active] ",
-        (true, _) => "✓ ",
+    let badge = |s: &Summary| match (is_current(s), s.forked, width) {
+        (true, true, 32..) => "[Active] [Fork] ",
+        (true, true, 24..) => "[Active][F] ",
+        (true, true, _) => "✓F ",
+        (true, false, 24..) => "[Active] ",
+        (true, false, _) => "✓ ",
+        (false, true, 24..) => "[Fork] ",
+        (false, true, _) => "F ",
+        (false, false, _) => "",
     };
     // Expand the selection without leaving fewer than two items on a page.
     let mut breaks = Vec::new();
     if let Some(s) = p.entry(p.selected) {
-        let title_width = width - 2 - badge(s).width();
+        let title_width = width.saturating_sub(2 + badge(s).width()).max(1);
         let max_extra = (rows - 4 - divider).saturating_sub(2 * stride).min(2);
         wrap_words(&s.title, title_width, |pos| {
             if pos > 0 && breaks.len() < max_extra {
