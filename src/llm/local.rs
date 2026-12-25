@@ -45,7 +45,7 @@ pub(super) fn summarize(
     if let Some(list) = prefix_only.get_mut(key).and_then(Value::as_array_mut) {
         list.truncate(prefix);
     }
-    let prefix_tokens = super::context::cost(&prefix_only).div_ceil(4);
+    let prefix_tokens = super::tokens::measure_value(&prefix_only).text_tokens;
     // Keep the same tool schemas as the original prefix (they may contain
     // instructions), but forbid tool calls while summarizing. If a provider
     // still returns tool calls, retry once with tools removed and tool history
@@ -123,7 +123,9 @@ pub(super) fn summarize(
         }
     };
     let input_limit = super::compact::effective_input_limit(&client.settings);
-    let summary_tokens = (reply.text.len() + SUMMARY_PREFIX.len() + 64).div_ceil(4) as u64;
+    let summary_tokens = super::tokens::text_tokens(&reply.text)
+        .saturating_add(super::tokens::text_tokens(SUMMARY_PREFIX))
+        .saturating_add(16);
     let remaining_room = input_limit
         .saturating_sub(prefix_tokens)
         .saturating_sub(summary_tokens);
@@ -438,10 +440,7 @@ mod tests {
         ))
         .unwrap();
         let items = worker.join().unwrap().unwrap();
-        let total_tokens: u64 = items
-            .iter()
-            .map(|item| super::context::cost(item).div_ceil(4))
-            .sum();
+        let total_tokens: u64 = super::tokens::measure_items(&items).text_tokens;
         assert!(
             total_tokens < 1_000,
             "checkpoint exceeded 1000 tokens: {total_tokens}"

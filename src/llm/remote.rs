@@ -326,7 +326,7 @@ fn retain(input: impl DoubleEndedIterator<Item = Value>, mut remaining: usize) -
 }
 
 fn trim_text(text: &mut String, remaining: &mut usize) {
-    let tokens = text.len().div_ceil(4);
+    let tokens = tokens::text_tokens(text) as usize;
     if tokens > *remaining {
         let half = *remaining * 2;
         let head = text.floor_char_boundary(half);
@@ -337,6 +337,99 @@ fn trim_text(text: &mut String, remaining: &mut usize) {
         );
     }
     *remaining = remaining.saturating_sub(tokens);
+}
+
+fn truncate_fallback_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    const MARKER: &str = "\n…[truncated]…\n";
+    if max_bytes <= MARKER.len() + 2 {
+        return text[..text.floor_char_boundary(max_bytes)].to_owned();
+    }
+    let keep = max_bytes - MARKER.len();
+    let head = text.floor_char_boundary(keep / 2);
+    let tail = text.ceil_char_boundary(text.len() - (keep - keep / 2));
+    if head >= tail {
+        return text.to_owned();
+    }
+    format!("{}{MARKER}{}", &text[..head], &text[tail..])
+}
+
+pub(super) fn build_fallback(snapshot: &Value, prefix: usize) -> Vec<Value> {
+    let Some(input) = snapshot["input"].as_array() else {
+        return Vec::new();
+    };
+    let slice = input.get(prefix..).unwrap_or(&[]);
+    let state = super::tools::STATE_TAG;
+    let state_open = format!("<{state} ");
+    let state_close = format!("\n</{state}>");
+    let mut sections = Vec::new();
+    for item in slice {
+        if item["type"] == "reasoning" || item["type"] == "compaction" {
+            continue;
+        }
+        if item["type"] == "function_call" {
+            let name = item["name"].as_str().unwrap_or("tool");
+            let args = item["arguments"].as_str().unwrap_or("");
+            sections.push(format!(
+                "Tool call {name}: {}",
+                truncate_fallback_text(args, 1_024)
+            ));
+            continue;
+        }
+        if item["type"] == "function_call_output" {
+            let output = match &item["output"] {
+                Value::String(text) => text.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            sections.push(format!(
+                "Tool result:\n{}",
+                truncate_fallback_text(&output, 4_000)
+            ));
+            continue;
+        }
+        let role = item["role"].as_str().unwrap_or_default();
+        let text = match &item["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| {
+                    matches!(
+                        part["type"].as_str(),
+                        Some("text" | "input_text" | "output_text")
+                    )
+                    .then(|| part["text"].as_str())
+                    .flatten()
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed == EMPTY_REPLY_NUDGE {
+            continue;
+        }
+        if trimmed.starts_with(&state_open) && trimmed.ends_with(&state_close) {
+            continue;
+        }
+        if role == "assistant" || (item["type"] == "message" && role.is_empty()) {
+            sections.push(format!(
+                "Assistant:\n{}",
+                truncate_fallback_text(trimmed, 4_000)
+            ));
+        } else if role == "user" {
+            sections.push(format!("User:\n{}", truncate_fallback_text(trimmed, 4_000)));
+        }
+    }
+    if sections.is_empty() {
+        return Vec::new();
+    }
+    vec![json!({
+        "role": "user",
+        "content": format!("{}\n{}", local::SUMMARY_PREFIX, sections.join("\n\n")),
+    })]
 }
 
 #[cfg(test)]

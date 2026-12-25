@@ -4156,7 +4156,8 @@ mod mcp_tests {
             .unwrap();
         let body_b: Value = serde_json::from_reader(req_b.as_reader()).unwrap();
         assert_eq!(body_b["model"], "m2");
-        assert!(body_b["messages"].to_string().contains("turn_handoff"));
+        assert!(!body_b["messages"].to_string().contains("turn_handoff"));
+        assert!(body_b["messages"].to_string().contains("tool_calls"));
         req_b
             .respond(tiny_http::Response::from_string(
                 json!({"choices": [{"message": {"content": "done on b"}}]}).to_string(),
@@ -4384,10 +4385,10 @@ mod mcp_tests {
             serialized.contains("INTERRUPTED-TURN-PAYLOAD"),
             "lost interrupted turn"
         );
-        assert!(serialized.contains("<turn_handoff>"));
-        assert!(!serialized.contains("tool_calls"));
-        assert!(!serialized.contains("tool_call_id"));
-        assert!(!serialized.contains("call-prior"));
+        assert!(!serialized.contains("turn_handoff"));
+        assert!(serialized.contains("tool_calls"));
+        assert!(serialized.contains("tool_call_id"));
+        assert!(serialized.contains("call-prior"));
         assert!(
             serialized.len() > 30_000,
             "context collapsed to {} bytes",
@@ -4413,7 +4414,6 @@ mod mcp_tests {
 
     #[test]
     fn esc_switch_model_sync_compaction_includes_prior_tool_history() {
-        use crate::llm::Progress;
         use serde_json::{Value, json};
         use std::num::NonZeroU64;
         use std::time::{Duration, Instant};
@@ -4533,8 +4533,8 @@ mod mcp_tests {
             compact_text.contains("COMPACT-HISTORY-99"),
             "compaction ran on empty history: {compact_text}"
         );
-        assert!(compact_text.contains("<turn_handoff>"));
-        assert!(!compact_text.contains("tool_calls"));
+        assert!(!compact_text.contains("turn_handoff"));
+        assert!(compact_text.contains("tool_calls"));
         compact_req
             .respond(tiny_http::Response::from_string(
                 json!({
@@ -4550,7 +4550,7 @@ mod mcp_tests {
         loop {
             if let Some(event) = session.poll().unwrap() {
                 match event {
-                    Event::Progress(Progress::Compacted { .. }) => saw_compacted = true,
+                    Event::Progress(crate::llm::Progress::Compacted { .. }) => saw_compacted = true,
                     Event::CompactionFinished { manual, result } => {
                         assert!(!manual);
                         assert!(result.unwrap());
@@ -4594,5 +4594,700 @@ mod mcp_tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn http_503_after_tools_and_mail_then_switch_model_preserves_all_context() {
+        use serde_json::{Value, json};
+        use std::num::NonZeroU64;
+        use std::time::{Duration, Instant};
+
+        let server_a = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server_b = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("system.md");
+        std::fs::write(&note, "SYSTEM-MD-SENTINEL\nline 2\nline 3\n").unwrap();
+        let mut cfg = Config {
+            default_model: "a/m1".into(),
+            max_retries: 0,
+            providers: std::collections::BTreeMap::from([
+                (
+                    "a".to_owned(),
+                    Provider {
+                        name: Some("A".to_owned()),
+                        api: crate::llm::Api::ChatCompletions,
+                        base_url: format!("http://{}/v1", server_a.server_addr()),
+                        api_key: Some("sk-a".to_owned()),
+                        api_key_env: None,
+                        models: vec!["m1".to_owned()],
+                        headers: std::collections::BTreeMap::new(),
+                        settings: std::collections::BTreeMap::new(),
+                    },
+                ),
+                (
+                    "b".to_owned(),
+                    Provider {
+                        name: Some("B".to_owned()),
+                        api: crate::llm::Api::ChatCompletions,
+                        base_url: format!("http://{}/v1", server_b.server_addr()),
+                        api_key: Some("sk-b".to_owned()),
+                        api_key_env: None,
+                        models: vec!["m2".to_owned()],
+                        headers: std::collections::BTreeMap::new(),
+                        settings: std::collections::BTreeMap::new(),
+                    },
+                ),
+            ]),
+            ..Config::default()
+        };
+        cfg.model_settings_mut("a", "m1").context_window = NonZeroU64::new(200_000);
+        cfg.model_settings_mut("b", "m2").context_window = NonZeroU64::new(500_000);
+        let mut session = Session::from_parts(cfg.clone(), None).unwrap();
+
+        session
+            .send(Prompt {
+                text: "inspect system.md".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let req1 = server_a
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req1.respond(tiny_http::Response::from_string(
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{
+                            "id": "call-sys",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": json!({"path": note.display().to_string()}).to_string()
+                            }
+                        }]
+                    }
+                }],
+                "usage": {"prompt_tokens": 50_000, "completion_tokens": 100, "total_tokens": 50_100}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let req2 = server_a
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req2.respond(
+            tiny_http::Response::from_string(
+                r#"{"error":{"message":"Service temporarily unavailable"}}"#,
+            )
+            .with_status_code(503),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Finished(res)) = session.poll().unwrap() {
+                assert!(res.is_err());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        session
+            .team
+            .background_completed(crate::team::ROOT_NAME, "BG-CMD-FINISHED-SENTINEL".into());
+        assert!(session.team.pending_mail());
+        session.wake_for_mail().unwrap();
+        let req3 = server_a
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req3.respond(
+            tiny_http::Response::from_string(
+                r#"{"error":{"message":"Service temporarily unavailable"}}"#,
+            )
+            .with_status_code(503),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Finished(res)) = session.poll().unwrap() {
+                assert!(res.is_err());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!session.team.pending_mail());
+
+        session.switch_model(cfg, "b/m2").unwrap();
+        session
+            .send(Prompt {
+                text: "lanjutkan".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut req_b = server_b
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body_b: Value = serde_json::from_reader(req_b.as_reader()).unwrap();
+        let rendered = body_b["messages"].to_string();
+        assert!(
+            rendered.contains("inspect system.md"),
+            "lost prompt: {rendered}"
+        );
+        assert!(
+            rendered.contains("SYSTEM-MD-SENTINEL"),
+            "lost tool round: {rendered}"
+        );
+        assert!(
+            rendered.contains("BG-CMD-FINISHED-SENTINEL"),
+            "lost drained mail: {rendered}"
+        );
+        assert!(!rendered.contains("turn_handoff"), "{rendered}");
+        assert!(rendered.contains("<team_updates>"), "{rendered}");
+        assert!(rendered.contains("tool_calls"), "{rendered}");
+        assert!(rendered.contains("call-sys"), "{rendered}");
+        req_b
+            .respond(tiny_http::Response::from_string(
+                json!({"choices": [{"message": {"content": "continued with full context"}}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Finished(res)) = session.poll().unwrap() {
+                assert_eq!(res.unwrap().text, "continued with full context");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn remote_compaction_on_a_then_switch_to_b_recovers_pre_compaction_context() {
+        use serde_json::{Value, json};
+        use std::num::NonZeroU64;
+        use std::time::{Duration, Instant};
+
+        let server_a = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server_b = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("remote-note.txt");
+        std::fs::write(&note, "REMOTE-CKPT-SENTINEL-77\nsecond line\n").unwrap();
+        let mut cfg = Config {
+            default_model: "a/m1".into(),
+            model_auto_compact_threshold_percent: Some(50),
+            max_retries: 0,
+            providers: std::collections::BTreeMap::from([
+                (
+                    "a".to_owned(),
+                    Provider {
+                        name: Some("A".to_owned()),
+                        api: crate::llm::Api::Responses,
+                        base_url: format!("http://{}/v1", server_a.server_addr()),
+                        api_key: Some("sk-a".to_owned()),
+                        api_key_env: None,
+                        models: vec!["m1".to_owned()],
+                        headers: std::collections::BTreeMap::new(),
+                        settings: std::collections::BTreeMap::new(),
+                    },
+                ),
+                (
+                    "b".to_owned(),
+                    Provider {
+                        name: Some("B".to_owned()),
+                        api: crate::llm::Api::Responses,
+                        base_url: format!("http://{}/v1", server_b.server_addr()),
+                        api_key: Some("sk-b".to_owned()),
+                        api_key_env: None,
+                        models: vec!["m2".to_owned()],
+                        headers: std::collections::BTreeMap::new(),
+                        settings: std::collections::BTreeMap::new(),
+                    },
+                ),
+            ]),
+            ..Config::default()
+        };
+        cfg.model_settings_mut("a", "m1").context_window = NonZeroU64::new(100_000);
+        cfg.model_settings_mut("b", "m2").context_window = NonZeroU64::new(200_000);
+        let mut session = Session::from_parts(cfg.clone(), None).unwrap();
+
+        session
+            .send(Prompt {
+                text: "inspect remote note".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let req1 = server_a
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req1.respond(tiny_http::Response::from_string(
+            json!({
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "call_id": "rc-1",
+                    "name": "read",
+                    "arguments": json!({"path": note.display().to_string()}).to_string()
+                }],
+                "usage": {"input_tokens": 20_000, "output_tokens": 50, "total_tokens": 20_050}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let req2 = server_a
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req2.respond(tiny_http::Response::from_string(
+            json!({
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "read finished on a"}]
+                }],
+                "usage": {"input_tokens": 60_000, "output_tokens": 100, "total_tokens": 60_100}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+        let mut compact_req = server_a
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let compact_body: Value = serde_json::from_reader(compact_req.as_reader()).unwrap();
+        assert_eq!(
+            compact_body["input"].as_array().unwrap().last().unwrap()["type"],
+            "compaction_trigger"
+        );
+        compact_req
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "status": "completed",
+                    "output": [{"type": "compaction", "encrypted_content": "opaque-a-secret"}],
+                    "usage": {"input_tokens": 60_000, "output_tokens": 50, "total_tokens": 60_050}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Finished(res)) = session.poll().unwrap() {
+                assert_eq!(res.unwrap().text, "read finished on a");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        session.switch_model(cfg, "b/m2").unwrap();
+        session
+            .send(Prompt {
+                text: "lanjutkan".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut req_b = server_b
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body_b: Value = serde_json::from_reader(req_b.as_reader()).unwrap();
+        let rendered = body_b["input"].to_string();
+        assert!(!rendered.contains("opaque-a-secret"), "{rendered}");
+        assert!(rendered.contains("REMOTE-CKPT-SENTINEL-77"), "{rendered}");
+        assert!(rendered.contains("read finished on a"), "{rendered}");
+        assert!(rendered.contains("lanjutkan"), "{rendered}");
+        req_b
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "continued on b with recovered history"}]
+                    }]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Finished(res)) = session.poll().unwrap() {
+                assert_eq!(res.unwrap().text, "continued on b with recovered history");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn remote_compaction_on_a_then_switch_to_b_uses_portable_fallback_across_protocols() {
+        use serde_json::{Value, json};
+        use std::num::NonZeroU64;
+        use std::time::{Duration, Instant};
+
+        let server_a = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server_b = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("fallback-note.txt");
+        std::fs::write(&note, "PORTABLE-FALLBACK-SENTINEL-88\nsecond line\n").unwrap();
+        let mut cfg = Config {
+            default_model: "a/m1".into(),
+            model_auto_compact_threshold_percent: Some(50),
+            max_retries: 0,
+            providers: std::collections::BTreeMap::from([
+                (
+                    "a".to_owned(),
+                    Provider {
+                        name: Some("A".to_owned()),
+                        api: crate::llm::Api::Responses,
+                        base_url: format!("http://{}/v1", server_a.server_addr()),
+                        api_key: Some("sk-a".to_owned()),
+                        api_key_env: None,
+                        models: vec!["m1".to_owned()],
+                        headers: std::collections::BTreeMap::new(),
+                        settings: std::collections::BTreeMap::new(),
+                    },
+                ),
+                (
+                    "b".to_owned(),
+                    Provider {
+                        name: Some("B".to_owned()),
+                        api: crate::llm::Api::ChatCompletions,
+                        base_url: format!("http://{}/v1", server_b.server_addr()),
+                        api_key: Some("sk-b".to_owned()),
+                        api_key_env: None,
+                        models: vec!["m2".to_owned()],
+                        headers: std::collections::BTreeMap::new(),
+                        settings: std::collections::BTreeMap::new(),
+                    },
+                ),
+            ]),
+            ..Config::default()
+        };
+        cfg.model_settings_mut("a", "m1").context_window = NonZeroU64::new(100_000);
+        cfg.model_settings_mut("b", "m2").context_window = NonZeroU64::new(200_000);
+        let mut session = Session::from_parts(cfg.clone(), None).unwrap();
+
+        session
+            .send(Prompt {
+                text: "inspect fallback note".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let req1 = server_a
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req1.respond(tiny_http::Response::from_string(
+            json!({
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "call_id": "fb-1",
+                    "name": "read",
+                    "arguments": json!({"path": note.display().to_string()}).to_string()
+                }],
+                "usage": {"input_tokens": 20_000, "output_tokens": 50, "total_tokens": 20_050}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let req2 = server_a
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req2.respond(tiny_http::Response::from_string(
+            json!({
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "read finished for fallback"}]
+                }],
+                "usage": {"input_tokens": 60_000, "output_tokens": 100, "total_tokens": 60_100}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let compact_req = server_a
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        compact_req
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "status": "completed",
+                    "output": [{"type": "compaction", "encrypted_content": "opaque-fb-secret"}],
+                    "usage": {"input_tokens": 60_000, "output_tokens": 50, "total_tokens": 60_050}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Finished(res)) = session.poll().unwrap() {
+                assert_eq!(res.unwrap().text, "read finished for fallback");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        session.switch_model(cfg, "b/m2").unwrap();
+        session
+            .send(Prompt {
+                text: "lanjutkan".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut req_b = server_b
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body_b: Value = serde_json::from_reader(req_b.as_reader()).unwrap();
+        let rendered = body_b["messages"].to_string();
+        assert!(!rendered.contains("opaque-fb-secret"), "{rendered}");
+        assert!(
+            rendered.contains("PORTABLE-FALLBACK-SENTINEL-88"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("read finished for fallback"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("lanjutkan"), "{rendered}");
+        assert!(!rendered.contains("turn_handoff"), "{rendered}");
+        req_b
+            .respond(tiny_http::Response::from_string(
+                json!({"choices": [{"message": {"content": "continued on chat completions"}}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Finished(res)) = session.poll().unwrap() {
+                assert_eq!(res.unwrap().text, "continued on chat completions");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn switch_from_large_175k_context_to_larger_and_smaller_models_uses_real_tokens() {
+        use serde_json::{Value, json};
+        use std::num::NonZeroU64;
+        use std::time::{Duration, Instant};
+
+        let server_a = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server_b = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server_c = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.txt");
+        let lines: String = (0..1_200)
+            .map(|i| format!("line-{i:04} LARGE-175K-SENTINEL {}\n", "x".repeat(60)))
+            .collect();
+        std::fs::write(&big, &lines).unwrap();
+        let mut cfg = Config {
+            default_model: "a/m1".into(),
+            model_auto_compact_threshold_percent: Some(90),
+            max_retries: 0,
+            providers: std::collections::BTreeMap::from([
+                (
+                    "a".to_owned(),
+                    Provider {
+                        name: Some("A".to_owned()),
+                        api: crate::llm::Api::ChatCompletions,
+                        base_url: format!("http://{}/v1", server_a.server_addr()),
+                        api_key: Some("sk-a".to_owned()),
+                        api_key_env: None,
+                        models: vec!["m1".to_owned()],
+                        headers: std::collections::BTreeMap::new(),
+                        settings: std::collections::BTreeMap::new(),
+                    },
+                ),
+                (
+                    "b".to_owned(),
+                    Provider {
+                        name: Some("B".to_owned()),
+                        api: crate::llm::Api::Responses,
+                        base_url: format!("http://{}/v1", server_b.server_addr()),
+                        api_key: Some("sk-b".to_owned()),
+                        api_key_env: None,
+                        models: vec!["m2".to_owned()],
+                        headers: std::collections::BTreeMap::new(),
+                        settings: std::collections::BTreeMap::new(),
+                    },
+                ),
+                (
+                    "c".to_owned(),
+                    Provider {
+                        name: Some("C".to_owned()),
+                        api: crate::llm::Api::ChatCompletions,
+                        base_url: format!("http://{}/v1", server_c.server_addr()),
+                        api_key: Some("sk-c".to_owned()),
+                        api_key_env: None,
+                        models: vec!["m3".to_owned()],
+                        headers: std::collections::BTreeMap::new(),
+                        settings: std::collections::BTreeMap::new(),
+                    },
+                ),
+            ]),
+            ..Config::default()
+        };
+        cfg.model_settings_mut("a", "m1").context_window = NonZeroU64::new(200_000);
+        cfg.model_settings_mut("b", "m2").context_window = NonZeroU64::new(500_000);
+        cfg.model_settings_mut("c", "m3").context_window = NonZeroU64::new(100_000);
+        let mut session = Session::from_parts(cfg.clone(), None).unwrap();
+
+        session
+            .send(Prompt {
+                text: "read big.txt".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let req1 = server_a
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req1.respond(tiny_http::Response::from_string(
+            json!({
+                "choices": [{
+                    "message": {
+                        "content": "reading",
+                        "tool_calls": [{
+                            "id": "big-1",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": json!({"path": big.display().to_string()}).to_string()
+                            }
+                        }]
+                    }
+                }],
+                "usage": {"prompt_tokens": 50_000, "completion_tokens": 50, "total_tokens": 50_050}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let req2 = server_a
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req2.respond(tiny_http::Response::from_string(
+            json!({
+                "choices": [{"message": {"content": "read done on a"}}],
+                "usage": {"prompt_tokens": 175_000, "completion_tokens": 100, "total_tokens": 175_100}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Event::Finished(res)) = session.poll().unwrap() {
+                assert_eq!(res.unwrap().text, "read done on a");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        session.switch_model(cfg.clone(), "b/m2").unwrap();
+        session
+            .send(Prompt {
+                text: "lanjut on larger model".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut req_b = server_b
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let body_b: Value = serde_json::from_reader(req_b.as_reader()).unwrap();
+        let rendered_b = body_b["input"].to_string();
+        assert!(
+            !rendered_b.contains("CONTEXT CHECKPOINT COMPACTION"),
+            "{rendered_b}"
+        );
+        assert!(!rendered_b.contains("turn_handoff"), "{rendered_b}");
+        assert!(rendered_b.contains("function_call"), "{rendered_b}");
+        assert!(rendered_b.contains("LARGE-175K-SENTINEL"), "{rendered_b}");
+        req_b
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "continued on 500k"}]
+                    }],
+                    "usage": {"input_tokens": 176_000, "output_tokens": 50, "total_tokens": 176_050}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let seen_input_b = loop {
+            if let Some(Event::Finished(res)) = session.poll().unwrap() {
+                let reply = res.unwrap();
+                assert_eq!(reply.text, "continued on 500k");
+                break reply.usage.input;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(seen_input_b, Some(176_000));
+
+        session.switch_model(cfg, "c/m3").unwrap();
+        let mut compact_req = server_c
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let compact_body: Value = serde_json::from_reader(compact_req.as_reader()).unwrap();
+        let compact_text = compact_body["messages"].to_string();
+        assert!(
+            compact_text.contains("CONTEXT CHECKPOINT COMPACTION"),
+            "{compact_text}"
+        );
+        assert!(
+            compact_text.contains("LARGE-175K-SENTINEL"),
+            "{compact_text}"
+        );
+        compact_req
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "choices": [{"message": {"content": "compact summary for 100k"}}],
+                    "usage": {"prompt_tokens": 90_000, "completion_tokens": 80, "total_tokens": 90_080}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let mut saw_compacted = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(event) = session.poll().unwrap() {
+                match event {
+                    Event::Progress(crate::llm::Progress::Compacted { .. }) => saw_compacted = true,
+                    Event::CompactionFinished { manual, result } => {
+                        assert!(!manual);
+                        result.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_compacted);
     }
 }

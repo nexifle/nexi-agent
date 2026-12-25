@@ -2,11 +2,8 @@
 use super::*;
 use crate::config::{AutoCompactScope, Config};
 
-const MIN_BYTES_PER_TOKEN: u128 = 2;
-const MAX_BYTES_PER_TOKEN: u128 = 12;
 const MAX_POST_TURN_REMOTE_COMPACTION_RETRIES: u32 = 2;
 
-/// Deterministic 64-bit FNV-1a hash scoping a [`Calibration`] to one endpoint and model.
 pub(super) fn scope_hash(endpoint: &str, model: &str) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0100_0000_01b3;
@@ -22,47 +19,14 @@ pub(super) fn scope_hash(endpoint: &str, model: &str) -> u64 {
     hash
 }
 
-/// Recent provider-measured ratio between serialized request cost bytes and
-/// reported input tokens, scoped per `(endpoint, model)` and clamped to guard
-/// against malformed provider usage counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(super) struct Calibration {
-    scope_hash: u64,
-    cost_bytes: u64,
-    measured_tokens: u64,
-}
-
-impl Calibration {
-    pub(super) fn matches(self, scope_hash: u64) -> bool {
-        self.scope_hash == scope_hash && self.cost_bytes > 0 && self.measured_tokens > 0
-    }
-
-    pub(super) fn tokens_to_bytes(self, tokens: u64) -> u64 {
-        if tokens == 0 {
-            return 0;
-        }
-        let tokens = u128::from(tokens);
-        let scaled = (tokens * u128::from(self.cost_bytes)) / u128::from(self.measured_tokens);
-        let clamped = scaled.clamp(
-            tokens.saturating_mul(MIN_BYTES_PER_TOKEN),
-            tokens.saturating_mul(MAX_BYTES_PER_TOKEN),
-        );
-        u64::try_from(clamped).unwrap_or(u64::MAX)
-    }
-
-    pub(super) fn bytes_to_tokens(self, bytes: u64) -> u64 {
-        if bytes == 0 {
-            return 0;
-        }
-        let bytes = u128::from(bytes);
-        let scaled =
-            (bytes * u128::from(self.measured_tokens)).div_ceil(u128::from(self.cost_bytes));
-        let clamped = scaled.clamp(
-            bytes.div_ceil(MAX_BYTES_PER_TOKEN),
-            bytes.div_ceil(MIN_BYTES_PER_TOKEN),
-        );
-        u64::try_from(clamped).unwrap_or(u64::MAX)
-    }
+fn deserialize_calibration<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<tokens::Calibration>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -70,8 +34,12 @@ pub(super) struct Window {
     active: u64,
     prefill: Option<u64>,
     observed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    calibration: Option<Calibration>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_calibration"
+    )]
+    calibration: Option<tokens::Calibration>,
 }
 
 impl Window {
@@ -84,7 +52,7 @@ impl Window {
         &mut self,
         reply: &Reply,
         estimate: u64,
-        cost_bytes: Option<u64>,
+        request_cost: Option<tokens::RequestCost>,
         scope_hash: u64,
     ) {
         let usage = reply.usage;
@@ -99,37 +67,40 @@ impl Window {
             input.saturating_add(
                 usage
                     .output
-                    .unwrap_or((reply.text.len() as u64).div_ceil(4)),
+                    .unwrap_or_else(|| tokens::text_tokens(&reply.text)),
             )
         });
-        if let (Some(measured_tokens), Some(cost_bytes)) = (usage.input, cost_bytes)
-            && measured_tokens > 0
-            && cost_bytes > 0
+        if let (Some(exact_input_tokens), Some(cost)) = (usage.input, request_cost)
+            && exact_input_tokens > 0
+            && cost.serialized_bytes > 0
         {
-            self.calibration = Some(Calibration {
+            let calibration = tokens::Calibration {
                 scope_hash,
-                cost_bytes,
-                measured_tokens,
-            });
+                serialized_bytes: cost.serialized_bytes,
+                text_tokens: cost.text_tokens,
+                image_identity: cost.image_identity,
+                opaque_identity: cost.opaque_identity,
+                exact_input_tokens,
+            };
+            self.calibration = calibration.plausible().then_some(calibration);
         }
     }
 
-    pub(super) fn calibration_for(self, scope_hash: u64) -> Option<Calibration> {
-        self.calibration.filter(|cal| cal.matches(scope_hash))
+    pub(super) fn calibration_for(self, scope_hash: u64) -> Option<tokens::Calibration> {
+        self.calibration
+            .filter(|cal| cal.scope_hash == scope_hash && cal.plausible())
     }
 
     pub(super) fn add_outputs(&mut self, items: &Value, scope_hash: u64) {
         let calibration = self.calibration_for(scope_hash);
-        // Assistant calls are already counted by the preceding completion.
         for item in items.as_array().into_iter().flatten() {
             if item["role"] == "tool"
                 || item["type"] == "function_call_output"
                 || item["role"] == "user"
             {
-                let bytes = context::cost(item);
-                let tokens =
-                    calibration.map_or_else(|| bytes.div_ceil(4), |cal| cal.bytes_to_tokens(bytes));
-                self.active = self.active.saturating_add(tokens);
+                let cost = tokens::measure_value(item);
+                let delta = calibration.map_or(cost.text_tokens, |cal| cal.estimate_delta(cost));
+                self.active = self.active.saturating_add(delta);
             }
         }
     }
@@ -250,12 +221,10 @@ impl Llm {
             } else {
                 context
                     .estimate
-                    .unwrap_or_else(|| context::cost(&snapshot).div_ceil(4))
+                    .unwrap_or_else(|| tokens::measure_value(&snapshot).text_tokens)
             }
         };
         let result = if self.api == Api::Responses {
-            // Negotiate remote compaction optimistically. Unsupported Responses
-            // endpoints transparently fall back to local handoff generation.
             let mut remote_usage = Usage::default();
             let remote_limit = if target.post_turn {
                 self.max_retries
@@ -278,10 +247,10 @@ impl Llm {
             match remote {
                 Ok((items, reply)) => {
                     usage(reply.usage, reply.estimated_output())?;
-                    Ok(items)
+                    let fallback = remote::build_fallback(&snapshot, target.prefix);
+                    Ok((items, fallback))
                 }
                 Err(remote_error) if !tools.cancelled() => {
-                    // Local live updates replace the remote request's snapshot.
                     if remote_usage != Usage::default() {
                         usage(remote_usage, 0)?;
                     }
@@ -296,6 +265,7 @@ impl Llm {
                         usage,
                         live,
                     )
+                    .map(|items| (items, Vec::new()))
                     .map_err(|local_error| {
                         anyhow::anyhow!(
                             "Remote compaction unavailable ({remote_error:#}); local compaction failed: {local_error:#}"
@@ -316,10 +286,9 @@ impl Llm {
                 usage,
                 live,
             )
+            .map(|items| (items, Vec::new()))
         };
-        // A failure is reported by the caller: a required compaction adds the
-        // context and fails the turn, an optional one keeps the finished answer.
-        let items = result?;
+        let (items, fallback) = result?;
         ensure!(!tools.cancelled(), "Stopped by user");
         let after = remaining(&self.api, target, &items);
         tools.context.borrow_mut().ingest(
@@ -327,6 +296,7 @@ impl Llm {
                 endpoint: self.endpoint.to_string(),
                 model: self.model.clone(),
                 items,
+                fallback,
             },
             &[],
         )?;
@@ -339,21 +309,15 @@ impl Llm {
     }
 }
 
-/// Estimated tokens of the request that follows a checkpoint: the static prefix
-/// (instructions and tool schemas) plus the checkpoint items. Mandatory context
-/// projected later is not counted, so this is a lower bound until the next
-/// request reports its usage.
 pub(super) fn remaining(api: &Api, target: &Rewrite, items: &[Value]) -> u64 {
     let key = api.input_key();
     let mut fixed = target.base.clone();
     if let Some(list) = fixed.get_mut(key).and_then(Value::as_array_mut) {
         list.truncate(target.prefix);
     }
-    context::cost(&fixed).div_ceil(4)
-        + items
-            .iter()
-            .map(|item| context::cost(item).div_ceil(4))
-            .sum::<u64>()
+    tokens::measure_value(&fixed)
+        .text_tokens
+        .saturating_add(tokens::measure_items(items).text_tokens)
 }
 
 pub(super) fn is_context_overflow(error: &anyhow::Error) -> bool {
@@ -862,14 +826,25 @@ mod tests {
         assert_ne!(scope, other_model);
         assert_ne!(scope, other_endpoint);
 
-        // Legacy serialized Window without `calibration` deserializes cleanly.
         let legacy: Window =
             serde_json::from_str(r#"{"active":1234,"prefill":500,"observed":true}"#).unwrap();
         assert_eq!(legacy.active, 1234);
         assert_eq!(legacy.calibration_for(scope), None);
 
-        // Normal ratio (6 bytes/token) scales both directions and round-trips through JSON.
+        let old_cal: Window = serde_json::from_str(
+            r#"{"active":1234,"prefill":500,"observed":true,"calibration":{"scope_hash":1,"cost_bytes":4000,"measured_tokens":1000}}"#,
+        )
+        .unwrap();
+        assert_eq!(old_cal.active, 1234);
+        assert_eq!(old_cal.calibration_for(1), None);
+
         let mut window = Window::default();
+        let req_cost = tokens::RequestCost {
+            serialized_bytes: 6_000,
+            text_tokens: 1_500,
+            image_identity: None,
+            opaque_identity: None,
+        };
         window.observe_calibrated(
             &Reply {
                 estimate: Default::default(),
@@ -883,62 +858,71 @@ mod tests {
                 effort: None,
             },
             0,
-            Some(6_000),
+            Some(req_cost),
             scope,
         );
         let cal = window.calibration_for(scope).unwrap();
-        assert_eq!(cal.tokens_to_bytes(100), 600);
-        assert_eq!(cal.bytes_to_tokens(600), 100);
-        assert_eq!(cal.bytes_to_tokens(601), 101);
+        assert_eq!(cal.estimate(req_cost), 1_000);
+        assert_eq!(
+            cal.estimate(tokens::RequestCost {
+                serialized_bytes: 12_000,
+                text_tokens: 3_000,
+                image_identity: None,
+                opaque_identity: None,
+            }),
+            2_000
+        );
         assert_eq!(window.calibration_for(other_model), None);
 
         let serialized = serde_json::to_string(&window).unwrap();
         let restored: Window = serde_json::from_str(&serialized).unwrap();
         assert_eq!(restored.calibration_for(scope), Some(cal));
 
-        // Calibrated add_outputs uses ~6 bytes/token instead of fixed 4 bytes/token.
         let before = window.active;
         let output = json!([{"role":"tool","content":"x".repeat(580)}]);
-        let expected_tokens = cal.bytes_to_tokens(context::cost(&output[0]));
+        let expected_tokens = cal.estimate_delta(tokens::measure_value(&output[0]));
         window.add_outputs(&output, scope);
         assert_eq!(window.active, before + expected_tokens);
 
-        // Clamping guards against extreme/malformed ratios.
+        let image_cost = tokens::RequestCost {
+            serialized_bytes: 2_000,
+            text_tokens: 500,
+            image_identity: Some([3u8; 32]),
+            opaque_identity: None,
+        };
         window.observe_calibrated(
             &Reply {
                 estimate: Default::default(),
                 text: String::new(),
                 usage: Usage {
-                    input: Some(1),
+                    input: Some(2_500),
                     ..Default::default()
                 },
                 effort: None,
             },
             0,
-            Some(100_000),
+            Some(image_cost),
             scope,
         );
-        let high = window.calibration_for(scope).unwrap();
-        assert_eq!(high.tokens_to_bytes(100), 1_200);
-        assert_eq!(high.bytes_to_tokens(1_200), 100);
-
-        window.observe_calibrated(
-            &Reply {
-                estimate: Default::default(),
-                text: String::new(),
-                usage: Usage {
-                    input: Some(100_000),
-                    ..Default::default()
-                },
-                effort: None,
-            },
-            0,
-            Some(10),
-            scope,
+        let img_cal = window.calibration_for(scope).unwrap();
+        assert_eq!(
+            img_cal.estimate(tokens::RequestCost {
+                serialized_bytes: 2_400,
+                text_tokens: 600,
+                image_identity: Some([3u8; 32]),
+                opaque_identity: None,
+            }),
+            2_600
         );
-        let low = window.calibration_for(scope).unwrap();
-        assert_eq!(low.tokens_to_bytes(100), 200);
-        assert_eq!(low.bytes_to_tokens(200), 100);
+        assert!(!img_cal.applies(
+            scope,
+            tokens::RequestCost {
+                serialized_bytes: 2_400,
+                text_tokens: 600,
+                image_identity: Some([4u8; 32]),
+                opaque_identity: None,
+            }
+        ));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::File,
     io::Write,
     sync::atomic::Ordering,
@@ -255,20 +255,23 @@ struct ProjectedState {
 }
 
 impl ProjectedState {
-    fn cost(&self) -> u64 {
-        self.checkpoint.as_ref().map_or(0, |item| cost(item) + 1)
-            + self.trailing.as_ref().map_or(0, |item| cost(item) + 1)
+    fn bytes(&self) -> u64 {
+        self.checkpoint
+            .as_ref()
+            .map_or(0, |item| {
+                super::tokens::measure_value(item)
+                    .serialized_bytes
+                    .saturating_add(1)
+            })
+            .saturating_add(self.trailing.as_ref().map_or(0, |item| {
+                super::tokens::measure_value(item)
+                    .serialized_bytes
+                    .saturating_add(1)
+            }))
     }
 }
 
 impl Index {
-    fn at_checkpoint(checkpoint_at: Id) -> Self {
-        Self {
-            checkpoint_at,
-            ..Default::default()
-        }
-    }
-
     fn checkpoint(&mut self, id: Id) {
         // Defer serialization until projection. Only keys changed after
         // this boundary need an old value to reconstruct the baseline.
@@ -381,12 +384,10 @@ impl Index {
         revision: u64,
         total: Id,
         compact: bool,
-        free: u64,
-        with_history: u64,
+        free_bytes: u64,
+        with_history_bytes: u64,
         mandatory: &BTreeSet<Id>,
     ) -> ProjectedState {
-        // Before compaction (and while all history fits), omit state so the
-        // projected conversation remains strictly append-only for KV caching.
         if !compact {
             return ProjectedState::default();
         }
@@ -394,16 +395,14 @@ impl Index {
         if rows.is_empty() && (self.checkpoint_at == 0 || self.changes.is_empty()) {
             return ProjectedState::default();
         }
-        // Reserve active evidence and unresolved errors first. Fill the
-        // remaining state budget with whole facts, newest source first.
-        // Emit ephemeral full snapshots at the tail with `user` role so
-        // earlier retained messages stay unshifted and replay stays pure.
         let full = |rows: &BTreeMap<_, _>, id: Id| -> ProjectedState {
             if rows.is_empty() {
                 return ProjectedState::default();
             }
             let item = state_item(id, rows, "checkpoint", "user");
-            if items_cost(std::slice::from_ref(&item)) <= free {
+            if super::tokens::measure_added_items(std::slice::from_ref(&item)).serialized_bytes
+                <= free_bytes
+            {
                 return ProjectedState {
                     checkpoint: None,
                     trailing: Some(item),
@@ -420,15 +419,21 @@ impl Index {
                 }
             }
             optional.sort_by_key(|(obs_id, _, _)| std::cmp::Reverse(*obs_id));
-            let mut used = items_cost(&[state_item(id, &selected, "checkpoint", "user")]);
+            let mut used = super::tokens::measure_added_items(&[state_item(
+                id,
+                &selected,
+                "checkpoint",
+                "user",
+            )])
+            .serialized_bytes;
             for (_, key, row) in optional {
-                // Facts are JSON inside a JSON string. Count both escaping
-                // layers and the comma separating adjacent facts.
-                let size =
-                    cost(&Value::String(row.to_string())) - 2 + u64::from(!selected.is_empty());
-                if size <= free.saturating_sub(used) {
+                let row_bytes = super::tokens::measure_value(&Value::String(row.to_string()))
+                    .serialized_bytes
+                    .saturating_sub(2)
+                    .saturating_add(u64::from(!selected.is_empty()));
+                if row_bytes <= free_bytes.saturating_sub(used) {
                     selected.insert(key, row);
-                    used += size;
+                    used = used.saturating_add(row_bytes);
                 }
             }
             ProjectedState {
@@ -440,8 +445,6 @@ impl Index {
         if self.checkpoint_at == 0 {
             return full(&rows, total);
         }
-        // Reconstruct the frozen baseline at `checkpoint_revision` so its bytes
-        // stay invariant across later revision bumps, reloads, and resumes.
         let checkpoint = self.checkpoint.get_or_init(|| {
             let mut baseline = if self.checkpoint_revision == revision {
                 rows.clone()
@@ -500,8 +503,8 @@ impl Index {
                 .then(|| state_item(self.checkpoint_at, checkpoint, "checkpoint", "assistant")),
             trailing: (!delta.is_empty()).then(|| state_item(total, &delta, "delta", "user")),
         };
-        let state_cost = state.cost();
-        if state_cost > free {
+        let state_bytes = state.bytes();
+        if state_bytes > free_bytes {
             let id = if state.trailing.is_none() {
                 self.checkpoint_at
             } else {
@@ -509,9 +512,12 @@ impl Index {
             };
             return full(&rows, id);
         }
-        if state_cost > with_history && state.checkpoint.is_some() && state.trailing.is_some() {
+        if state_bytes > with_history_bytes
+            && state.checkpoint.is_some()
+            && state.trailing.is_some()
+        {
             let merged = full(&rows, total);
-            if merged.cost() < state_cost {
+            if merged.bytes() < state_bytes {
                 return merged;
             }
         }
@@ -523,8 +529,6 @@ impl Index {
 // selected, versioned and recalled without any of its siblings.
 #[derive(Clone, Copy)]
 struct Batch {
-    shared: u64,
-    image_wrapper: u64,
     first: Id,
     last: Id,
     slot: usize,
@@ -639,75 +643,20 @@ fn split_items(items: &[Value], observations: &[Observation]) -> Result<Vec<Vec<
 
 // Array members contribute their own JSON and one separator. The common
 // envelope contributes everything else once per selected batch.
-fn member_cost(record: &[Value]) -> u64 {
-    record
-        .iter()
-        .map(|item| {
-            if let Some(calls) = item["tool_calls"].as_array() {
-                items_cost(calls)
-            } else if item["role"] == "user"
-                && let Some(images) = item["content"].as_array()
-            {
-                items_cost(images)
-            } else if item["type"] == "function_call"
-                || item["type"] == "function_call_output"
-                || item["role"] == "tool"
-            {
-                cost(item) + 1
-            } else {
-                0
-            }
-        })
-        .sum()
-}
-
-#[derive(Clone, Default)]
-struct BatchCosts(BTreeMap<Id, (usize, usize)>);
-
-impl BatchCosts {
-    // Charge a wrapper on first insertion and refund it on last removal.
-    fn adjust(&mut self, entry: &Entry, add: bool) -> u64 {
-        let Some(batch) = entry.batch else {
-            return entry.optional_cost;
-        };
-        let (calls, images) = self.0.entry(batch.first).or_default();
-        let update = |count: &mut usize, wrapper| {
-            if add {
-                *count += 1;
-            } else {
-                *count -= 1;
-            }
-            if *count == usize::from(add) {
-                wrapper
-            } else {
-                0
-            }
-        };
-        let mut size = entry.optional_cost + update(calls, batch.shared);
-        if entry.has_images {
-            size += update(images, batch.image_wrapper);
-        }
-        size
-    }
-}
-
 struct Entry {
-    has_images: bool,
     batch: Option<Batch>,
     slot: usize,
     scope: Option<Scope>,
     aborted: bool,
     compact_before: bool,
     notice: bool,
-    // User messages and notices are always required and their rendering depends on the API.
-    optional_cost: u64,
+    durable: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 struct SavedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window: Option<super::compact::Window>,
-    // Older journals used one ID for the entire batch. Preserve those IDs.
     #[serde(default)]
     split: bool,
     message: Message,
@@ -725,7 +674,7 @@ pub(crate) struct Engine {
     journal: Option<std::path::PathBuf>,
     archive: Vec<Box<[u8]>>,
     entries: Vec<Entry>,
-    scopes: HashMap<Scope, Index>,
+    index: Index,
     scope: Scope,
     checkpoint_at: Id,
     notices: Vec<Id>,
@@ -735,7 +684,7 @@ pub(crate) struct Engine {
     pending: Option<Id>,
     pub(super) window: super::compact::Window,
     pub(crate) estimate: Option<u64>,
-    pub(super) last_cost_bytes: Option<u64>,
+    pub(super) last_request_cost: Option<super::tokens::RequestCost>,
 }
 
 impl Engine {
@@ -744,7 +693,7 @@ impl Engine {
             journal: None,
             archive: Vec::new(),
             entries: vec![],
-            scopes: HashMap::new(),
+            index: Index::default(),
             scope: Default::default(),
             checkpoint_at: 0,
             pins: vec![],
@@ -754,7 +703,7 @@ impl Engine {
             pending: None,
             window: Default::default(),
             estimate: None,
-            last_cost_bytes: None,
+            last_request_cost: None,
         })
     }
 
@@ -880,6 +829,16 @@ impl Engine {
         self.ingest_with(message, observations, false)
     }
 
+    pub(super) fn ingest_durable(
+        &mut self,
+        message: &Message,
+        observations: &[Observation],
+    ) -> Result<Id> {
+        let id = self.ingest(message, observations)?;
+        self.entries[id - 1].durable = true;
+        Ok(id)
+    }
+
     pub(super) fn ingest_with(
         &mut self,
         message: &Message,
@@ -925,21 +884,9 @@ impl Engine {
         };
         let records = split_items(items, observations)?;
         let bytes = serde_json::to_vec(message)?;
-        let image_wrapper = items
-            .iter()
-            .find_map(|item| {
-                if item["role"] != "user" {
-                    return None;
-                }
-                Some(cost(item) + 1 - items_cost(item["content"].as_array()?))
-            })
-            .unwrap_or_default();
-        let costs: Vec<_> = records.iter().map(|items| member_cost(items)).collect();
         let slot = self.archive.len();
         self.archive.push(bytes.into_boxed_slice());
         let batch = Batch {
-            shared: items_cost(items) - costs.iter().sum::<u64>() - image_wrapper,
-            image_wrapper,
             first: self.len() + 1,
             last: self.len() + records.len(),
             slot,
@@ -957,7 +904,6 @@ impl Engine {
                 compact_before && i == 0,
             )?;
             self.entries[id - 1].batch = Some(batch);
-            self.entries[id - 1].optional_cost = costs[i];
         }
         if compact_before && !aborted {
             self.compact_recent();
@@ -983,20 +929,12 @@ impl Engine {
         };
         self.entries.push(Entry {
             batch: None,
-            has_images: observations.iter().any(|o| o.images != 0),
             slot,
             scope,
             aborted,
             compact_before,
             notice: matches!(message, Message::Notice(_)),
-            optional_cost: match message {
-                Message::User { .. } | Message::Notice(_) => 0,
-                Message::Assistant(text) => {
-                    items_cost(&[json!({"role":"assistant","content":text})])
-                }
-                Message::Checkpoint { .. } => 0,
-                Message::Exchange { items, .. } => items_cost(items),
-            },
+            durable: false,
         });
         let id = self.len();
         if !aborted {
@@ -1011,31 +949,20 @@ impl Engine {
                 self.pins.push(id);
                 self.task.clone_from(text);
             }
-            Message::Exchange {
-                endpoint, model, ..
-            } => {
-                let checkpoint_at = self.checkpoint_at;
-                let index = self
-                    .scopes
-                    .entry((endpoint.clone(), model.clone()))
-                    .or_insert_with(|| Index::at_checkpoint(checkpoint_at));
+            Message::Exchange { .. } => {
                 if observations.is_empty() {
-                    index.mail.push(id);
+                    self.index.mail.push(id);
                 }
-                // Keep any existing checkpoint frozen until the next compaction
-                // boundary; `Index::record` retains prior values for trailing deltas.
                 for observation in observations {
-                    index.record(id, observation);
-                    index.revision = index.revision.max(observation.revision);
+                    self.index.record(id, observation);
+                    self.index.revision = self.index.revision.max(observation.revision);
                 }
             }
             Message::Checkpoint { .. } => {
                 self.acknowledge();
                 self.pins.clear();
                 self.pins.push(id);
-                for index in self.scopes.values_mut() {
-                    index.mail.clear();
-                }
+                self.index.mail.clear();
                 self.start_checkpoint(id);
                 self.window = Default::default();
             }
@@ -1045,8 +972,6 @@ impl Engine {
         if self.entries[id - 1].compact_before {
             self.start_checkpoint(id);
         }
-        // A checkpoint updates the index only. History stays eligible until a
-        // compaction boundary or until the projected request runs out of space.
         self.recent.push_back(id);
     }
 
@@ -1065,41 +990,28 @@ impl Engine {
     fn visible(&self, id: Id) -> bool {
         self.entries
             .get(id.wrapping_sub(1))
-            .is_some_and(|e| !e.aborted && e.scope.as_ref().is_none_or(|s| s == &self.scope))
-    }
-
-    fn recallable(&self, id: Id) -> bool {
-        self.entries
-            .get(id.wrapping_sub(1))
             .is_some_and(|e| !e.aborted)
     }
 
+    fn recallable(&self, id: Id) -> bool {
+        self.visible(id)
+    }
+
     fn recall_entity_id(&self, entity: &str, key: &(String, String), back: usize) -> Option<Id> {
-        let first_file = self
-            .scopes
-            .values()
-            .filter_map(|index| index.files.get(entity).copied())
-            .min();
-        if let Some(first) = first_file {
-            let checks: BTreeSet<Id> = self
-                .scopes
-                .values()
-                .filter_map(|index| index.checks.get(&key.1))
-                .flatten()
+        if let Some(&first) = self.index.files.get(entity)
+            && let Some(checks) = self.index.checks.get(&key.1)
+        {
+            return checks
+                .iter()
+                .rev()
+                .nth(back)
                 .copied()
-                .collect();
-            if !checks.is_empty() {
-                return checks.into_iter().rev().nth(back).filter(|id| *id >= first);
-            }
+                .filter(|id| *id >= first);
         }
-        let versions: BTreeSet<Id> = self
-            .scopes
-            .values()
-            .filter_map(|index| index.versions.get(key))
-            .flatten()
-            .copied()
-            .collect();
-        versions.into_iter().rev().nth(back)
+        self.index
+            .versions
+            .get(key)
+            .and_then(|versions| versions.iter().rev().nth(back).copied())
     }
 
     fn recall_bytes(&self, id: Id) -> Result<Cow<'_, [u8]>> {
@@ -1120,14 +1032,20 @@ impl Engine {
                 endpoint,
                 model,
                 mut items,
+                fallback,
             } = message
                 && (endpoint != self.scope.0 || model != self.scope.1)
             {
-                items.retain(|item| item["content"].is_string());
+                if !fallback.is_empty() {
+                    items = fallback;
+                } else {
+                    items.retain(|item| item["content"].is_string());
+                }
                 let sanitized = Message::Checkpoint {
                     endpoint: String::new(),
                     model,
                     items,
+                    fallback: Vec::new(),
                 };
                 return Ok(Cow::Owned(serde_json::to_vec(&(sanitized, observations))?));
             }
@@ -1141,155 +1059,88 @@ impl Engine {
             .is_some_and(|e| !e.aborted && e.scope.as_ref().is_some_and(|s| s != &self.scope))
     }
 
-    fn render_foreign(&self, client: &Llm, id: Id) -> Result<Vec<Value>> {
-        let (message, _) = self.read(id)?;
-        let Message::Exchange { items, .. } = message else {
-            return Ok(Vec::new());
+    fn is_opaque_checkpoint_for(&self, id: Id, endpoint: &str, model: &str) -> bool {
+        let Some(entry) = self.entries.get(id.wrapping_sub(1)) else {
+            return false;
         };
-        if items.is_empty() {
-            return Ok(Vec::new());
+        if entry.aborted {
+            return false;
         }
-        // Case 1: Plain user-role harness exchange (skills, guide/memory updates,
-        // team updates, or existing handoff blocks).
-        let plain_user_exchange = items
-            .iter()
-            .all(|item| item["role"] == "user" && item["content"].as_str().is_some());
-        if plain_user_exchange {
-            let mut rendered = Vec::new();
-            for item in &items {
-                let Some(text) = item["content"].as_str() else {
-                    continue;
-                };
-                if text == super::EMPTY_REPLY_NUDGE || text.trim().is_empty() {
-                    continue;
-                }
-                if text.starts_with("<skill name=\"") && text.ends_with("</skill>") {
-                    rendered.push(match client.api {
-                        super::Api::Responses => {
-                            json!({"type": "message", "role": "user", "content": text})
-                        }
-                        super::Api::ChatCompletions => json!({"role": "user", "content": text}),
-                    });
-                } else {
-                    rendered.push(client.api.user_message(text, &[]));
-                }
-            }
-            return Ok(rendered);
-        }
-        // Case 2: Tool exchanges, assistant commentary, Responses items, or tool images.
-        let mut sections = Vec::new();
-        let mut image_urls = Vec::new();
-        for item in &items {
-            if let Some(calls) = item["tool_calls"].as_array() {
-                if let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty()) {
-                    sections.push(format!("Assistant:\n{}", text.trim()));
-                }
-                for call in calls {
-                    let name = call["function"]["name"].as_str().unwrap_or("tool");
-                    let args = call["function"]["arguments"].as_str().unwrap_or("");
-                    sections.push(format!("Tool call {name}: {args}"));
-                }
-            } else if item["type"] == "function_call" {
-                let name = item["name"].as_str().unwrap_or("tool");
-                let args = item["arguments"].as_str().unwrap_or("");
-                sections.push(format!("Tool call {name}: {args}"));
-            } else if item["role"] == "tool" {
-                let raw = match &item["content"] {
-                    Value::String(s) => s.clone(),
-                    Value::Null => String::new(),
-                    other => other.to_string(),
-                };
-                sections.push(format!("Tool result:\n{raw}"));
-            } else if item["type"] == "function_call_output" {
-                let raw = match &item["output"] {
-                    Value::String(s) => s.clone(),
-                    Value::Null => String::new(),
-                    other => other.to_string(),
-                };
-                sections.push(format!("Tool result:\n{raw}"));
-            } else if item["type"] == "reasoning" {
-                continue;
-            } else if item["role"] == "assistant"
-                || (item["type"] == "message" && item["role"].is_null())
-            {
-                if let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty()) {
-                    sections.push(format!("Assistant:\n{}", text.trim()));
-                } else if let Some(parts) = item["content"].as_array() {
-                    let mut text_parts = Vec::new();
-                    for part in parts {
-                        if matches!(part["type"].as_str(), Some("output_text" | "text"))
-                            && let Some(text) = part["text"].as_str()
-                            && !text.trim().is_empty()
-                        {
-                            text_parts.push(text.trim());
-                        }
-                    }
-                    if !text_parts.is_empty() {
-                        sections.push(format!("Assistant:\n{}", text_parts.join("\n")));
-                    }
-                }
-            } else if item["role"] == "user" {
-                if let Some(text) = item["content"].as_str() {
-                    if text != super::EMPTY_REPLY_NUDGE && !text.trim().is_empty() {
-                        sections.push(text.trim().to_owned());
-                    }
-                } else if let Some(parts) = item["content"].as_array() {
-                    for part in parts {
-                        match part["type"].as_str() {
-                            Some("image_url") => {
-                                if let Some(url) = part["image_url"]["url"].as_str() {
-                                    image_urls.push(url.to_owned());
-                                }
-                            }
-                            Some("input_image") => {
-                                if let Some(url) = part["image_url"].as_str() {
-                                    image_urls.push(url.to_owned());
-                                }
-                            }
-                            Some("text" | "input_text") => {
-                                if let Some(text) = part["text"].as_str()
-                                    && text != super::EMPTY_REPLY_NUDGE
-                                    && !text.trim().is_empty()
-                                {
-                                    sections.push(text.trim().to_owned());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-        if sections.is_empty() && image_urls.is_empty() {
-            return Ok(Vec::new());
-        }
-        let handoff_text = if sections.is_empty() {
-            String::new()
-        } else {
-            super::tools::tagged_block("turn_handoff", &sections.join("\n\n"))
+        let Ok(raw) = self.raw(id) else {
+            return false;
         };
-        Ok(vec![
-            client.api.user_message_urls(&handoff_text, &image_urls),
-        ])
+        if !raw.starts_with(b"[{\"Checkpoint\":") {
+            return false;
+        }
+        let Ok((
+            Message::Checkpoint {
+                endpoint: ep,
+                model: m,
+                items,
+                fallback,
+            },
+            _,
+        )) = self.read(id)
+        else {
+            return false;
+        };
+        (ep != endpoint || m != model)
+            && fallback.is_empty()
+            && items.iter().any(|item| !item["content"].is_string())
     }
 
-    // Failed turns do not enter the next prompt. Keep their IDs reserved.
+    fn is_opaque_foreign_checkpoint(&self, id: Id) -> bool {
+        self.is_opaque_checkpoint_for(id, &self.scope.0, &self.scope.1)
+    }
+
+    fn foreign_checkpoint_recovery_start(&self, ckpt_id: Id) -> Id {
+        for id in (1..ckpt_id).rev() {
+            let entry = &self.entries[id - 1];
+            if entry.aborted {
+                continue;
+            }
+            if self
+                .raw(id)
+                .is_ok_and(|raw| raw.starts_with(b"[{\"Checkpoint\":"))
+                && !self.is_opaque_foreign_checkpoint(id)
+            {
+                return id;
+            }
+            if entry.compact_before {
+                return id;
+            }
+        }
+        1
+    }
+
     pub(super) fn abort(&mut self, start: usize) -> Result<()> {
-        for entry in &mut self.entries[start..] {
-            // Notices are independent root history, not part of the failed turn.
-            if !entry.notice {
+        self.abort_inner(start, false)
+    }
+
+    pub(super) fn abort_transient(&mut self, start: usize) -> Result<()> {
+        self.abort_inner(start, true)
+    }
+
+    fn abort_inner(&mut self, start: usize, preserve_user: bool) -> Result<()> {
+        let end = self.len();
+        for id in (start + 1)..=end {
+            let keep_user = preserve_user
+                && self
+                    .raw(id)
+                    .is_ok_and(|raw| raw.starts_with(b"[{\"User\":"));
+            let entry = &mut self.entries[id - 1];
+            if !entry.notice && !entry.durable && !keep_user {
                 entry.aborted = true;
             }
         }
         self.acknowledge();
-        self.scopes.clear();
+        self.index = Index::default();
         self.checkpoint_at = 0;
         self.pins.clear();
         self.notices.clear();
         self.recent.clear();
         self.task.clear();
-        self.last_cost_bytes = None;
-        let end = self.len();
+        self.last_request_cost = None;
         for id in 1..=end {
             if !self.entries[id - 1].aborted {
                 let (message, obs) = self.read(id)?;
@@ -1380,11 +1231,10 @@ impl Engine {
     fn closure(&self, roots: impl IntoIterator<Item = Id>) -> BTreeSet<Id> {
         let mut pending: Vec<_> = roots.into_iter().collect();
         let mut result = BTreeSet::new();
-        let index = &self.scopes[&self.scope];
         while let Some(id) = pending.pop() {
             if self.visible(id)
                 && result.insert(id)
-                && let Some(deps) = index.graph.get(&id)
+                && let Some(deps) = self.index.graph.get(&id)
             {
                 pending.extend(deps);
             }
@@ -1402,12 +1252,21 @@ impl Engine {
                 endpoint,
                 model,
                 mut items,
+                fallback,
             } => {
-                // Never forward opaque provider state to a different target.
                 if endpoint != client.endpoint.as_str() || model != client.model {
-                    items.retain(|item| item["content"].is_string());
+                    if !fallback.is_empty() {
+                        fallback
+                            .into_iter()
+                            .filter_map(|item| render_checkpoint_fallback(client, item))
+                            .collect()
+                    } else {
+                        items.retain(|item| item["content"].is_string());
+                        items
+                    }
+                } else {
+                    items
                 }
-                items
             }
             Message::Exchange { items, .. } => items,
         })
@@ -1444,14 +1303,56 @@ impl Engine {
         self.notices.clear();
         self.recent.clear();
         self.checkpoint_at = id;
-        self.last_cost_bytes = None;
-        for index in self.scopes.values_mut() {
-            index.checkpoint(id);
-        }
+        self.last_request_cost = None;
+        self.index.checkpoint(id);
     }
 
     pub(super) fn has_compactable_history(&self) -> bool {
         self.recent.len() >= 2
+    }
+
+    pub(super) fn has_compactable_history_for(&self, client: &Llm) -> bool {
+        if self.has_compactable_history() {
+            return true;
+        }
+        let endpoint = client.endpoint.as_str();
+        let model = client.model.as_str();
+        let Some(&ckpt_id) = self.pins.first() else {
+            return false;
+        };
+        if !self.is_opaque_checkpoint_for(ckpt_id, endpoint, model) {
+            return false;
+        }
+        let mut recovery_start = 1;
+        for id in (1..ckpt_id).rev() {
+            let entry = &self.entries[id - 1];
+            if entry.aborted {
+                continue;
+            }
+            if self
+                .raw(id)
+                .is_ok_and(|raw| raw.starts_with(b"[{\"Checkpoint\":"))
+                && !self.is_opaque_checkpoint_for(id, endpoint, model)
+            {
+                recovery_start = id;
+                break;
+            }
+            if entry.compact_before {
+                recovery_start = id;
+                break;
+            }
+        }
+        let mut count = 0usize;
+        for id in recovery_start..ckpt_id {
+            if !self.entries[id - 1].aborted && !self.is_opaque_checkpoint_for(id, endpoint, model)
+            {
+                count += 1;
+                if count >= 2 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn compact_recent(&mut self) {
@@ -1472,9 +1373,7 @@ impl Engine {
 
     /// Whether a successful load of skill `name` is active in this scope.
     pub(crate) fn skill_loaded(&self, name: &str) -> bool {
-        self.scopes
-            .get(&self.scope)
-            .is_some_and(|index| index.skills.contains_key(name))
+        self.index.skills.contains_key(name)
     }
 
     /// Archive a harness exchange, such as slash-loaded skill instructions,
@@ -1509,7 +1408,7 @@ impl Engine {
         base_body: &Value,
     ) -> bool {
         let saved_scope = self.scope.clone();
-        let saved_last_cost = self.last_cost_bytes;
+        let saved_last_cost = self.last_request_cost;
         let saved_estimate = self.estimate;
         let mut probe = base_body.clone();
         let exceeded = match self.project(client, tools, &mut probe) {
@@ -1519,7 +1418,7 @@ impl Engine {
             }
         };
         self.scope = saved_scope;
-        self.last_cost_bytes = saved_last_cost;
+        self.last_request_cost = saved_last_cost;
         self.estimate = saved_estimate;
         exceeded
     }
@@ -1538,51 +1437,69 @@ impl Engine {
         }
         self.scope = (client.endpoint.to_string(), client.model.clone());
         let scope_hash = super::compact::scope_hash(client.endpoint.as_str(), &client.model);
-        let calibration = self.window.calibration_for(scope_hash);
+        let mut calibration = self.window.calibration_for(scope_hash);
         let automatic = automatic_output(client, body);
         if let Some((key, maximum)) = automatic {
             body[key] = json!(maximum);
         }
-        let budget = budget(client, body, calibration);
-        let reserve = 1024u64;
-        let available = budget
-            .input_bytes
-            .saturating_sub(cost(body).saturating_add(reserve));
+        let budget = budget(client, body);
+        let reserve = 256u64;
+        let base_cost = super::tokens::measure_value(body);
+        let mut base_tokens = super::tokens::tokens_for(base_cost, calibration, scope_hash);
+        if base_tokens.saturating_add(reserve) >= budget.input_tokens
+            && base_cost.text_tokens.saturating_add(reserve) < budget.input_tokens
+        {
+            calibration = None;
+            base_tokens = base_cost.text_tokens;
+        }
+        let available_tokens = budget
+            .input_tokens
+            .saturating_sub(base_tokens.saturating_add(reserve));
+        let available_bytes = super::tokens::bytes_budget_for_tokens(
+            budget.input_tokens.saturating_sub(reserve),
+            calibration,
+            scope_hash,
+            base_cost,
+        )
+        .saturating_sub(base_cost.serialized_bytes);
         ensure!(
-            available > 0,
+            available_tokens > 0 && available_bytes > 0,
             "CONTEXT_OVERFLOW: no input budget available for compaction"
         );
-        // Gather visible non-aborted entries from recent history and pins,
-        // grouping same-scope split tool batches by their first event id and
-        // keeping foreign-scope exchanges individual.
+        let opaque_ckpt = self
+            .pins
+            .first()
+            .copied()
+            .filter(|&id| self.is_opaque_foreign_checkpoint(id));
         let mut ids = Vec::new();
         let mut seen = BTreeSet::new();
-        for &id in self.pins.iter().chain(self.recent.iter()) {
-            if self.is_foreign_exchange(id) {
-                if seen.insert(id) {
-                    ids.push(id);
-                }
-                continue;
+        let mut push_id = |id: Id| {
+            if self.is_opaque_foreign_checkpoint(id) || opaque_ckpt == Some(id) {
+                return;
             }
             if !self.visible(id) {
-                continue;
+                return;
             }
             let group_id = self.entries[id - 1].batch.map_or(id, |batch| batch.first);
             if seen.insert(group_id) {
                 ids.push(group_id);
             }
+        };
+        if let Some(ckpt_id) = opaque_ckpt {
+            let recovery_start = self.foreign_checkpoint_recovery_start(ckpt_id);
+            for id in recovery_start..ckpt_id {
+                push_id(id);
+            }
+        }
+        for &id in self.pins.iter().chain(self.recent.iter()) {
+            push_id(id);
         }
         ids.sort_unstable();
-        let mut chosen: Vec<(Id, Vec<Value>)> = Vec::new();
-        let mut used = 0u64;
+        let mut chosen: Vec<(Id, bool, Vec<Value>)> = Vec::new();
+        let mut used_bytes = 0u64;
         for id in ids.iter().copied().rev() {
-            let items = if self.is_foreign_exchange(id) {
-                let rendered = self.render_foreign(client, id)?;
-                if rendered.is_empty() {
-                    continue;
-                }
-                rendered
-            } else if let Some(batch) = self.entries[id - 1].batch {
+            let foreign = self.is_foreign_exchange(id);
+            let raw_items = if let Some(batch) = self.entries[id - 1].batch {
                 let mut selected = BTreeMap::new();
                 for member in batch.first..=batch.last {
                     if self.visible(member) {
@@ -1592,30 +1509,56 @@ impl Engine {
                 if selected.is_empty() {
                     continue;
                 }
-                batch.render(&self.archive, &mut selected)?
+                if foreign {
+                    let mut combined = Vec::new();
+                    for member in batch.first..=batch.last {
+                        if let Some(items) = selected.remove(&member) {
+                            combined.extend(items);
+                        }
+                    }
+                    combined
+                } else {
+                    batch.render(&self.archive, &mut selected)?
+                }
             } else {
                 self.render(client, id)?
             };
-            let size = items_cost(&items);
-            if size <= available.saturating_sub(used) {
-                used += size;
-                chosen.push((id, items));
+            let items = if foreign {
+                let mut preview_ids = CallIdProjection::default();
+                render_foreign_items(client, &raw_items, &mut preview_ids)
+            } else {
+                raw_items.clone()
+            };
+            if items.is_empty() {
+                continue;
+            }
+            let size = super::tokens::measure_added_items(&items).serialized_bytes;
+            if size <= available_bytes.saturating_sub(used_bytes) {
+                used_bytes = used_bytes.saturating_add(size);
+                chosen.push((id, foreign, raw_items));
             }
         }
         if chosen.is_empty()
             && let Some(&id) = ids.last()
             && let Ok((message, _)) = self.read(id)
         {
-            let (role, text) = if self.is_foreign_exchange(id) {
-                let rendered = self.render_foreign(client, id)?;
+            let foreign = self.is_foreign_exchange(id);
+            let (role, text) = if foreign {
+                let mut preview_ids = CallIdProjection::default();
+                let raw_items = self.render(client, id)?;
+                let rendered = render_foreign_items(client, &raw_items, &mut preview_ids);
                 let text = rendered.iter().find_map(|item| {
-                    item["content"].as_str().map(str::to_owned).or_else(|| {
-                        item["content"].as_array().and_then(|parts| {
-                            parts
-                                .iter()
-                                .find_map(|part| part["text"].as_str().map(str::to_owned))
+                    item["content"]
+                        .as_str()
+                        .or_else(|| item["output"].as_str())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            item["content"].as_array().and_then(|parts| {
+                                parts
+                                    .iter()
+                                    .find_map(|part| part["text"].as_str().map(str::to_owned))
+                            })
                         })
-                    })
                 });
                 ("user", text)
             } else {
@@ -1639,37 +1582,44 @@ impl Engine {
                 (role, text)
             };
             if let Some(text) = text {
-                let excerpt = truncate_head_tail(&text, available.saturating_sub(128) as usize);
+                let max_bytes = available_bytes.saturating_sub(128) as usize;
+                let excerpt = truncate_head_tail(&text, max_bytes);
                 if !excerpt.is_empty() {
                     let item = json!({"role": role, "content": excerpt});
-                    if items_cost(std::slice::from_ref(&item)) <= available {
-                        chosen.push((id, vec![item]));
+                    if super::tokens::measure_added_items(std::slice::from_ref(&item))
+                        .serialized_bytes
+                        <= available_bytes
+                    {
+                        chosen.push((id, false, vec![item]));
                     }
                 }
             }
         }
         chosen.reverse();
+        let mut call_ids = CallIdProjection::default();
+        for (_, foreign, raw_items) in &chosen {
+            if !foreign {
+                call_ids.reserve_native(raw_items);
+            }
+        }
         let input = body[client.api.input_key()]
             .as_array_mut()
             .context("Expected a message list")?;
-        let mut last_was_handoff = false;
-        for (id, items) in chosen {
-            if self.is_foreign_exchange(id) {
-                push_projected_items(input, items, &mut last_was_handoff);
+        for (_, foreign, raw_items) in chosen {
+            if foreign {
+                input.extend(render_foreign_items(client, &raw_items, &mut call_ids));
             } else {
-                last_was_handoff = false;
-                input.extend(items);
+                input.extend(raw_items);
             }
         }
-        let actual = cost(body);
+        let final_cost = super::tokens::measure_value(body);
+        let final_tokens = super::tokens::tokens_for(final_cost, calibration, scope_hash);
         ensure!(
-            actual <= budget.input_bytes,
+            final_tokens <= budget.input_tokens,
             "CONTEXT_OVERFLOW: compaction request exceeds the input budget"
         );
         if let Some((key, maximum)) = automatic {
-            let estimated_tokens =
-                calibration.map_or_else(|| actual.div_ceil(4), |c| c.bytes_to_tokens(actual));
-            let remaining = budget.window.saturating_sub(estimated_tokens);
+            let remaining = budget.window.saturating_sub(final_tokens);
             ensure!(remaining > 0, "CONTEXT_OVERFLOW: no room for model output");
             body[key] = json!(maximum.min(remaining));
         }
@@ -1686,44 +1636,47 @@ impl Engine {
         let scope_hash = super::compact::scope_hash(client.endpoint.as_str(), &client.model);
         let calibration = self.window.calibration_for(scope_hash);
         let revision = tools.revision().load(Ordering::SeqCst);
-        // The body is reused across tool rounds. Restore the model ceiling
-        // before estimating the next request so an earlier cap cannot stick.
         let automatic = automatic_output(client, body);
         if let Some((key, maximum)) = automatic {
             body[key] = json!(maximum);
         }
-        let budget = budget(client, body, calibration);
-        let limit = budget.input_bytes;
-        let base = cost(body);
-        let checkpoint_at = self.checkpoint_at;
-        let index = self
-            .scopes
-            .entry(self.scope.clone())
-            .or_insert_with(|| Index::at_checkpoint(checkpoint_at));
-        let mut roots = self.pins.clone();
+        let budget = budget(client, body);
+        let limit = budget.input_tokens;
+        let base_cost = super::tokens::measure_value(body);
+        let limit_bytes =
+            super::tokens::bytes_budget_for_tokens(limit, calibration, scope_hash, base_cost);
+        let opaque_ckpt = self
+            .pins
+            .first()
+            .copied()
+            .filter(|&id| self.is_opaque_foreign_checkpoint(id));
+        let mut roots: Vec<Id> = self
+            .pins
+            .iter()
+            .copied()
+            .filter(|&id| opaque_ckpt != Some(id))
+            .collect();
         roots.extend(self.notices.iter().copied());
         let mut prefetch = Vec::new();
-        roots.extend(&index.mail);
-        // Loaded skill instructions stay in the active request until the next
-        // compaction boundary clears the cache.
-        roots.extend(index.skills.values().copied());
+        roots.extend(&self.index.mail);
+        roots.extend(self.index.skills.values().copied());
         for word in words(&self.task) {
             if let Some(id) = event_id(word) {
                 roots.push(id);
             }
-            if let Some(ids) = index
+            if let Some(ids) = self
+                .index
                 .versions
                 .get(&(word.trim_start_matches("./").into(), String::new()))
             {
                 prefetch.extend(ids.last().copied());
             }
         }
-        for (id, obs) in index.live.values() {
+        for (id, obs) in self.index.live.values() {
             if obs.kind == "decision" {
                 roots.push(*id);
             }
         }
-        // The next provider request must acknowledge every pending call.
         let latest = self
             .pending
             .iter()
@@ -1737,82 +1690,111 @@ impl Engine {
                 .chain(latest)
                 .chain(prefetch.iter().copied()),
         );
-        let mut selected = BTreeMap::new();
-        let mut used = base;
-        let mut batches = BatchCosts::default();
+        let mut selected: BTreeMap<Id, Vec<Value>> = BTreeMap::new();
+        let mut used_bytes = base_cost.serialized_bytes;
+        let mut batch_groups: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+        let mut batch_bytes: BTreeMap<Id, u64> = BTreeMap::new();
         for &id in &mandatory {
             let items = self.render(client, id)?;
-            let entry = &self.entries[id - 1];
-            used += if entry.batch.is_some() {
-                batches.adjust(entry, true)
-            } else {
-                items_cost(&items)
-            };
             selected.insert(id, items);
+            if let Some(batch) = self.entries[id - 1].batch {
+                batch_groups.entry(batch.first).or_default().push(id);
+            } else {
+                let cost_items = self.preview_rendered(client, id, &selected[&id]);
+                used_bytes = used_bytes.saturating_add(
+                    super::tokens::measure_added_items(&cost_items).serialized_bytes,
+                );
+            }
+        }
+        for (group_first, members) in &batch_groups {
+            let batch = self.entries[group_first - 1].batch.unwrap();
+            let rendered = self.render_batch_preview(client, batch, &selected, members)?;
+            let size = super::tokens::measure_added_items(&rendered).serialized_bytes;
+            batch_bytes.insert(*group_first, size);
+            used_bytes = used_bytes.saturating_add(size);
         }
 
-        // Compute the checkpoint before choosing optional bundles. Only original
-        // protocol events can be selected, never a previous projected frame.
-        let index = &self.scopes[&self.scope];
         let mut candidates = Vec::new();
         let has_boundary = self
             .recent
             .front()
             .is_some_and(|id| self.entries[id - 1].compact_before);
-        let mut possible = used;
-        let mut all = batches.clone();
-        let mut foreign_rendered = HashMap::new();
-        for &id in &self.recent {
-            if mandatory.contains(&id) {
+        let mut possible_bytes = used_bytes;
+        let mut candidate_items: HashMap<Id, Vec<Value>> = HashMap::new();
+        let mut candidate_bytes: HashMap<Id, u64> = HashMap::new();
+        let recovery_ids: Vec<Id> = if let Some(ckpt_id) = opaque_ckpt {
+            let start = self.foreign_checkpoint_recovery_start(ckpt_id);
+            (start..ckpt_id)
+                .filter(|&id| {
+                    !self.entries[id - 1].aborted && !self.is_opaque_foreign_checkpoint(id)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for id in recovery_ids.into_iter().chain(self.recent.iter().copied()) {
+            if opaque_ckpt == Some(id)
+                || self.is_opaque_foreign_checkpoint(id)
+                || mandatory.contains(&id)
+                || !self.visible(id)
+            {
                 continue;
             }
-            if self.is_foreign_exchange(id) {
-                let items = self.render_foreign(client, id)?;
-                if !items.is_empty() {
-                    possible += items_cost(&items);
-                    foreign_rendered.insert(id, items);
-                    candidates.push(id);
-                }
+            let raw = self.render(client, id)?;
+            let preview = self.preview_rendered(client, id, &raw);
+            if preview.is_empty() {
                 continue;
             }
-            if !self.visible(id) {
-                continue;
-            }
-            possible += all.adjust(&self.entries[id - 1], true);
+            let size = if let Some(batch) = self.entries[id - 1].batch {
+                let current_size = batch_bytes.get(&batch.first).copied().unwrap_or(0);
+                let mut temp = selected.clone();
+                temp.insert(id, raw.clone());
+                let mut members = batch_groups.get(&batch.first).cloned().unwrap_or_default();
+                members.push(id);
+                let next_size = super::tokens::measure_added_items(
+                    &self.render_batch_preview(client, batch, &temp, &members)?,
+                )
+                .serialized_bytes;
+                next_size.saturating_sub(current_size)
+            } else {
+                super::tokens::measure_added_items(&preview).serialized_bytes
+            };
+            possible_bytes = possible_bytes.saturating_add(size);
+            candidate_items.insert(id, raw);
+            candidate_bytes.insert(id, size);
             candidates.push(id);
         }
-        let state = index.state(
+        let state = self.index.state(
             revision,
             self.len(),
-            has_boundary || possible > limit,
-            limit.saturating_sub(used),
-            limit.saturating_sub(possible),
+            has_boundary || possible_bytes > limit_bytes,
+            limit_bytes.saturating_sub(used_bytes),
+            limit_bytes.saturating_sub(possible_bytes),
             &mandatory,
         );
-        let state_cost = state.cost();
-        used += state_cost;
-        // Discard superseded observations oldest first, only until the request fits.
+        let state_bytes = state.bytes();
+        used_bytes = used_bytes.saturating_add(state_bytes);
         let mut evicted = false;
-        let mut excess = possible.saturating_add(state_cost).saturating_sub(limit);
+        let mut excess = possible_bytes
+            .saturating_add(state_bytes)
+            .saturating_sub(limit_bytes);
         if excess > 0 {
             candidates.retain(|&id| {
-                if excess == 0 || !index.stale_candidates.contains(&id) {
+                if excess == 0 || !self.index.stale_candidates.contains(&id) {
                     return true;
                 }
                 evicted = true;
-                excess = excess.saturating_sub(all.adjust(&self.entries[id - 1], false));
+                excess = excess.saturating_sub(candidate_bytes.get(&id).copied().unwrap_or(0));
                 false
             });
         }
 
-        // Explicit evidence links are mandatory. Large inferred observations can
-        // use a page reference, retaining the protocol envelope and source ID.
         for &id in mandatory.difference(&required) {
-            if used <= limit {
+            if used_bytes <= limit_bytes {
                 break;
             }
             let items = selected.get_mut(&id).unwrap();
-            let before = items_cost(items);
+            let before = super::tokens::measure_added_items(items).serialized_bytes;
             for item in items.iter_mut() {
                 let key = if item["role"] == "tool" {
                     "content"
@@ -1828,97 +1810,528 @@ impl Engine {
                     ));
                 }
             }
-            used = used - before + items_cost(items);
+            let after = super::tokens::measure_added_items(items).serialized_bytes;
+            used_bytes = used_bytes.saturating_sub(before).saturating_add(after);
         }
         ensure!(
-            used <= limit,
+            used_bytes <= limit_bytes,
             "CONTEXT_OVERFLOW: mandatory context requires {} estimated tokens, input budget is {}",
-            used.div_ceil(4),
-            limit / 4
+            super::tokens::tokens_for_bytes(used_bytes, calibration, scope_hash, base_cost),
+            limit
         );
-        // Greedy newest-first selection with atomic dependency closure and deduplication.
         for id in candidates.into_iter().rev() {
             if selected.contains_key(&id) {
-                continue;
-            }
-            if let Some(items) = foreign_rendered.remove(&id) {
-                let size = items_cost(&items);
-                if size <= limit.saturating_sub(used) {
-                    selected.insert(id, items);
-                    used += size;
-                } else {
-                    evicted = true;
-                }
                 continue;
             }
             let bundle = self.closure([id]);
             let missing: Vec<_> = bundle
                 .into_iter()
-                .filter(|id| !selected.contains_key(id))
+                .filter(|mid| !selected.contains_key(mid))
                 .collect();
-            let size: u64 = missing
-                .iter()
-                .map(|id| batches.adjust(&self.entries[id - 1], true))
-                .sum();
-            if size <= limit.saturating_sub(used) {
-                for id in missing {
-                    selected.insert(id, self.render(client, id)?);
+            let mut added_bytes = 0u64;
+            let mut staged: Vec<(Id, Vec<Value>)> = Vec::new();
+            let mut staged_batches: BTreeMap<Id, u64> = BTreeMap::new();
+            for &mid in &missing {
+                let raw = match candidate_items.get(&mid) {
+                    Some(items) => items.clone(),
+                    None => self.render(client, mid)?,
+                };
+                if let Some(batch) = self.entries[mid - 1].batch {
+                    let prev = staged_batches
+                        .get(&batch.first)
+                        .or_else(|| batch_bytes.get(&batch.first))
+                        .copied()
+                        .unwrap_or(0);
+                    let mut temp = selected.clone();
+                    for (sid, sitems) in &staged {
+                        temp.insert(*sid, sitems.clone());
+                    }
+                    temp.insert(mid, raw.clone());
+                    let mut members = batch_groups.get(&batch.first).cloned().unwrap_or_default();
+                    for (sid, _) in &staged {
+                        if self.entries[*sid - 1].batch.map(|b| b.first) == Some(batch.first) {
+                            members.push(*sid);
+                        }
+                    }
+                    members.push(mid);
+                    members.sort_unstable();
+                    members.dedup();
+                    let next_size = super::tokens::measure_added_items(
+                        &self.render_batch_preview(client, batch, &temp, &members)?,
+                    )
+                    .serialized_bytes;
+                    added_bytes = added_bytes.saturating_add(next_size.saturating_sub(prev));
+                    staged_batches.insert(batch.first, next_size);
+                } else {
+                    let preview = self.preview_rendered(client, mid, &raw);
+                    added_bytes = added_bytes.saturating_add(
+                        super::tokens::measure_added_items(&preview).serialized_bytes,
+                    );
                 }
-                used += size;
+                staged.push((mid, raw));
+            }
+            if added_bytes <= limit_bytes.saturating_sub(used_bytes) {
+                for (mid, raw) in staged {
+                    selected.insert(mid, raw);
+                    if let Some(batch) = self.entries[mid - 1].batch {
+                        let list = batch_groups.entry(batch.first).or_default();
+                        if !list.contains(&mid) {
+                            list.push(mid);
+                        }
+                    }
+                }
+                for (first, size) in staged_batches {
+                    batch_bytes.insert(first, size);
+                }
+                used_bytes = used_bytes.saturating_add(added_bytes);
             } else {
                 evicted = true;
-                for id in missing {
-                    batches.adjust(&self.entries[id - 1], false);
-                }
             }
         }
+
+        let mut call_ids = CallIdProjection::default();
+        let mut order: Vec<(Id, bool, Vec<Value>)> = Vec::new();
+        while let Some((&id, _)) = selected.first_key_value() {
+            let foreign = self.is_foreign_exchange(id);
+            if let Some(batch) = self.entries[id - 1].batch {
+                if foreign {
+                    let mut combined = Vec::new();
+                    for member in batch.first..=batch.last {
+                        if let Some(items) = selected.remove(&member) {
+                            combined.extend(items);
+                        }
+                    }
+                    order.push((id, true, combined));
+                } else {
+                    let items = batch.render(&self.archive, &mut selected)?;
+                    call_ids.reserve_native(&items);
+                    order.push((id, false, items));
+                }
+            } else {
+                let items = selected.pop_first().unwrap().1;
+                if !foreign {
+                    call_ids.reserve_native(&items);
+                }
+                order.push((id, foreign, items));
+            }
+        }
+
         let input = body[client.api.input_key()]
             .as_array_mut()
             .context("Expected a message list")?;
         if let Some(checkpoint) = state.checkpoint {
             input.push(checkpoint);
         }
-        let mut last_was_handoff = false;
-        while let Some((&id, _)) = selected.first_key_value() {
-            if self.is_foreign_exchange(id) {
-                let items = selected.pop_first().unwrap().1;
-                push_projected_items(input, items, &mut last_was_handoff);
-            } else if let Some(batch) = self.entries[id - 1].batch {
-                let items = batch.render(&self.archive, &mut selected)?;
-                last_was_handoff = false;
-                input.extend(items);
+        for (_, foreign, items) in order {
+            if foreign {
+                input.extend(render_foreign_items(client, &items, &mut call_ids));
             } else {
-                let items = selected.pop_first().unwrap().1;
-                last_was_handoff = false;
                 input.extend(items);
             }
         }
         if let Some(trailing) = state.trailing {
             input.push(trailing);
         }
-        let actual = cost(body);
+
+        let actual_cost = super::tokens::measure_value(body);
+        let actual_tokens = super::tokens::tokens_for(actual_cost, calibration, scope_hash);
         ensure!(
-            actual <= limit,
+            actual_tokens <= limit,
             "CONTEXT_OVERFLOW: rendered request exceeds the input budget"
         );
         if let Some((key, maximum)) = automatic {
-            let estimated_tokens =
-                calibration.map_or_else(|| actual.div_ceil(4), |c| c.bytes_to_tokens(actual));
-            let remaining = budget.window.saturating_sub(estimated_tokens);
+            let remaining = budget.window.saturating_sub(actual_tokens);
             ensure!(remaining > 0, "CONTEXT_OVERFLOW: no room for model output");
             body[key] = json!(maximum.min(remaining));
         }
         let final_cost = if automatic.is_some() {
-            cost(body)
+            super::tokens::measure_value(body)
         } else {
-            actual
+            actual_cost
         };
-        self.last_cost_bytes = Some(final_cost);
-        self.estimate = Some(
-            calibration.map_or_else(|| final_cost.div_ceil(4), |c| c.bytes_to_tokens(final_cost)),
-        );
+        let final_tokens = super::tokens::tokens_for(final_cost, calibration, scope_hash);
+        self.last_request_cost = Some(final_cost);
+        self.estimate = Some(final_tokens);
         Ok(Projection { evicted })
     }
+
+    fn preview_rendered(&self, client: &Llm, id: Id, raw: &[Value]) -> Vec<Value> {
+        if self.is_foreign_exchange(id) {
+            let mut preview_ids = CallIdProjection::default();
+            render_foreign_items(client, raw, &mut preview_ids)
+        } else {
+            raw.to_vec()
+        }
+    }
+
+    fn render_batch_preview(
+        &self,
+        client: &Llm,
+        batch: Batch,
+        selected: &BTreeMap<Id, Vec<Value>>,
+        members: &[Id],
+    ) -> Result<Vec<Value>> {
+        let mut copy = BTreeMap::new();
+        for &member in members {
+            if let Some(items) = selected.get(&member) {
+                copy.insert(member, items.clone());
+            }
+        }
+        if copy.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.is_foreign_exchange(batch.first) {
+            let mut combined = Vec::new();
+            for member in batch.first..=batch.last {
+                if let Some(items) = copy.remove(&member) {
+                    combined.extend(items);
+                }
+            }
+            let mut preview_ids = CallIdProjection::default();
+            Ok(render_foreign_items(client, &combined, &mut preview_ids))
+        } else {
+            batch.render(&self.archive, &mut copy)
+        }
+    }
+}
+
+fn render_checkpoint_fallback(client: &Llm, item: Value) -> Option<Value> {
+    let text = item["content"].as_str()?;
+    let role = item["role"].as_str().unwrap_or("user");
+    if role == "assistant" {
+        Some(json!({"role": "assistant", "content": text}))
+    } else {
+        Some(client.api.user_message(text, &[]))
+    }
+}
+
+fn is_portable_call_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+#[derive(Default)]
+struct CallIdProjection {
+    taken: HashSet<String>,
+}
+
+impl CallIdProjection {
+    fn reserve_native(&mut self, items: &[Value]) {
+        for item in items {
+            if let Some(calls) = item["tool_calls"].as_array() {
+                for call in calls {
+                    if let Some(id) = call["id"].as_str() {
+                        self.taken.insert(id.to_owned());
+                    }
+                }
+            } else if item["type"] == "function_call" || item["type"] == "function_call_output" {
+                if let Some(id) = item["call_id"].as_str() {
+                    self.taken.insert(id.to_owned());
+                }
+            } else if item["role"] == "tool"
+                && let Some(id) = item["tool_call_id"].as_str()
+            {
+                self.taken.insert(id.to_owned());
+            }
+        }
+    }
+
+    fn assign(&mut self, raw: &str) -> String {
+        if is_portable_call_id(raw) && !self.taken.contains(raw) {
+            self.taken.insert(raw.to_owned());
+            return raw.to_owned();
+        }
+        let digest = ring::digest::digest(&ring::digest::SHA256, raw.as_bytes());
+        let mut hex = String::with_capacity(40);
+        for byte in &digest.as_ref()[..20] {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        let mut attempt = 0usize;
+        loop {
+            let candidate = format!("nx_{hex}_{attempt}");
+            if !self.taken.contains(&candidate) {
+                self.taken.insert(candidate.clone());
+                return candidate;
+            }
+            attempt += 1;
+        }
+    }
+}
+
+fn normalize_arguments(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "{}".to_owned();
+    }
+    if serde_json::from_str::<Value>(trimmed).is_ok() {
+        trimmed.to_owned()
+    } else {
+        json!({"raw": raw}).to_string()
+    }
+}
+
+fn extract_output_and_images(value: &Value) -> (String, Vec<String>) {
+    match value {
+        Value::String(s) => (s.clone(), Vec::new()),
+        Value::Null => (String::new(), Vec::new()),
+        Value::Array(parts) => {
+            let mut texts = Vec::new();
+            let mut urls = Vec::new();
+            for part in parts {
+                match part["type"].as_str() {
+                    Some("text" | "input_text" | "output_text") => {
+                        if let Some(t) = part["text"].as_str() {
+                            texts.push(t.to_owned());
+                        }
+                    }
+                    Some("input_image") => {
+                        if let Some(url) = part["image_url"].as_str() {
+                            urls.push(url.to_owned());
+                        }
+                    }
+                    Some("image_url") => {
+                        if let Some(url) = part["image_url"]["url"].as_str() {
+                            urls.push(url.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (texts.join("\n"), urls)
+        }
+        other => (other.to_string(), Vec::new()),
+    }
+}
+
+fn render_foreign_items(
+    client: &Llm,
+    items: &[Value],
+    call_ids: &mut CallIdProjection,
+) -> Vec<Value> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let plain_user_exchange = items
+        .iter()
+        .all(|item| item["role"] == "user" && item["content"].as_str().is_some());
+    if plain_user_exchange {
+        let mut rendered = Vec::new();
+        for item in items {
+            let Some(text) = item["content"].as_str() else {
+                continue;
+            };
+            if text == super::EMPTY_REPLY_NUDGE || text.trim().is_empty() {
+                continue;
+            }
+            if text.starts_with("<skill name=\"") && text.ends_with("</skill>") {
+                rendered.push(match client.api {
+                    super::Api::Responses => {
+                        json!({"type": "message", "role": "user", "content": text})
+                    }
+                    super::Api::ChatCompletions => json!({"role": "user", "content": text}),
+                });
+            } else {
+                rendered.push(client.api.user_message(text, &[]));
+            }
+        }
+        return rendered;
+    }
+
+    let mut assistant_texts = Vec::new();
+    let mut calls: Vec<(String, String, String)> = Vec::new();
+    let mut outputs: Vec<(String, String)> = Vec::new();
+    let mut user_texts = Vec::new();
+    let mut image_urls = Vec::new();
+
+    for item in items {
+        if item["type"] == "reasoning" {
+            continue;
+        }
+        if let Some(list) = item["tool_calls"].as_array() {
+            if let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                assistant_texts.push(text.trim().to_owned());
+            }
+            for call in list {
+                let raw_id = call["id"].as_str().unwrap_or_default().to_owned();
+                let name = call["function"]["name"]
+                    .as_str()
+                    .unwrap_or("tool")
+                    .to_owned();
+                let args =
+                    normalize_arguments(call["function"]["arguments"].as_str().unwrap_or(""));
+                calls.push((raw_id, name, args));
+            }
+        } else if item["type"] == "function_call" {
+            let raw_id = item["call_id"]
+                .as_str()
+                .or_else(|| item["id"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let name = item["name"].as_str().unwrap_or("tool").to_owned();
+            let args = normalize_arguments(item["arguments"].as_str().unwrap_or(""));
+            calls.push((raw_id, name, args));
+        } else if item["role"] == "tool" {
+            let raw_id = item["tool_call_id"].as_str().unwrap_or_default().to_owned();
+            let (text, urls) = extract_output_and_images(&item["content"]);
+            image_urls.extend(urls);
+            outputs.push((raw_id, text));
+        } else if item["type"] == "function_call_output" {
+            let raw_id = item["call_id"].as_str().unwrap_or_default().to_owned();
+            let (text, urls) = extract_output_and_images(&item["output"]);
+            image_urls.extend(urls);
+            outputs.push((raw_id, text));
+        } else if item["role"] == "assistant"
+            || (item["type"] == "message" && item["role"].is_null())
+        {
+            if let Some(text) = item["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                assistant_texts.push(text.trim().to_owned());
+            } else if let Some(parts) = item["content"].as_array() {
+                for part in parts {
+                    if matches!(part["type"].as_str(), Some("output_text" | "text"))
+                        && let Some(text) = part["text"].as_str()
+                        && !text.trim().is_empty()
+                    {
+                        assistant_texts.push(text.trim().to_owned());
+                    }
+                }
+            }
+        } else if item["role"] == "user" {
+            if let Some(text) = item["content"].as_str() {
+                if text != super::EMPTY_REPLY_NUDGE && !text.trim().is_empty() {
+                    user_texts.push(text.trim().to_owned());
+                }
+            } else if let Some(parts) = item["content"].as_array() {
+                for part in parts {
+                    match part["type"].as_str() {
+                        Some("image_url") => {
+                            if let Some(url) = part["image_url"]["url"].as_str() {
+                                image_urls.push(url.to_owned());
+                            }
+                        }
+                        Some("input_image") => {
+                            if let Some(url) = part["image_url"].as_str() {
+                                image_urls.push(url.to_owned());
+                            }
+                        }
+                        Some("text" | "input_text") => {
+                            if let Some(text) = part["text"].as_str()
+                                && text != super::EMPTY_REPLY_NUDGE
+                                && !text.trim().is_empty()
+                            {
+                                user_texts.push(text.trim().to_owned());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rendered = Vec::new();
+    let mut output_by_id: HashMap<String, Vec<String>> = HashMap::new();
+    for (raw_id, text) in outputs {
+        output_by_id.entry(raw_id).or_default().push(text);
+    }
+    let mut matched: Vec<(String, String, String, String)> = Vec::new();
+    let mut orphan_calls: Vec<(String, String)> = Vec::new();
+    for (raw_id, name, args) in calls {
+        if let Some(list) = output_by_id.get_mut(&raw_id)
+            && !list.is_empty()
+        {
+            let output = list.remove(0);
+            let wire_id = call_ids.assign(&raw_id);
+            matched.push((wire_id, name, args, output));
+        } else {
+            orphan_calls.push((name, args));
+        }
+    }
+    let mut orphan_outputs: Vec<String> = Vec::new();
+    for (_, list) in output_by_id {
+        orphan_outputs.extend(list);
+    }
+
+    let commentary = assistant_texts.join("\n\n");
+    if !matched.is_empty() {
+        match client.api {
+            super::Api::ChatCompletions => {
+                let tool_calls: Vec<Value> = matched
+                    .iter()
+                    .map(|(wire_id, name, args, _)| {
+                        json!({
+                            "id": wire_id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": args,
+                            }
+                        })
+                    })
+                    .collect();
+                rendered.push(json!({
+                    "role": "assistant",
+                    "content": commentary,
+                    "tool_calls": tool_calls,
+                }));
+                for (wire_id, _, _, output) in matched {
+                    rendered.push(json!({
+                        "role": "tool",
+                        "tool_call_id": wire_id,
+                        "content": output,
+                    }));
+                }
+            }
+            super::Api::Responses => {
+                if !commentary.is_empty() {
+                    rendered.push(json!({"role": "assistant", "content": commentary}));
+                }
+                for (wire_id, name, args, _) in &matched {
+                    rendered.push(json!({
+                        "type": "function_call",
+                        "call_id": wire_id,
+                        "name": name,
+                        "arguments": args,
+                    }));
+                }
+                for (wire_id, _, _, output) in matched {
+                    rendered.push(json!({
+                        "type": "function_call_output",
+                        "call_id": wire_id,
+                        "output": output,
+                    }));
+                }
+            }
+        }
+    } else if !commentary.is_empty() {
+        rendered.push(json!({"role": "assistant", "content": commentary}));
+    }
+
+    if !orphan_calls.is_empty() {
+        let lines: Vec<String> = orphan_calls
+            .into_iter()
+            .map(|(name, args)| format!("Tool call {name}: {args}"))
+            .collect();
+        rendered.push(json!({"role": "assistant", "content": lines.join("\n")}));
+    }
+    if !orphan_outputs.is_empty() {
+        user_texts.extend(
+            orphan_outputs
+                .into_iter()
+                .map(|out| format!("Tool result:\n{out}")),
+        );
+    }
+    if !user_texts.is_empty() || !image_urls.is_empty() {
+        rendered.push(
+            client
+                .api
+                .user_message_urls(&user_texts.join("\n\n"), &image_urls),
+        );
+    }
+    rendered
 }
 
 fn sanitize_foreign_items(items: &[Value]) -> Vec<Value> {
@@ -2268,33 +2681,6 @@ fn truncate_head_tail(text: &str, max_bytes: usize) -> String {
     format!("{}{MARKER}{}", &text[..head_len], &text[tail_start..])
 }
 
-fn handoff_body(item: &Value) -> Option<&str> {
-    if item["role"] != "user" || item.get("type").is_some() {
-        return None;
-    }
-    let content = item["content"].as_str()?;
-    content
-        .strip_prefix("<turn_handoff>\n")?
-        .strip_suffix("\n</turn_handoff>")
-}
-
-fn push_projected_items(input: &mut Vec<Value>, items: Vec<Value>, last_was_handoff: &mut bool) {
-    for item in items {
-        if *last_was_handoff
-            && let Some(next_body) = handoff_body(&item)
-            && let Some(prev) = input.last_mut()
-            && let Some(prev_body) = handoff_body(prev)
-        {
-            let merged = format!("<turn_handoff>\n{prev_body}\n\n{next_body}\n</turn_handoff>");
-            prev["content"] = Value::String(merged);
-            *last_was_handoff = true;
-            continue;
-        }
-        *last_was_handoff = handoff_body(&item).is_some();
-        input.push(item);
-    }
-}
-
 fn state_item(id: Id, rows: &BTreeMap<(String, String), Value>, kind: &str, role: &str) -> Value {
     let facts: Vec<_> = rows.values().collect();
     let tag = super::tools::STATE_TAG;
@@ -2305,54 +2691,8 @@ fn state_item(id: Id, rows: &BTreeMap<(String, String), Value>, kind: &str, role
     json!({"role":role,"content":content})
 }
 
-// Use Nexi's UTF-8 proxy, including serialized framing, instructions and schemas.
-// The final rendered body is checked again before any network request.
-pub(super) fn cost(value: &Value) -> u64 {
-    // Account for images as visual input instead of tokenizing base64 transport.
-    // Each image reserves 1,024 estimated tokens, independent of the protocol.
-    // Opaque Responses API `reasoning.encrypted_content` ciphertext is excluded
-    // so its base64 length does not inflate context estimates, and
-    // `compaction.encrypted_content` is halved to roughly match provider counts.
-    match value {
-        Value::Object(fields) => {
-            if matches!(value["type"].as_str(), Some("image_url" | "input_image"))
-                && value.get("image_url").is_some()
-            {
-                return 4096;
-            }
-            let encrypted_reasoning = value["type"].as_str() == Some("reasoning")
-                && value.get("encrypted_content").is_some();
-            let encrypted_compaction = value["type"].as_str() == Some("compaction")
-                && value.get("encrypted_content").is_some();
-            2 + fields.len().saturating_sub(1) as u64
-                + fields
-                    .iter()
-                    .map(|(key, v)| {
-                        let value_cost = if key == "encrypted_content" && encrypted_reasoning {
-                            0
-                        } else if key == "encrypted_content" && encrypted_compaction {
-                            cost(v) / 2
-                        } else {
-                            cost(v)
-                        };
-                        serde_json::to_string(key).unwrap().len() as u64 + 1 + value_cost
-                    })
-                    .sum::<u64>()
-        }
-        Value::Array(items) => {
-            2 + items.len().saturating_sub(1) as u64 + items.iter().map(cost).sum::<u64>()
-        }
-        _ => value.to_string().len() as u64,
-    }
-}
-fn items_cost(items: &[Value]) -> u64 {
-    items.iter().map(|item| cost(item) + 1).sum()
-}
-
 const OUTPUT_FIELDS: [&str; 3] = ["max_tokens", "max_output_tokens", "max_completion_tokens"];
 
-// Metadata describes a ceiling. A user-specified request limit, including
-// advanced overrides, is a reservation and must never be silently rewritten.
 fn automatic_output(client: &Llm, body: &Value) -> Option<(&'static str, u64)> {
     let settings = &client.settings;
     let maximum = settings.max_output_tokens?.get();
@@ -2374,10 +2714,10 @@ fn automatic_output(client: &Llm, body: &Value) -> Option<(&'static str, u64)> {
 
 struct Budget {
     window: u64,
-    input_bytes: u64,
+    input_tokens: u64,
 }
 
-fn budget(client: &Llm, body: &Value, calibration: Option<super::compact::Calibration>) -> Budget {
+fn budget(client: &Llm, body: &Value) -> Budget {
     let settings = &client.settings;
     let window = settings.context_window.map_or(128_000, |n| n.get());
     let fallback = (window / 8).min(4096);
@@ -2404,8 +2744,7 @@ fn budget(client: &Llm, body: &Value, calibration: Option<super::compact::Calibr
         .map_or(input, |n| input.min(n.get()));
     Budget {
         window,
-        input_bytes: calibration
-            .map_or_else(|| hard.saturating_mul(4), |cal| cal.tokens_to_bytes(hard)),
+        input_tokens: hard,
     }
 }
 
@@ -2575,10 +2914,10 @@ mod tests {
         let (mut client, tools, _dir) = fixture();
         client.settings.context_window = NonZeroU64::new(200_000);
         let body = json!({"max_output_tokens": 8192});
-        let limits = budget(&client, &body, None);
-        assert_eq!(limits.input_bytes / 4, 191_808);
+        let limits = budget(&client, &body);
+        assert_eq!(limits.input_tokens, 191_808);
         client.settings.max_input_tokens = NonZeroU64::new(50_000);
-        assert_eq!(budget(&client, &body, None).input_bytes / 4, 50_000);
+        assert_eq!(budget(&client, &body).input_tokens, 50_000);
 
         // Compaction can discard optional history, never a required instruction.
         client.settings.max_input_tokens = NonZeroU64::new(1200);
@@ -2712,7 +3051,7 @@ mod tests {
             engine.ingest(&user(&"x".repeat(8000)), &[]).unwrap();
             engine.project(&client, &tools, &mut body).unwrap();
             let cap = body[key].as_u64().unwrap();
-            assert!(cap + cost(&body).div_ceil(4) <= 10_000);
+            assert!(cap + super::super::tokens::measure_value(&body).text_tokens <= 10_000);
             assert!(cap > 7000);
             client.settings.default_output_tokens = NonZeroU64::new(9000);
             let mut body = client.request(&tools).unwrap();
@@ -2751,7 +3090,7 @@ mod tests {
             .ingest(&user("Use file-0"), &[])
             .unwrap();
         let small = frame(&client, &tools);
-        assert!(cost(&small) <= 4000);
+        assert!(super::super::tokens::measure_value(&small).text_tokens <= 1000);
         assert!(small.to_string().contains("original-0"));
         let engine = tools.context.borrow();
         assert!(
@@ -2860,7 +3199,8 @@ mod tests {
         let (mut client, tools, _dir) = fixture();
         tool_pair(&client, &tools, "first-result");
         let expected = frame(&client, &tools);
-        client.settings.max_input_tokens = NonZeroU64::new(cost(&expected).div_ceil(4));
+        client.settings.max_input_tokens =
+            NonZeroU64::new(super::super::tokens::measure_value(&expected).text_tokens);
         assert_eq!(expected, frame(&client, &tools));
     }
 
@@ -3043,9 +3383,9 @@ mod tests {
                 client.settings.max_input_tokens = NonZeroU64::new(limit);
                 let projected = frame(&client, &tools);
                 assert!(
-                    cost(&projected) <= 4 * limit,
+                    super::super::tokens::measure_value(&projected).text_tokens <= limit,
                     "size {} at {n}",
-                    cost(&projected)
+                    super::super::tokens::measure_value(&projected).text_tokens
                 );
                 let text = projected.to_string();
                 for item in &required {
@@ -3072,10 +3412,10 @@ mod tests {
             );
         }
         let full = frame(&client, &tools);
-        let limit = cost(&full) / 4 - 1;
+        let limit = super::super::tokens::measure_value(&full).text_tokens - 1;
         client.settings.max_input_tokens = NonZeroU64::new(limit);
         let projected = frame(&client, &tools);
-        assert!(cost(&projected) <= limit * 4);
+        assert!(super::super::tokens::measure_value(&projected).text_tokens <= limit);
         let text = projected.to_string();
         assert!(!text.contains("version-00"));
         assert!(text.contains("version-01") && text.contains("version-19"));
@@ -3371,7 +3711,7 @@ mod tests {
         );
         let body = frame(&client, &tools);
         assert!(body.to_string().contains("Archived at event:1"));
-        assert!(cost(&body) <= 2000);
+        assert!(super::super::tokens::measure_value(&body).text_tokens <= 500);
         let mut offset = 0;
         let mut assembled = String::new();
         loop {
@@ -3532,6 +3872,7 @@ mod tests {
                             json!({"role": "user", "content": "checkpoint user summary"}),
                             json!({"encrypted_content": "opaque-checkpoint"}),
                         ],
+                        fallback: Vec::new(),
                     },
                     &[],
                 )
@@ -4322,7 +4663,13 @@ mod tests {
             .unwrap();
         let r1 = frame(&client, &tools);
         let r1_items = serialized_items(&r1, client.api);
-        assert_eq!(r1["input"][1]["content"], "hello turn 1");
+        assert!(
+            r1["input"][1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("<workspace_state kind=\"checkpoint\"")
+        );
+        assert_eq!(r1["input"][2]["content"], "hello turn 1");
         assert!(!r1.to_string().contains("Workspace "));
 
         round(
@@ -4335,8 +4682,7 @@ mod tests {
         );
         let r2 = frame(&client, &tools);
         let r2_items = serialized_items(&r2, client.api);
-        assert_eq!(r2["input"][1]["content"], "hello turn 1");
-        assert!(!r2.to_string().contains("kind=\\\"checkpoint\\\""));
+        assert_eq!(r2["input"][2]["content"], "hello turn 1");
         assert_eq!(&r2_items[..r1_items.len()], r1_items.as_slice());
         let r2_tail = r2["input"].as_array().unwrap().last().unwrap();
         assert_eq!(r2_tail["role"], "user");
@@ -4364,7 +4710,7 @@ mod tests {
             .unwrap();
         let r3 = frame(&client, &tools);
         let r3_items = serialized_items(&r3, client.api);
-        assert_eq!(r3["input"][1]["content"], "hello turn 1");
+        assert_eq!(r3["input"][2]["content"], "hello turn 1");
         assert_eq!(
             &r3_items[..r2_items.len() - 1],
             &r2_items[..r2_items.len() - 1]
@@ -4453,7 +4799,7 @@ mod tests {
         // and verify the snapshot lands at the tail (never mutating `input[1]`).
         client.settings.max_input_tokens = NonZeroU64::new(1000);
         let r3 = frame(&client, &tools);
-        assert!(cost(&r3) <= 4000);
+        assert!(super::super::tokens::measure_value(&r3).text_tokens <= 1000);
         assert_eq!(r3["input"][1]["content"], "first");
         let tail = r3["input"].as_array().unwrap().last().unwrap();
         assert_eq!(tail["role"], "user");
@@ -4479,7 +4825,7 @@ mod tests {
         let r4 = frame(&client, &tools);
         let r3_items = serialized_items(&r3, client.api);
         let r4_items = serialized_items(&r4, client.api);
-        assert!(cost(&r4) <= 4000);
+        assert!(super::super::tokens::measure_value(&r4).text_tokens <= 1000);
         assert_eq!(r4["input"][1]["content"], "first");
         assert_eq!(
             &r4_items[..r3_items.len() - 1],
@@ -4685,10 +5031,9 @@ mod tests {
             )
             .unwrap();
         assert!(engine.skill_loaded("alpha"));
-        let scope = (client.endpoint.to_string(), client.model.clone());
-        assert_eq!(engine.scopes[&scope].skills.get("alpha"), Some(&id));
+        assert_eq!(engine.index.skills.get("alpha"), Some(&id));
         engine.set_scope(client.endpoint.as_str(), "other");
-        assert!(!engine.skill_loaded("alpha"));
+        assert!(engine.skill_loaded("alpha"));
         engine.set_scope(client.endpoint.as_str(), &client.model);
         engine.ingest(&user("use the skill"), &[]).unwrap();
         for n in 0..40 {
@@ -4764,6 +5109,7 @@ mod tests {
                     endpoint: client.endpoint.to_string(),
                     model: client.model.clone(),
                     items: vec![json!({"role":"user","content":"summary"})],
+                    fallback: Vec::new(),
                 },
                 &[],
             )
@@ -4779,8 +5125,7 @@ mod tests {
             )
             .unwrap();
         assert!(restored.skill_loaded("alpha"));
-        let scope = (client.endpoint.to_string(), client.model.clone());
-        assert_eq!(restored.scopes[&scope].skills.get("alpha"), Some(&reloaded));
+        assert_eq!(restored.index.skills.get("alpha"), Some(&reloaded));
         assert!(reloaded > first);
     }
 
@@ -5133,24 +5478,28 @@ mod mcp_tests {
             "content": [],
             "encrypted_content": "A".repeat(40_000)
         });
-        assert_eq!(cost(&huge_reasoning), cost(&small_reasoning));
+        assert_eq!(
+            super::super::tokens::measure_value(&huge_reasoning),
+            super::super::tokens::measure_value(&small_reasoning)
+        );
 
-        // Non-encrypted reasoning fields and plain objects carrying encrypted_content still count.
         let with_summary = json!({
             "type": "reasoning",
             "id": "rs_1",
             "summary": [{"type": "summary_text", "text": "thinking step"}],
             "encrypted_content": "A".repeat(40_000)
         });
-        assert!(cost(&with_summary) > cost(&small_reasoning));
+        assert!(
+            super::super::tokens::measure_value(&with_summary).text_tokens
+                > super::super::tokens::measure_value(&small_reasoning).text_tokens
+        );
         let non_reasoning = json!({
             "type": "message",
             "role": "assistant",
             "encrypted_content": "A".repeat(1000)
         });
-        assert!(cost(&non_reasoning) > 1000);
+        assert!(super::super::tokens::measure_value(&non_reasoning).serialized_bytes > 1000);
 
-        // Compaction encrypted_content is halved (~8 base64 bytes/token) while keeping other fields.
         let compaction_empty = json!({
             "type": "compaction",
             "encrypted_content": ""
@@ -5159,9 +5508,12 @@ mod mcp_tests {
             "type": "compaction",
             "encrypted_content": "A".repeat(40_000)
         });
-        let expected_compaction_cost = cost(&compaction_empty) - (cost(&json!("")) / 2)
-            + (cost(&json!("A".repeat(40_000))) / 2);
-        assert_eq!(cost(&compaction_large), expected_compaction_cost);
+        let ck_empty = super::super::tokens::measure_value(&compaction_empty);
+        let ck_large = super::super::tokens::measure_value(&compaction_large);
+        assert_eq!(ck_large.serialized_bytes, ck_empty.serialized_bytes);
+        assert_eq!(ck_large.text_tokens, ck_empty.text_tokens);
+        assert!(ck_large.opaque_identity.is_some());
+        assert_ne!(ck_large.opaque_identity, ck_empty.opaque_identity);
 
         // Multi-call Responses batch with large encrypted reasoning keeps exact Batch::shared
         // and stays strictly append-only without triggering eviction.
@@ -5209,7 +5561,7 @@ mod mcp_tests {
         let mut body = client.request(&tools).unwrap();
         let projection = engine.project(&client, &tools, &mut body).unwrap();
         assert!(!projection.evicted);
-        assert!(engine.last_cost_bytes.unwrap() < 40_000);
+        assert!(engine.last_request_cost.unwrap().serialized_bytes < 40_000);
         assert!(body.to_string().contains("ok-a") && body.to_string().contains("ok-b"));
     }
 
@@ -5224,11 +5576,15 @@ mod mcp_tests {
         let other_scope =
             super::super::compact::scope_hash(client.endpoint.as_str(), "other-model");
 
-        // Uncalibrated default is 4 bytes/token.
-        assert_eq!(budget(&client, &body, None).input_bytes, 40_000);
+        assert_eq!(budget(&client, &body).input_tokens, 10_000);
 
-        // 8 bytes/token (provider tokenizes more densely) doubles the byte budget.
         let mut window = super::super::compact::Window::default();
+        let req_cost = super::super::tokens::RequestCost {
+            serialized_bytes: 8_000,
+            text_tokens: 2_000,
+            image_identity: None,
+            opaque_identity: None,
+        };
         window.observe_calibrated(
             &super::super::Reply {
                 estimate: Default::default(),
@@ -5240,37 +5596,13 @@ mod mcp_tests {
                 effort: None,
             },
             0,
-            Some(8_000),
+            Some(req_cost),
             scope,
         );
-        assert_eq!(
-            budget(&client, &body, window.calibration_for(scope)).input_bytes,
-            80_000
-        );
-        // Different scope ignores calibration.
+        let cal = window.calibration_for(scope).unwrap();
+        assert_eq!(cal.estimate(req_cost), 1_000);
         assert_eq!(window.calibration_for(other_scope), None);
 
-        // 2 bytes/token (lower bound clamp) halves the byte budget.
-        window.observe_calibrated(
-            &super::super::Reply {
-                estimate: Default::default(),
-                text: String::new(),
-                usage: super::super::Usage {
-                    input: Some(10_000),
-                    ..Default::default()
-                },
-                effort: None,
-            },
-            0,
-            Some(5_000),
-            scope,
-        );
-        assert_eq!(
-            budget(&client, &body, window.calibration_for(scope)).input_bytes,
-            20_000
-        );
-
-        // Verify Projection.evicted is false when history fits and true when optional history drops.
         client.settings.max_input_tokens = NonZeroU64::new(1_200);
         let mut engine = tools.context.borrow_mut();
         engine.ingest(&user("small"), &[]).unwrap();
@@ -5581,15 +5913,15 @@ mod mcp_tests {
         engine.ingest(&user("lanjut"), &[]).unwrap();
         drop(engine);
 
-        // Project onto B (Responses).
         let body_b = frame(&client_b, &tools);
         let items_b = body_b["input"].as_array().unwrap();
         let json_b = body_b["input"].to_string();
-        assert!(!json_b.contains("tool_calls"));
-        assert!(!json_b.contains("tool_call_id"));
+        assert!(!json_b.contains("turn_handoff"));
         assert!(!json_b.contains("reasoning_content"));
         assert!(!json_b.contains("hidden-a-thought"));
         assert!(!json_b.contains(super::super::EMPTY_REPLY_NUDGE));
+        assert!(json_b.contains("function_call"));
+        assert!(json_b.contains("function_call_output"));
         assert!(json_b.contains("fn alpha() {}"));
         assert!(json_b.contains("loaded image"));
         assert!(json_b.contains("input_image"));
@@ -5601,38 +5933,14 @@ mod mcp_tests {
         assert!(json_b.contains("src/main.rs"));
         assert!(json_b.contains("/workspace"));
 
-        // Skill block keeps explicit message type for Responses remote compaction.
         assert!(items_b.iter().any(|item| {
             item["type"] == "message"
                 && item["content"]
                     .as_str()
                     .is_some_and(|s| s.contains("<skill name=\"demo\">"))
         }));
-
-        // The two adjacent exec exchanges coalesced into a single <turn_handoff>;
-        // the earlier a.rs handoff stays separate across the image and harness blocks.
-        let handoff_items: Vec<_> = items_b
-            .iter()
-            .filter(|item| {
-                item["content"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("<turn_handoff>\n"))
-            })
-            .collect();
-        assert_eq!(handoff_items.len(), 2, "{items_b:?}");
-        assert!(
-            handoff_items[0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("fn alpha() {}")
-        );
-        let merged = handoff_items[1]["content"].as_str().unwrap();
-        assert!(merged.contains("src/main.rs") && merged.contains("/workspace"));
-        assert!(!merged.contains("lanjut"));
         assert_eq!(items_b.last().unwrap()["content"], "lanjut");
 
-        // Now add a Responses exchange on B with reasoning + roleless message commentary +
-        // explicit assistant output_text + function_call + image.
         tools
             .context
             .borrow_mut()
@@ -5644,8 +5952,8 @@ mod mcp_tests {
                         json!({"type": "reasoning", "encrypted_content": "opaque-b"}),
                         json!({"type": "message", "content": [{"type": "output_text", "text": "b roleless commentary"}]}),
                         json!({"role": "assistant", "content": [{"type": "output_text", "text": "b commentary"}]}),
-                        json!({"type": "function_call", "call_id": "rb", "name": "read", "arguments": "{\"path\":\"b.rs\"}"}),
-                        json!({"type": "function_call_output", "call_id": "rb", "output": "fn beta() {}"}),
+                        json!({"type": "function_call", "call_id": "signed:0", "name": "read", "arguments": "{\"path\":\"b.rs\"}"}),
+                        json!({"type": "function_call_output", "call_id": "signed:0", "output": "fn beta() {}"}),
                         json!({"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,BBBB"}]}),
                     ],
                 },
@@ -5653,13 +5961,14 @@ mod mcp_tests {
             )
             .unwrap();
 
-        // Round-trip back to A: A's own wire items remain native and B's are portable.
         let body_a = frame(&client_a, &tools);
         let json_a = body_a["messages"].to_string();
         assert!(json_a.contains(r#""tool_calls""#));
         assert!(json_a.contains("hidden-a-thought"));
         assert!(!json_a.contains("opaque-b"));
         assert!(!json_a.contains("function_call_output"));
+        assert!(!json_a.contains("signed:0"));
+        assert!(json_a.contains("nx_"));
         assert!(json_a.contains("b roleless commentary"));
         assert!(json_a.contains("b commentary"));
         assert!(json_a.contains("fn beta() {}"));
@@ -5710,10 +6019,9 @@ mod mcp_tests {
             .unwrap();
         let messages = body["messages"].as_array().unwrap();
         let rendered = body["messages"].to_string();
-        assert!(!rendered.contains("tool_calls"), "{rendered}");
+        assert!(rendered.contains("tool_calls"), "{rendered}");
         assert!(rendered.contains("BIG-SENTINEL"), "{rendered}");
-        assert!(rendered.contains("<turn_handoff>"), "{rendered}");
-        // Literal user message shaped like <turn_handoff> must stay separate from the foreign handoff.
+        assert_eq!(rendered.matches("<turn_handoff>").count(), 1, "{rendered}");
         assert_eq!(messages.last().unwrap()["content"], literal_user_handoff);
         assert!(
             messages.iter().any(|m| m["content"]
@@ -6040,5 +6348,135 @@ mod mcp_tests {
             serde_json::to_value(combined_engine.window).unwrap(),
             serde_json::to_value(win).unwrap()
         );
+    }
+
+    #[test]
+    fn opaque_foreign_checkpoint_recovers_pre_checkpoint_history_and_triggers_eviction() {
+        let (mut client_a, tools, _dir) = fixture();
+        client_a.api = super::super::Api::Responses;
+        client_a.endpoint = reqwest::Url::parse("http://provider-a/v1/responses").unwrap();
+        client_a.model = "model-a".into();
+
+        let mut client_b = client_a.clone();
+        client_b.api = super::super::Api::Responses;
+        client_b.endpoint = reqwest::Url::parse("http://provider-b/v1/responses").unwrap();
+        client_b.model = "model-b".into();
+
+        let mut client_c = client_a.clone();
+        client_c.api = super::super::Api::ChatCompletions;
+        client_c.endpoint = reqwest::Url::parse("http://provider-c/v1/chat/completions").unwrap();
+        client_c.model = "model-c".into();
+
+        {
+            let mut engine = tools.context.borrow_mut();
+            engine.ingest(&user("very old prompt"), &[]).unwrap();
+            engine
+                .ingest(
+                    &Message::Checkpoint {
+                        endpoint: client_a.endpoint.to_string(),
+                        model: client_a.model.clone(),
+                        items: vec![json!({"role": "user", "content": "LOCAL-CKPT-BOUNDARY"})],
+                        fallback: Vec::new(),
+                    },
+                    &[],
+                )
+                .unwrap();
+            engine
+                .ingest(&user("turn before remote ckpt"), &[])
+                .unwrap();
+            engine
+                .ingest(
+                    &Message::Exchange {
+                        endpoint: client_a.endpoint.to_string(),
+                        model: client_a.model.clone(),
+                        items: vec![
+                            json!({"type": "function_call", "call_id": "rc0", "name": "read", "arguments": "{\"path\":\"old.md\"}"}),
+                            json!({"type": "function_call_output", "call_id": "rc0", "output": format!("OLDER-PRE-CKPT {}", "y".repeat(2000))}),
+                        ],
+                    },
+                    &[],
+                )
+                .unwrap();
+            engine
+                .ingest(
+                    &Message::Exchange {
+                        endpoint: client_a.endpoint.to_string(),
+                        model: client_a.model.clone(),
+                        items: vec![
+                            json!({"type": "function_call", "call_id": "rc1", "name": "read", "arguments": "{\"path\":\"notes.md\"}"}),
+                            json!({"type": "function_call_output", "call_id": "rc1", "output": format!("PRE-CKPT-SENTINEL {}", "x".repeat(400))}),
+                        ],
+                    },
+                    &[],
+                )
+                .unwrap();
+            engine
+                .ingest(&Message::Assistant("answer before remote ckpt".into()), &[])
+                .unwrap();
+            engine
+                .ingest(
+                    &Message::Checkpoint {
+                        endpoint: client_a.endpoint.to_string(),
+                        model: client_a.model.clone(),
+                        items: vec![
+                            json!({"role": "user", "content": "turn before remote ckpt"}),
+                            json!({"type": "compaction", "encrypted_content": "opaque-a-blob"}),
+                        ],
+                        fallback: Vec::new(),
+                    },
+                    &[],
+                )
+                .unwrap();
+            engine.ingest(&user("lanjutkan"), &[]).unwrap();
+        }
+
+        let body_a = frame(&client_a, &tools);
+        let json_a = body_a["input"].to_string();
+        assert!(json_a.contains("opaque-a-blob"), "{json_a}");
+        assert!(!json_a.contains("PRE-CKPT-SENTINEL"), "{json_a}");
+
+        assert!(
+            tools
+                .context
+                .borrow()
+                .has_compactable_history_for(&client_b)
+        );
+        let body_b = frame(&client_b, &tools);
+        let json_b = body_b["input"].to_string();
+        assert!(!json_b.contains("opaque-a-blob"), "{json_b}");
+        assert!(!json_b.contains("very old prompt"), "{json_b}");
+        assert!(json_b.contains("LOCAL-CKPT-BOUNDARY"), "{json_b}");
+        assert!(json_b.contains("PRE-CKPT-SENTINEL"), "{json_b}");
+        assert!(json_b.contains("answer before remote ckpt"), "{json_b}");
+        assert_eq!(
+            json_b.matches("turn before remote ckpt").count(),
+            1,
+            "must not duplicate user prompt: {json_b}"
+        );
+        assert!(json_b.contains("lanjutkan"), "{json_b}");
+        let idx_local = json_b.find("LOCAL-CKPT-BOUNDARY").unwrap();
+        let idx_tool = json_b.find("PRE-CKPT-SENTINEL").unwrap();
+        let idx_ans = json_b.find("answer before remote ckpt").unwrap();
+        let idx_last = json_b.find("lanjutkan").unwrap();
+        assert!(idx_local < idx_tool && idx_tool < idx_ans && idx_ans < idx_last);
+
+        client_c.settings.context_window = std::num::NonZeroU64::new(2_000);
+        client_c.settings.max_input_tokens = std::num::NonZeroU64::new(500);
+        let mut small_body = client_c.request(&tools).unwrap();
+        let projection = tools
+            .context
+            .borrow_mut()
+            .project(&client_c, &tools, &mut small_body)
+            .unwrap();
+        assert!(projection.evicted);
+        let mut compact_body = client_c.request(&tools).unwrap();
+        tools
+            .context
+            .borrow_mut()
+            .project_for_compaction(&client_c, &tools, &mut compact_body)
+            .unwrap();
+        let compact_json = compact_body["messages"].to_string();
+        assert!(!compact_json.contains("opaque-a-blob"), "{compact_json}");
+        assert!(compact_json.contains("PRE-CKPT-SENTINEL"), "{compact_json}");
     }
 }

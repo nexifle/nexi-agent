@@ -23,6 +23,8 @@ mod local;
 mod remote;
 #[path = "llm/stream.rs"]
 mod stream;
+#[path = "llm/tokens.rs"]
+mod tokens;
 #[path = "llm/tools.rs"]
 pub mod tools;
 use crate::config::Tristate;
@@ -117,6 +119,8 @@ pub enum Message {
         endpoint: String,
         model: String,
         items: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fallback: Vec<Value>,
     },
     /// Completed protocol items between a user prompt and the final answer.
     /// They can contain raw tool data and provider-specific call IDs.
@@ -629,31 +633,13 @@ impl Llm {
         mut progress: impl FnMut(Progress) -> Result<()>,
         mut on_intermediate: impl FnMut(RequestKind, Usage, u64) -> Result<()>,
     ) -> Result<Reply> {
-        let mut start = tools.context.borrow().len();
-        let mut window = tools.context.borrow().window;
-        let mut pending_checkpoint = false;
+        let mut commit = TurnCommit::new(tools);
         let result = self.run_turn(
             incoming,
             tools,
+            &mut commit,
             &mut emit,
-            |event| {
-                match event {
-                    Progress::AnswerReady { .. } => {
-                        // The UI may save and close the session during maintenance.
-                        // Only the checkpoint remains to be appended after this.
-                        let mut context = tools.context.borrow_mut();
-                        context.persist(start)?;
-                        start = context.len();
-                        window = context.window;
-                        pending_checkpoint = false;
-                    }
-                    Progress::Compacted {
-                        post_turn: false, ..
-                    } => pending_checkpoint = true,
-                    _ => {}
-                }
-                progress(event)
-            },
+            &mut progress,
             &mut on_intermediate,
         );
         // A late call must not resolve against a finished turn's catalog.
@@ -662,11 +648,21 @@ impl Llm {
         // complete tool pairs. Partial model output is never ingested.
         let rollback = result.is_err() && !tools.cancelled();
         if rollback {
-            tools.context.borrow_mut().abort(start)?;
-            tools.context.borrow_mut().window = window;
+            let needs_abort =
+                commit.start < tools.context.borrow().len() || commit.pending_checkpoint;
+            if needs_abort {
+                if commit.transient_error {
+                    tools.context.borrow_mut().abort_transient(commit.start)?;
+                } else {
+                    tools.context.borrow_mut().abort(commit.start)?;
+                }
+            } else {
+                tools.context.borrow_mut().clear_pending();
+            }
+            tools.context.borrow_mut().window = commit.window;
         }
-        let persisted = tools.context.borrow_mut().persist(start);
-        if rollback && pending_checkpoint {
+        let persisted = tools.context.borrow_mut().persist(commit.start);
+        if rollback && commit.pending_checkpoint {
             progress(Progress::CompactionRolledBack)?;
         }
         persisted?;
@@ -740,7 +736,7 @@ impl Llm {
     }
 
     fn needs_compaction(&self, tools: &Tools, base_body: &Value) -> bool {
-        if !tools.context.borrow().has_compactable_history() {
+        if !tools.context.borrow().has_compactable_history_for(self) {
             return false;
         }
         let (window, estimate) = {
@@ -769,7 +765,7 @@ impl Llm {
         mut progress: impl FnMut(Progress) -> Result<()>,
         mut on_intermediate: impl FnMut(RequestKind, Usage, u64) -> Result<()>,
     ) -> Result<bool> {
-        if !tools.context.borrow().has_compactable_history() {
+        if !tools.context.borrow().has_compactable_history_for(self) {
             return Ok(false);
         }
         tools.freeze_mcp();
@@ -888,6 +884,7 @@ impl Llm {
         &mut self,
         incoming: &[Message],
         tools: &Tools,
+        commit: &mut TurnCommit,
         mut emit: impl FnMut(&str, Usage, u64) -> Result<()>,
         mut progress: impl FnMut(Progress) -> Result<()>,
         mut on_intermediate: impl FnMut(RequestKind, Usage, u64) -> Result<()>,
@@ -914,6 +911,7 @@ impl Llm {
                 &mut emit,
             )
             .map_err(|error| anyhow::anyhow!("Automatic context compaction failed: {error:#}"))?;
+            commit.pending_checkpoint = true;
             pre_compacted = true;
         }
         // A guideline edited between turns replaces the copy from the initial
@@ -988,6 +986,7 @@ impl Llm {
                 .map_err(|error| {
                     anyhow::anyhow!("Automatic context compaction failed: {error:#}")
                 })?;
+                commit.pending_checkpoint = true;
                 compacted_this_round = true;
             }
             let is_continuation = continuation;
@@ -1003,6 +1002,7 @@ impl Llm {
                     &mut removed_skills,
                     &mut progress,
                 )?;
+                commit.checkpoint(tools)?;
                 prepared.refresh_catalog(self.api, tools)?;
             }
             if ingest_notifications(tools)? {
@@ -1020,7 +1020,7 @@ impl Llm {
                     if (swapped || is_continuation)
                         && !compacted_this_round
                         && compact::is_context_overflow(&error)
-                        && tools.context.borrow().has_compactable_history() =>
+                        && tools.context.borrow().has_compactable_history_for(self) =>
                 {
                     prepared.body[prepared.key]
                         .as_array_mut()
@@ -1038,6 +1038,7 @@ impl Llm {
                     .map_err(|compact_error| {
                         anyhow::anyhow!("Automatic context compaction failed: {compact_error:#}")
                     })?;
+                    commit.pending_checkpoint = true;
                     compacted_this_round = true;
                     prepared.body[prepared.key]
                         .as_array_mut()
@@ -1052,7 +1053,7 @@ impl Llm {
             };
             if projection.evicted
                 && !compacted_this_round
-                && tools.context.borrow().has_compactable_history()
+                && tools.context.borrow().has_compactable_history_for(self)
             {
                 prepared.body[prepared.key]
                     .as_array_mut()
@@ -1070,6 +1071,7 @@ impl Llm {
                 .map_err(|error| {
                     anyhow::anyhow!("Automatic context compaction failed: {error:#}")
                 })?;
+                commit.pending_checkpoint = true;
                 compacted_this_round = true;
                 prepared.body[prepared.key]
                     .as_array_mut()
@@ -1103,7 +1105,7 @@ impl Llm {
                     Err(error) => {
                         if !compacted_this_round
                             && compact::overflow(&error)
-                            && tools.context.borrow().has_compactable_history()
+                            && tools.context.borrow().has_compactable_history_for(self)
                         {
                             prepared.body[prepared.key]
                                 .as_array_mut()
@@ -1123,6 +1125,7 @@ impl Llm {
                                     "Automatic context compaction failed: {compact_error:#}"
                                 )
                             })?;
+                            commit.pending_checkpoint = true;
                             compacted_this_round = true;
                             prepared.body[prepared.key]
                                 .as_array_mut()
@@ -1147,9 +1150,12 @@ impl Llm {
                             )?;
                             continue 'rounds;
                         }
-                        let delay =
-                            retry::delay(&error, retries).filter(|_| retries < prepared.limit);
+                        let retryable = retry::delay(&error, retries);
+                        let delay = retryable.filter(|_| retries < prepared.limit);
                         let Some(delay) = delay else {
+                            if retryable.is_some() {
+                                commit.transient_error = true;
+                            }
                             if retries == 0 {
                                 return Err(error);
                             }
@@ -1177,14 +1183,14 @@ impl Llm {
             if tools.cancelled() {
                 bail!("Stopped by user");
             }
-            let (estimate, cost_bytes) = {
+            let (estimate, request_cost) = {
                 let context = tools.context.borrow();
-                (context.estimate.unwrap_or(0), context.last_cost_bytes)
+                (context.estimate.unwrap_or(0), context.last_request_cost)
             };
             tools.context.borrow_mut().window.observe_calibrated(
                 &reply,
                 estimate,
-                cost_bytes,
+                request_cost,
                 prepared.scope_hash,
             );
             let pending = calls.pending();
@@ -1214,6 +1220,7 @@ impl Llm {
                     std::mem::take(round[prepared.key].as_array_mut().unwrap()),
                     &observations,
                 )?;
+                commit.checkpoint(tools)?;
                 if let Some(member) = &tools.member
                     && let Some(mail) = member.mail(false, false)?
                 {
@@ -1230,6 +1237,7 @@ impl Llm {
                         &mut removed_skills,
                         &mut progress,
                     )?;
+                    commit.checkpoint(tools)?;
                     prepared.refresh_catalog(self.api, tools)?;
                 }
                 continue;
@@ -1269,6 +1277,7 @@ impl Llm {
             {
                 if member.has_active_children() {
                     commit_intermediate(&mut progress, &mut on_intermediate)?;
+                    commit.checkpoint(tools)?;
                     reply_committed = true;
                 }
                 loop {
@@ -1285,6 +1294,7 @@ impl Llm {
             if let Some(mail) = mail {
                 if !reply_committed {
                     commit_intermediate(&mut progress, &mut on_intermediate)?;
+                    commit.checkpoint(tools)?;
                 }
                 record_mail_event(self, tools, mail, &mut progress)?;
                 steered.extend(tools.take_steers());
@@ -1298,6 +1308,7 @@ impl Llm {
                         &mut removed_skills,
                         &mut progress,
                     )?;
+                    commit.checkpoint(tools)?;
                     prepared.refresh_catalog(self.api, tools)?;
                 }
             } else {
@@ -1324,6 +1335,7 @@ impl Llm {
                         &mut removed_skills,
                         &mut progress,
                     )?;
+                    commit.checkpoint(tools)?;
                     prepared.refresh_catalog(self.api, tools)?;
                 } else {
                     ensure!(!tools.cancelled(), "Stopped by user");
@@ -1346,6 +1358,7 @@ impl Llm {
                                 .as_array_mut()
                                 .unwrap()
                                 .truncate(prepared.prefix);
+                            commit.checkpoint(tools)?;
                             progress(Progress::AnswerReady {
                                 text: reply.text.clone(),
                                 usage: reply.usage,
@@ -1595,6 +1608,35 @@ impl PreparedTurn {
     }
 }
 
+struct TurnCommit {
+    start: usize,
+    window: compact::Window,
+    pending_checkpoint: bool,
+    transient_error: bool,
+}
+
+impl TurnCommit {
+    fn new(tools: &Tools) -> Self {
+        let context = tools.context.borrow();
+        Self {
+            start: context.len(),
+            window: context.window,
+            pending_checkpoint: false,
+            transient_error: false,
+        }
+    }
+
+    fn checkpoint(&mut self, tools: &Tools) -> Result<()> {
+        let mut context = tools.context.borrow_mut();
+        context.persist(self.start)?;
+        self.start = context.len();
+        self.window = context.window;
+        self.pending_checkpoint = false;
+        self.transient_error = false;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CompactTrigger {
     Auto,
@@ -1649,10 +1691,14 @@ fn record_mail_event(
     mail: crate::team::Mail,
     progress: &mut dyn FnMut(Progress) -> Result<()>,
 ) -> Result<()> {
-    archive_exchange(
-        active,
-        tools,
-        vec![json!({"role":"user","content":tools::tagged_block(tools::MAIL_TAG, &mail.text)})],
+    tools.context.borrow_mut().ingest_durable(
+        &Message::Exchange {
+            endpoint: active.endpoint.to_string(),
+            model: active.model.clone(),
+            items: vec![
+                json!({"role":"user","content":tools::tagged_block(tools::MAIL_TAG, &mail.text)}),
+            ],
+        },
         &[],
     )?;
     let event = if mail.completed {
@@ -2010,19 +2056,16 @@ mod tests {
         client.model = "other".into();
         let switched = projected(&client);
         let switched_json = switched["messages"].to_string();
-        assert_eq!(switched["messages"].as_array().unwrap().len(), 4);
-        assert!(!switched_json.contains("tool_calls"));
-        assert!(!switched_json.contains("tool_call_id"));
+        assert_eq!(switched["messages"].as_array().unwrap().len(), 5);
+        assert!(!switched_json.contains("turn_handoff"));
         assert!(!switched_json.contains("reasoning_content"));
         assert!(!switched_json.contains("secret-chain-of-thought"));
-        assert!(!switched_json.contains(r#""role":"tool""#));
-        let handoff = switched["messages"][2]["content"].as_str().unwrap();
-        assert!(handoff.starts_with("<turn_handoff>\n"), "{handoff}");
-        assert!(handoff.ends_with("\n</turn_handoff>"), "{handoff}");
-        assert!(handoff.contains("Checking note"), "{handoff}");
-        assert!(handoff.contains("Tool call read:"), "{handoff}");
-        assert!(handoff.contains("note-payload-99"), "{handoff}");
-        assert_eq!(switched["messages"][3]["content"], "Summary");
+        assert_eq!(switched["messages"][2]["tool_calls"][0]["id"], "call-a");
+        assert_eq!(switched["messages"][2]["content"], "Checking note");
+        assert_eq!(switched["messages"][3]["role"], "tool");
+        assert_eq!(switched["messages"][3]["tool_call_id"], "call-a");
+        assert_eq!(switched["messages"][3]["content"], "note-payload-99");
+        assert_eq!(switched["messages"][4]["content"], "Summary");
 
         client.model = "test".into();
         client.endpoint = Url::parse("https://example.org/v1/chat/completions").unwrap();
@@ -5457,7 +5500,9 @@ mod mcp_tests {
         let body_b: Value = serde_json::from_reader(req_b.as_reader()).unwrap();
         assert_eq!(body_b["model"], "model-b");
         let serialized = body_b["input"].to_string();
-        assert!(serialized.contains("turn_handoff"), "{serialized}");
+        assert!(!serialized.contains("turn_handoff"), "{serialized}");
+        assert!(serialized.contains("function_call"), "{serialized}");
+        assert!(serialized.contains("function_call_output"), "{serialized}");
         assert!(serialized.contains("handoff-sentinel-42"), "{serialized}");
 
         let reply_b = json!({
@@ -5585,5 +5630,221 @@ mod mcp_tests {
         assert!(server_a.try_recv().unwrap().is_none());
         let reply = worker.join().unwrap().unwrap();
         assert_eq!(reply.text, "ok after compact");
+    }
+
+    #[test]
+    fn failed_round_preserves_completed_tool_rounds_while_pre_round_error_rolls_back() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider = Provider {
+            name: None,
+            api: Api::ChatCompletions,
+            base_url: format!("http://{}/v1", server.server_addr()),
+            api_key: None,
+            api_key_env: None,
+            models: vec!["test".into()],
+            headers: std::collections::BTreeMap::new(),
+            settings: std::collections::BTreeMap::new(),
+        };
+        let config = Config {
+            max_retries: 0,
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let file = dir.path().join("work.txt");
+        std::fs::write(&file, "TOOL-WORK-SENTINEL").unwrap();
+
+        let client = Llm::with_config(&provider, "test", &config).unwrap();
+        let mut tools = Tools::new(dir.path()).unwrap();
+        tools.context.get_mut().attach(&journal).unwrap();
+
+        let worker_client = client.clone();
+        let worker_journal = journal.clone();
+        let worker_dir = dir.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let err1 = worker_client.turn(
+                &[Message::User {
+                    text: "permanent pre-round".into(),
+                    images: vec![],
+                }],
+                &tools,
+                |_, _| Ok(()),
+                |_| Ok(()),
+            );
+            assert!(err1.is_err());
+            assert_eq!(tools.context.borrow().len(), 1);
+            let mut probe = worker_client.request(&tools).unwrap();
+            tools
+                .context
+                .borrow_mut()
+                .project(&worker_client, &tools, &mut probe)
+                .unwrap();
+            assert!(
+                !probe["messages"]
+                    .to_string()
+                    .contains("permanent pre-round")
+            );
+
+            let err2 = worker_client.turn(
+                &[Message::User {
+                    text: "transient pre-round".into(),
+                    images: vec![],
+                }],
+                &tools,
+                |_, _| Ok(()),
+                |_| Ok(()),
+            );
+            assert!(err2.is_err());
+            let mut probe2 = worker_client.request(&tools).unwrap();
+            tools
+                .context
+                .borrow_mut()
+                .project(&worker_client, &tools, &mut probe2)
+                .unwrap();
+            assert!(
+                probe2["messages"]
+                    .to_string()
+                    .contains("transient pre-round")
+            );
+
+            let err3 = worker_client.turn(
+                &[Message::User {
+                    text: "do tool work".into(),
+                    images: vec![],
+                }],
+                &tools,
+                |_, _| Ok(()),
+                |_| Ok(()),
+            );
+            assert!(err3.is_err());
+            let mut restored = Tools::new(&worker_dir).unwrap();
+            restored.context.get_mut().attach(&worker_journal).unwrap();
+            let mut body = worker_client.request(&restored).unwrap();
+            restored
+                .context
+                .borrow_mut()
+                .project(&worker_client, &restored, &mut body)
+                .unwrap();
+            let rendered = body["messages"].to_string();
+            assert!(!rendered.contains("permanent pre-round"), "{rendered}");
+            assert!(rendered.contains("transient pre-round"), "{rendered}");
+            assert!(rendered.contains("do tool work"), "{rendered}");
+            assert!(rendered.contains("TOOL-WORK-SENTINEL"), "{rendered}");
+        });
+
+        let req0 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req0.respond(
+            Response::from_string(r#"{"error":{"message":"bad request"}}"#).with_status_code(400),
+        )
+        .unwrap();
+
+        let req1 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req1.respond(
+            Response::from_string(r#"{"error":{"message":"temporarily unavailable"}}"#)
+                .with_status_code(503),
+        )
+        .unwrap();
+
+        let req2 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req2.respond(Response::from_string(
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{
+                            "id": "call-work",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": json!({"path": "work.txt"}).to_string()
+                            }
+                        }]
+                    }
+                }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+        let req3 = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req3.respond(
+            Response::from_string(r#"{"error":{"message":"temporarily unavailable"}}"#)
+                .with_status_code(503),
+        )
+        .unwrap();
+
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn failed_wake_for_mail_turn_preserves_drained_team_mail() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let provider = Provider {
+            name: None,
+            api: Api::ChatCompletions,
+            base_url: format!("http://{}/v1", server.server_addr()),
+            api_key: None,
+            api_key_env: None,
+            models: vec!["test".into()],
+            headers: std::collections::BTreeMap::new(),
+            settings: std::collections::BTreeMap::new(),
+        };
+        let config = Config {
+            max_retries: 0,
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let client = Llm::with_config(&provider, "test", &config).unwrap();
+        let team = crate::team::Team::new(client.clone(), dir.path().into());
+        team.send(None, 0, "BACKGROUND-MAIL-SENTINEL").unwrap();
+
+        let worker_client = client.clone();
+        let worker_dir = dir.path().to_path_buf();
+        let worker_journal = journal.clone();
+        let worker = std::thread::spawn(move || {
+            let mut tools = Tools::new(&worker_dir).unwrap();
+            tools.context.get_mut().attach(&worker_journal).unwrap();
+            tools.member = Some(team.root());
+            let err = worker_client.turn(&[], &tools, |_, _| Ok(()), |_| Ok(()));
+            assert!(err.is_err());
+
+            let mut restored = Tools::new(&worker_dir).unwrap();
+            restored.context.get_mut().attach(&worker_journal).unwrap();
+            let mut body = worker_client.request(&restored).unwrap();
+            restored
+                .context
+                .borrow_mut()
+                .project(&worker_client, &restored, &mut body)
+                .unwrap();
+            let rendered = body["messages"].to_string();
+            assert!(rendered.contains("BACKGROUND-MAIL-SENTINEL"), "{rendered}");
+            assert!(rendered.contains("<team_updates>"), "{rendered}");
+        });
+
+        let req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        req.respond(
+            Response::from_string(r#"{"error":{"message":"temporarily unavailable"}}"#)
+                .with_status_code(503),
+        )
+        .unwrap();
+
+        worker.join().unwrap();
     }
 }
