@@ -1857,6 +1857,22 @@ mod tests {
     }
 
     #[test]
+    fn message_during_compaction_waits_instead_of_stopping_it() {
+        let mut chat = Chat {
+            status: Some("model".into()),
+            compacting: true,
+            ..Chat::default()
+        };
+        chat.input(b"hello\r");
+        assert!(chat.compacting && chat.submission.is_none());
+        assert_eq!(chat.steers.len(), 1);
+        assert!(chat.pending_steer_dispatches().is_empty());
+        chat.finish_compaction(true, Ok(true));
+        assert_eq!(chat.submission.take().unwrap().text, "hello");
+        assert!(chat.waiting && chat.steers.is_empty());
+    }
+
+    #[test]
     fn manual_compaction_messages_and_busy_guard() {
         let mut chat = Chat {
             status: Some("model".into()),

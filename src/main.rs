@@ -605,6 +605,9 @@ fn main() -> anyhow::Result<()> {
                     }
                     session::Event::CompactionFinished { manual, result } => {
                         chat.finish_compaction(manual, result);
+                        if let Some(prompt) = chat.submission.take() {
+                            session.send(prompt)?;
+                        }
                         save = true;
                     }
                 }

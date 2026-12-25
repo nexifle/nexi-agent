@@ -1671,6 +1671,7 @@ impl Chat {
         self.in_flight = SessionUsage::default();
         self.context_before_turn = None;
         self.checkpoint_notices.clear();
+        let stopped = matches!(&result, Err(e) if e.to_string() == "Stopped by user");
         match result {
             Ok(true) => {}
             Ok(false) => {
@@ -1695,6 +1696,15 @@ impl Chat {
                 }
             }
         }
+        if stopped {
+            while let Some(steer) = self.steers.pop() {
+                self.prepend_steer(steer);
+            }
+        } else if !self.steers.is_empty() && self.status.is_some() {
+            // Messages sent during compaction wait for it, then go out together.
+            self.promote_steers();
+            self.waiting = true;
+        }
     }
 
     pub(super) fn reload_config_from_disk(&mut self) {
@@ -1703,6 +1713,33 @@ impl Chat {
         {
             self.config = disk;
         }
+    }
+
+    /// Combines queued steers into one submission for the host to send.
+    fn promote_steers(&mut self) {
+        let mut pending = std::mem::take(&mut self.steers);
+        // A combined prompt exposes only its first slash token to
+        // the backend. Keep any later skill invocation, and every
+        // steer after it, queued for the next delivery so the
+        // skill stays at the start of its own prompt.
+        let split = pending
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, steer)| self.is_skill_invocation(&steer.draft))
+            .map_or(pending.len(), |(index, _)| index);
+        let mut delayed = pending.split_off(split);
+        for steer in &mut delayed {
+            steer.dispatched = false;
+        }
+        self.steers = delayed;
+        let mut prompts = Vec::with_capacity(pending.len());
+        for steer in pending {
+            prompts.push(build_prompt(&steer.draft, &steer.attachments));
+            self.push_user(steer.draft, steer.attachments);
+        }
+        self.scroll.push(Scroll::Bottom);
+        self.submission = Some(Prompt::combine(prompts));
     }
 
     pub fn finish(&mut self, result: anyhow::Result<Reply>) {
@@ -1727,29 +1764,7 @@ impl Chat {
                     .map(|level| level.as_str().to_owned())
                     .or(reply.effort);
                 if !self.steers.is_empty() && self.status.is_some() {
-                    let mut pending = std::mem::take(&mut self.steers);
-                    // A combined prompt exposes only its first slash token to
-                    // the backend. Keep any later skill invocation, and every
-                    // steer after it, queued for the next delivery so the
-                    // skill stays at the start of its own prompt.
-                    let split = pending
-                        .iter()
-                        .enumerate()
-                        .skip(1)
-                        .find(|(_, steer)| self.is_skill_invocation(&steer.draft))
-                        .map_or(pending.len(), |(index, _)| index);
-                    let mut delayed = pending.split_off(split);
-                    for steer in &mut delayed {
-                        steer.dispatched = false;
-                    }
-                    self.steers = delayed;
-                    let mut prompts = Vec::with_capacity(pending.len());
-                    for steer in pending {
-                        prompts.push(build_prompt(&steer.draft, &steer.attachments));
-                        self.push_user(steer.draft, steer.attachments);
-                    }
-                    self.scroll.push(Scroll::Bottom);
-                    self.submission = Some(Prompt::combine(prompts));
+                    self.promote_steers();
                     self.waiting = true;
                 }
             }
@@ -1900,6 +1915,9 @@ impl Chat {
     }
 
     pub fn pending_steer_dispatches(&self) -> Vec<(u64, Prompt)> {
+        if self.compacting {
+            return Vec::new();
+        }
         self.steers
             .iter()
             .filter(|steer| !steer.dispatched)
@@ -1960,7 +1978,7 @@ impl Chat {
                 return;
             }
         }
-        if self.waiting {
+        if self.waiting || self.compacting {
             if self.stopping {
                 return;
             }
