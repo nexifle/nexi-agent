@@ -807,12 +807,16 @@ fn merges_pending_into_last_activity(chat: &Chat) -> bool {
 }
 
 fn pending_actions(calls: &[crate::llm::StreamingCall]) -> Vec<crate::chat::Action> {
+    let parallel = calls.len() > 1;
     calls
         .iter()
         .map(|call| {
-            let show_size = call.bytes >= 256
-                && ((call.name_ready && matches!(call.name.as_str(), "write" | "edit"))
-                    || call.target.is_empty());
+            let edit_write = call.name_ready && matches!(call.name.as_str(), "write" | "edit");
+            let show_size = if parallel && edit_write {
+                call.bytes > 0
+            } else {
+                call.bytes >= 256 && (edit_write || call.target.is_empty())
+            };
             let size = show_size.then(|| format_bytes(call.bytes));
             let target = match (call.target.is_empty(), size) {
                 (true, None) => String::new(),
@@ -7743,6 +7747,35 @@ mod tests {
         ));
         assert!(narrow_write.ends_with("2.4 KB"), "{narrow_write:?}");
 
+        // Parallel edit/write calls show small positive byte counts; single calls
+        // and non-edit/write previews keep the 256 B threshold.
+        let parallel = [
+            call(0, "edit", true, "src/a.rs", 12),
+            call(1, "write", true, "src/b.rs", 0),
+            call(2, "read", true, "src/c.rs", 80),
+        ];
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(&parallel, 1, 60, 0)),
+            " ├ Editing src/a.rs · 12 B"
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(&parallel, 2, 60, 0)),
+            " ├ Writing src/b.rs"
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(&parallel, 3, 60, 0)),
+            " └ Reading src/c.rs"
+        );
+        assert_eq!(
+            crate::team::strip_ansi(&render_pending(
+                &[call(0, "edit", true, "src/a.rs", 12)],
+                0,
+                60,
+                0
+            )),
+            " ⠋ Editing src/a.rs"
+        );
+
         // Grouped pending batch uses standard "{count} actions" header with spinner + normal labels.
         let batch = [
             call(0, "write", true, "a.rs", 1024),
@@ -7760,6 +7793,35 @@ mod tests {
             crate::team::strip_ansi(&render_pending(&batch, 2, 60, 2)),
             " └ Waiting for team"
         );
+    }
+
+    #[test]
+    fn parallel_pending_edit_previews_stay_visible_and_show_small_progress() {
+        use crate::llm::{Progress, StreamingCall};
+        use shimmer::ColorLevel;
+
+        let edits: Vec<StreamingCall> = (0..6)
+            .map(|i| StreamingCall {
+                index: i,
+                name: "edit".into(),
+                name_ready: true,
+                target: format!("src/file{i}.rs"),
+                bytes: (i as usize + 1) * 8,
+            })
+            .collect();
+        let mut chat = Chat::default();
+        chat.waiting = true;
+        chat.messages.push(('›', "edit every file".into()));
+        chat.progress(Progress::Calling(edits));
+        let mut renderer = Renderer::default();
+        renderer.set_color_level(ColorLevel::TrueColor);
+        let frame = crate::team::strip_ansi(renderer.render(&mut chat, (80, 24)));
+        assert!(frame.contains("6 actions"), "{frame:?}");
+        assert!(!frame.contains("earlier action"), "{frame:?}");
+        for i in 0..6 {
+            let label = format!("Editing src/file{i}.rs · {} B", (i + 1) * 8);
+            assert!(frame.contains(&label), "{label:?} missing in {frame:?}");
+        }
     }
 
     #[test]

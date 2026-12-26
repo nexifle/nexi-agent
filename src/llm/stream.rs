@@ -194,7 +194,8 @@ pub(super) fn read_with_calls(
                     None
                 }
                 "response.output_item.done" => {
-                    // Some compatible endpoints omit the final output array.
+                    // Compatible endpoints may omit output_item.added and the final output array.
+                    call_updated = calls.response_item_added(&chunk);
                     calls.finished_item(&chunk["item"]);
                     None
                 }
@@ -600,5 +601,107 @@ data: {"type":"response.completed","response":{"usage":{"output_tokens":2}}}
         .unwrap();
         assert_eq!(events, 1);
         assert!(abort.to_string().contains("cancelled"));
+    }
+
+    fn preview_stream(api: Api, events: &[Value]) -> (Vec<Vec<StreamingCall>>, Vec<StreamingCall>) {
+        let sse: String = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect();
+        let mut calls = Calls::default();
+        let mut snapshots = Vec::new();
+        read_with_calls(
+            sse.as_bytes(),
+            api,
+            &mut calls,
+            |_, _, _| Ok(()),
+            |event| {
+                if let Progress::Calling(items) = event {
+                    snapshots.push(items);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(calls.pending());
+        (snapshots, calls.streaming_calls())
+    }
+
+    fn assert_parallel_previews(items: &[StreamingCall], write: &str, exec: &str) {
+        assert_eq!(items.len(), 2);
+        for (i, name, target, args) in [
+            (0, "write", "src/a.rs", write),
+            (1, "exec", "echo hi", exec),
+        ] {
+            let call = &items[i];
+            assert_eq!(call.index, i as u64);
+            assert_eq!(call.name, name);
+            assert_eq!(call.target, target);
+            assert_eq!(call.bytes, args.len());
+        }
+    }
+
+    #[test]
+    fn responses_preview_recovers_without_output_item_added() {
+        use serde_json::json;
+
+        let write = r#"{"path":"src/a.rs","content":"hi"}"#;
+        let exec = r#"{"command":"echo hi"}"#;
+        let events = [
+            json!({"type":"response.function_call_arguments.delta","output_index":0,
+                "item_id":"fc_1","delta":&write[..write.len()-1]}),
+            json!({"type":"response.function_call_arguments.delta","output_index":1,
+                "item_id":"fc_2","delta":&exec[..exec.len()-1]}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc_1",
+                "delta":"}"}),
+            json!({"type":"response.function_call_arguments.done","output_index":1,
+                "item_id":"fc_2","name":"exec","arguments":exec}),
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"function_call","id":"fc_1","call_id":"call_1",
+                    "name":"write","arguments":write}}),
+            json!({"type":"response.output_item.done","output_index":1,
+                "item":{"type":"function_call","id":"fc_2","call_id":"call_2",
+                    "name":"exec","arguments":exec}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ];
+        let (snapshots, _) = preview_stream(Api::Responses, &events);
+        let first = &snapshots[0];
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].index, 0);
+        assert!(!first[0].name_ready);
+        assert_eq!((first[0].name.as_str(), first[0].target.as_str()), ("", ""));
+        assert!(first[0].bytes > 0);
+        assert!(snapshots.iter().all(|items| items.len() <= 2));
+        assert_parallel_previews(snapshots.last().unwrap(), write, exec);
+
+        // Some endpoints send only the two output_item.done events and completion.
+        let (done_only, _) = preview_stream(Api::Responses, &events[4..]);
+        assert_parallel_previews(done_only.last().unwrap(), write, exec);
+    }
+
+    #[test]
+    fn chat_interleaved_parallel_previews_stay_separate() {
+        use serde_json::json;
+
+        let write = r#"{"path":"src/a.rs","content":"hi"}"#;
+        let exec = r#"{"command":"echo hi"}"#;
+        let events = [
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":"c0","function":{"name":"write",
+                    "arguments":&write[..write.len()-1]}},
+                {"index":1,"id":"c1","function":{"name":"exec",
+                    "arguments":&exec[..exec.len()-1]}}
+            ]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":1,"function":{"arguments":"}"}}
+            ]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"function":{"arguments":"}"}}
+            ]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ];
+        let (snapshots, preview) = preview_stream(Api::ChatCompletions, &events);
+        assert_eq!(snapshots.last().unwrap().len(), 2);
+        assert_parallel_previews(&preview, write, exec);
     }
 }

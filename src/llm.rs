@@ -2404,6 +2404,37 @@ mod tests {
     }
 
     #[test]
+    fn parallel_argument_deltas_replace_thinking_before_tool_names_arrive() {
+        let mut chat = crate::chat::Chat::default();
+        chat.waiting = true;
+        chat.messages.push(('›', "Edit two files".into()));
+        let mut renderer = crate::view::Renderer::default();
+        let size = (80, 24);
+        assert!(crate::team::strip_ansi(renderer.render(&mut chat, size)).contains("Thinking…"));
+
+        // Stop before either item is complete: execution events cannot mask a missing preview.
+        let sse = concat!(
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\"}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"delta\":\"{\"}\n\n",
+        );
+        let mut calls = Calls::default();
+        let result = stream::read_with_calls(
+            sse.as_bytes(),
+            Api::Responses,
+            &mut calls,
+            |_, _, _| Ok(()),
+            |progress| {
+                chat.progress(progress);
+                Ok(())
+            },
+        );
+        assert!(result.is_err() && !calls.pending());
+        let frame = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert_eq!(frame.matches("Calling").count(), 2, "{frame}");
+        assert!(!frame.contains("Thinking…"), "{frame}");
+    }
+
+    #[test]
     fn parallel_batches_keep_call_order_across_protocols_and_rejected_flags() {
         for api in [Api::ChatCompletions, Api::Responses] {
             for (mode, flag) in [
@@ -5349,7 +5380,7 @@ mod mcp_tests {
         let (mut sock1, _) = read_request(&listener);
         write!(
             sock1,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
         )
         .unwrap();
         let chunk1 = format!(

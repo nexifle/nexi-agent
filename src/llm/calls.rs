@@ -561,34 +561,63 @@ impl Calls {
         updated
     }
 
-    fn find_response_call_mut(&mut self, chunk: &Value) -> Option<&mut Call> {
-        if let Some(index) = chunk["output_index"].as_u64()
-            && self.responses_pending.contains_key(&index)
+    // This map is only for previews. Some Responses endpoints begin with
+    // argument deltas, so the first identifiable event establishes the row.
+    fn response_call(&mut self, chunk: &Value) -> Option<&mut Call> {
+        let item = chunk.get("item");
+        let id = item
+            .and_then(|v| v["id"].as_str())
+            .or_else(|| chunk["item_id"].as_str())
+            .or_else(|| item.unwrap_or(chunk)["call_id"].as_str())
+            .filter(|id| !id.is_empty());
+        let pending = &mut self.responses_pending;
+        let by_id = id.and_then(|id| pending.iter().find_map(|(&i, c)| (c.id == id).then_some(i)));
+        let index = if let Some(index) = chunk["output_index"].as_u64() {
+            // An id-only preview may have been assigned a temporary index.
+            if let Some(old) = by_id.filter(|&old| old != index)
+                && let Some(call) = pending.remove(&old)
+                && let Some(displaced) = pending.insert(index, call)
+            {
+                pending.insert(old, displaced);
+            }
+            index
+        } else if let Some(index) = by_id {
+            index
+        } else if id.is_some() || item.is_some() {
+            pending
+                .last_key_value()
+                .map_or(Some(0), |(&i, _)| i.checked_add(1))?
+        } else {
+            // Never mix unidentifiable fragments from parallel calls.
+            return None;
+        };
+        let call = pending.entry(index).or_default();
+        if let Some(id) = id
+            && call.id != id
         {
-            return self.responses_pending.get_mut(&index);
+            call.id = id.to_owned();
         }
-        let item_id = chunk["item_id"].as_str().filter(|id| !id.is_empty())?;
-        self.responses_pending
-            .values_mut()
-            .find(|call| call.id == item_id)
+        if let Some(name) = item.unwrap_or(chunk)["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+        {
+            call.name = name.to_owned();
+        }
+        Some(call)
     }
 
+    /// Register a function call item from `output_item.added` or
+    /// `output_item.done`. Compatible endpoints may omit the added event, so
+    /// both feed the indexed preview map without touching execution state.
     pub fn response_item_added(&mut self, chunk: &Value) -> bool {
         let item = &chunk["item"];
         if item["type"] != "function_call" {
             return false;
         }
-        let index = chunk["output_index"]
-            .as_u64()
-            .unwrap_or(self.responses_pending.len() as u64);
-        let call = self.responses_pending.entry(index).or_default();
-        if let Some(id) = item["id"].as_str().or_else(|| item["call_id"].as_str()) {
-            call.id = id.to_owned();
-        }
-        if let Some(name) = item["name"].as_str() {
-            call.name = name.to_owned();
-        }
-        if let Some(arguments) = item["arguments"].as_str() {
+        let Some(call) = self.response_call(chunk) else {
+            return false;
+        };
+        if let Some(arguments) = item["arguments"].as_str().filter(|s| !s.is_empty()) {
             call.arguments = arguments.to_owned();
         }
         true
@@ -598,7 +627,7 @@ impl Calls {
         let Some(delta) = chunk["delta"].as_str() else {
             return false;
         };
-        let Some(call) = self.find_response_call_mut(chunk) else {
+        let Some(call) = self.response_call(chunk) else {
             return false;
         };
         call.arguments.push_str(delta);
@@ -609,14 +638,9 @@ impl Calls {
         let Some(arguments) = chunk["arguments"].as_str() else {
             return false;
         };
-        let Some(call) = self.find_response_call_mut(chunk) else {
+        let Some(call) = self.response_call(chunk) else {
             return false;
         };
-        if call.name.is_empty()
-            && let Some(name) = chunk["name"].as_str()
-        {
-            call.name = name.to_owned();
-        }
         call.arguments = arguments.to_owned();
         true
     }
@@ -632,8 +656,9 @@ impl Calls {
                 !call.id.is_empty() || !call.name.is_empty() || !call.arguments.is_empty()
             })
             .map(|(&index, call)| {
-                let name_ready = always_ready || !call.arguments.is_empty();
-                let target = if name_ready && !call.name.is_empty() {
+                let name_ready =
+                    !call.name.is_empty() && (always_ready || !call.arguments.is_empty());
+                let target = if name_ready {
                     match target_spec(&call.name) {
                         TargetSpec::Literal(value) => value.to_owned(),
                         TargetSpec::Field(field) => {

@@ -43,13 +43,8 @@ impl Rows {
         let latest_edit = (!expanded && pref.expanded.is_none())
             .then(|| group.actions.iter().rposition(|a| a.diff.is_some()))
             .flatten();
-        let hidden = recent
-            - group
-                .actions
-                .iter()
-                .take(recent)
-                .filter(|action| stays_visible(action))
-                .count();
+        let visible = |index: usize| group.actions.get(index).is_none_or(stays_visible);
+        let hidden = recent - (0..recent).filter(|&index| visible(index)).count();
         let earlier = expanded && hidden > 0;
         let mut rows = Vec::new();
         if tree {
@@ -59,10 +54,7 @@ impl Rows {
             rows.push(Row::Earlier(hidden));
         }
         for index in 0..count {
-            let requires_attention = group
-                .actions
-                .get(index)
-                .map_or(!expanded && index + 1 == count, stays_visible);
+            let requires_attention = visible(index);
             let inspected = inspected.filter(|&(action, _)| action == index);
             if !tree
                 || requires_attention
@@ -526,5 +518,70 @@ mod tests {
         );
         let text = crate::team::strip_ansi(&frame);
         assert!(text.contains("Skill already loaded demo"), "{text}");
+    }
+
+    #[test]
+    fn pending_rows_stay_visible_while_completed_actions_fold() {
+        let group = |count: usize| Activity {
+            actions: (0..count)
+                .map(|i| action("read", &format!("old{i}.rs"), ActionState::Succeeded))
+                .collect(),
+            failures: 0,
+        };
+        let layout = |group: &Activity, pending, expanded| {
+            Rows::new(
+                group,
+                pending,
+                true,
+                Preference {
+                    expanded,
+                    earlier: false,
+                },
+                None,
+            )
+        };
+        let visible = |rows: &Rows| {
+            rows.rows
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Action(index) => Some(*index),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let hidden = |rows: &Rows| {
+            rows.rows.iter().find_map(|row| match row {
+                Row::Earlier(hidden) => Some(*hidden),
+                _ => None,
+            })
+        };
+
+        // Six parallel streaming calls merged after three completed actions: the
+        // first pending row sits before the recent window but is still live.
+        let merged = group(3);
+        for expanded in [Some(true), Some(false)] {
+            let rows = layout(&merged, 6, expanded);
+            assert_eq!(visible(&rows), (3..9).collect::<Vec<_>>());
+            assert_eq!(hidden(&rows), (expanded == Some(true)).then_some(3));
+        }
+
+        // Live pending calls never fold, including a block without history.
+        let empty = Activity::default();
+        for expanded in [None, Some(true), Some(false)] {
+            let rows = layout(&empty, 6, expanded);
+            assert_eq!(hidden(&rows), None);
+            assert_eq!(visible(&rows), (0..6).collect::<Vec<_>>());
+        }
+
+        // Completed actions keep folding in both layouts.
+        let history = group(10);
+        assert_eq!(
+            layout(&history, 0, Some(true)).rows,
+            std::iter::once(Row::Header)
+                .chain(std::iter::once(Row::Earlier(5)))
+                .chain((5..10).map(Row::Action))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(layout(&history, 0, Some(false)).rows, [Row::Header]);
     }
 }
