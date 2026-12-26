@@ -1202,6 +1202,18 @@ impl Chat {
         self.activities.values().rev().any(Activity::has_running)
     }
 
+    /// Assistant text is actively streaming into the transcript. Retries,
+    /// compactions, pending tool calls, and running activity all take over the
+    /// status row, so the streaming indicator only owns the row on its own.
+    pub fn is_streaming_text(&self) -> bool {
+        self.waiting
+            && self.streaming.is_some()
+            && self.retry.is_none()
+            && !self.compacting
+            && self.pending_calls.is_empty()
+            && !self.has_running_tool()
+    }
+
     pub fn is_waiting_row(&self) -> bool {
         self.waiting
             && self.streaming.is_none()
@@ -1216,6 +1228,7 @@ impl Chat {
     pub fn has_animated_indicator(&self) -> bool {
         self.has_running_tool()
             || self.is_thinking()
+            || self.is_streaming_text()
             || self.compacting
             || !self.pending_calls.is_empty()
             || self.has_running_shell()
@@ -4773,6 +4786,54 @@ models = [{ id = "m", context_window = 200000 }]
         trimmed.progress(Progress::Retrying("retry".into()));
         assert_eq!(trimmed.messages.len(), 2);
         assert!(trimmed.pending_calls.is_empty());
+    }
+
+    #[test]
+    fn streaming_text_indicator_pauses_for_retry_compaction_calls_and_activity() {
+        use crate::llm::{Progress, StreamingCall};
+
+        let mut chat = Chat {
+            waiting: true,
+            ..Default::default()
+        };
+        // Waiting without assistant text is Thinking…, not streaming text.
+        assert!(!chat.is_streaming_text());
+
+        chat.append_delta("partial");
+        assert!(chat.is_streaming_text() && chat.has_animated_indicator());
+
+        // A retry or a compaction owns the row instead of the streaming text.
+        chat.retry = Some("Retrying (1/3)".into());
+        assert!(!chat.is_streaming_text() && !chat.has_animated_indicator());
+        chat.retry = None;
+        chat.compacting = true;
+        assert!(!chat.is_streaming_text() && chat.has_animated_indicator());
+        chat.compacting = false;
+
+        // Queued calls take over too, and a started call hands over to the action row.
+        chat.pending_calls.push(StreamingCall {
+            index: 0,
+            name: "read".into(),
+            name_ready: true,
+            target: "src/main.rs".into(),
+            bytes: 1,
+        });
+        assert!(!chat.is_streaming_text() && chat.has_animated_indicator());
+        chat.progress(Progress::Started {
+            edit_ops: None,
+            name: "read".into(),
+            target: "src/main.rs".into(),
+        });
+        assert!(chat.pending_calls.is_empty() && chat.has_running_tool());
+        assert!(!chat.is_streaming_text() && chat.has_animated_indicator());
+        chat.progress(Progress::Finished {
+            error: None,
+            name: None,
+            target: None,
+        });
+        // The finished turn stops waiting, which clears the indicator again.
+        chat.waiting = false;
+        assert!(!chat.is_streaming_text() && !chat.has_animated_indicator());
     }
 
     #[test]

@@ -1283,12 +1283,15 @@ mod tests {
         chat.waiting = true;
         assert!(should_tick_shimmer(&chat, ColorLevel::TrueColor));
         assert!(!should_tick_shimmer(&chat, ColorLevel::NoColor));
-        // Retry pauses animation; streaming pauses animation; idle pauses animation.
+        // Retry pauses animation; idle pauses animation.
         chat.retry = Some("Retrying (1/3)".into());
         assert!(!should_tick_shimmer(&chat, ColorLevel::TrueColor));
         chat.retry = None;
+        // Streaming assistant text keeps the indicator animating.
         chat.append_delta("partial");
-        assert!(!should_tick_shimmer(&chat, ColorLevel::TrueColor));
+        assert!(chat.is_streaming_text());
+        assert!(should_tick_shimmer(&chat, ColorLevel::TrueColor));
+        assert!(!should_tick_shimmer(&chat, ColorLevel::NoColor));
         chat.streaming = None;
         chat.waiting = false;
         assert!(!should_tick_shimmer(&chat, ColorLevel::TrueColor));

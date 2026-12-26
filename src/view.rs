@@ -1102,7 +1102,7 @@ impl History {
         }
         let rows = if !chat.pending_calls.is_empty() {
             self.pending_activity.rows.len()
-        } else if chat.is_waiting_row() || chat.compacting {
+        } else if chat.is_waiting_row() || chat.is_streaming_text() || chat.compacting {
             // Compaction reports its own status even while a finished answer is
             // still the streaming row.
             1
@@ -1443,26 +1443,20 @@ fn linked_text<'a>(
     draw(frame, links, written..text.len());
 }
 
-fn draw_waiting_row(
-    frame: &mut String,
-    retry: Option<&str>,
-    compacting: bool,
-    width: usize,
-    shimmer: shimmer::ShimmerFrame,
-) {
-    if compacting {
-        write_gutter(frame, ACCENT, spinner_glyph(shimmer));
-        shimmer::write_shimmer(frame, prefix("Compacting context…", width), shimmer);
-        frame.push_str(RESET);
-        return;
-    }
-    if let Some(message) = retry {
+fn draw_waiting_row(frame: &mut String, chat: &Chat, width: usize, shimmer: shimmer::ShimmerFrame) {
+    let label = if chat.compacting {
+        "Compacting context…"
+    } else if let Some(message) = chat.retry.as_deref() {
         write_gutter(frame, ACCENT, "◦");
         write!(frame, "{MUTED}{}{RESET}", prefix(message, width)).unwrap();
         return;
-    }
+    } else if chat.is_streaming_text() {
+        "Responding…"
+    } else {
+        "Thinking…"
+    };
     write_gutter(frame, ACCENT, spinner_glyph(shimmer));
-    shimmer::write_shimmer(frame, prefix("Thinking…", width), shimmer);
+    shimmer::write_shimmer(frame, prefix(label, width), shimmer);
     frame.push_str(RESET);
 }
 
@@ -1580,7 +1574,7 @@ impl Viewport {
                     VirtualRow::Separator => continue,
                     VirtualRow::Waiting if chat.retry.is_none() && (animate || pending_changed) => {
                         write!(frame, "\x1b[{};{left}H{BASE}", row + 1).unwrap();
-                        draw_waiting_row(frame, None, chat.compacting, history.width, shimmer);
+                        draw_waiting_row(frame, chat, history.width, shimmer);
                     }
                     VirtualRow::Pending(pending_row) => {
                         let layout = &history.pending_activity;
@@ -1758,13 +1752,7 @@ impl Viewport {
                     match virtual_row {
                         VirtualRow::Separator => {}
                         VirtualRow::Waiting => {
-                            draw_waiting_row(
-                                frame,
-                                chat.retry.as_deref(),
-                                chat.compacting,
-                                history.width,
-                                shimmer,
-                            );
+                            draw_waiting_row(frame, chat, history.width, shimmer);
                         }
                         VirtualRow::Pending(pending_row) => {
                             let pending = pending_buf
@@ -7322,6 +7310,39 @@ mod tests {
         assert!(!shimmer::is_light_rgb([20, 20, 20]));
         assert!(shimmer::is_light_rgb([250, 250, 250]));
     }
+    #[test]
+    fn streaming_indicator_animates_between_text_deltas() {
+        let mut chat = Chat::default();
+        chat.waiting = true;
+        chat.messages.push(('›', "question".into()));
+        let mut renderer = Renderer::default();
+        renderer.set_color_level(shimmer::ColorLevel::TrueColor);
+        let size = (80, 24);
+        chat.append_delta("Partial answer");
+        let first = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert!(
+            first.contains("Partial answer") && first.contains("⠋ Responding…"),
+            "{first}"
+        );
+        assert!(!first.contains("Thinking…"));
+
+        // No provider event between frames: only the indicator should repaint.
+        renderer.set_shimmer_tick(1);
+        let tick = crate::team::strip_ansi(renderer.render(&mut chat, size));
+        assert!(
+            tick.contains("⠙ Responding…") && !tick.contains("Partial answer"),
+            "{tick}"
+        );
+        renderer.set_color_level(shimmer::ColorLevel::NoColor);
+        chat.append_delta(" continues");
+        let next = crate::team::strip_ansi(renderer.render(&mut chat, (60, 18)));
+        assert!(
+            next.contains("Partial answer continues") && next.contains("Responding…"),
+            "{next}"
+        );
+        chat.finish(Err(anyhow::anyhow!("Stopped by user")));
+        assert!(!renderer.render(&mut chat, size).contains("Responding…"));
+    }
 
     #[test]
     fn thinking_row_shimmers_with_spinner_while_retry_stays_static() {
@@ -7332,12 +7353,12 @@ mod tests {
             light: false,
             accent: Some([240, 198, 116]),
         };
+        let mut chat = Chat::default();
         for (tick, glyph) in shimmer::SPINNER.into_iter().enumerate() {
             let mut row = String::new();
             draw_waiting_row(
                 &mut row,
-                None,
-                false,
+                &chat,
                 40,
                 ShimmerFrame {
                     tick: tick as u64,
@@ -7354,29 +7375,18 @@ mod tests {
         // Retry rows keep the steady ◦ glyph and MUTED text across ticks.
         let mut r0 = String::new();
         let mut r3 = String::new();
-        draw_waiting_row(
-            &mut r0,
-            Some("Retry 1/3"),
-            false,
-            40,
-            ShimmerFrame { tick: 0, style },
-        );
-        draw_waiting_row(
-            &mut r3,
-            Some("Retry 1/3"),
-            false,
-            40,
-            ShimmerFrame { tick: 3, style },
-        );
+        chat.retry = Some("Retry 1/3".into());
+        draw_waiting_row(&mut r0, &chat, 40, ShimmerFrame { tick: 0, style });
+        draw_waiting_row(&mut r3, &chat, 40, ShimmerFrame { tick: 3, style });
         assert_eq!(r0, r3);
         assert_eq!(r0, format!(" {ACCENT}◦{BASE} {MUTED}Retry 1/3{RESET}"));
 
         // NoColor keeps Thinking… plain and unstyled.
         let mut plain = String::new();
+        chat.retry = None;
         draw_waiting_row(
             &mut plain,
-            None,
-            false,
+            &chat,
             40,
             ShimmerFrame {
                 tick: 0,
@@ -7438,13 +7448,10 @@ mod tests {
         // row shimmers with the spinner like Thinking….
         let compacting = |tick| {
             let mut row = String::new();
-            draw_waiting_row(
-                &mut row,
-                Some("Retry 1/3"),
-                true,
-                40,
-                ShimmerFrame { tick, style },
-            );
+            let mut chat = Chat::default();
+            chat.retry = Some("Retry 1/3".into());
+            chat.compacting = true;
+            draw_waiting_row(&mut row, &chat, 40, ShimmerFrame { tick, style });
             row
         };
         let row0 = compacting(0);
