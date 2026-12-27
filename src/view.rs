@@ -2797,6 +2797,7 @@ pub struct Renderer {
     image_cache: images::decode::ImageCache,
     image_layer: images::ImageLayer,
     overlay_frame: Option<String>,
+    overlay_placeholders_pending: bool,
     output_frame: String,
     desired_images: Vec<images::ImagePlacement>,
     image_slices: Vec<ImageSlice>,
@@ -3105,12 +3106,12 @@ impl Renderer {
             self.size = (0, 0);
             true
         } else {
-            false
+            self.overlay_placeholders_pending
         }
     }
 
     pub fn images_busy(&self) -> bool {
-        self.image_cache.is_loading()
+        self.overlay_placeholders_pending || self.image_cache.is_loading()
     }
 
     pub fn set_color_level(&mut self, level: shimmer::ColorLevel) {
@@ -3481,6 +3482,7 @@ impl Renderer {
     }
 
     pub fn render(&mut self, chat: &mut Chat, size: (usize, usize)) -> &str {
+        let refresh_placeholders = std::mem::take(&mut self.overlay_placeholders_pending);
         if chat.image_overlay.is_some() {
             self.agents_frame = None;
             self.agent_transcript = None;
@@ -3507,9 +3509,19 @@ impl Renderer {
             }
             self.desired_images = overlay.placement.into_iter().collect();
             let force = std::mem::take(&mut self.image_force_redraw) || changed;
-            let res = self
-                .image_layer
-                .reconcile(self.graphics, &self.desired_images, force, false);
+            // tmux can paint the placeholder cells before Kitty processes the upload.
+            // Refresh just those cells once, even if no more input arrives.
+            self.overlay_placeholders_pending = force
+                && !self.desired_images.is_empty()
+                && self
+                    .graphics
+                    .is_some_and(|g| g.virtual_image_base.is_some());
+            let res = self.image_layer.reconcile(
+                self.graphics,
+                &self.desired_images,
+                force,
+                refresh_placeholders,
+            );
             self.frame = text;
             combine_text_and_graphics(&self.frame, &res.sequences, &mut self.output_frame);
             return &self.output_frame;
@@ -9658,6 +9670,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn idle_tmux_overlay_refreshes_placeholders_once_without_reuploading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.png");
+        write_solid_png(&path, 160, 80);
+        let mut chat = Chat::default();
+        let mut r = Renderer::default();
+        r.set_graphics(Some(images::TerminalGraphics {
+            protocol: images::ImageProtocol::Kitty,
+            virtual_image_base: Some(0x80_0000),
+            tmux_passthrough: true,
+            retains_image_data: true,
+        }));
+        r.set_cell_size(Some((8, 16)));
+        r.image_cache
+            .insert_for_test(path.clone(), decode_for_test(&path));
+        chat.open_image_overlay(path);
+        let size = (80, 24);
+        assert!(r.render(&mut chat, size).contains("_Ga=T,"));
+        assert!(r.images_busy());
+        assert!(r.poll_images());
+        let refresh = r.render(&mut chat, size);
+        assert!(refresh.contains('\u{10eeee}'));
+        assert!(!refresh.contains("_Ga=T,"));
+        assert!(!r.images_busy());
+        assert!(!r.poll_images());
+        assert!(r.render(&mut chat, size).is_empty());
+    }
     #[test]
     fn streaming_animation_with_composer_or_footer_updates_keeps_pasted_image() {
         let dir = tempfile::tempdir().unwrap();
