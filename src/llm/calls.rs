@@ -906,6 +906,15 @@ impl Calls {
             });
             let (name, target) = if error.is_none() && skill_cached {
                 (Some("skill_cached"), None)
+            } else if call.name == "read"
+                && error.is_none()
+                && (!result.images().is_empty() || result.content().starts_with("Image image/"))
+                && args["path"]
+                    .as_str()
+                    .is_some_and(|path| !path.chars().any(char::is_control))
+            {
+                // Keep image reads distinct in saved activity, even without a filename extension.
+                (Some("read_image"), None)
             } else {
                 (None, None)
             };
@@ -1090,6 +1099,40 @@ mod tests {
                 name: None,
                 target: None,
             }
+        );
+    }
+
+    #[test]
+    fn only_successful_image_reads_mark_the_activity_as_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        image::RgbaImage::new(8, 8)
+            .save_with_format(dir.path().join("shot"), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(dir.path().join("text.png"), "plain text").unwrap();
+        let mut calls = Calls::default();
+        for path in ["shot", "text.png", "missing.png"] {
+            calls.finished_item(&json!({"type":"function_call", "call_id":path, "name":"read", "arguments":json!({"path":path}).to_string()}));
+        }
+        let mut finished = Vec::new();
+        calls
+            .run(
+                Api::Responses,
+                &tools,
+                &mut json!({"input": []}),
+                "",
+                true,
+                |event| {
+                    if let Progress::Finished { name, error, .. } = event {
+                        finished.push((name, error.is_some()));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            finished,
+            [(Some("read_image"), false), (None, false), (None, true)]
         );
     }
 

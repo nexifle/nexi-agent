@@ -721,7 +721,7 @@ fn action_label(action: &Action) -> String {
     let name = match action.name.as_str() {
         "" => "Preparing tool",
         "exec" => "Run",
-        "read" => "Read",
+        "read" | "read_image" => "Read",
         "edit" => "Edit",
         "write" => "Write",
         "list_memory" => "List memory",

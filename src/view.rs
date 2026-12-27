@@ -2551,7 +2551,7 @@ impl History {
                         let width = history.width;
                         let arrow =
                             action.and_then(|action| history.inspector.arrow(key, action, width));
-                        activity::draw(
+                        let image_columns = activity::draw(
                             frame,
                             group,
                             pending,
@@ -2561,18 +2561,31 @@ impl History {
                             shimmer,
                         );
                         if let Some(action) = action {
+                            if let Some(columns) = image_columns
+                                && let Ok(path) =
+                                    crate::llm::tools::expand_tool_path(&chat.root, &action.target)
+                                && path.is_absolute()
+                            {
+                                links.push(LinkHit {
+                                    row,
+                                    columns: gutter + columns.start..gutter + columns.end,
+                                    target: LinkTarget::Image(path),
+                                });
+                            }
                             history.inspector.icon(frame, key, action, copy_col);
                         }
                     }
-                    _ => activity::draw(
-                        frame,
-                        group,
-                        pending,
-                        (layout, offset),
-                        history.width,
-                        None,
-                        shimmer,
-                    ),
+                    _ => {
+                        activity::draw(
+                            frame,
+                            group,
+                            pending,
+                            (layout, offset),
+                            history.width,
+                            None,
+                            shimmer,
+                        );
+                    }
                 }
             }
         } else if user {
@@ -9332,6 +9345,47 @@ mod tests {
             .unwrap()
             .read_decoded()
             .unwrap()
+    }
+
+    #[test]
+    fn read_image_path_keeps_its_full_click_target_after_resize() {
+        use crate::llm::Progress;
+        let mut chat = Chat::default();
+        chat.root = "/work/launch".into();
+        chat.waiting = true;
+        let path = "../images/a long directory/画 面 #2.png";
+        let expected = LinkTarget::Image("/work/images/a long directory/画 面 #2.png".into());
+        let mut renderer = Renderer::default();
+        for (target, name) in [("plain.png", None), (path, Some("read_image"))] {
+            chat.progress(Progress::Started {
+                name: "read".into(),
+                target: target.into(),
+                edit_ops: None,
+            });
+            renderer.render(&mut chat, (90, 24));
+            assert!(renderer.links.is_empty());
+            chat.progress(Progress::Finished {
+                error: None,
+                name,
+                target: None,
+            });
+        }
+        for cols in [90, 28, 96] {
+            renderer.render(&mut chat, (cols, 24));
+            assert_eq!(renderer.links.len(), 1);
+            let hit = &renderer.links[0];
+            let start = renderer.viewport.gutter + TEXT_COL + "Read ".width();
+            let shown = compact(path, renderer.history.width - "Read ".width());
+            assert!(renderer.frame.contains(&format!("\x1b[4m{shown}")));
+            assert_eq!(hit.columns, start..start + shown.width());
+            assert_eq!(renderer.link_at(start - 1, hit.row), None);
+            assert_eq!(renderer.link_at(hit.columns.end, hit.row), None);
+            for code in [0, 16] {
+                chat.input(format!("\x1b[<{code};{start};{}M", hit.row + 1).as_bytes());
+                let (col, row) = chat.link_click.take().unwrap();
+                assert_eq!(renderer.link_at(col, row), Some(&expected));
+            }
+        }
     }
 
     #[test]

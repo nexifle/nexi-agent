@@ -124,7 +124,8 @@ pub(super) fn draw(
     width: usize,
     arrow: Option<&str>,
     shimmer: shimmer::ShimmerFrame,
-) {
+) -> Option<Range<usize>> {
+    let mut image_columns = None;
     use ActionState::*;
     let count = group.actions.len() + pending.len();
     let running = group.running() || !pending.is_empty();
@@ -160,7 +161,7 @@ pub(super) fn draw(
                 let mut counts = [0usize; 5];
                 for action in &group.actions {
                     let category = match action.name.as_str() {
-                        "read" | "read_memory" => 0,
+                        "read" | "read_image" | "read_memory" => 0,
                         "exec" => 1,
                         "write" | "write_memory" => 2,
                         "edit" | "edit_memory" => 3,
@@ -278,7 +279,12 @@ pub(super) fn draw(
             }
             if remaining > 0 && !target.is_empty() {
                 frame.push(' ');
-                if target.width() <= remaining {
+                if action.name == "read_image" && action.state == Succeeded {
+                    let shown = compact(target, remaining);
+                    let start = TEXT_COL + width - remaining;
+                    image_columns = Some(start..start + shown.width());
+                    write!(frame, "\x1b[4m{shown}").unwrap();
+                } else if target.width() <= remaining {
                     frame.push_str(target)
                 } else if action.name == "exec" {
                     frame.push_str(prefix(target, remaining - 1));
@@ -290,6 +296,7 @@ pub(super) fn draw(
             frame.push_str(RESET);
         }
     }
+    image_columns
 }
 
 /// Successful rows that still carry a status the user needs to see while the
@@ -301,7 +308,7 @@ fn stays_visible(action: &Action) -> bool {
 
 pub(super) fn action_label(action: &Action) -> &str {
     let (active, done) = match action.name.as_str() {
-        "read" => ("Reading", "Read"),
+        "read" | "read_image" => ("Reading", "Read"),
         "read_result" => ("Paging result", "Paged result"),
         "exec" => ("Running", "Ran"),
         "command_output" => ("Reading output", "Read output"),

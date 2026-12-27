@@ -1636,19 +1636,23 @@ fn resolve_under(base: &Path, relative: &Path) -> io::Result<PathBuf> {
 #[derive(Clone)]
 struct Workspace(PathBuf);
 
+pub(crate) fn expand_tool_path(root: &Path, raw: &str) -> io::Result<PathBuf> {
+    let path = Path::new(raw);
+    let (mut base, mut rest) = if let Ok(rest) = path.strip_prefix("~") {
+        (std::env::home_dir().ok_or(io::ErrorKind::NotFound)?, rest)
+    } else {
+        (root.to_owned(), path)
+    };
+    while let Ok(tail) = rest.strip_prefix("..") {
+        base.pop();
+        rest = tail;
+    }
+    Ok(base.join(rest))
+}
+
 impl Workspace {
     fn expand(&self, raw: &str) -> io::Result<PathBuf> {
-        let path = Path::new(raw);
-        let (mut base, mut rest) = if let Ok(rest) = path.strip_prefix("~") {
-            (std::env::home_dir().ok_or(io::ErrorKind::NotFound)?, rest)
-        } else {
-            (self.0.clone(), path)
-        };
-        while let Ok(tail) = rest.strip_prefix("..") {
-            base.pop();
-            rest = tail;
-        }
-        let path = base.join(rest);
+        let path = expand_tool_path(&self.0, raw)?;
         // Preserve directory-only syntax instead of silently targeting a file.
         if (raw.ends_with('/') || raw.ends_with("/.")) && !path.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
