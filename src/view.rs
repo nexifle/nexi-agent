@@ -2024,17 +2024,6 @@ impl Viewport {
         (frame, links, image_slices): (&mut String, &mut Vec<LinkHit>, &mut Vec<ImageSlice>),
         (shimmer, selection): (shimmer::ShimmerFrame, Option<&selection::Selection>),
     ) {
-        if self.only_animated_changed(previous) {
-            self.draw_animated_rows(
-                cols,
-                history,
-                chat,
-                frame,
-                shimmer,
-                previous.pending_epoch != self.pending_epoch,
-            );
-            return;
-        }
         let surface = history.surface.as_deref().unwrap_or(BASE);
         let Self {
             top,
@@ -4163,7 +4152,19 @@ impl Renderer {
         }
         // Draft rows are always redrawn. History links move with retained scroll rows.
         self.links.retain(|link| link.row < self.viewport.height);
-        if resized || self.viewport != viewport {
+        // A footer or composer change can bypass the animation fast path above.
+        // Repainting only animated rows leaves existing image placements intact.
+        if !resized && viewport.only_animated_changed(self.viewport) {
+            viewport.draw_animated_rows(
+                cols,
+                &self.history,
+                chat,
+                frame,
+                shimmer,
+                self.viewport.pending_epoch != viewport.pending_epoch,
+            );
+            self.viewport = viewport;
+        } else if resized || self.viewport != viewport {
             *viewport_repainted = true;
             let previous = if resized {
                 Viewport::default()
@@ -9655,6 +9656,57 @@ mod tests {
             restored.contains("\x1b_Ga=T,"),
             "expected inline Kitty image restored after closing overlay"
         );
+    }
+
+    #[test]
+    fn streaming_animation_with_composer_or_footer_updates_keeps_pasted_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        write_solid_png(&path, 160, 80);
+        let mut chat = Chat::default();
+        chat.workspace = Some(crate::chat::workspace::Workspace::new(
+            dir.path().to_owned(),
+        ));
+        chat.attach_image(1, path.clone());
+        chat.input(b"\r");
+        chat.waiting = true;
+        chat.progress(crate::llm::Progress::Started {
+            name: "exec".into(),
+            target: "pwd".into(),
+            edit_ops: None,
+        });
+        let mut renderer = Renderer::default();
+        renderer.set_color_level(shimmer::ColorLevel::TrueColor);
+        renderer.set_graphics(Some(images::TerminalGraphics {
+            protocol: images::ImageProtocol::Kitty,
+            virtual_image_base: None,
+            tmux_passthrough: false,
+            retains_image_data: true,
+        }));
+        renderer.set_cell_size(Some((8, 16)));
+        renderer
+            .image_cache
+            .insert_for_test(path.clone(), decode_for_test(&path));
+        let size = (150, 36);
+        renderer.render(&mut chat, size);
+        let initial = renderer.desired_images.clone();
+        assert_eq!(initial.len(), 1);
+        for tick in 1..=3 {
+            renderer.set_shimmer_tick(tick);
+            match tick {
+                1 => chat.status = Some("updated model".into()),
+                2 => {
+                    chat.input(b"steer");
+                }
+                _ => {}
+            }
+            let frame = renderer.render(&mut chat, size);
+            assert!(
+                !frame.contains("\x1b_G"),
+                "unexpected graphics update at tick {tick}"
+            );
+            assert!(renderer.desired_images == initial);
+        }
     }
 
     #[test]
