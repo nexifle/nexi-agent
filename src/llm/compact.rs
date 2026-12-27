@@ -931,16 +931,19 @@ mod tests {
         let provider: Provider = serde_json::from_value(json!({
             "api":"chat-completions", "models":["test"],
             "base_url":format!("http://{}/v1", server.server_addr()),
-            "settings":{"test":{"context_window":100000,"max_input_tokens":5000}}
+            "settings":{"test":{"context_window":100000}}
         }))
         .unwrap();
         let config: Config = toml::from_str("model_auto_compact_threshold_percent = 95").unwrap();
-        let client = Llm::new(&provider, "test")
-            .unwrap()
-            .with_compaction(&config);
         let worker = std::thread::spawn(move || {
             let dir = tempfile::tempdir().unwrap();
             let tools = Tools::new(dir.path()).unwrap();
+            // Allow the handoff but not the optional 2,400-token message, independent of schema size.
+            let mut client = Llm::new(&provider, "test").unwrap();
+            let prefix =
+                tokens::measure_value(&client.prepare_request(&tools).unwrap().body).text_tokens;
+            client.settings.max_input_tokens = std::num::NonZeroU64::new(prefix + 1_024);
+            let client = client.with_compaction(&config);
             tools
                 .context
                 .borrow_mut()

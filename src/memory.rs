@@ -150,26 +150,13 @@ impl Memory {
         }
     }
 
-    fn write_atomic(&self, path: &Path, content: &str) -> io::Result<Metadata> {
+    fn write_atomic(&self, path: &Path, content: &str) -> io::Result<File> {
         let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
         temp.write_all(content.as_bytes())?;
         temp.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
         temp.as_file().flush()?;
-        let saved = temp.persist(path).map_err(|err| err.error)?;
-        saved.metadata()
-    }
-
-    /// Reads the current content of a valid memory file for pre-edit unified
-    /// diff generation.
-    pub fn read_for_diff(&self, raw: &str) -> Option<(String, PathBuf, String)> {
-        let (name, path) = self.resolve_path(raw).ok()?;
-        let meta = path.symlink_metadata().ok()?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_READ_SNAPSHOT_BYTES {
-            return None;
-        }
-        let content = fs::read_to_string(&path).ok()?;
-        Some((name, path, content))
+        temp.persist(path).map_err(|err| err.error)
     }
 
     /// Deletes a topic memory file. `MEMORY.md` cannot be deleted (clear or
@@ -615,10 +602,15 @@ impl EditSink for Memory {
         if current.version != *expected || current.bytes != before.as_bytes() {
             return Err(ApplyError::ConcurrentChange);
         }
-        let meta = self
+        let saved = self
             .write_atomic(&file, after)
             .map_err(|_| ApplyError::Io)?;
-        Ok(version(&file, &meta))
+        // The rename committed. A metadata failure must not look like a
+        // failed write; force the SDK's committed_unverified path instead.
+        Ok(match saved.metadata() {
+            Ok(meta) => version(&file, &meta),
+            Err(_) => FileVersion::new(file.to_string_lossy(), "unverified"),
+        })
     }
 }
 

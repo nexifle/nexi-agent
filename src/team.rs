@@ -2909,13 +2909,14 @@ mod tests {
     fn main_and_child_page_archived_rounds_on_both_protocols() {
         for chat in [true, false] {
             for child in [true, false] {
-                // Keep the window tight enough to archive the 35 KB read while leaving
-                // room for the 900-byte context_recall page and the tool schemas
-                // without triggering a second 75% auto-compaction.
-                let f = Fixture::configured(
-                    chat,
-                    json!({"context_window":8000,"default_output_tokens":1000}),
-                );
+                // Allow a checkpoint and the 900-byte recall page, but not the 35 KB read.
+                const HEADROOM: u64 = 1_500;
+                let f = Fixture::configured(chat, json!({"default_output_tokens":1000}));
+                let mut probe = Tools::new(f._dir.path()).unwrap();
+                probe.member = Some(f.team.root());
+                let client = f.team.0.state.lock().unwrap().client.clone();
+                f.team
+                    .configure(client.with_compaction_headroom(&probe, HEADROOM));
                 let key = if chat { "messages" } else { "input" };
                 let task = "Keep the public API unchanged";
                 std::fs::write(
@@ -2946,7 +2947,9 @@ mod tests {
                             .text
                     }))
                 };
-                f.calls(f.receive(task), &[("read", json!({"path":"large"}))]);
+                let (request, initial) = f.capture(task);
+                let request_limit = initial.to_string().len() + HEADROOM as usize * 4;
+                f.calls(request, &[("read", json!({"path":"large"}))]);
                 if !chat {
                     // A Responses provider can reject the remote trigger. The local
                     // handoff must still receive the original projected history.
@@ -2990,7 +2993,7 @@ mod tests {
                 );
                 assert!(!body.to_string().contains("private observation line"));
                 assert!(
-                    body.to_string().len() <= 24_000,
+                    body.to_string().len() <= request_limit,
                     "request is {} bytes",
                     body.to_string().len()
                 );
@@ -3007,7 +3010,7 @@ mod tests {
                 );
                 assert!(body[key].to_string().contains(task));
                 assert!(
-                    body.to_string().len() <= 24_000,
+                    body.to_string().len() <= request_limit,
                     "request is {} bytes",
                     body.to_string().len()
                 );

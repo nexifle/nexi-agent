@@ -1,4 +1,6 @@
 //! Local capabilities shared by one conversation.
+#[path = "edit.rs"]
+mod edit;
 #[path = "shell.rs"]
 mod shell;
 
@@ -304,6 +306,7 @@ pub struct Tools {
     pub(crate) root: PathBuf,
     pub(crate) member: Option<crate::team::Member>,
     tools: Vec<Box<dyn Tool>>,
+    edit_spec: ToolSpec,
     session: EditSession,
     command_specs: [ToolSpec; 4],
     pub(crate) commands: crate::commands::Registry,
@@ -376,14 +379,14 @@ impl Tool for AliasedTool {
 struct MemoryTools {
     read: Box<dyn Tool>,
     write: Box<dyn Tool>,
-    edit: Box<dyn Tool>,
+    edit_spec: ToolSpec,
     list_spec: ToolSpec,
     delete_spec: ToolSpec,
 }
 
 const READ_MEMORY_DESCRIPTION: &str = "Read a persistent project memory file (MEMORY.md or lowercase <topic>.md) from the project memory directory. Returns line numbers and a rev for edit_memory.";
 const WRITE_MEMORY_DESCRIPTION: &str = "Create or fully replace a persistent project memory file (MEMORY.md or lowercase <topic>.md). MEMORY.md is capped at 8192 bytes; topic files at 32768 bytes (max 64 files). Optional YAML frontmatter may include description and tags. Use edit_memory for partial updates.";
-const EDIT_MEMORY_DESCRIPTION: &str = "Edit an existing persistent project memory file atomically. Read first with read_memory and use its Revision as rev. Same operations and line-number rules as edit. MEMORY.md is capped at 8192 bytes; topic files at 32768 bytes.";
+const EDIT_MEMORY_DESCRIPTION: &str = "Use read_memory for the Revision. Only MEMORY.md (8192 bytes) or a lowercase <topic>.md (32768 bytes) in project memory is eligible.";
 
 impl MemoryTools {
     fn build(
@@ -408,14 +411,12 @@ impl MemoryTools {
         let edit_inner = EditTool::new(memory, session.clone())?;
         let edit_spec = ToolSpec::new(
             "edit_memory",
-            EDIT_MEMORY_DESCRIPTION,
+            format!(
+                "{EDIT_MEMORY_DESCRIPTION}\n{}",
+                edit_inner.spec().description()
+            ),
             edit_inner.spec().input_schema().clone(),
         )?;
-        let edit = AliasedTool {
-            inner: edit_inner.boxed(),
-            spec: edit_spec,
-        }
-        .boxed();
         let list_spec = ToolSpec::new(
             "list_memory",
             "List all persistent project memory files with size, modified date, optional tags, and short description.",
@@ -444,7 +445,7 @@ impl MemoryTools {
         Ok(Self {
             read,
             write,
-            edit,
+            edit_spec,
             list_spec,
             delete_spec,
         })
@@ -498,11 +499,11 @@ impl Tools {
         let tools = vec![
             Self::read_tool(&root, &session, &read_limits)?,
             WriteTool::new(WriteConfig::new(), host.clone()).boxed(),
-            EditTool::new(host, session.clone())?.boxed(),
         ];
         Ok(Self {
             root,
             tools,
+            edit_spec: EditTool::new(host, session.clone())?.spec().clone(),
             session,
             command_specs: shell::specs()?,
             result_spec: super::results::spec()?,
@@ -610,7 +611,7 @@ impl Tools {
             );
         }
         text.push_str(concat!(
-            "- Use read before the first edit per file (exec gives no rev). Reuse each successful edit's non-null rev. Batch related, non-conflicting edits. Reread only for context, uncertain lines, conflicts or invalid/missing rev.\n",
+            "- Use read before the first edit per file (exec gives no rev). Keep coordinates paired with their original rev. Batch related, non-conflicting edits unless separate steps are requested. Follow `next` on errors; verify committed_unverified by reading, never by resending.\n",
             "- Use the smallest suitable edit. Prefer compose with refs over regenerating unchanged blocks in replace.\n",
             "- Continue until verified, blocked or interrupted. State assumptions and look up facts yourself.\n",
             "- Diagnose failures before retrying. Check for effects before repeating a call.\n",
@@ -834,6 +835,7 @@ impl Tools {
         self.tools
             .iter()
             .map(|tool| tool.spec())
+            .chain(std::iter::once(&self.edit_spec))
             .chain(&self.command_specs)
             .chain(std::iter::once(&self.result_spec))
     }
@@ -851,7 +853,7 @@ impl Tools {
                 &memory_tools.list_spec,
                 memory_tools.read.spec(),
                 memory_tools.write.spec(),
-                memory_tools.edit.spec(),
+                &memory_tools.edit_spec,
                 &memory_tools.delete_spec,
             ]
         } else {
@@ -1173,23 +1175,10 @@ impl Tools {
     pub(crate) fn call(&self, id: &str, name: &str, args: &str) -> ToolOutput {
         self.execute(id, name, args, 0).output
     }
-    /// Snapshot one edit target small enough to diff after the edit.
-    fn edit_source(&self, input: &serde_json::Value) -> Option<EditSource> {
-        let path = input.get("path")?.as_str()?;
-        let file = Workspace(self.root.clone()).resolve(path).ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > MAX_EDIT_SOURCE_BYTES {
-            return None;
-        }
-        let content = fs::read_to_string(&file).ok()?;
-        Some(EditSource {
-            path: path.to_owned(),
-            file,
-            content,
-        })
-    }
-
     fn workspace_call(&self, id: &str, name: &str, input: serde_json::Value) -> Executed {
+        if name == "edit" {
+            return edit::run(Workspace(self.root.clone()), &self.session, id, input);
+        }
         if name == "read"
             && let Some(source) = Self::prepare_read(&self.root, &input)
         {
@@ -1215,12 +1204,8 @@ impl Tools {
                 attempted: false,
             };
         };
-        // The chat builds its own small diff from the pre-edit text, so the
-        // model's request stays untouched and a huge file still shows hunks.
-        let source = (name == "edit").then(|| self.edit_source(&input)).flatten();
         let output = futures_executor::block_on(tool.call(&CallContext::with_call_id(id), input))
             .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()));
-        let edit_diff = source.and_then(EditSource::unified);
         // Only `read` returns images, so only its output needs the attach check.
         Executed {
             output: if name == "read" {
@@ -1229,7 +1214,7 @@ impl Tools {
                 output
             },
             exit: None,
-            edit_diff,
+            edit_diff: None,
             attempted: false,
         }
     }
@@ -1320,22 +1305,8 @@ impl Tools {
             }
             "edit_memory" => {
                 let is_summary = target_is_summary(&input);
-                let diff_source = input
-                    .get("path")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|path| memory.read_for_diff(path))
-                    .map(|(path, file, content)| EditSource {
-                        path,
-                        file,
-                        content,
-                    });
-                let mut output = futures_executor::block_on(
-                    memory_tools
-                        .edit
-                        .call(&CallContext::with_call_id(id), input),
-                )
-                .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()));
-                let edit_diff = diff_source.and_then(EditSource::unified);
+                let mut executed = edit::run(memory.clone(), &self.memory_session, id, input);
+                let output = &mut executed.output;
                 if !output.is_error() && is_summary {
                     *self.memory_seen.borrow_mut() = Some(memory.initial_block());
                     if let Some(bytes) = memory.summary_bytes()
@@ -1350,15 +1321,10 @@ impl Tools {
                                 crate::memory::MAX_SUMMARY_BYTES
                             )),
                         );
-                        output = ToolOutput::text(parsed.to_string());
+                        *output = ToolOutput::text(parsed.to_string());
                     }
                 }
-                Executed {
-                    output,
-                    exit: None,
-                    edit_diff,
-                    attempted: false,
-                }
+                executed
             }
             _ => Executed::error("Unknown tool"),
         }
@@ -1493,14 +1459,7 @@ impl Tools {
 }
 
 /// Replaces a `read` result that carries an image the model must not receive.
-///
-/// Targets above the edit tool's own file limit are not re-read for a diff.
-const MAX_EDIT_SOURCE_BYTES: u64 = 16 << 20;
-
-/// Pre-edit text of one edit target, used to build the chat's own diff.
-/// step as text and no image bytes leave the workspace. `ToolOutput` cannot
-/// drop one image, so any refusal turns the whole result into text. The `read`
-/// tool returns at most one image per call, so nothing else is lost.
+/// A refusal replaces the entire result; `read` returns at most one image.
 fn check_read_images(output: ToolOutput) -> ToolOutput {
     let refused: Vec<String> = output
         .images()
@@ -1511,22 +1470,6 @@ fn check_read_images(output: ToolOutput) -> ToolOutput {
         return output;
     }
     ToolOutput::text(refused.join("\n"))
-}
-
-/// Pre-edit text of one edit target, used to build the chat's own diff.
-struct EditSource {
-    path: String,
-    file: PathBuf,
-    content: String,
-}
-
-impl EditSource {
-    /// Unified diff against the text the edit just wrote, or `None` when the
-    /// file is unchanged (a refused or no-op edit).
-    fn unified(self) -> Option<String> {
-        let new = fs::read_to_string(&self.file).ok()?;
-        super::diff::unified(&self.path, &self.content, &new)
-    }
 }
 
 fn executed_from_outcome(outcome: Outcome) -> Executed {
@@ -1586,7 +1529,7 @@ pub(super) struct Executed {
     pub(super) output: ToolOutput,
     pub(super) exit: Option<i32>,
     pub(super) edit_diff: Option<String>,
-    /// True when a remote execution may have reached its peer.
+    /// A remote call may have reached its peer, or an edit committed (even if unverified).
     pub(super) attempted: bool,
 }
 
@@ -1752,7 +1695,7 @@ impl Workspace {
                     .metadata()
                     .is_ok_and(|m| m.len() == content.len() as u64));
         if possibly_unchanged
-            && let Ok(Snapshot(current, bytes)) = snapshot(&file)
+            && let Ok(Snapshot(current, bytes)) = snapshot(&file, true)
             && bytes == content.as_bytes()
             && expected.is_none_or(|(version, _)| *version == current)
         {
@@ -1762,13 +1705,13 @@ impl Workspace {
         temp.write_all(content.as_bytes())
             .map_err(|_| ApplyError::Io)?;
         if let Some((version, before)) = expected {
-            let snapshot = snapshot(&file).map_err(|_| ApplyError::ConcurrentChange)?;
+            let snapshot = snapshot(&file, true).map_err(|_| ApplyError::ConcurrentChange)?;
             if snapshot.0 != *version || snapshot.1 != before.as_bytes() {
                 return Err(ApplyError::ConcurrentChange);
             }
         }
         if file.try_exists().map_err(|_| ApplyError::Io)? {
-            let old = file.metadata().map_err(|_| ApplyError::Io)?;
+            let old = file.symlink_metadata().map_err(|_| ApplyError::Io)?;
             let new = temp.as_file().metadata().map_err(|_| ApplyError::Io)?;
             if !old.is_file()
                 || old.nlink() != 1
@@ -1808,16 +1751,16 @@ fn version(path: &Path, m: &Metadata) -> FileVersion {
 }
 
 struct Snapshot(FileVersion, Vec<u8>);
-fn snapshot(file: &Path) -> io::Result<Snapshot> {
+fn snapshot(file: &Path, editable: bool) -> io::Result<Snapshot> {
     use rustix::fs::{Mode, OFlags, open};
     // Avoid blocking on FIFOs, including when a link changes during lookup.
-    let handle = File::from(open(
-        file,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
-        Mode::empty(),
-    )?);
+    let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    if editable {
+        flags |= OFlags::NOFOLLOW;
+    }
+    let handle = File::from(open(file, flags, Mode::empty())?);
     let metadata = handle.metadata()?;
-    if !metadata.is_file() {
+    if !metadata.is_file() || (editable && metadata.nlink() != 1) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     const LIMIT: u64 = 32 * 1024 * 1024;
@@ -1848,7 +1791,12 @@ impl FileBody for Snapshot {
 #[async_trait]
 impl ReadSource for Workspace {
     async fn lookup(&self, path: &str) -> Result<ReadNode, SourceFailure> {
-        self.read_file(path).0
+        // Never fall back to an unrestricted read in an edit session. Only
+        // prepare_read can serve those paths, without registering a revision.
+        match self.resolve(path) {
+            Ok(file) => lookup_file(&file, true),
+            Err(_) => Ok(ReadNode::OutsideWorkspace),
+        }
     }
 }
 
@@ -1856,19 +1804,19 @@ impl Workspace {
     fn read_file(&self, path: &str) -> (Result<ReadNode, SourceFailure>, bool) {
         // Keep the normalized path for edit revisions. All other paths are read-only.
         match self.resolve(path) {
-            Ok(file) => (lookup_file(&file), false),
-            Err(_) => (lookup_file(&self.0.join(path)), true),
+            Ok(file) => (lookup_file(&file, true), false),
+            Err(_) => (lookup_file(&self.0.join(path), false), true),
         }
     }
 }
 
-fn lookup_file(file: &Path) -> Result<ReadNode, SourceFailure> {
+fn lookup_file(file: &Path, editable: bool) -> Result<ReadNode, SourceFailure> {
     match file.metadata() {
         Ok(meta) if meta.is_dir() => return Ok(ReadNode::Directory),
         Ok(meta) if !meta.is_file() => return Ok(ReadNode::Forbidden),
         _ => {}
     }
-    match snapshot(file) {
+    match snapshot(file, editable) {
         Ok(body) => Ok(ReadNode::File(FileMeta::new(body.1.len() as u64, body))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ReadNode::Absent),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(ReadNode::Forbidden),
@@ -2070,7 +2018,8 @@ mod tests {
             .unwrap();
         assert!(work < safety && safety < communication && communication < workspace);
         assert!(base.contains("Use read before the first edit per file"));
-        assert!(base.contains("Reuse each successful edit's non-null rev"));
+        assert!(base.contains("Keep coordinates paired with their original rev"));
+        assert!(base.contains("verify committed_unverified by reading"));
         assert!(base.contains("Prefer compose with refs"));
         assert!(base.contains("Batch related, non-conflicting edits"));
         assert!(base.contains("Confirm first when a step is destructive"));

@@ -568,6 +568,15 @@ impl Llm {
         self.max_retries
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_compaction_headroom(mut self, tools: &Tools, headroom: u64) -> Self {
+        // Place the default 75% threshold relative to the actual mandatory request.
+        let prefix = tokens::measure_value(&self.prepare_request(tools).unwrap().body).text_tokens;
+        self.settings.context_window =
+            std::num::NonZeroU64::new(((prefix + headroom) * 4).div_ceil(3));
+        self.with_compaction(&Config::default())
+    }
+
     fn request(&self, tools: &Tools) -> Result<Value> {
         let input = vec![self.api.user_message(&tools.initial_context()?, &[])];
         let mut body = json!({"model":self.model});
@@ -5565,7 +5574,7 @@ mod mcp_tests {
             headers: std::collections::BTreeMap::new(),
             settings: std::collections::BTreeMap::new(),
         };
-        let mut provider_b = Provider {
+        let provider_b = Provider {
             name: None,
             api: Api::ChatCompletions,
             base_url: format!("http://{}/v1", server_b.server_addr()),
@@ -5575,16 +5584,11 @@ mod mcp_tests {
             headers: std::collections::BTreeMap::new(),
             settings: std::collections::BTreeMap::new(),
         };
-        provider_b
-            .settings
-            .entry("model-b".into())
-            .or_default()
-            .context_window = std::num::NonZeroU64::new(6_000);
 
         let dir = tempfile::tempdir().unwrap();
         let tools = Tools::new(dir.path()).unwrap();
         let pending = tools.pending_client.clone();
-        // Seed enough prior context so the shrunk 6K window triggers compaction.
+        // Seed enough prior context so the smaller window triggers compaction.
         tools
             .context
             .borrow_mut()
@@ -5603,7 +5607,9 @@ mod mcp_tests {
             .unwrap();
 
         let client_a = Llm::new(&provider_a, "model-a").unwrap();
-        let client_b = Llm::new(&provider_b, "model-b").unwrap();
+        let client_b = Llm::new(&provider_b, "model-b")
+            .unwrap()
+            .with_compaction_headroom(&tools, 1_024);
 
         let worker = std::thread::spawn(move || {
             let mut active = client_a;

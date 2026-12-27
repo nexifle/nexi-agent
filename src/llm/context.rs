@@ -163,13 +163,13 @@ impl Observation {
         // Opaque shell commands and any remote execution can mutate arbitrary
         // state, so they advance the shared revision even on failure or with an
         // unknown outcome. A locally denied MCP call changed nothing.
-        let revision = if mcp {
-            if attempted {
-                tools.revision().fetch_add(1, Ordering::SeqCst) + 1
-            } else {
-                before
-            }
-        } else if (matches!(name, "edit" | "write") && !failed) || kind == "exec" {
+        // A committed_unverified edit also invalidates prior checks even
+        // though the SDK marks its result as an error requiring a fresh read.
+        let revision = if (mcp && attempted)
+            || (name == "edit" && (attempted || !failed))
+            || (name == "write" && !failed)
+            || kind == "exec"
+        {
             tools.revision().fetch_add(1, Ordering::SeqCst) + 1
         } else {
             before
@@ -3694,6 +3694,18 @@ mod tests {
         assert_eq!(test["revision"], 0);
         assert_eq!(test["exit"], 0);
         assert_eq!(tools.revision().load(Ordering::SeqCst), 1);
+        let unverified = Observation::capture(
+            &tools,
+            "edit",
+            &json!({"path":"engine.rs"}),
+            true,
+            None,
+            1,
+            "id",
+            true,
+        );
+        assert!(unverified.failed);
+        assert_eq!(unverified.revision, 2);
     }
 
     #[test]

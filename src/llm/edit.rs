@@ -1,0 +1,349 @@
+//! One SDK invocation, including its authorization and private UI side channel.
+use super::Executed;
+use rust_agent_tool::{
+    ApplyError, CallContext, EditSession, EditSink, EditTool, FileVersion, ReadNode, ReadSource,
+    SourceFailure, Tool, ToolOutput, async_trait,
+};
+use serde_json::Value;
+use std::sync::{Arc, Mutex, OnceLock};
+
+struct Commit {
+    path: String,
+    before: String,
+    after: String,
+}
+
+/// Constructed only after tool/role checks. Both backends restrict lookup to
+/// editable paths. The SDK calls the grants synchronously on the exact snapshot
+/// loaded for search or read back for preview (the original for a no-op).
+struct EditHost<H> {
+    inner: H,
+    snapshot: Mutex<Option<(String, FileVersion)>>,
+    commit: Arc<OnceLock<Commit>>,
+}
+
+impl<H> EditHost<H> {
+    fn authorized(&self, path: &str, version: &FileVersion) -> bool {
+        self.snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(p, v)| p == path && v == version)
+    }
+}
+
+#[async_trait]
+impl<H: ReadSource> ReadSource for EditHost<H> {
+    async fn lookup(&self, path: &str) -> Result<ReadNode, SourceFailure> {
+        let result = self.inner.lookup(path).await;
+        *self.snapshot.lock().unwrap() = match &result {
+            Ok(ReadNode::File(file)) => file.body.version().map(|v| (path.to_owned(), v)),
+            _ => None,
+        };
+        result
+    }
+}
+
+#[async_trait]
+impl<H: EditSink> EditSink for EditHost<H> {
+    fn allow_global_search(&self, path: &str, version: &FileVersion) -> bool {
+        self.authorized(path, version)
+    }
+
+    fn allow_preview(&self, path: &str, version: &FileVersion) -> bool {
+        self.authorized(path, version)
+    }
+
+    async fn compare_and_swap(
+        &self,
+        path: &str,
+        expected: &FileVersion,
+        before: &str,
+        after: &str,
+    ) -> Result<FileVersion, ApplyError> {
+        let version = self
+            .inner
+            .compare_and_swap(path, expected, before, after)
+            .await?;
+        self.snapshot.lock().unwrap().take();
+        // The SDK performs one CAS, with both inputs bounded by max_file_bytes.
+        // Do not compute the diff under the session lock or read the path again.
+        self.commit.get_or_init(|| Commit {
+            path: path.to_owned(),
+            before: before.to_owned(),
+            after: after.to_owned(),
+        });
+        Ok(version)
+    }
+}
+
+pub(super) fn run<H: ReadSource + EditSink + 'static>(
+    inner: H,
+    session: &EditSession,
+    id: &str,
+    input: Value,
+) -> Executed {
+    // Provider call IDs and paths may repeat. Only this invocation can populate
+    // its slot, and the SDK must verify the commit before any bytes are shown.
+    let commit = Arc::new(OnceLock::new());
+    let host = EditHost {
+        inner,
+        snapshot: Mutex::default(),
+        commit: commit.clone(),
+    };
+    let output = EditTool::new(host, session.clone())
+        .and_then(|tool| {
+            futures_executor::block_on(tool.call(&CallContext::with_call_id(id), input))
+        })
+        .unwrap_or_else(|e| ToolOutput::error_text(e.to_string()));
+    Executed {
+        edit_diff: commit.get().and_then(|c| c.ui_diff(&output)),
+        attempted: commit.get().is_some(),
+        output,
+        exit: None,
+    }
+}
+
+impl Commit {
+    fn ui_diff(&self, output: &ToolOutput) -> Option<String> {
+        if output.is_error() {
+            return None;
+        }
+        let result: Value = serde_json::from_str(output.content()).ok()?;
+        if result["status"] != "ok"
+            || result["rev"].as_str()?.is_empty()
+            || result["changed"].as_u64()? == 0
+            || result.get("noop").is_some_and(|v| v != false)
+        {
+            return None;
+        }
+        result["diff"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(crate::llm::diff::for_display)
+            .or_else(|| crate::llm::diff::unified(&self.path, &self.before, &self.after))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Tools, Workspace};
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    fn revision(tools: &Tools, tool: &str, path: &str) -> String {
+        let read = tools.call("read", tool, &json!({"path":path}).to_string());
+        read.content()
+            .lines()
+            .find_map(|line| line.strip_prefix("Revision: "))
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn workspace_and_memory_share_the_sdk_contract_but_not_revisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut tools = Tools::new(temp.path()).unwrap();
+        let memory = crate::memory::Memory::new(temp.path().join("project"), tools.root.clone());
+        tools.attach_memory(memory.clone()).unwrap();
+        let path = "notes.md";
+        for write in ["write", "write_memory"] {
+            let written = tools.call(
+                "w",
+                write,
+                &json!({"path":path,"content":"one\ntwo\nthree\n"}).to_string(),
+            );
+            assert!(!written.is_error(), "{}", written.content());
+        }
+        let workspace_rev = revision(&tools, "read", path);
+        let memory_rev = revision(&tools, "read_memory", path);
+        for (tool, root, rev, foreign) in [
+            ("edit", tools.root.as_path(), &workspace_rev, &memory_rev),
+            ("edit_memory", memory.dir(), &memory_rev, &workspace_rev),
+        ] {
+            let call = |args: Value, success: bool, changed: bool| {
+                let result = tools.execute("same-id", tool, &args.to_string(), 0);
+                let body: Value = serde_json::from_str(result.output.content()).unwrap();
+                assert_eq!(!result.output.is_error(), success, "{body}");
+                assert_eq!(result.edit_diff.is_some(), changed, "{body}");
+                body
+            };
+            let mut args = json!({"path":path,"rev":foreign,"feedback":"preview", "edits":[{"op":"substitute","from":"two","to":"TWO"}]});
+            let stale = call(args.clone(), false, false);
+            assert_eq!(stale["next"], "read_file");
+            assert!(stale.get("preview").is_none());
+            args["rev"] = json!(rev);
+            let preview = call(args, true, true);
+            assert_eq!(preview["preview"][0]["text"], "one\nTWO\nthree\n");
+            assert!(preview.get("diff").is_none());
+            let moved = call(
+                json!({"path":path,"rev":preview["rev"],"feedback":"minimal", "edits":[{"op":"move","source":[1,1],"after":3}]}),
+                true,
+                true,
+            );
+            assert!(moved.get("changes").is_none() && moved.get("diff").is_none());
+            let mut args = json!({
+                "path": path, "rev": moved["rev"], "feedback": "diff", "newline": "lf", "rebase": false,
+                "edits": [{
+                    "op": "compose", "range": [1, 2], "join": "lines",
+                    "guard": {"first":"wrong", "last":"three", "contains":"TWO"},
+                    "parts": [{"text":"{"}, {"ref":[1,2],"indent":2}, {"text":"}"}]
+                }]
+            });
+            let rejected = call(args.clone(), false, false);
+            assert_eq!(rejected["code"], "AGT_EDIT_GUARD_MISMATCH");
+            assert_eq!(rejected["next"], "read_target");
+            assert_eq!(rejected["edit_index"], 0);
+            args["edits"][0]["guard"]["first"] = json!("TWO");
+            let composed = call(args, true, true);
+            assert!(composed["diff"].as_str().unwrap().contains("+  TWO"));
+            let ordered = call(
+                json!({
+                    "path": path, "rev": composed["rev"], "boundary": "ordered", "feedback": "summary",
+                    "edits": [
+                        {"op":"insert","after":5,"text":"a\n","guard":{"prev":"one"}},
+                        {"op":"insert","after":5,"text":"b\n"}
+                    ]
+                }),
+                true,
+                true,
+            );
+            assert!(ordered.get("changes").is_some() && ordered.get("diff").is_none());
+            let mut noop = json!({"path":path,"rev":ordered["rev"],"feedback":"preview","edits":[{"op":"move","source":[1,1],"after":1}]});
+            let unchanged = call(noop.clone(), true, false);
+            assert_eq!(unchanged["noop"], true);
+            assert_eq!(unchanged["preview"], json!([]));
+            noop["include_diff"] = json!(false);
+            let invalid = call(noop, false, false);
+            assert_eq!(invalid["next"], "revise");
+            assert_eq!(invalid["field"], "feedback");
+            assert_eq!(
+                fs::read_to_string(root.join(path)).unwrap(),
+                "{\n  TWO\n  three\n}\none\na\nb\n"
+            );
+        }
+    }
+
+    #[test]
+    fn grants_require_an_editable_lookup_and_exact_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = EditHost {
+            inner: Workspace(dir.path().to_owned()),
+            snapshot: Mutex::default(),
+            commit: Arc::default(),
+        };
+        let version = host.inner.commit("note", None, "content").unwrap();
+        let check = |path: &str, v: &FileVersion, allowed| {
+            assert_eq!(host.allow_global_search(path, v), allowed);
+            assert_eq!(host.allow_preview(path, v), allowed);
+        };
+        check("note", &version, false);
+        futures_executor::block_on(host.lookup("note")).unwrap();
+        check("note", &version, true);
+        check("other", &version, false);
+        check(
+            "note",
+            &FileVersion::new(&version.canonical_path, "different"),
+            false,
+        );
+        std::os::unix::fs::symlink("note", dir.path().join("alias")).unwrap();
+        for forbidden in ["alias", "../note"] {
+            assert!(matches!(
+                futures_executor::block_on(host.lookup(forbidden)),
+                Ok(ReadNode::OutsideWorkspace)
+            ));
+            check(forbidden, &version, false);
+            check("note", &version, false);
+        }
+    }
+
+    // A deterministic competing writer between the CAS and SDK readback.
+    struct Interfering(Workspace);
+
+    #[async_trait]
+    impl ReadSource for Interfering {
+        async fn lookup(&self, path: &str) -> Result<ReadNode, SourceFailure> {
+            self.0.lookup(path).await
+        }
+    }
+
+    #[async_trait]
+    impl EditSink for Interfering {
+        async fn compare_and_swap(
+            &self,
+            path: &str,
+            expected: &FileVersion,
+            before: &str,
+            after: &str,
+        ) -> Result<FileVersion, ApplyError> {
+            let version = self
+                .0
+                .compare_and_swap(path, expected, before, after)
+                .await?;
+            self.0.commit(path, None, "other writer").unwrap();
+            Ok(version)
+        }
+    }
+
+    #[test]
+    fn committed_unverified_never_shows_any_writers_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        fs::write(dir.path().join("file"), "old").unwrap();
+        let rev = revision(&tools, "read", "file");
+        let result = run(
+            Interfering(Workspace(tools.root.clone())),
+            &tools.session,
+            "id",
+            json!({"path":"file","rev":rev,"feedback":"diff","edits":[{"op":"replace","range":[1,1],"text":"new"}]}),
+        );
+        assert!(result.output.is_error() && result.attempted && result.edit_diff.is_none());
+        let body: Value = serde_json::from_str(result.output.content()).unwrap();
+        assert_eq!(body["status"], "committed_unverified");
+        assert_eq!(body["next"], "verify");
+        assert!(body.get("diff").is_none());
+    }
+
+    #[test]
+    fn ui_requires_a_verified_change_and_prefers_the_sdk_patch() {
+        let commit = Commit {
+            path: "note".into(),
+            before: "old\n".into(),
+            after: "new\n".into(),
+        };
+        let mut body = json!({"status":"ok","rev":"r","changed":1,"diff":"sdk"});
+        assert_eq!(
+            commit
+                .ui_diff(&ToolOutput::text(body.to_string()))
+                .as_deref(),
+            Some("sdk")
+        );
+        assert!(
+            commit
+                .ui_diff(&ToolOutput::error_text(body.to_string()))
+                .is_none()
+        );
+        body["diff"] = json!("");
+        assert!(
+            commit
+                .ui_diff(&ToolOutput::text(body.to_string()))
+                .unwrap()
+                .contains("-old\n+new")
+        );
+        for (key, value) in [
+            ("rev", Value::Null),
+            ("changed", json!(0)),
+            ("noop", json!(true)),
+            ("status", json!("conflict")),
+        ] {
+            let mut invalid = body.clone();
+            invalid[key] = value;
+            assert!(
+                commit
+                    .ui_diff(&ToolOutput::text(invalid.to_string()))
+                    .is_none()
+            );
+        }
+    }
+}

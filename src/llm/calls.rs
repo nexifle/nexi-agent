@@ -224,7 +224,7 @@ fn edit_summary(name: &str, args: &Value) -> Option<String> {
         let op = edit["op"].as_str()?;
         if !matches!(
             op,
-            "compose" | "copy" | "wrap" | "insert" | "delete" | "replace" | "substitute"
+            "compose" | "copy" | "move" | "insert" | "delete" | "replace" | "substitute"
         ) {
             return None;
         }
@@ -896,6 +896,7 @@ impl Calls {
                         _ => "Read failed",
                     },
                     "write" | "write_memory" => "Write failed",
+                    "edit" | "edit_memory" if executed.attempted => "Written; verification failed",
                     "edit" | "edit_memory" => "Edit failed",
                     "delete_memory" => "Delete failed",
                     "list_memory" => "List failed",
@@ -960,24 +961,10 @@ impl Calls {
     }
 }
 
-const EDIT_DESCRIPTION: &str = r#"Edit an existing UTF-8 file atomically. First use the Revision from read as rev, then reuse the latest successful edit's non-null rev for this file. Use original 1-based inclusive line numbers throughout the batch.
-Choose the smallest operation:
-- substitute literal matches (exact expect count); insert new lines after N (0 at start); delete unwanted lines; copy to duplicate a block.
-- wrap to enclose a block with full opening/closing lines. Handles line breaks; indent adds spaces to nonblank lines:
-{"op":"wrap","range":[2,5],"before":"try {","after":"}","indent":2}
-- replace for entirely new content (preserves final terminator). Prefer compose over large replace to reorder blocks or mix unchanged refs with new text. Check ref bounds. Parts join exactly; refs retain line endings, text needs explicit newlines:
-{"op":"compose","range":[2,5],"parts":[{"ref":[4,5]},{"text":"run();\n"},{"ref":[2,3]}]}
-Keep targets disjoint. Each insert/copy point must be unique and outside other targets including boundaries ([2,5] excludes after 1 through 5). Merge touching insertions using wrap or compose.
-Specify newline for mixed endings when wrapping. Nonconflicting edits rebase by default. On conflict reread and revise. Omit include_diff unless needed."#;
 fn spec_definition(spec: &ToolSpec) -> Value {
-    let description = if spec.name() == "edit" {
-        EDIT_DESCRIPTION
-    } else {
-        spec.description()
-    };
     json!({
         "name":spec.name(),
-        "description":description,
+        "description":spec.description(),
         "parameters":spec.input_schema()
     })
 }
@@ -1421,10 +1408,10 @@ mod tests {
 
     #[test]
     fn edit_summary_counts_in_first_seen_order_without_leaking_arguments() {
-        let args = json!({"edits":[{"op":"compose","parts":[{"text":"private"}]},{"op":"insert"},{"op":"compose"}]});
+        let args = json!({"edits":[{"op":"compose","parts":[{"text":"private"}]},{"op":"move"},{"op":"compose"}]});
         assert_eq!(
             edit_summary("edit", &args).as_deref(),
-            Some("compose × 2, insert")
+            Some("compose × 2, move")
         );
         assert_eq!(edit_summary("read", &args), None);
         assert_eq!(
@@ -1447,25 +1434,20 @@ mod tests {
                 match function["name"].as_str().unwrap() {
                     "edit" => {
                         let description = function["description"].as_str().unwrap();
-                        assert!(!description.contains("Read first."));
-                        assert!(description.contains("Prefer compose over large replace"));
-                        assert!(description.contains(r#"{"ref":[4,5]},{"text":"#));
-                        for op in [
-                            "substitute",
-                            "insert",
-                            "delete",
-                            "copy",
-                            "wrap",
-                            "replace",
-                            "compose",
+                        let sdk = tools.specs().find(|s| s.name() == "edit").unwrap();
+                        assert_eq!(description, format!("{}\n{prompt}", sdk.description()));
+                        assert_eq!(schema, sdk.input_schema());
+                        for token in [
+                            "`move`",
+                            "`guard`",
+                            "join:\"lines\"",
+                            "feedback",
+                            "`next`",
+                            "`committed_unverified`",
                         ] {
-                            assert!(EDIT_DESCRIPTION.contains(op));
+                            assert!(description.contains(token), "{token}");
                         }
-                        assert!(description.contains("use the Revision from read"));
-                        assert!(
-                            description.contains("reuse the latest successful edit's non-null rev")
-                        );
-                        assert!(description.contains("1-based inclusive line numbers"));
+                        assert!(!description.contains("\"wrap\""));
                     }
                     "exec" => {
                         assert!(
@@ -2858,6 +2840,21 @@ mod skill_tests {
             .attach_memory(crate::memory::Memory::new(project_dir, workspace))
             .unwrap();
 
+        let sdk = tools.specs().find(|s| s.name() == "edit").unwrap();
+        for api in [Api::ChatCompletions, Api::Responses] {
+            let definitions = definitions(api, &tools, None);
+            let memory = definitions
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d.get("function").unwrap_or(d))
+                .find(|f| f["name"] == "edit_memory")
+                .unwrap();
+            assert_eq!(&memory["parameters"], sdk.input_schema());
+            let description = memory["description"].as_str().unwrap();
+            assert!(description.contains("read_memory"));
+            assert!(description.ends_with(sdk.description()));
+        }
         let defs = definitions(Api::ChatCompletions, &tools, None);
         let names: Vec<&str> = defs
             .as_array()
@@ -2889,9 +2886,9 @@ mod skill_tests {
         assert_eq!(
             edit_summary(
                 "edit_memory",
-                &json!({"edits": [{"op": "substitute"}, {"op": "insert"}]})
+                &json!({"edits": [{"op": "substitute"}, {"op": "move"}]})
             ),
-            Some("substitute, insert".to_owned())
+            Some("substitute, move".to_owned())
         );
     }
 }

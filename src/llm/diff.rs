@@ -12,6 +12,8 @@ use std::collections::HashMap;
 const CONTEXT: usize = 3;
 /// Combined line count above which the line table is skipped.
 const MAX_INDEXED_LINES: usize = 16_384;
+/// Combined line budget for the larger anchor-based fallback.
+const MAX_FALLBACK_LINES: usize = 262_144;
 /// Cell budget of the line table.
 const MAX_MATRIX_CELLS: usize = 1_000_000;
 /// Longest line text one row keeps.
@@ -35,8 +37,37 @@ struct Row<'a> {
     text: &'a str,
 }
 
-/// Unified diff from `old` to `new`, or `None` when nothing changed.
+/// Bound even SDK patches: the byte limit alone permits thousands of tiny
+/// rows, or a single line too large for the activity inspector.
+pub(super) fn for_display(patch: &str) -> String {
+    let mut out = String::new();
+    for (index, line) in patch.split_inclusive('\n').enumerate() {
+        let text = clip(line.trim_end_matches('\n'));
+        if index >= MAX_ROWS || out.len() + text.len() + 1 > MAX_DIFF_BYTES {
+            out.push_str("⋯ diff truncated\n");
+            break;
+        }
+        out.push_str(&text);
+        if line.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Unified UI diff, or `None` for unchanged or unrepresentable inputs.
 pub(crate) fn unified(path: &str, old: &str, new: &str) -> Option<String> {
+    // Do not build a file-sized row table for millions of short lines.
+    // Control characters in a path could also forge additional patch rows.
+    if path.contains(['\n', '\r', '\t'])
+        || old
+            .lines()
+            .chain(new.lines())
+            .nth(MAX_FALLBACK_LINES)
+            .is_some()
+    {
+        return None;
+    }
     let rows = rows(old, new);
     let changes: Vec<usize> = rows
         .iter()
@@ -59,8 +90,12 @@ pub(crate) fn unified(path: &str, old: &str, new: &str) -> Option<String> {
     let mut out = format!("--- {path}\n+++ {path}\n");
     let mut written_rows = 0;
     let mut written_changes = 0;
+    let (mut old_before, mut new_before, mut prior) = (0, 0, 0);
     for &(start, end) in &hunks {
-        let (old_before, new_before) = counts(&rows[..start]);
+        let (old_gap, new_gap) = counts(&rows[prior..start]);
+        old_before += old_gap;
+        new_before += new_gap;
+        prior = start;
         let (old_count, new_count) = counts(&rows[start..end]);
         // Line numbers are 1-based; an empty side keeps the line before it.
         let old_start = old_before + usize::from(old_count > 0);
@@ -267,6 +302,16 @@ fn anchor(old: &[&str], new: &[&str], depth: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_patch_is_bounded_by_row_and_line_limits() {
+        assert_eq!(for_display("-x\n+y\n"), "-x\n+y\n");
+        let long = for_display(&"a".repeat(MAX_ROW_BYTES + 1));
+        assert!(long.ends_with('…'));
+        let many = for_display(&"+x\n".repeat(MAX_ROWS + 1));
+        assert_eq!(many.lines().count(), MAX_ROWS + 1);
+        assert!(many.ends_with("diff truncated\n"));
+    }
 
     #[test]
     fn small_change_matches_git_style_output() {

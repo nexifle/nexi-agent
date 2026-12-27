@@ -1418,9 +1418,9 @@ dependencies = [
 
 [[package]]
 name = "rust-agent-tool"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27582c194c5a54d161e8d8a8e62bbcd4421eb1976c32a827fa23a23de3d3ebe4"
+checksum = "ade222c93825f3a78dce4da71666222b6ef5f77522594ecc208de1e3989162d8"
 dependencies = [
  "async-lock",
  "async-trait",
