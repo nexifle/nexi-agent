@@ -122,6 +122,7 @@ pub(crate) struct Workspace {
     pub activity_top: usize,
     pub activity_page: Page,
     pub selected_agent: usize,
+    pub agent_top: usize,
     pub agent_ids: Vec<usize>,
     pub agent_page: Page,
     pub diff_open: bool,
@@ -158,6 +159,7 @@ impl Workspace {
             activity_top: 0,
             activity_page: Page::default(),
             selected_agent: 0,
+            agent_top: 0,
             agent_ids: Vec::new(),
             agent_page: Page::default(),
             diff_open: false,
@@ -209,6 +211,7 @@ impl Workspace {
         self.background = Background::default();
         self.activity_top = 0;
         self.selected_agent = 0;
+        self.agent_top = 0;
         self.open_agent = None;
         self.pressed_agent = None;
         self.started = None;

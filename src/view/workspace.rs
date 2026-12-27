@@ -593,9 +593,16 @@ impl<'a> Panel<'a> {
             self.text(top + 1, FAINT, "No agents");
         }
         let visible = bottom.saturating_sub(top + 1);
+        // Keep visible rows stationary between mouse press and release.
         let first = pane
-            .selected_agent
-            .saturating_sub(visible.saturating_sub(1));
+            .agent_top
+            .min(pane.selected_agent)
+            .max(
+                pane.selected_agent
+                    .saturating_sub(visible.saturating_sub(1)),
+            )
+            .min(roster.len().saturating_sub(visible));
+        pane.agent_top = first;
         for (index, entry) in roster.iter().enumerate().skip(first).take(visible) {
             let (state, color) = match entry.status {
                 Status::Running => ("Running", self.colors.warn),
@@ -1732,14 +1739,19 @@ mod tests {
         use serde_json::json;
 
         let session = SessionDir::pending(dir, chrono::Local::now().date_naive());
+        let agents: Vec<_> = (0..83).map(|id| {
+            let name = match id {
+                0 => "supervisor".to_owned(),
+                1 => "lead".to_owned(),
+                2 => "qa".to_owned(),
+                33 => "phase2-impl".to_owned(),
+                _ => format!("agent-{id}"),
+            };
+            json!({"name": name, "parent": (id != 0).then_some(0), "status": "Idle", "log": [], "inbox": [], "draft": ""})
+        }).collect();
         std::fs::write(
             session.writable_path().unwrap().join("agents.json"),
-            json!([
-                {"name": "supervisor", "parent": null, "status": "Idle", "log": [], "inbox": [], "draft": ""},
-                {"name": "lead", "parent": 0, "status": "Idle", "log": [], "inbox": [], "draft": ""},
-                {"name": "qa", "parent": 0, "status": "Idle", "log": [], "inbox": [], "draft": ""}
-            ])
-            .to_string(),
+            serde_json::to_vec(&agents).unwrap(),
         )
         .unwrap();
         let provider: Provider = serde_json::from_value(json!({
@@ -1802,6 +1814,36 @@ mod tests {
         assert_eq!(panel.selected, 2);
     }
 
+    #[test]
+    fn clicking_a_visible_agent_in_a_scrolled_sidebar_keeps_the_hit_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut chat = Chat::default();
+        chat.team = Some(sidebar_team(temp.path()));
+        let mut pane = Workspace::new(temp.path().to_owned());
+        pane.tab = Tab::Agents;
+        pane.selected_agent = 41;
+        pane.agent_ids = (0..83).collect();
+        chat.workspace = Some(pane);
+        let mut renderer = Renderer::default();
+        let size = (192, 41);
+        renderer.render(&mut chat, size);
+        let pane = chat.workspace.as_ref().unwrap();
+        let top = pane.agent_top;
+        assert!(top > 0);
+        let hit = pane
+            .hits
+            .iter()
+            .find(|hit| hit.hit == Hit::Agent(33))
+            .unwrap();
+        let pointer = format!("\x1b[<0;{};{}", hit.span.start, hit.row + 1);
+        chat.input(format!("{pointer}M").as_bytes());
+        renderer.render(&mut chat, size);
+        let pane = chat.workspace.as_ref().unwrap();
+        assert_eq!(pane.selected_agent, 33);
+        assert_eq!(pane.agent_top, top);
+        chat.input(format!("{pointer}m").as_bytes());
+        assert_eq!(chat.panel.as_ref().unwrap().selected, 33);
+    }
     #[test]
     fn releasing_an_agent_press_elsewhere_never_opens_it() {
         let temp = tempfile::tempdir().unwrap();
