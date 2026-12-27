@@ -68,8 +68,10 @@ impl ImageLayer {
     ///
     /// When `force_redraw` is true (for example after a full screen clear),
     /// active placements are re-emitted even if their geometry did not change.
-    /// When `viewport_repainted` is true, Sixel placements are re-emitted so
-    /// repainted text cells do not leave holes in Sixel output.
+    /// When `viewport_repainted` is true, the frame text has just been written
+    /// over every visible cell, so each placement loses the cells it covered:
+    /// Sixel output is re-emitted and Kitty placements are restored without
+    /// re-uploading their pixels.
     pub(crate) fn reconcile(
         &mut self,
         graphics: Option<TerminalGraphics>,
@@ -95,6 +97,7 @@ impl ImageLayer {
         let mut next: Vec<Option<RetainedPlacement>> = (0..desired.len()).map(|_| None).collect();
         let mut to_draw = Vec::new();
         let mut to_move = Vec::new();
+        let mut to_mark = Vec::new();
         let mut sixel_cleared = false;
 
         // 1. Exact matches keep their uploaded pixels and terminal IDs.
@@ -102,17 +105,29 @@ impl ImageLayer {
             if let Some(pos) = old.iter().position(|r| r.placement == *want) {
                 let retained = old.swap_remove(pos);
                 if force_redraw
-                    || virtual_placements
                     || (viewport_repainted && want.image.protocol == ImageProtocol::Sixel)
                 {
                     to_draw.push(idx);
+                } else if viewport_repainted {
+                    // Repainted cells erase the placement, so restore it cheaply.
+                    if virtual_placements {
+                        to_mark.push(idx);
+                    } else if want.image.protocol == ImageProtocol::Kitty
+                        && graphics.retains_image_data
+                    {
+                        to_move.push(idx);
+                    } else {
+                        to_draw.push(idx);
+                    }
                 }
                 next[idx] = Some(retained);
             }
         }
 
-        // 2. Moved Kitty placements reuse their uploaded image data via a move command.
-        if !virtual_placements && graphics.retains_image_data {
+        // 2. Moved placements reuse their uploaded image data via a move command.
+        // Virtual placeholder placements only move while the cells they used are
+        // repainted, so the stale placeholder glyphs are already gone.
+        if graphics.retains_image_data && (!virtual_placements || viewport_repainted) {
             for (idx, want) in desired.iter().enumerate() {
                 if next[idx].is_some() || want.image.protocol == ImageProtocol::Sixel {
                     continue;
@@ -128,6 +143,8 @@ impl ImageLayer {
                     retained.placement = want.clone();
                     if force_redraw {
                         to_draw.push(idx);
+                    } else if virtual_placements {
+                        to_mark.push(idx);
                     } else {
                         to_move.push(idx);
                     }
@@ -173,7 +190,7 @@ impl ImageLayer {
 
         self.retained = next.into_iter().flatten().collect();
 
-        // 5. Move reused Kitty placements.
+        // 5. Re-place reused Kitty placements, moved or repainted.
         for idx in to_move {
             let entry = &self.retained[idx];
             let p = &entry.placement;
@@ -208,6 +225,19 @@ impl ImageLayer {
             }
         }
 
+        // 7. Restore virtual placements by rewriting their placeholder cells.
+        for idx in to_mark {
+            let entry = &self.retained[idx];
+            let p = &entry.placement;
+            protocol::write_virtual_placeholders(
+                &mut body,
+                entry.terminal_id,
+                p.x + 1,
+                p.y + 1,
+                p.cols,
+                p.rows,
+            );
+        }
         let sequences = if body.is_empty() {
             String::new()
         } else {
@@ -281,6 +311,110 @@ mod tests {
     }
 
     #[test]
+    fn layer_restores_kitty_placements_after_viewport_repaint() {
+        let graphics = TerminalGraphics {
+            protocol: ImageProtocol::Kitty,
+            virtual_image_base: None,
+            tmux_passthrough: false,
+            retains_image_data: true,
+        };
+        let mut layer = ImageLayer::default();
+        let img = dummy_image(ImageProtocol::Kitty, 4, 2);
+        let p1 = ImagePlacement {
+            image: img,
+            x: 4,
+            y: 2,
+            cols: 4,
+            rows: 2,
+            first_row: 0,
+        };
+        let first = layer.reconcile(Some(graphics), std::slice::from_ref(&p1), false, false);
+        assert!(first.sequences.contains("\x1b_Ga=T,"));
+
+        // A repainted viewport erases the cells under the image, so the placement
+        // is restored in place without uploading the pixels again.
+        let repainted = layer.reconcile(Some(graphics), std::slice::from_ref(&p1), false, true);
+        assert!(
+            repainted.sequences.contains("\x1b[3;5H"),
+            "{:?}",
+            repainted.sequences
+        );
+        assert!(
+            repainted.sequences.contains("a=p,"),
+            "{:?}",
+            repainted.sequences
+        );
+        assert!(
+            !repainted.sequences.contains("a=T,"),
+            "{:?}",
+            repainted.sequences
+        );
+
+        // Restoring is idempotent: the next repaint emits the same sequence.
+        let again = layer.reconcile(Some(graphics), std::slice::from_ref(&p1), false, true);
+        assert_eq!(again.sequences, repainted.sequences);
+    }
+
+    #[test]
+    fn layer_repaints_virtual_placeholders_without_reupload() {
+        let graphics = TerminalGraphics {
+            protocol: ImageProtocol::Kitty,
+            virtual_image_base: Some(0x80_0000),
+            tmux_passthrough: true,
+            retains_image_data: true,
+        };
+        let mut layer = ImageLayer::default();
+        let img = dummy_image(ImageProtocol::Kitty, 3, 2);
+        let p1 = ImagePlacement {
+            image: Arc::clone(&img),
+            x: 1,
+            y: 0,
+            cols: 3,
+            rows: 2,
+            first_row: 0,
+        };
+        let first = layer.reconcile(Some(graphics), std::slice::from_ref(&p1), false, false);
+        assert!(first.sequences.contains("a=T,"));
+        assert!(first.sequences.contains('\u{10eeee}'));
+
+        // Untouched cells keep their placeholders.
+        let same = layer.reconcile(Some(graphics), std::slice::from_ref(&p1), false, false);
+        assert!(same.sequences.is_empty(), "{:?}", same.sequences);
+
+        // Repainted cells only get their placeholder glyphs back.
+        let repainted = layer.reconcile(Some(graphics), std::slice::from_ref(&p1), false, true);
+        assert!(
+            repainted.sequences.contains("\x1b[1;2H\u{10eeee}"),
+            "{:?}",
+            repainted.sequences
+        );
+        assert!(
+            repainted.sequences.contains("\x1b[2;2H\u{10eeee}"),
+            "{:?}",
+            repainted.sequences
+        );
+        assert!(
+            !repainted.sequences.contains("a=T,"),
+            "{:?}",
+            repainted.sequences
+        );
+
+        // A scrolled placement reuses its uploaded image data too.
+        let moved = ImagePlacement { y: 4, ..p1 };
+        let shifted = layer.reconcile(Some(graphics), std::slice::from_ref(&moved), false, true);
+        assert!(
+            shifted.sequences.contains("\x1b[5;2H\u{10eeee}"),
+            "{:?}",
+            shifted.sequences
+        );
+        assert!(
+            !shifted.sequences.contains("a=T,"),
+            "{:?}",
+            shifted.sequences
+        );
+    }
+
+    #[test]
     fn layer_flags_sixel_clear_when_removed() {
         let graphics = TerminalGraphics {
             protocol: ImageProtocol::Sixel,
@@ -308,5 +442,34 @@ mod tests {
 
         let cleared = layer.clear_all(Some(graphics));
         assert!(cleared.sixel_cleared);
+    }
+
+    #[test]
+    fn layer_reemits_kitty_local_file_placements_after_viewport_repaint() {
+        // iTerm2 keeps no image data, so a repaint must resend the file reference.
+        let graphics = TerminalGraphics {
+            protocol: ImageProtocol::KittyLocalFile,
+            virtual_image_base: None,
+            tmux_passthrough: false,
+            retains_image_data: false,
+        };
+        let mut layer = ImageLayer::default();
+        let img = dummy_image(ImageProtocol::KittyLocalFile, 4, 2);
+        let p1 = ImagePlacement {
+            image: img,
+            x: 4,
+            y: 2,
+            cols: 4,
+            rows: 2,
+            first_row: 0,
+        };
+        let first = layer.reconcile(Some(graphics), std::slice::from_ref(&p1), false, false);
+        assert!(first.sequences.contains("a=T,"));
+        let repainted = layer.reconcile(Some(graphics), std::slice::from_ref(&p1), false, true);
+        assert!(
+            repainted.sequences.contains("a=T,"),
+            "{:?}",
+            repainted.sequences
+        );
     }
 }

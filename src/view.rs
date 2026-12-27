@@ -9422,6 +9422,92 @@ mod tests {
         );
     }
 
+    fn image_chat(dir: &Path, text: &str) -> Chat {
+        let mut chat = Chat::default();
+        chat.root = dir.to_path_buf();
+        chat.messages.push(('›', "inspect this".into()));
+        chat.messages.push(('●', text.into()));
+        chat
+    }
+
+    #[test]
+    fn streaming_deltas_restore_kitty_images_after_each_repaint() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("shot.png");
+        write_solid_png(&img_path, 160, 96);
+        let mut chat = image_chat(dir.path(), "![Shot](shot.png)");
+
+        let mut r = Renderer::default();
+        r.set_graphics(Some(images::TerminalGraphics {
+            protocol: images::ImageProtocol::Kitty,
+            virtual_image_base: None,
+            tmux_passthrough: false,
+            retains_image_data: true,
+        }));
+        r.set_cell_size(Some((8, 16)));
+        r.image_cache
+            .insert_for_test(img_path.clone(), decode_for_test(&img_path));
+
+        let first = r.render(&mut chat, (80, 24));
+        assert!(first.contains("\x1b_Ga=T,"), "expected initial upload");
+
+        // Each delta repaints the transcript, so the placement must be restored on
+        // the repainted cells while the uploaded pixels stay in the terminal.
+        for delta in ["Stream", "ing a", " reply\n", "with more text"] {
+            chat.append_delta(delta);
+            let frame = r.render(&mut chat, (80, 24));
+            assert!(
+                frame.contains("a=p,"),
+                "expected in-place restore after {delta:?}: {frame:?}"
+            );
+            assert!(
+                !frame.contains("\x1b_Ga=T,"),
+                "unexpected re-upload after {delta:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_deltas_repaint_tmux_virtual_placeholders_without_reupload() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("shot.png");
+        write_solid_png(&img_path, 160, 96);
+        let mut chat = image_chat(dir.path(), "![Shot](shot.png)");
+
+        let mut r = Renderer::default();
+        r.set_graphics(Some(images::TerminalGraphics {
+            protocol: images::ImageProtocol::Kitty,
+            virtual_image_base: Some(0x80_0000),
+            tmux_passthrough: true,
+            retains_image_data: true,
+        }));
+        r.set_cell_size(Some((8, 16)));
+        r.image_cache
+            .insert_for_test(img_path.clone(), decode_for_test(&img_path));
+
+        let first = r.render(&mut chat, (80, 24));
+        assert!(
+            first.contains("\x1bPtmux;\x1b\x1b_Ga=T,"),
+            "expected passthrough upload"
+        );
+        assert!(first.contains('\u{10eeee}'), "expected placeholder cells");
+
+        // Streamed text repaints the cells that carried the placeholders, so the
+        // glyphs come back without resending the image through tmux passthrough.
+        for delta in ["Stream", "ing a", " reply"] {
+            chat.append_delta(delta);
+            let frame = r.render(&mut chat, (80, 24));
+            assert!(
+                frame.contains('\u{10eeee}'),
+                "expected placeholder repaint after {delta:?}"
+            );
+            assert!(
+                !frame.contains("a=T,"),
+                "unexpected image re-upload after {delta:?}"
+            );
+        }
+    }
+
     #[test]
     fn sixel_requires_cell_size_and_clears_when_removed() {
         let dir = tempfile::tempdir().unwrap();
