@@ -86,6 +86,13 @@ fn closer_exceeds(text: &str, start: usize, end: usize, open: u8, close: u8) -> 
     bytes.iter().filter(|&&b| b == close).count() > bytes.iter().filter(|&&b| b == open).count()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownImage {
+    pub range: Range<usize>,
+    pub dest: String,
+    pub alt: String,
+}
+
 #[derive(Default)]
 pub struct Document {
     pub text: String,
@@ -95,6 +102,7 @@ pub struct Document {
     pub indents: BTreeMap<usize, usize>,
     spans: Vec<Span>,
     pub images: Vec<Range<usize>>,
+    pub markdown_images: Vec<MarkdownImage>,
 }
 
 impl Document {
@@ -592,6 +600,11 @@ pub fn parse<'a>(
                 match tag {
                     TagEnd::Link | TagEnd::Image => {
                         let (start, first_span, url, target) = links.pop()?;
+                        let alt = if tag == TagEnd::Image && table.is_none() {
+                            Some(doc.text[start..].to_owned())
+                        } else {
+                            None
+                        };
                         if !url.is_empty() && &doc.text[start..] != url.as_ref() {
                             let has_label = start != doc.text.len();
                             if has_label {
@@ -608,6 +621,15 @@ pub fn parse<'a>(
                             if has_label {
                                 doc.push(")", style);
                             }
+                        }
+                        if let Some(alt) = alt
+                            && !url.is_empty()
+                        {
+                            doc.markdown_images.push(MarkdownImage {
+                                range: start..doc.text.len(),
+                                dest: url.to_string(),
+                                alt,
+                            });
                         }
                         if let Some(target) = target {
                             for span in &mut doc.spans[first_span..] {
@@ -918,5 +940,25 @@ mod tests {
             parse("**&#27;[2J**", 80, std::iter::empty())
                 .is_none_or(|doc| !doc.text.contains('\x1b'))
         );
+    }
+
+    #[test]
+    fn records_markdown_images_outside_tables_and_code() {
+        let doc = parse(
+            "See ![Chart](out/chart.png) and ![](img.jpg)\n\n`![no](a.png)`\n\nA | B\n---|---\n![t](t.png) | x",
+            80,
+            std::iter::empty(),
+        )
+        .unwrap();
+        assert_eq!(doc.markdown_images.len(), 2);
+        assert_eq!(doc.markdown_images[0].dest, "out/chart.png");
+        assert_eq!(doc.markdown_images[0].alt, "Chart");
+        assert_eq!(
+            &doc.text[doc.markdown_images[0].range.clone()],
+            "Chart (out/chart.png)"
+        );
+        assert_eq!(doc.markdown_images[1].dest, "img.jpg");
+        assert_eq!(doc.markdown_images[1].alt, "");
+        assert_eq!(&doc.text[doc.markdown_images[1].range.clone()], "img.jpg");
     }
 }

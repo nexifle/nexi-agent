@@ -8,6 +8,10 @@ mod choices;
 mod diff;
 #[path = "view/exec.rs"]
 mod exec;
+#[path = "view/image_overlay.rs"]
+mod image_overlay;
+#[path = "view/images.rs"]
+pub(crate) mod images;
 #[path = "view/logo.rs"]
 mod logo;
 #[path = "view/mention.rs"]
@@ -774,7 +778,7 @@ fn wrap_message(mark: char, text: &str, width: usize, start: impl FnMut(usize)) 
 }
 
 pub(crate) fn has_fullscreen_overlay(chat: &Chat) -> bool {
-    chat.panel.is_some() || has_fullscreen_picker(chat)
+    chat.panel.is_some() || has_fullscreen_picker(chat) || chat.image_overlay.is_some()
 }
 
 fn has_fullscreen_picker(chat: &Chat) -> bool {
@@ -842,6 +846,42 @@ fn pending_actions(calls: &[crate::llm::StreamingCall]) -> Vec<crate::chat::Acti
         .collect()
 }
 
+#[derive(Clone, Copy, Debug)]
+enum MessageImageRow {
+    Text { start: usize, end: usize },
+    Spacer,
+    CardPad { slot: usize },
+    CardHeader { slot: usize },
+    Image { slot: usize, image_row: usize },
+}
+
+struct ImageCard {
+    label: String,
+    meta: Option<String>,
+    card_width: usize,
+    pad_x: usize,
+}
+
+struct ImageSlot {
+    path: PathBuf,
+    image: Arc<images::TranscriptImage>,
+    card: Option<ImageCard>,
+}
+
+struct MessageImageLayout {
+    slots: Vec<ImageSlot>,
+    rows: Vec<MessageImageRow>,
+}
+
+#[derive(Clone, Copy)]
+struct ImageSlice {
+    msg_id: usize,
+    slot: usize,
+    image_row: usize,
+    col: usize,
+    row: usize,
+}
+
 #[derive(Default)]
 struct History {
     inspector: exec::Inspector,
@@ -863,6 +903,10 @@ struct History {
     stream: Option<(usize, usize, usize)>,
     parsed: usize,
     documents: BTreeMap<usize, Document>,
+    image_layouts: BTreeMap<usize, MessageImageLayout>,
+    markdown_links: BTreeMap<usize, Vec<(Range<usize>, PathBuf)>>,
+    images_dirty: bool,
+    images_epoch: u64,
     // Each message already implies one line. Only continuations need offsets.
     extra: Vec<(usize, usize)>,
     // None follows the live end. Otherwise keep the first visible line pinned.
@@ -891,6 +935,18 @@ impl History {
     }
 
     fn update(&mut self, chat: &Chat, width: usize, padded: bool) {
+        self.update_with_images(chat, width, padded, None, None, None);
+    }
+
+    fn update_with_images(
+        &mut self,
+        chat: &Chat,
+        width: usize,
+        padded: bool,
+        graphics: Option<images::TerminalGraphics>,
+        cell_size: Option<(u32, u32)>,
+        mut cache: Option<&mut images::decode::ImageCache>,
+    ) {
         let active = activity::active_id(chat);
         // Evicting an old diff also removes its preview rows from cached history.
         let oldest_diff = chat.edit_diffs.front().copied();
@@ -916,7 +972,13 @@ impl History {
             let offset = offset.checked_sub(usize::from(self.padded))?;
             self.activity.get(&id)?.rows.get(offset).copied()
         });
-        if self.padded != padded || (self.width != width && self.width.min(width) < self.max_width)
+        let images_dirty = std::mem::take(&mut self.images_dirty);
+        if images_dirty {
+            self.images_epoch = self.images_epoch.wrapping_add(1);
+        }
+        if images_dirty
+            || self.padded != padded
+            || (self.width != width && self.width.min(width) < self.max_width)
         {
             if let Some((id, offset)) = &mut anchor
                 && self.padded != padded
@@ -935,6 +997,8 @@ impl History {
             self.indexed = 0;
             self.parsed = 0;
             self.max_width = 0;
+            self.image_layouts.clear();
+            self.markdown_links.clear();
         }
         // Only the current text or activity block changes in place.
         let stream = chat
@@ -964,11 +1028,15 @@ impl History {
                 .truncate(self.extra.partition_point(|&(msg, _)| msg < cut));
             let _ = self.documents.split_off(&cut);
             let _ = self.activity.split_off(&cut);
+            let _ = self.image_layouts.split_off(&cut);
+            let _ = self.markdown_links.split_off(&cut);
             self.stream = stream;
         }
         self.width = width;
         self.padded = padded;
         let merged_id = merged_pending_id(chat);
+        let inline_supported = graphics
+            .is_some_and(|g| g.protocol != images::ImageProtocol::Sixel || cell_size.is_some());
         for (id, (mark, text)) in chat.messages.iter().enumerate().skip(self.parsed) {
             let pad = padded && has_padding(*mark);
             if pad && id > 0 {
@@ -977,6 +1045,12 @@ impl History {
                 if has_padding(*role) && (*role == '›') == (*mark == '›') {
                     let separator = if *role == '◆' {
                         usize::MAX
+                    } else if let Some(layout) = self.image_layouts.get(&prev) {
+                        if *role == '›' {
+                            layout.rows.len() + 1
+                        } else {
+                            usize::MAX
+                        }
                     } else {
                         self.documents
                             .get(&prev)
@@ -1027,6 +1101,210 @@ impl History {
                 } else {
                     self.documents.remove(&id);
                 }
+            }
+            let doc = self.documents.get(&id);
+            let mut md_links: Vec<(Range<usize>, PathBuf)> = Vec::new();
+            if let Some(doc) = doc {
+                for md_img in &doc.markdown_images {
+                    if let Some(path) =
+                        images::decode::resolve_local_image_path(&md_img.dest, &chat.root)
+                    {
+                        md_links.push((md_img.range.clone(), path));
+                    }
+                }
+            }
+            let mut fitted_items: Vec<(Range<usize>, bool, usize)> = Vec::new();
+            let mut slots: Vec<ImageSlot> = Vec::new();
+            if inline_supported
+                && matches!(mark, '›' | '●')
+                && let (Some(g), Some(cache)) = (graphics, cache.as_deref_mut())
+            {
+                let max_cols = width.min(u16::MAX as usize) as u16;
+                for (range, path) in &md_links {
+                    cache.request(path);
+                    if let Some(img) = cache.fitted_inline(path, max_cols, g.protocol, cell_size) {
+                        let slot = slots.len();
+                        slots.push(ImageSlot {
+                            path: path.clone(),
+                            image: img,
+                            card: None,
+                        });
+                        fitted_items.push((range.clone(), true, slot));
+                    }
+                }
+                let unit_x = image_overlay::cols_per_row(cell_size);
+                let pad_x = if width >= 16 { unit_x } else { 1 }.min(width.saturating_sub(2) / 2);
+                let max_img_cols = width
+                    .saturating_sub(2 * pad_x)
+                    .max(1)
+                    .min(u16::MAX as usize) as u16;
+                for (idx, (raw_range, path)) in chat.images(Some(id)).enumerate() {
+                    let range = doc
+                        .and_then(|d| d.images.get(idx))
+                        .unwrap_or(raw_range)
+                        .clone();
+                    cache.request(path);
+                    if let Some(img) =
+                        cache.fitted_inline(path, max_img_cols, g.protocol, cell_size)
+                    {
+                        let label = text
+                            .get(raw_range.clone())
+                            .map(|s| s.trim_start_matches('[').trim_end_matches(']').trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("#image {}", idx + 1));
+                        let meta = cache.metadata(path).and_then(Result::ok).map(|m| {
+                            format!(
+                                "{} · {} × {} · {}",
+                                m.format_label,
+                                m.source_size.0,
+                                m.source_size.1,
+                                image_overlay::format_size(m.file_bytes)
+                            )
+                        });
+                        let header_min_w =
+                            label.width() + meta.as_ref().map_or(0, |s| 2 + s.width()) + 2;
+                        let max_inner = width.saturating_sub(2 * pad_x);
+                        let inner_w = usize::from(img.columns).max(header_min_w).min(max_inner);
+                        let card_width = (inner_w + 2 * pad_x).min(width);
+                        let slot = slots.len();
+                        slots.push(ImageSlot {
+                            path: path.to_path_buf(),
+                            image: img,
+                            card: Some(ImageCard {
+                                label,
+                                meta,
+                                card_width,
+                                pad_x,
+                            }),
+                        });
+                        fitted_items.push((range, false, slot));
+                    }
+                }
+            }
+            if !md_links.is_empty() {
+                self.markdown_links.insert(id, md_links);
+            }
+            if !slots.is_empty() {
+                let mut starts = Vec::new();
+                if let Some(doc) = self.documents.get_mut(&id) {
+                    doc.wrap(width, |start| starts.push(start));
+                } else {
+                    wrap_message(*mark, text, width, |start| starts.push(start));
+                }
+                let visible = self
+                    .documents
+                    .get(&id)
+                    .map_or(text.as_str(), |d| d.text.as_str());
+                self.max_width = self.max_width.max(visible.len());
+                if starts.is_empty() {
+                    starts.push(0);
+                }
+                fitted_items.sort_by_key(|(range, _, _)| (range.start, range.end));
+                let mut placed = vec![false; fitted_items.len()];
+                let mut rows = Vec::new();
+                let filled_card = self.surface.is_some();
+                let push_slot = |rows: &mut Vec<MessageImageRow>, slot: usize, after_text: bool| {
+                    let s = &slots[slot];
+                    let img_rows = usize::from(s.image.rows);
+                    if s.card.is_some() {
+                        rows.push(MessageImageRow::Spacer);
+                        if filled_card {
+                            rows.push(MessageImageRow::CardPad { slot });
+                            rows.push(MessageImageRow::CardHeader { slot });
+                            rows.push(MessageImageRow::CardPad { slot });
+                            for r in 0..img_rows {
+                                rows.push(MessageImageRow::Image { slot, image_row: r });
+                            }
+                            rows.push(MessageImageRow::CardPad { slot });
+                        } else {
+                            rows.push(MessageImageRow::CardHeader { slot });
+                            rows.push(MessageImageRow::CardPad { slot });
+                            for r in 0..img_rows {
+                                rows.push(MessageImageRow::Image { slot, image_row: r });
+                            }
+                        }
+                    } else {
+                        if after_text {
+                            rows.push(MessageImageRow::Spacer);
+                        }
+                        for r in 0..img_rows {
+                            rows.push(MessageImageRow::Image { slot, image_row: r });
+                        }
+                    }
+                };
+                for (line_idx, &ls) in starts.iter().enumerate() {
+                    let le = starts
+                        .get(line_idx + 1)
+                        .copied()
+                        .unwrap_or(visible.len())
+                        .min(visible.len());
+                    let slice = &visible[ls..le];
+                    let trimmed = slice.trim();
+                    let trim_start = ls + (slice.len() - slice.trim_start().len());
+                    let trim_end = trim_start + trimmed.len();
+                    let standalone =
+                        fitted_items
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, (range, is_md, slot))| {
+                                (*is_md
+                                    && !placed[i]
+                                    && !trimmed.is_empty()
+                                    && range.start <= trim_start
+                                    && range.end >= trim_end)
+                                    .then_some((i, *slot))
+                            });
+                    if let Some((i, slot)) = standalone {
+                        placed[i] = true;
+                        let needs_spacer = match rows.last() {
+                            Some(MessageImageRow::Text { start, end }) => {
+                                !visible[*start..*end].trim().is_empty()
+                            }
+                            Some(
+                                MessageImageRow::CardPad { .. } | MessageImageRow::Image { .. },
+                            ) => true,
+                            _ => false,
+                        };
+                        push_slot(&mut rows, slot, needs_spacer);
+                        continue;
+                    }
+                    if !trimmed.is_empty()
+                        && matches!(
+                            rows.last(),
+                            Some(MessageImageRow::CardPad { .. } | MessageImageRow::Image { .. })
+                        )
+                    {
+                        rows.push(MessageImageRow::Spacer);
+                    }
+                    rows.push(MessageImageRow::Text { start: ls, end: le });
+                    for (i, (range, _, slot)) in fitted_items.iter().enumerate() {
+                        if !placed[i] && range.end > ls && range.end <= le {
+                            placed[i] = true;
+                            push_slot(&mut rows, *slot, true);
+                        }
+                    }
+                }
+                for (i, (_, _, slot)) in fitted_items.iter().enumerate() {
+                    if !placed[i] {
+                        let after_text = !rows.is_empty();
+                        push_slot(&mut rows, *slot, after_text);
+                    }
+                }
+                let row_count = rows.len();
+                self.extra
+                    .extend((1..row_count + usize::from(pad)).map(|row| (id, row)));
+                self.image_layouts
+                    .insert(id, MessageImageLayout { slots, rows });
+                if pad {
+                    let sentinel = if *mark == '›' {
+                        row_count + 1
+                    } else {
+                        usize::MAX
+                    };
+                    self.extra.push((id, sentinel));
+                }
+                continue;
             }
             let doc = self.documents.get(&id);
             let visible = doc.map_or(text.as_str(), |d| d.text.as_str());
@@ -1247,6 +1525,15 @@ impl History {
         if !matches!(role, '›' | '●') && !(*role == '$' && !chat.is_shell_running(id)) {
             return false;
         }
+        if let Some(layout) = self.image_layouts.get(&id) {
+            if start == usize::MAX || (self.padded && start == 0) {
+                return false;
+            }
+            let offset = start.saturating_sub(usize::from(self.padded));
+            return offset == 0
+                || (row == 0
+                    && matches!(layout.rows.get(offset), Some(MessageImageRow::Text { .. })));
+        }
         if self.padded {
             let len = self
                 .documents
@@ -1284,6 +1571,9 @@ impl History {
         if chat.activities.contains_key(&id) {
             return self.padded && start == 0;
         }
+        if self.image_layouts.contains_key(&id) {
+            return *mark != '›' && self.padded && start == 0;
+        }
         if !self.padded || !matches!(mark, '●' | '!' | '·' | '$') {
             return false;
         }
@@ -1317,6 +1607,29 @@ impl History {
                 return (' ', "");
             }
             return ('◆', "");
+        }
+        if let Some(layout) = self.image_layouts.get(&id) {
+            if self.padded && start == 0 {
+                return (' ', "");
+            }
+            let offset = start.saturating_sub(usize::from(self.padded));
+            let visible = self
+                .documents
+                .get(&id)
+                .map_or(text.as_str(), |d| d.text.as_str());
+            return match layout.rows.get(offset) {
+                Some(MessageImageRow::Text { start: ts, end: te }) => (
+                    if offset == 0 { *mark } else { ' ' },
+                    visible[*ts..*te].trim_end_matches('\n'),
+                ),
+                Some(MessageImageRow::Spacer)
+                | Some(MessageImageRow::CardPad { .. })
+                | Some(MessageImageRow::CardHeader { .. })
+                | Some(MessageImageRow::Image { .. }) => {
+                    (if offset == 0 { *mark } else { ' ' }, "")
+                }
+                None => (' ', ""),
+            };
         }
         let text = self
             .documents
@@ -1388,6 +1701,37 @@ fn push_document_links(
             row,
             columns: start..end,
             target: LinkTarget::Url(url),
+        });
+    }
+}
+
+fn push_markdown_image_links(
+    links: &mut Vec<LinkHit>,
+    md_links: Option<&[(Range<usize>, PathBuf)]>,
+    row: usize,
+    col: usize,
+    text: &str,
+    offset: usize,
+) {
+    let Some(md_links) = md_links else {
+        return;
+    };
+    let end_offset = offset + text.len();
+    for (range, path) in md_links {
+        if range.start >= end_offset || range.end <= offset {
+            continue;
+        }
+        let start = range.start.saturating_sub(offset);
+        let end = (range.end - offset).min(text.len());
+        if start >= end {
+            continue;
+        }
+        let col_start = col + text[..start].width();
+        let col_end = col_start + text[start..end].width();
+        links.push(LinkHit {
+            row,
+            columns: col_start..col_end,
+            target: LinkTarget::Image(path.clone()),
         });
     }
 }
@@ -1484,6 +1828,7 @@ struct Viewport {
     exec_epoch: u64,
     hovered_action_index: Option<usize>,
     activity_epoch: u64,
+    images_epoch: u64,
     selection_epoch: u64,
     top: usize,
     total: usize,
@@ -1528,6 +1873,7 @@ impl Viewport {
         other.exec_epoch == self.exec_epoch
             && other.hovered_action_index == self.hovered_action_index
             && other.activity_epoch == self.activity_epoch
+            && other.images_epoch == self.images_epoch
             && other.selection_epoch == self.selection_epoch
             && other.height == self.height
             && other.gutter == self.gutter
@@ -1675,7 +2021,7 @@ impl Viewport {
         (cols, allow_scroll): (usize, bool),
         history: &History,
         chat: &Chat,
-        (frame, links): (&mut String, &mut Vec<LinkHit>),
+        (frame, links, image_slices): (&mut String, &mut Vec<LinkHit>, &mut Vec<ImageSlice>),
         (shimmer, selection): (shimmer::ShimmerFrame, Option<&selection::Selection>),
     ) {
         if self.only_animated_changed(previous) {
@@ -1793,7 +2139,7 @@ impl Viewport {
                 history.draw_entry(
                     chat,
                     index,
-                    (frame, links),
+                    (frame, links, image_slices),
                     (
                         row,
                         gutter,
@@ -1933,7 +2279,21 @@ impl History {
         if start == usize::MAX {
             return None;
         }
-        let offset = start.saturating_sub(usize::from(self.padded));
+        let mut offset = start.saturating_sub(usize::from(self.padded));
+        if let Some(layout) = self.image_layouts.get(&id) {
+            if self.padded && start == 0 {
+                return None;
+            }
+            match layout.rows.get(offset)? {
+                MessageImageRow::Spacer
+                | MessageImageRow::CardPad { .. }
+                | MessageImageRow::CardHeader { .. }
+                | MessageImageRow::Image { .. } => return None,
+                MessageImageRow::Text { start: ts, .. } => {
+                    offset = *ts;
+                }
+            }
+        }
         if chat.activities.contains_key(&id) {
             if self.padded && start == 0 {
                 return None;
@@ -1987,7 +2347,7 @@ impl History {
         &self,
         chat: &Chat,
         index: usize,
-        (frame, links): (&mut String, &mut Vec<LinkHit>),
+        (frame, links, image_slices): (&mut String, &mut Vec<LinkHit>, &mut Vec<ImageSlice>),
         (row, gutter, copy_col): (usize, usize, Option<usize>),
         (pending, shimmer): (&[crate::chat::Action], shimmer::ShimmerFrame),
         (selection, agent): (Option<&selection::Selection>, bool),
@@ -1998,7 +2358,163 @@ impl History {
         let text = text.trim_end_matches(' ');
         let (id, start) = history.start(index);
         let doc = history.documents.get(&id);
-        let offset = start.saturating_sub(usize::from(history.padded));
+        let mut offset = start.saturating_sub(usize::from(history.padded));
+        if let Some(layout) = history.image_layouts.get(&id) {
+            match layout.rows.get(offset) {
+                Some(MessageImageRow::Spacer) => {
+                    frame.push_str(RESET);
+                    return;
+                }
+                Some(MessageImageRow::CardPad { slot }) => {
+                    let slot_data = &layout.slots[*slot];
+                    if let Some(card) = &slot_data.card {
+                        let col_1based = gutter + TEXT_COL;
+                        if surface != BASE {
+                            write!(
+                                frame,
+                                "   {BASE}{:width$}{RESET}",
+                                "",
+                                width = card.card_width
+                            )
+                            .unwrap();
+                            links.push(LinkHit {
+                                row,
+                                columns: col_1based..col_1based + card.card_width,
+                                target: LinkTarget::Image(slot_data.path.clone()),
+                            });
+                        } else {
+                            write!(frame, "   {MUTED}│{RESET}").unwrap();
+                        }
+                    }
+                    return;
+                }
+                Some(MessageImageRow::CardHeader { slot }) => {
+                    let slot_data = &layout.slots[*slot];
+                    if let Some(card) = &slot_data.card {
+                        let col_1based = gutter + TEXT_COL;
+                        let inner_w = card.card_width.saturating_sub(2 * card.pad_x);
+                        let show_icon = inner_w >= card.label.width() + 3;
+                        let right_w = if show_icon { 1 } else { 0 };
+                        let text_budget = inner_w.saturating_sub(right_w + usize::from(show_icon));
+                        let fitted_label = crate::wizard::fit(&card.label, text_budget);
+                        let rem = text_budget.saturating_sub(fitted_label.width());
+                        let fitted_meta = card
+                            .meta
+                            .as_deref()
+                            .filter(|_| rem >= 6)
+                            .map(|m| crate::wizard::fit(&format!("  {m}"), rem));
+                        let used = fitted_label.width()
+                            + fitted_meta.as_ref().map_or(0, |m| m.width())
+                            + right_w;
+                        let gap = inner_w.saturating_sub(used);
+                        if surface != BASE {
+                            write!(
+                                frame,
+                                "   {BASE}{:pad$}{ACCENT}\x1b[1m{fitted_label}{BASE}",
+                                "",
+                                pad = card.pad_x
+                            )
+                            .unwrap();
+                            if let Some(m) = &fitted_meta {
+                                write!(frame, "{MUTED}{m}{BASE}").unwrap();
+                            }
+                            if show_icon {
+                                write!(frame, "{:gap$}{MUTED}↗{BASE}", "").unwrap();
+                            } else if gap > 0 {
+                                write!(frame, "{:gap$}", "").unwrap();
+                            }
+                            write!(frame, "{:pad$}{RESET}", "", pad = card.pad_x).unwrap();
+                        } else {
+                            write!(
+                                frame,
+                                "   {MUTED}│{BASE} {ACCENT}\x1b[1m{fitted_label}{BASE}"
+                            )
+                            .unwrap();
+                            if let Some(m) = &fitted_meta {
+                                write!(frame, "{MUTED}{m}{BASE}").unwrap();
+                            }
+                            if show_icon {
+                                write!(frame, "  {MUTED}↗{BASE}").unwrap();
+                            }
+                            frame.push_str(RESET);
+                        }
+                        links.push(LinkHit {
+                            row,
+                            columns: col_1based..col_1based + card.card_width,
+                            target: LinkTarget::Image(slot_data.path.clone()),
+                        });
+                    }
+                    return;
+                }
+                Some(MessageImageRow::Image { slot, image_row }) => {
+                    let slot_data = &layout.slots[*slot];
+                    let col_1based = gutter + TEXT_COL;
+                    if let Some(card) = &slot_data.card {
+                        let inner_w = card.card_width.saturating_sub(2 * card.pad_x);
+                        let img_offset = card.pad_x
+                            + inner_w.saturating_sub(usize::from(slot_data.image.columns)) / 2;
+                        if surface != BASE {
+                            write!(
+                                frame,
+                                "   {BASE}{:width$}{RESET}",
+                                "",
+                                width = card.card_width
+                            )
+                            .unwrap();
+                        } else {
+                            write!(frame, "   {MUTED}│{RESET}").unwrap();
+                        }
+                        links.push(LinkHit {
+                            row,
+                            columns: col_1based..col_1based + card.card_width,
+                            target: LinkTarget::Image(slot_data.path.clone()),
+                        });
+                        image_slices.push(ImageSlice {
+                            msg_id: id,
+                            slot: *slot,
+                            image_row: *image_row,
+                            col: (col_1based + img_offset).saturating_sub(1),
+                            row,
+                        });
+                        return;
+                    }
+                    let user = mark == '›' || (mark == ' ' && chat.messages[id].0 == '›');
+                    if user {
+                        if mark == '›' {
+                            prompt(frame, surface);
+                        } else {
+                            frame.push_str("   ");
+                        }
+                    } else {
+                        let commentary = chat.activities.contains_key(&(id + 1));
+                        let (glyph, color) = match mark {
+                            '!' => ('!', "\x1b[31m"),
+                            '●' if commentary => ('◦', MUTED),
+                            _ => (mark, ACCENT),
+                        };
+                        write!(frame, " {color}{glyph}{BASE} ").unwrap();
+                    }
+                    links.push(LinkHit {
+                        row,
+                        columns: col_1based..col_1based + usize::from(slot_data.image.columns),
+                        target: LinkTarget::Image(slot_data.path.clone()),
+                    });
+                    image_slices.push(ImageSlice {
+                        msg_id: id,
+                        slot: *slot,
+                        image_row: *image_row,
+                        col: col_1based.saturating_sub(1),
+                        row,
+                    });
+                    frame.push_str(RESET);
+                    return;
+                }
+                Some(MessageImageRow::Text { start: ts, .. }) => {
+                    offset = *ts;
+                }
+                None => {}
+            }
+        }
         let indent = doc
             .and_then(|d| d.indents.get(&offset))
             .copied()
@@ -2150,6 +2666,14 @@ impl History {
             });
             let start = gutter + TEXT_COL + indent;
             draw_selected_doc(frame, links, doc, (row, start, BASE), text, offset, msg_sel);
+            push_markdown_image_links(
+                links,
+                history.markdown_links.get(&id).map(Vec::as_slice),
+                row,
+                start,
+                text,
+                offset,
+            );
         }
     }
 }
@@ -2266,6 +2790,15 @@ pub struct Renderer {
     agent_header_text: String,
     agent_input_text: String,
     bg_detail_cache: workspace::BackgroundSelectionCache,
+    graphics: Option<images::TerminalGraphics>,
+    cell_size: Option<(u32, u32)>,
+    image_cache: images::decode::ImageCache,
+    image_layer: images::ImageLayer,
+    overlay_frame: Option<String>,
+    output_frame: String,
+    desired_images: Vec<images::ImagePlacement>,
+    image_slices: Vec<ImageSlice>,
+    image_force_redraw: bool,
 }
 
 fn draw_steers(frame: &mut String, chat: &Chat, top: usize, height: usize, cols: usize) {
@@ -2457,6 +2990,66 @@ fn composer_limit(rows: usize) -> usize {
     }
 }
 
+fn group_image_slices(history: &History, slices: &[ImageSlice]) -> Vec<images::ImagePlacement> {
+    let mut placements: Vec<images::ImagePlacement> = Vec::new();
+    let mut cur: Option<(usize, usize, usize, usize, usize, usize)> = None;
+    let flush = |cur: Option<(usize, usize, usize, usize, usize, usize)>,
+                 placements: &mut Vec<images::ImagePlacement>| {
+        if let Some((msg_id, slot, first_row, last_row, col, y)) = cur
+            && let Some(slot_data) = history
+                .image_layouts
+                .get(&msg_id)
+                .and_then(|l| l.slots.get(slot))
+        {
+            let rows = (last_row - first_row + 1).min(u16::MAX as usize) as u16;
+            placements.push(images::ImagePlacement {
+                image: Arc::clone(&slot_data.image),
+                x: col,
+                y,
+                cols: slot_data.image.columns,
+                rows,
+                first_row,
+            });
+        }
+    };
+    for &s in slices {
+        match cur {
+            Some((mid, sl, first, last, col, y))
+                if mid == s.msg_id
+                    && sl == s.slot
+                    && s.image_row == last + 1
+                    && s.row == y + (last - first + 1) =>
+            {
+                cur = Some((mid, sl, first, s.image_row, col, y));
+            }
+            _ => {
+                flush(cur, &mut placements);
+                cur = Some((s.msg_id, s.slot, s.image_row, s.image_row, s.col, s.row));
+            }
+        }
+    }
+    flush(cur, &mut placements);
+    placements
+}
+
+fn combine_text_and_graphics(text: &str, graphics: &str, out: &mut String) {
+    out.clear();
+    if graphics.is_empty() {
+        out.push_str(text);
+        return;
+    }
+    if let Some(prefix) = text.strip_suffix("\x1b[?25h") {
+        out.reserve(text.len() + graphics.len());
+        out.push_str(prefix);
+        out.push_str(graphics);
+        out.push_str("\x1b[?25h");
+    } else {
+        out.reserve(text.len() + graphics.len());
+        out.push_str(text);
+        out.push_str(graphics);
+    }
+}
+
 impl Renderer {
     pub fn reset_session(&mut self, new_session: bool) {
         let surface = self.history.surface.take();
@@ -2464,12 +3057,58 @@ impl Renderer {
         let shimmer_style = self.shimmer_style;
         let background = self.workspace.background;
         let welcome_tip = (self.welcome_tip + usize::from(new_session)) % welcome::TIP_COUNT;
+        let graphics = self.graphics;
+        let cell_size = self.cell_size;
+        let image_layer = std::mem::take(&mut self.image_layer);
         *self = Self::default();
         self.history.surface = surface;
         self.composer_surface = composer_surface;
         self.shimmer_style = shimmer_style;
         self.workspace.background = background;
         self.welcome_tip = welcome_tip;
+        self.graphics = graphics;
+        self.cell_size = cell_size;
+        self.image_layer = image_layer;
+        self.history.images_dirty = true;
+        self.image_force_redraw = true;
+    }
+
+    pub fn set_graphics(&mut self, graphics: Option<images::TerminalGraphics>) {
+        if self.graphics != graphics {
+            self.graphics = graphics;
+            self.history.images_dirty = true;
+            self.image_force_redraw = true;
+            self.size = (0, 0);
+        }
+    }
+
+    pub fn set_cell_size(&mut self, cell_size: Option<(u32, u32)>) {
+        if self.cell_size != cell_size {
+            self.cell_size = cell_size;
+            self.history.images_dirty = true;
+            self.image_force_redraw = true;
+            self.size = (0, 0);
+        }
+    }
+
+    pub fn inline_images_supported(&self) -> bool {
+        self.graphics
+            .is_some_and(|g| g.protocol != images::ImageProtocol::Sixel || self.cell_size.is_some())
+    }
+
+    pub fn poll_images(&mut self) -> bool {
+        if self.image_cache.poll() {
+            self.history.images_dirty = true;
+            self.overlay_frame = None;
+            self.size = (0, 0);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn images_busy(&self) -> bool {
+        self.image_cache.is_loading()
     }
 
     pub fn set_color_level(&mut self, level: shimmer::ColorLevel) {
@@ -2480,7 +3119,10 @@ impl Renderer {
     }
 
     pub fn should_tick_shimmer(&self, chat: &Chat) -> bool {
-        if !self.shimmer_style.level.is_animated() || has_fullscreen_picker(chat) {
+        if !self.shimmer_style.level.is_animated()
+            || has_fullscreen_picker(chat)
+            || chat.image_overlay.is_some()
+        {
             return false;
         }
         if chat.panel.is_some() {
@@ -2514,6 +3156,7 @@ impl Renderer {
         };
         self.history.surface = Some(tint(if light { 4 } else { 12 }));
         self.composer_surface = Some(tint(if light { 2 } else { 6 }));
+        self.history.images_dirty = true;
         self.size = (0, 0); // Repaint when the reply arrives after the first frame.
     }
 
@@ -2836,6 +3479,44 @@ impl Renderer {
     }
 
     pub fn render(&mut self, chat: &mut Chat, size: (usize, usize)) -> &str {
+        if chat.image_overlay.is_some() {
+            self.agents_frame = None;
+            self.agent_transcript = None;
+            self.resume_frame = None;
+            self.chrome = None;
+            self.links.clear();
+            self.selection_map.clear();
+            let overlay = image_overlay::draw(
+                chat,
+                size.0,
+                size.1,
+                self.shimmer_style,
+                self.graphics,
+                self.cell_size,
+                &mut self.image_cache,
+            );
+            let changed = self.overlay_frame.as_deref() != Some(overlay.text.as_str());
+            let mut text = String::new();
+            if changed {
+                text.push_str("\x1b[?25l");
+                text.push_str(&overlay.text);
+                self.overlay_frame = Some(overlay.text);
+                self.image_force_redraw = true;
+            }
+            self.desired_images = overlay.placement.into_iter().collect();
+            let force = std::mem::take(&mut self.image_force_redraw) || changed;
+            let res = self
+                .image_layer
+                .reconcile(self.graphics, &self.desired_images, force, false);
+            self.frame = text;
+            combine_text_and_graphics(&self.frame, &res.sequences, &mut self.output_frame);
+            return &self.output_frame;
+        }
+        if self.overlay_frame.take().is_some() {
+            self.size = (0, 0);
+            self.workspace.layout = crate::chat::workspace::Layout::default();
+            self.image_force_redraw = true;
+        }
         let suppress = has_fullscreen_overlay(chat) || chat.has_composer_panel();
         let layout = chat
             .workspace
@@ -2849,6 +3530,7 @@ impl Renderer {
         self.workspace.layout = layout;
         if changed {
             self.size = (0, 0);
+            self.image_force_redraw = true;
         }
         if let Some(pane) = &mut chat.workspace {
             pane.layout = layout;
@@ -2857,8 +3539,35 @@ impl Renderer {
                 pane.diff_open = false;
             }
         }
+        let mut animated_only = false;
+        let mut viewport_repainted = false;
         if layout.header == 0 {
-            return self.render_chat(chat, size);
+            self.render_chat_inner(chat, size, &mut animated_only, &mut viewport_repainted);
+            if animated_only && self.graphics.is_some() {
+                return &self.frame;
+            }
+            let force = std::mem::take(&mut self.image_force_redraw);
+            let res = self.image_layer.reconcile(
+                self.graphics,
+                &self.desired_images,
+                force,
+                viewport_repainted,
+            );
+            if res.sixel_cleared {
+                self.size = (0, 0);
+                let _ =
+                    self.render_chat_inner(chat, size, &mut animated_only, &mut viewport_repainted);
+                let res2 =
+                    self.image_layer
+                        .reconcile(self.graphics, &self.desired_images, true, true);
+                combine_text_and_graphics(&self.frame, &res2.sequences, &mut self.output_frame);
+                return &self.output_frame;
+            }
+            if res.sequences.is_empty() {
+                return &self.frame;
+            }
+            combine_text_and_graphics(&self.frame, &res.sequences, &mut self.output_frame);
+            return &self.output_frame;
         }
         if changed
             || chat
@@ -2879,7 +3588,14 @@ impl Renderer {
             pane.layout = base;
             self.size = (0, 0);
             if base.chat_cols > 0 {
-                self.render_chat(chat, base.chat_size());
+                let mut ignored = false;
+                let mut ignored_repainted = false;
+                self.render_chat_inner(
+                    chat,
+                    base.chat_size(),
+                    &mut ignored,
+                    &mut ignored_repainted,
+                );
             } else {
                 self.frame.clear();
             }
@@ -2910,19 +3626,36 @@ impl Renderer {
             pane.background.detail = detail;
             chat.workspace = Some(pane);
         }
+        let bg_modal_open = chat
+            .workspace
+            .as_ref()
+            .is_some_and(|pane| pane.background.detail.is_some());
         if layout.chat_cols > 0 {
-            self.render_chat(chat, layout.chat_size());
+            self.render_chat_inner(
+                chat,
+                layout.chat_size(),
+                &mut animated_only,
+                &mut viewport_repainted,
+            );
         } else {
             self.frame.clear();
             self.links.clear();
-            if chat
-                .workspace
-                .as_ref()
-                .is_some_and(|pane| pane.background.detail.is_none())
-            {
+            self.desired_images.clear();
+            if !bg_modal_open {
                 self.selection_map.clear();
             }
         }
+        let shifted_images: Vec<images::ImagePlacement> = if bg_modal_open {
+            Vec::new()
+        } else {
+            self.desired_images
+                .iter()
+                .map(|p| images::ImagePlacement {
+                    y: p.y + layout.header,
+                    ..p.clone()
+                })
+                .collect()
+        };
         let mut pane = chat.workspace.take().unwrap();
         let rows = workspace::rows(
             chat,
@@ -2946,10 +3679,80 @@ impl Renderer {
         self.workspace
             .draw(&self.frame, rows, changed, pane.focused);
         chat.workspace = Some(pane);
-        &self.workspace.frame
+        if animated_only && self.graphics.is_some() {
+            return &self.workspace.frame;
+        }
+        let force = std::mem::take(&mut self.image_force_redraw);
+        let res =
+            self.image_layer
+                .reconcile(self.graphics, &shifted_images, force, viewport_repainted);
+        if res.sixel_cleared {
+            self.size = (0, 0);
+            let shifted_after = if layout.chat_cols > 0 && !bg_modal_open {
+                let mut ignored = false;
+                let mut ignored_repainted = false;
+                self.render_chat_inner(
+                    chat,
+                    layout.chat_size(),
+                    &mut ignored,
+                    &mut ignored_repainted,
+                );
+                self.desired_images
+                    .iter()
+                    .map(|p| images::ImagePlacement {
+                        y: p.y + layout.header,
+                        ..p.clone()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut pane = chat.workspace.take().unwrap();
+            let rows = workspace::rows(
+                chat,
+                &mut pane,
+                self.shimmer_style,
+                self.workspace.background,
+                &self.workspace.backdrop,
+                workspace::BackgroundSelectionContext {
+                    selection: self.selection.as_ref(),
+                    feedback: self.selection_feedback,
+                    map: &mut self.selection_map,
+                    cache: &mut self.bg_detail_cache,
+                },
+            );
+            self.workspace.draw(&self.frame, rows, true, pane.focused);
+            chat.workspace = Some(pane);
+            let res2 = self
+                .image_layer
+                .reconcile(self.graphics, &shifted_after, true, true);
+            combine_text_and_graphics(
+                &self.workspace.frame,
+                &res2.sequences,
+                &mut self.output_frame,
+            );
+            return &self.output_frame;
+        }
+        if res.sequences.is_empty() {
+            return &self.workspace.frame;
+        }
+        combine_text_and_graphics(
+            &self.workspace.frame,
+            &res.sequences,
+            &mut self.output_frame,
+        );
+        &self.output_frame
     }
 
-    fn render_chat(&mut self, chat: &mut Chat, size: (usize, usize)) -> &str {
+    fn render_chat_inner(
+        &mut self,
+        chat: &mut Chat,
+        size: (usize, usize),
+        animated_only: &mut bool,
+        viewport_repainted: &mut bool,
+    ) -> &str {
+        *animated_only = false;
+        *viewport_repainted = false;
         let (cols, rows) = size;
         let frame = &mut self.frame;
         frame.clear();
@@ -2964,6 +3767,7 @@ impl Renderer {
             self.resume_frame = None;
             self.chrome = None;
             self.links.clear();
+            self.desired_images.clear();
             frame.push_str("\x1b[?25l");
             let transcript = self.agent_transcript.get_or_insert_with(Default::default);
             transcript
@@ -3004,6 +3808,7 @@ impl Renderer {
             self.agents_frame = None;
             self.chrome = None;
             self.links.clear();
+            self.desired_images.clear();
             self.selection = None;
             self.selection_map.clear();
             let mut next = String::new();
@@ -3020,6 +3825,7 @@ impl Renderer {
             resized = true; // Restore the underlying screen after leaving the overlay.
         }
         if resized {
+            self.image_force_redraw = true;
             self.chrome = None;
             self.links.clear();
             frame.push_str("\x1b[?25l");
@@ -3208,8 +4014,14 @@ impl Renderer {
         }
         self.history
             .layout_exec(chat, chat_cols, visible, chat_width);
-        self.history
-            .update(chat, chat_width, rows >= 8 && cols >= 10 && visible > 1);
+        self.history.update_with_images(
+            chat,
+            chat_width,
+            rows >= 8 && cols >= 10 && visible > 1,
+            self.graphics,
+            self.cell_size,
+            Some(&mut self.image_cache),
+        );
         self.history.reveal_exec(chat, visible);
         self.history.reveal_activity(visible);
         let (top, total) = self.history.position(
@@ -3224,6 +4036,7 @@ impl Renderer {
             exec_epoch: self.history.inspector.epoch,
             hovered_action_index: None,
             activity_epoch: self.history.activity_epoch,
+            images_epoch: self.history.images_epoch,
             selection_epoch: self.selection_epoch,
             top,
             total,
@@ -3307,6 +4120,7 @@ impl Renderer {
                 .as_ref()
                 .is_some_and(|cached| cached.matches(chat, first, selected_suggestion, count))
         {
+            *animated_only = true;
             let pending_changed = self.viewport.pending_epoch != viewport.pending_epoch;
             self.viewport = viewport;
             frame.push_str("\x1b[?25l");
@@ -3337,19 +4151,28 @@ impl Renderer {
         // Draft rows are always redrawn. History links move with retained scroll rows.
         self.links.retain(|link| link.row < self.viewport.height);
         if resized || self.viewport != viewport {
+            *viewport_repainted = true;
             let previous = if resized {
                 Viewport::default()
             } else {
                 self.viewport
             };
+            self.image_slices.clear();
+            let allow_scroll = !self.workspace.layout.panel
+                && !self.image_layer.has_retained()
+                && self.history.image_layouts.is_empty();
             viewport.draw(
                 previous,
-                (cols, !self.workspace.layout.panel),
+                (cols, allow_scroll),
                 &self.history,
                 chat,
-                (frame, &mut self.links),
+                (frame, &mut self.links, &mut self.image_slices),
                 (shimmer, self.selection.as_ref()),
             );
+            self.desired_images = group_image_slices(&self.history, &self.image_slices);
+            if resized {
+                self.image_force_redraw = true;
+            }
             if viewport.total == 0 && chat.messages.is_empty() {
                 let accent = match shimmer.style.level {
                     shimmer::ColorLevel::NoColor => "",
@@ -8495,5 +9318,411 @@ mod tests {
         assert!(updated.contains("extra-line"), "{updated}");
         assert!(!updated.contains("Running…"), "{updated}");
         assert!(updated.contains("later reply"), "{updated}");
+    }
+
+    fn write_solid_png(path: &Path, width: u32, height: u32) {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba([40, 160, 220, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .save_with_format(path, image::ImageFormat::Png)
+            .unwrap();
+    }
+
+    fn decode_for_test(path: &Path) -> images::decode::DecodedImage {
+        images::decode::ImageFile::at(path)
+            .unwrap()
+            .read_decoded()
+            .unwrap()
+    }
+
+    #[test]
+    fn markdown_image_is_clickable_without_graphics_and_emits_no_graphics_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("shot.png");
+        write_solid_png(&img_path, 64, 32);
+
+        let mut chat = Chat::default();
+        chat.root = dir.path().to_path_buf();
+        chat.messages
+            .push(('●', "Result:\n\n![Shot](shot.png)".into()));
+        let mut r = Renderer::default();
+        let frame = r.render(&mut chat, (80, 24));
+        assert!(!frame.contains("\x1b_G"));
+        assert!(!frame.contains("\x1bP9;1;0q"));
+        let hit = r
+            .links
+            .iter()
+            .find(|l| l.target == LinkTarget::Image(img_path.clone()))
+            .expect("expected clickable image link");
+        assert_eq!(
+            r.link_at(hit.columns.start, hit.row),
+            Some(&LinkTarget::Image(img_path))
+        );
+    }
+
+    #[test]
+    fn kitty_inline_image_renders_clips_opens_overlay_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("banner.png");
+        write_solid_png(&img_path, 160, 96);
+
+        let mut chat = Chat::default();
+        chat.root = dir.path().to_path_buf();
+        chat.messages.push(('●', "![Banner](banner.png)".into()));
+
+        let mut r = Renderer::default();
+        let kitty = images::TerminalGraphics {
+            protocol: images::ImageProtocol::Kitty,
+            virtual_image_base: None,
+            tmux_passthrough: false,
+            retains_image_data: true,
+        };
+        r.set_graphics(Some(kitty));
+        r.set_cell_size(Some((8, 16)));
+        r.image_cache
+            .insert_for_test(img_path.clone(), decode_for_test(&img_path));
+
+        let frame = r.render(&mut chat, (80, 24));
+        assert!(frame.contains("\x1b_Ga=T,"), "expected Kitty upload");
+        assert!(r.history.image_layouts.contains_key(&0));
+        let hit = r
+            .links
+            .iter()
+            .find(|l| l.target == LinkTarget::Image(img_path.clone()))
+            .expect("expected clickable inline image region");
+        assert_eq!(
+            r.link_at(hit.columns.start, hit.row),
+            Some(&LinkTarget::Image(img_path.clone()))
+        );
+
+        // Shimmer tick does not delete or re-upload the image.
+        r.set_shimmer_tick(1);
+        let tick_frame = r.render(&mut chat, (80, 24));
+        assert!(!tick_frame.contains("a=d,d=I,"));
+
+        // Opening the overlay replaces the inline placement with the overlay placement.
+        chat.open_image_overlay(img_path);
+        let overlay_frame = r.render(&mut chat, (80, 24));
+        assert!(overlay_frame.contains("banner.png"));
+        assert!(overlay_frame.contains("\x1b_Ga=T,"));
+
+        // Closing the overlay restores the transcript and its inline image.
+        chat.close_image_overlay();
+        let restored = r.render(&mut chat, (80, 24));
+        assert!(restored.contains("\x1b_Ga=T,"));
+
+        // Scrolling far down deletes offscreen Kitty image IDs.
+        for i in 0..30 {
+            chat.messages.push(('●', format!("line {i}")));
+        }
+        chat.scroll.push(Scroll::Bottom);
+        let scrolled = r.render(&mut chat, (80, 12));
+        assert!(
+            scrolled.contains("a=d,d=I,"),
+            "expected offscreen image delete"
+        );
+    }
+
+    #[test]
+    fn sixel_requires_cell_size_and_clears_when_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("sixel.png");
+        write_solid_png(&img_path, 80, 40);
+
+        let mut chat = Chat::default();
+        chat.root = dir.path().to_path_buf();
+        chat.messages.push(('●', "![Sixel](sixel.png)".into()));
+
+        let mut r = Renderer::default();
+        r.set_graphics(Some(images::TerminalGraphics {
+            protocol: images::ImageProtocol::Sixel,
+            virtual_image_base: None,
+            tmux_passthrough: false,
+            retains_image_data: false,
+        }));
+        assert!(!r.inline_images_supported());
+        r.image_cache
+            .insert_for_test(img_path.clone(), decode_for_test(&img_path));
+        let no_size = r.render(&mut chat, (80, 24));
+        assert!(!no_size.contains("\x1bP9;1;0q"));
+
+        r.set_cell_size(Some((8, 16)));
+        assert!(r.inline_images_supported());
+        let with_size = r.render(&mut chat, (80, 24));
+        assert!(with_size.contains("\x1bP9;1;0q"));
+
+        chat.messages.clear();
+        chat.transcript_epoch += 1;
+        let cleared = r.render(&mut chat, (80, 24));
+        assert!(!cleared.contains("\x1bP9;1;0q"));
+    }
+
+    #[test]
+    fn workspace_header_keeps_inline_image_stable_and_repaints_after_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("ws.png");
+        write_solid_png(&img_path, 160, 80);
+
+        let mut chat = Chat::default();
+        chat.root = dir.path().to_path_buf();
+        chat.workspace = Some(crate::chat::workspace::Workspace::new(
+            dir.path().to_path_buf(),
+        ));
+        chat.messages.push(('●', "![Workspace](ws.png)".into()));
+
+        let mut r = Renderer::default();
+        r.set_graphics(Some(images::TerminalGraphics {
+            protocol: images::ImageProtocol::Kitty,
+            virtual_image_base: None,
+            tmux_passthrough: false,
+            retains_image_data: true,
+        }));
+        r.set_cell_size(Some((8, 16)));
+        r.image_cache
+            .insert_for_test(img_path.clone(), decode_for_test(&img_path));
+
+        let first = r.render(&mut chat, (80, 24));
+        assert!(first.contains("NEXI"), "expected workspace header");
+        assert!(
+            first.contains("\x1b_Ga=T,"),
+            "expected initial Kitty upload"
+        );
+        let base_y = r.desired_images[0].y;
+
+        // Typing in the composer must not drift desired_images or emit move/re-upload sequences.
+        for ch in [b"a", b"b", b"c"] {
+            chat.input(ch);
+            let typed = r.render(&mut chat, (80, 24));
+            assert!(
+                !typed.contains("\x1b_Ga=T,"),
+                "unexpected re-upload: {typed:?}"
+            );
+            assert!(!typed.contains("a=p,"), "unexpected move: {typed:?}");
+            assert_eq!(r.desired_images[0].y, base_y);
+        }
+
+        // Opening and closing the overlay must repaint the workspace header and restore the image.
+        chat.open_image_overlay(img_path);
+        let overlay = r.render(&mut chat, (80, 24));
+        assert!(overlay.contains("ws.png"));
+
+        chat.close_image_overlay();
+        let restored = r.render(&mut chat, (80, 24));
+        assert!(
+            restored.contains("NEXI"),
+            "expected workspace header repainted after closing overlay"
+        );
+        assert!(
+            restored.contains("\x1b_Ga=T,"),
+            "expected inline Kitty image restored after closing overlay"
+        );
+    }
+
+    #[test]
+    fn pasted_user_image_renders_cohesive_card_with_bottom_bubble_padding() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("pasted.png");
+        write_solid_png(&img_path, 1200, 800);
+
+        let mut chat = Chat::default();
+        chat.attach_image(1, img_path.clone());
+        chat.input(b"\r");
+
+        let mut r = Renderer::default();
+        r.set_background([18, 20, 26]);
+        r.set_graphics(Some(images::TerminalGraphics {
+            protocol: images::ImageProtocol::Kitty,
+            virtual_image_base: None,
+            tmux_passthrough: false,
+            retains_image_data: true,
+        }));
+        r.set_cell_size(Some((8, 16)));
+        r.image_cache
+            .insert_for_test(img_path.clone(), decode_for_test(&img_path));
+
+        let frame = r.render(&mut chat, (80, 44));
+        assert!(
+            frame.contains("[#image 1]"),
+            "expected prompt attachment token"
+        );
+        assert!(frame.contains("#image 1"), "expected card header label");
+        assert!(
+            frame.contains("PNG · 1200 × 800"),
+            "expected card metadata in frame"
+        );
+
+        let layout = r
+            .history
+            .image_layouts
+            .get(&0)
+            .expect("expected pasted image layout");
+        assert!(matches!(layout.rows[0], MessageImageRow::Text { .. }));
+        assert!(matches!(layout.rows[1], MessageImageRow::Spacer));
+        assert!(matches!(
+            layout.rows[2],
+            MessageImageRow::CardPad { slot: 0 }
+        ));
+        assert!(matches!(
+            layout.rows[3],
+            MessageImageRow::CardHeader { slot: 0 }
+        ));
+        assert!(matches!(
+            layout.rows[4],
+            MessageImageRow::CardPad { slot: 0 }
+        ));
+        assert!(matches!(
+            layout.rows[5],
+            MessageImageRow::Image {
+                slot: 0,
+                image_row: 0
+            }
+        ));
+        assert!(matches!(
+            layout.rows.last(),
+            Some(MessageImageRow::CardPad { slot: 0 })
+        ));
+
+        // User bubble must end on a surface-painted bottom padding row, not usize::MAX.
+        let total = r.history.indexed + r.history.extra.len();
+        let last_start = r.history.start(total - 1);
+        assert_eq!(last_start, (0, layout.rows.len() + 1));
+        assert!(!r.history.last_row_blank_on_base(&chat));
+
+        // Card header and prompt token are both clickable Image links.
+        let hits: Vec<_> = r
+            .links
+            .iter()
+            .filter(|l| l.target == LinkTarget::Image(img_path.clone()))
+            .collect();
+        assert!(hits.len() >= 4, "expected prompt + card + image hitboxes");
+
+        // Image placement is inset inside the dark card (pad_x = 2) and centered.
+        let placement = &r.desired_images[0];
+        let card = layout.slots[0].card.as_ref().unwrap();
+        let inner_w = card.card_width.saturating_sub(2 * card.pad_x);
+        let expected_offset =
+            card.pad_x + inner_w.saturating_sub(usize::from(layout.slots[0].image.columns)) / 2;
+        assert_eq!(
+            placement.x,
+            (r.viewport.gutter + TEXT_COL + expected_offset).saturating_sub(1)
+        );
+        assert!(
+            placement.y > hits[0].row + 2,
+            "expected image below prompt, spacer, card pad, and card header"
+        );
+
+        // Rail fallback without tinted background (Ansi16/NoColor mode).
+        let mut fallback = Renderer::default();
+        fallback.set_graphics(Some(images::TerminalGraphics {
+            protocol: images::ImageProtocol::Kitty,
+            virtual_image_base: None,
+            tmux_passthrough: false,
+            retains_image_data: true,
+        }));
+        fallback.set_cell_size(Some((8, 16)));
+        fallback
+            .image_cache
+            .insert_for_test(img_path.clone(), decode_for_test(&img_path));
+        let rail_frame = fallback.render(&mut chat, (80, 44));
+        assert!(rail_frame.contains('│'), "expected left rail fallback");
+        assert!(rail_frame.contains("#image 1"));
+        let expected_target = LinkTarget::Image(img_path);
+        assert!(fallback.links.iter().any(|l| l.target == expected_target));
+    }
+
+    #[test]
+    fn multiline_pasted_images_separate_following_text_with_spacer() {
+        let dir = tempfile::tempdir().unwrap();
+        let img1 = dir.path().join("first.png");
+        let img2 = dir.path().join("second.png");
+        write_solid_png(&img1, 160, 80);
+        write_solid_png(&img2, 160, 80);
+
+        let setup_renderer = |p1: &Path, p2: &Path| {
+            let mut r = Renderer::default();
+            r.set_background([18, 20, 26]);
+            r.set_graphics(Some(images::TerminalGraphics {
+                protocol: images::ImageProtocol::Kitty,
+                virtual_image_base: None,
+                tmux_passthrough: false,
+                retains_image_data: true,
+            }));
+            r.set_cell_size(Some((8, 16)));
+            r.image_cache
+                .insert_for_test(p1.to_path_buf(), decode_for_test(p1));
+            r.image_cache
+                .insert_for_test(p2.to_path_buf(), decode_for_test(p2));
+            r
+        };
+
+        // Single newline: Spacer must separate first card's bottom CardPad from next Text line.
+        let mut chat = Chat::default();
+        chat.input(b"first: ");
+        chat.attach_image(1, img1.clone());
+        chat.input(b"\nsecond: ");
+        chat.attach_image(2, img2.clone());
+        chat.input(b"\r");
+        let mut r = setup_renderer(&img1, &img2);
+        r.render(&mut chat, (80, 40));
+
+        let rows = &r.history.image_layouts.get(&0).unwrap().rows;
+        let first_card_end = rows
+            .iter()
+            .rposition(|row| matches!(row, MessageImageRow::CardPad { slot: 0 }))
+            .expect("expected first card closing pad");
+        assert!(
+            matches!(rows.get(first_card_end + 1), Some(MessageImageRow::Spacer)),
+            "expected Spacer after first card, got {:?}",
+            rows.get(first_card_end + 1)
+        );
+        assert!(
+            matches!(
+                rows.get(first_card_end + 2),
+                Some(MessageImageRow::Text { .. })
+            ),
+            "expected second line Text after Spacer, got {:?}",
+            rows.get(first_card_end + 2)
+        );
+        assert!(
+            matches!(rows.get(first_card_end + 3), Some(MessageImageRow::Spacer)),
+            "expected Spacer before second card, got {:?}",
+            rows.get(first_card_end + 3)
+        );
+        assert!(matches!(
+            rows.get(first_card_end + 4),
+            Some(MessageImageRow::CardPad { slot: 1 })
+        ));
+        assert!(matches!(
+            rows.get(first_card_end + 5),
+            Some(MessageImageRow::CardHeader { slot: 1 })
+        ));
+
+        // Explicit blank line (\n\n): no duplicate consecutive Spacer rows.
+        let mut chat_blank = Chat::default();
+        chat_blank.input(b"first: ");
+        chat_blank.attach_image(1, img1.clone());
+        chat_blank.input(b"\n\nsecond: ");
+        chat_blank.attach_image(2, img2.clone());
+        chat_blank.input(b"\r");
+        let mut r_blank = setup_renderer(&img1, &img2);
+        r_blank.render(&mut chat_blank, (80, 40));
+        let rows_blank = &r_blank.history.image_layouts.get(&0).unwrap().rows;
+        assert!(
+            !rows_blank
+                .windows(2)
+                .any(|w| matches!(w, [MessageImageRow::Spacer, MessageImageRow::Spacer])),
+            "unexpected consecutive Spacer rows: {rows_blank:?}"
+        );
+        let first_end_blank = rows_blank
+            .iter()
+            .rposition(|row| matches!(row, MessageImageRow::CardPad { slot: 0 }))
+            .expect("expected first card closing pad");
+        assert!(
+            matches!(
+                rows_blank.get(first_end_blank + 1),
+                Some(MessageImageRow::Text { .. })
+            ),
+            "expected blank Text row right after first card, got {:?}",
+            rows_blank.get(first_end_blank + 1)
+        );
     }
 }

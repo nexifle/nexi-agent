@@ -19,10 +19,16 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 use std::io::{self, IsTerminal, Write, stdin, stdout};
 
-struct Terminal(Termios);
+struct Terminal {
+    original: Termios,
+    graphics: Option<view::images::TerminalGraphics>,
+}
 
 impl Terminal {
-    fn enter(color_level: view::shimmer::ColorLevel) -> io::Result<Self> {
+    fn enter(
+        color_level: view::shimmer::ColorLevel,
+        graphics: Option<view::images::TerminalGraphics>,
+    ) -> io::Result<Self> {
         if !stdin().is_terminal() || !stdout().is_terminal() {
             return Err(io::Error::other("Run nexi in an interactive terminal."));
         }
@@ -33,7 +39,7 @@ impl Terminal {
         raw.special_codes[SpecialCodeIndex::VMIN] = 0;
         raw.special_codes[SpecialCodeIndex::VTIME] = 2;
         termios::tcsetattr(stdin(), OptionalActions::Now, &raw)?;
-        let terminal = Self(original);
+        let terminal = Self { original, graphics };
         stdout().write_all(tab::ENTER)?;
         // Request distinct modified Enter keys via xterm modifyOtherKeys and Kitty.
         stdout().write_all(b"\x1b[?1049h\x1b[?2004h\x1b[>4;1m\x1b[>1u\x1b[?1006h\x1b[?1002h")?;
@@ -43,6 +49,12 @@ impl Terminal {
         if color_level == view::shimmer::ColorLevel::TrueColor {
             stdout().write_all(b"\x1b]11;?\x1b\\\x1b]4;3;?\x1b\\")?;
         }
+        // Query cell pixel size (XTWINOPS CSI 16t) when graphics are supported
+        // so Sixel and Kitty previews can fit cells accurately even when the PTY
+        // leaves ws_xpixel/ws_ypixel at zero.
+        if graphics.is_some() {
+            stdout().write_all(b"\x1b[16t")?;
+        }
         stdout().flush()?;
         Ok(terminal)
     }
@@ -50,7 +62,16 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = termios::tcsetattr(stdin(), OptionalActions::Now, &self.0);
+        let _ = termios::tcsetattr(stdin(), OptionalActions::Now, &self.original);
+        if let Some(graphics) = self.graphics
+            && matches!(
+                graphics.protocol,
+                view::images::ImageProtocol::Kitty | view::images::ImageProtocol::KittyLocalFile
+            )
+        {
+            let clear = view::images::protocol::kitty_delete_all(graphics.tmux_passthrough);
+            let _ = stdout().write_all(clear.as_bytes());
+        }
         let _ = stdout().write_all(
             b"\x1b[0m\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[<u\x1b[>4m\x1b[?1049l",
         );
@@ -190,6 +211,7 @@ fn sync_session_state(chat: &mut Chat, session: Option<&session::Session>) -> an
     chat.context_window = session.and_then(|s| s.context_window());
     if let Some(active) = session {
         active.set_memory_enabled(chat.effective_memory_enabled());
+        active.set_inline_images(chat.inline_images_supported);
     }
     chat.team = session.map(|s| s.team.clone());
     chat.command_registry = session
@@ -377,7 +399,8 @@ fn main() -> anyhow::Result<()> {
     let loaded_config = start.config;
     let loaded_path = start.path;
     let color_level = view::shimmer::ColorLevel::from_env();
-    let terminal = Terminal::enter(color_level)?;
+    let graphics = view::images::TerminalGraphics::detect();
+    let terminal = Terminal::enter(color_level, graphics)?;
     let mut chat = Chat::default();
     chat.restore_chat(directory)?;
     // Prompt history is global: every session of this user shares it.
@@ -385,8 +408,9 @@ fn main() -> anyhow::Result<()> {
     if start.pinned.is_some() {
         chat.model_override = start.pinned;
     }
-    chat.backspace_is_bs = terminal.0.special_codes[SpecialCodeIndex::VERASE] == 8;
+    chat.backspace_is_bs = terminal.original.special_codes[SpecialCodeIndex::VERASE] == 8;
     let cwd = std::env::current_dir()?;
+    chat.root = cwd.clone();
     chat.attach_skill_root(&cwd);
     chat.attach_shell_cwd(&cwd);
     let mention_cache =
@@ -414,6 +438,20 @@ fn main() -> anyhow::Result<()> {
     attach_fresh_mcp(&mut chat, session.as_ref(), &mut local_mcp);
     let mut renderer = view::Renderer::default();
     renderer.set_color_level(color_level);
+    renderer.set_graphics(graphics);
+    if let Ok(initial_size) = termios::tcgetwinsize(stdout()) {
+        let cell = view::images::protocol::checked_cell_size(
+            initial_size.ws_col,
+            initial_size.ws_row,
+            initial_size.ws_xpixel,
+            initial_size.ws_ypixel,
+        );
+        renderer.set_cell_size(cell);
+    }
+    chat.inline_images_supported = renderer.inline_images_supported();
+    if let Some(active) = &session {
+        active.set_inline_images(chat.inline_images_supported);
+    }
     let mut shimmer_clock = view::shimmer::ShimmerClock::default();
     // X11 owns clipboard data only while the handle stays alive.
     let mut clipboard = None;
@@ -654,6 +692,9 @@ fn main() -> anyhow::Result<()> {
             }
             previous_size = None;
         }
+        if renderer.poll_images() {
+            previous_size = None;
+        }
         let animate_shimmer = renderer.should_tick_shimmer(&chat);
         if animate_shimmer {
             if let Some(tick) = shimmer_clock.advance(std::time::Instant::now()) {
@@ -666,6 +707,22 @@ fn main() -> anyhow::Result<()> {
         }
         let size = termios::tcgetwinsize(stdout())?;
         let dimensions = (size.ws_col as usize, size.ws_row as usize);
+        if let Some(cell) = view::images::protocol::checked_cell_size(
+            size.ws_col,
+            size.ws_row,
+            size.ws_xpixel,
+            size.ws_ypixel,
+        ) {
+            renderer.set_cell_size(Some(cell));
+        }
+        let supported = renderer.inline_images_supported();
+        if chat.inline_images_supported != supported {
+            chat.inline_images_supported = supported;
+            if let Some(active) = &session {
+                active.set_inline_images(supported);
+            }
+            previous_size = None;
+        }
         if chat.waiting || previous_size != Some(dimensions) {
             tab.update(&chat, std::time::Instant::now(), &mut stdout())?;
         }
@@ -673,6 +730,7 @@ fn main() -> anyhow::Result<()> {
             let frame = renderer.render(&mut chat, dimensions);
             let track = (!chat.activities.is_empty() && !view::has_fullscreen_overlay(&chat))
                 || chat.panel.is_some()
+                || chat.image_overlay.is_some()
                 || chat
                     .workspace
                     .as_ref()
@@ -702,6 +760,7 @@ fn main() -> anyhow::Result<()> {
             || chat.composer_panel_busy()
             || chat.mcp_busy()
             || chat.mention_busy()
+            || renderer.images_busy()
             || animate_shimmer;
         let count = if busy {
             wait_input(
@@ -904,19 +963,38 @@ fn main() -> anyhow::Result<()> {
                 feedback_until =
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
             }
+            if let Some(cell) = chat.cell_size.take() {
+                renderer.set_cell_size(Some(cell));
+                let supported = renderer.inline_images_supported();
+                if chat.inline_images_supported != supported {
+                    chat.inline_images_supported = supported;
+                    if let Some(active) = &session {
+                        active.set_inline_images(supported);
+                    }
+                }
+            }
             if let Some((col, row)) = chat.link_click.take()
                 && let Some(target) = renderer.link_at(col, row)
             {
-                let (result, label) = match target {
-                    view::LinkTarget::Image(path) => (open_target(path.as_os_str()), "image"),
-                    view::LinkTarget::Url(url) => {
-                        (open_target(std::ffi::OsStr::new(url.as_ref())), "link")
+                match target {
+                    view::LinkTarget::Image(path) => {
+                        chat.open_image_overlay(path.clone());
                     }
-                };
-                if let Err(error) = result {
-                    chat.messages
-                        .push(('!', format!("Failed to open {label} ({error})")));
-                    chat.scroll.push(chat::Scroll::Bottom);
+                    view::LinkTarget::Url(url) => {
+                        if let Err(error) = open_target(std::ffi::OsStr::new(url.as_ref())) {
+                            chat.messages
+                                .push(('!', format!("Failed to open link ({error})")));
+                            chat.scroll.push(chat::Scroll::Bottom);
+                        }
+                    }
+                }
+            }
+            if let Some(path) = chat.take_open_external_image() {
+                match open_target(path.as_os_str()) {
+                    Ok(()) => chat.set_image_overlay_status("Opened externally".into(), true),
+                    Err(error) => {
+                        chat.set_image_overlay_status(format!("Failed to open ({error})"), false)
+                    }
                 }
             }
             if let Some(session) = &session {

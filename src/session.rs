@@ -70,6 +70,7 @@ pub struct Session {
     replies: Receiver<(u64, u64, Event)>,
     generation: std::sync::Arc<std::sync::Mutex<u64>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    inline_images: std::sync::Arc<std::sync::atomic::AtomicBool>,
     steers: std::sync::Arc<std::sync::Mutex<crate::llm::tools::SteerQueue>>,
     notifications: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     pending_client: std::sync::Arc<std::sync::Mutex<crate::llm::tools::PendingClient>>,
@@ -459,6 +460,7 @@ impl Session {
         team.bind_root(&mut tools);
         tools.member = Some(team.root());
         let cancel = tools.cancel.clone();
+        let inline_images = tools.inline_images.clone();
         let steers = tools.steers.clone();
         let notifications = tools.notifications.clone();
         let pending_client = tools.pending_client.clone();
@@ -746,6 +748,7 @@ impl Session {
             replies,
             generation,
             cancel,
+            inline_images,
             steers,
             notifications,
             pending_client,
@@ -800,6 +803,11 @@ impl Session {
 
     pub fn set_memory_enabled(&self, enabled: bool) {
         self.team.set_memory_enabled(enabled);
+    }
+
+    pub fn set_inline_images(&self, enabled: bool) {
+        self.inline_images
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn apply(&self, config: Config, selection: Option<&str>) -> Result<()> {

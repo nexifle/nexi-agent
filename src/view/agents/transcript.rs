@@ -314,10 +314,11 @@ impl Transcript {
                 {
                     write!(line, "{surface}{:cols$}\x1b[{x}G", "").unwrap();
                 }
+                let mut unused_images = Vec::new();
                 history.draw_entry(
                     &self.chat,
                     index,
-                    (&mut line, &mut r.links),
+                    (&mut line, &mut r.links, &mut unused_images),
                     (
                         row,
                         x - 1,

@@ -698,9 +698,99 @@ impl CacheTarget {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayTarget {
+    Close,
+    Open,
+    Backdrop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayButtonState {
+    Idle,
+    Hovered,
+    Pressed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageOverlay {
+    pub path: PathBuf,
+    pub open_requested: bool,
+    pub status: Option<(String, bool)>,
+    /// Modal frame rectangle in 0-based `(left, top, width, height)` cells.
+    pub frame_rect: Option<(usize, usize, usize, usize)>,
+    /// Clickable button regions as `(0-based row, 1-based col range)`.
+    pub close_button: Option<(usize, Range<usize>)>,
+    pub open_button: Option<(usize, Range<usize>)>,
+    pub hovered: Option<OverlayTarget>,
+    pub pressed: Option<OverlayTarget>,
+}
+
+impl ImageOverlay {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            open_requested: false,
+            status: None,
+            frame_rect: None,
+            close_button: None,
+            open_button: None,
+            hovered: None,
+            pressed: None,
+        }
+    }
+
+    pub fn target_at(&self, col: usize, row: usize) -> Option<OverlayTarget> {
+        if self
+            .close_button
+            .as_ref()
+            .is_some_and(|(r, span)| *r == row && span.contains(&col))
+        {
+            return Some(OverlayTarget::Close);
+        }
+        if self
+            .open_button
+            .as_ref()
+            .is_some_and(|(r, span)| *r == row && span.contains(&col))
+        {
+            return Some(OverlayTarget::Open);
+        }
+        if let Some((l, t, w, h)) = self.frame_rect {
+            let x = col.saturating_sub(1);
+            if !(l..l + w).contains(&x) || !(t..t + h).contains(&row) {
+                return Some(OverlayTarget::Backdrop);
+            }
+        }
+        None
+    }
+
+    pub fn button_state(&self, target: OverlayTarget) -> OverlayButtonState {
+        if self.pressed == Some(target) && self.hovered == Some(target) {
+            OverlayButtonState::Pressed
+        } else if self.pressed.is_none() && self.hovered == Some(target) {
+            OverlayButtonState::Hovered
+        } else {
+            OverlayButtonState::Idle
+        }
+    }
+
+    pub fn update_hover(&mut self, col: usize, row: usize) -> bool {
+        let next = self
+            .target_at(col, row)
+            .filter(|t| *t != OverlayTarget::Backdrop);
+        let changed = next != self.hovered;
+        self.hovered = next;
+        changed
+    }
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub(crate) workspace: Option<workspace::Workspace>,
+    pub root: PathBuf,
+    pub cell_size: Option<(u32, u32)>,
+    pub inline_images_supported: bool,
+    pub image_overlay: Option<ImageOverlay>,
     journal: resume::Transcript,
     pub picker: Option<picker::Picker>,
     pub mention: mention::Mention,
@@ -902,11 +992,38 @@ impl Chat {
     pub fn motion(&mut self, bytes: &[u8]) -> Option<bool> {
         let mouse = Mouse::parse(bytes).filter(Mouse::is_motion)?;
         self.pointer = Some((mouse.col, mouse.row));
+        if let Some(overlay) = &mut self.image_overlay {
+            return Some(overlay.update_hover(mouse.col, mouse.row));
+        }
         Some(
             self.workspace
                 .as_mut()
                 .is_some_and(|pane| pane.hover(mouse.col, mouse.row)),
         )
+    }
+
+    pub fn open_image_overlay(&mut self, path: PathBuf) {
+        self.selection_events.push(SelectionEvent::Clear);
+        self.image_overlay = Some(ImageOverlay::new(path));
+    }
+
+    pub fn close_image_overlay(&mut self) {
+        self.image_overlay = None;
+    }
+
+    pub fn take_open_external_image(&mut self) -> Option<PathBuf> {
+        let overlay = self.image_overlay.as_mut()?;
+        if std::mem::take(&mut overlay.open_requested) {
+            Some(overlay.path.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn set_image_overlay_status(&mut self, message: String, ok: bool) {
+        if let Some(overlay) = &mut self.image_overlay {
+            overlay.status = Some((message, ok));
+        }
     }
 
     pub fn insert_paste(&mut self, bytes: Vec<u8>) {
@@ -2192,7 +2309,8 @@ impl Chat {
     /// Whether a buffered standalone `ESC` is waiting on a short timeout in a
     /// picker or composer-swapping panel.
     pub fn escape_pending(&self) -> bool {
-        self.picker_escape_pending()
+        self.image_overlay.is_some() && matches!(self.pending.as_slice(), [27] | [27, 27])
+            || self.picker_escape_pending()
             || self.mention.is_open() && matches!(self.pending.as_slice(), [27] | [27, 27])
             || self.workspace_focused() && matches!(self.pending.as_slice(), [27] | [27, 27])
             || self
@@ -2203,6 +2321,10 @@ impl Chat {
 
     fn escape(&mut self) -> bool {
         self.selection_events.push(SelectionEvent::Clear);
+        if self.image_overlay.is_some() {
+            self.close_image_overlay();
+            return true;
+        }
         if self.picker.take().is_some() {
             self.restore_parked_panel();
             return true;
@@ -2374,10 +2496,99 @@ impl Chat {
                         }
                     }
                     let seq = self.pending.as_slice();
+                    if byte == b't'
+                        && seq.starts_with(b"\x1b[6;")
+                        && let Some(cell) = crate::view::images::protocol::parse_csi_cell_size(seq)
+                    {
+                        self.cell_size = Some(cell);
+                        self.pending.clear();
+                        continue;
+                    }
                     if matches!(seq, b"\x1b[I" | b"\x1b[O") {
                         self.set_unfocused(byte == b'O');
                         self.pending.clear();
                         continue;
+                    }
+                    if self.image_overlay.is_some() {
+                        match seq {
+                            b"\x1b[" | b"\x1bO" | b"\x1b\x1b[" | b"\x1b\x1bO" => continue,
+                            b"\x1b[200~" => {
+                                self.paste = Some(Vec::new());
+                                self.pending.clear();
+                                continue;
+                            }
+                            seq if seq.starts_with(b"\x1b[<") && matches!(byte, b'M' | b'm') => {
+                                if let Some(mouse) = Mouse::parse(seq) {
+                                    if mouse.is_motion() {
+                                        self.pointer = Some((mouse.col, mouse.row));
+                                        if let Some(overlay) = &mut self.image_overlay {
+                                            overlay.update_hover(mouse.col, mouse.row);
+                                        }
+                                    } else {
+                                        match mouse
+                                            .action(isize::from(self.config.scroll_lines.max(1)))
+                                        {
+                                            Some(Scroll::Press { col, row, .. }) => {
+                                                self.pointer = Some((col, row));
+                                                if let Some(overlay) = &mut self.image_overlay {
+                                                    let target = overlay.target_at(col, row);
+                                                    overlay.pressed = target;
+                                                    overlay.hovered = target
+                                                        .filter(|t| *t != OverlayTarget::Backdrop);
+                                                }
+                                            }
+                                            Some(Scroll::Drag { col, row }) => {
+                                                self.pointer = Some((col, row));
+                                                if let Some(overlay) = &mut self.image_overlay {
+                                                    overlay.update_hover(col, row);
+                                                }
+                                            }
+                                            Some(Scroll::Release { col, row }) => {
+                                                self.pointer = Some((col, row));
+                                                let action = self.image_overlay.as_mut().and_then(
+                                                    |overlay| {
+                                                        let target = overlay.target_at(col, row);
+                                                        let pressed = overlay.pressed.take();
+                                                        overlay.hovered = target.filter(|t| {
+                                                            *t != OverlayTarget::Backdrop
+                                                        });
+                                                        (pressed.is_some() && pressed == target)
+                                                            .then_some(target)
+                                                            .flatten()
+                                                    },
+                                                );
+                                                match action {
+                                                    Some(
+                                                        OverlayTarget::Close
+                                                        | OverlayTarget::Backdrop,
+                                                    ) => {
+                                                        self.close_image_overlay();
+                                                    }
+                                                    Some(OverlayTarget::Open) => {
+                                                        if let Some(overlay) =
+                                                            &mut self.image_overlay
+                                                        {
+                                                            overlay.open_requested = true;
+                                                        }
+                                                    }
+                                                    None => {}
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                self.pending.clear();
+                                continue;
+                            }
+                            _ if self.pending.len() < 32 && (0x20..=0x3f).contains(&byte) => {
+                                continue;
+                            }
+                            _ => {
+                                self.pending.clear();
+                                continue;
+                            }
+                        }
                     }
                     // Alt+B doubles as word-left when there is no command to move.
                     if (seq == b"\x1bb" || matches!(modified_key(seq), Some((b'b' | b'B', 2))))
@@ -2559,6 +2770,20 @@ impl Chat {
                     self.pending.clear();
                     continue;
                 }
+            }
+            if byte != 27 && self.image_overlay.is_some() {
+                self.selection_events.push(SelectionEvent::Clear);
+                match byte {
+                    4 => return false,
+                    3 | b'q' | b'Q' | b'\r' | b'\n' | b' ' => self.image_overlay = None,
+                    b'o' | b'O' => {
+                        if let Some(overlay) = &mut self.image_overlay {
+                            overlay.open_requested = true;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
             }
             if byte != 27 && self.picker.is_some() {
                 self.selection_events.push(SelectionEvent::Clear);
@@ -5012,5 +5237,112 @@ models = [{ id = "m", context_window = 200000 }]
         assert!(retained[..3].iter().all(|has| !has));
         assert!(retained[3..].iter().all(|has| *has));
         assert_eq!(chat.mcp_details.len(), MAX_RETAINED_MCP_DETAILS);
+    }
+
+    #[test]
+    fn parses_csi_16t_cell_size_across_split_reads() {
+        let mut chat = Chat::default();
+        assert!(chat.input(b"\x1b[6;18"));
+        assert_eq!(chat.cell_size, None);
+        assert!(chat.input(b";9t"));
+        assert_eq!(chat.cell_size, Some((9, 18)));
+        assert!(chat.draft.is_empty());
+    }
+
+    #[test]
+    fn image_overlay_handles_keys_escape_and_mouse_buttons() {
+        let mut chat = Chat::default();
+        let path = PathBuf::from("/tmp/sample.png");
+        chat.open_image_overlay(path.clone());
+        let overlay = chat.image_overlay.as_mut().unwrap();
+        overlay.frame_rect = Some((2, 1, 76, 22));
+        overlay.open_button = Some((2, 65..71));
+        overlay.close_button = Some((2, 72..75));
+
+        // Pressing 'o' requests external open without closing.
+        assert!(chat.input(b"o"));
+        assert_eq!(chat.take_open_external_image(), Some(path.clone()));
+        assert!(chat.image_overlay.is_some());
+
+        // Hover -> Press -> Drag off -> Release on Open cancels without triggering.
+        assert_eq!(chat.motion(b"\x1b[<35;66;3M"), Some(true));
+        assert_eq!(
+            chat.image_overlay
+                .as_ref()
+                .unwrap()
+                .button_state(OverlayTarget::Open),
+            OverlayButtonState::Hovered
+        );
+        assert!(chat.input(b"\x1b[<0;66;3M"));
+        assert_eq!(
+            chat.image_overlay
+                .as_ref()
+                .unwrap()
+                .button_state(OverlayTarget::Open),
+            OverlayButtonState::Pressed
+        );
+        assert_eq!(chat.take_open_external_image(), None);
+        assert!(chat.input(b"\x1b[<32;20;10M"));
+        assert_eq!(
+            chat.image_overlay
+                .as_ref()
+                .unwrap()
+                .button_state(OverlayTarget::Open),
+            OverlayButtonState::Idle
+        );
+        assert!(chat.input(b"\x1b[<0;20;10m"));
+        assert_eq!(chat.take_open_external_image(), None);
+        assert!(chat.image_overlay.is_some());
+
+        // Press on Close, drag to Open, release cancels both.
+        assert!(chat.input(b"\x1b[<0;73;3M\x1b[<32;66;3M\x1b[<0;66;3m"));
+        assert_eq!(chat.take_open_external_image(), None);
+        assert!(chat.image_overlay.is_some());
+
+        // Press -> Release on Open triggers external open.
+        assert!(chat.input(b"\x1b[<0;66;3M"));
+        assert_eq!(chat.take_open_external_image(), None);
+        assert!(chat.input(b"\x1b[<0;66;3m"));
+        assert_eq!(chat.take_open_external_image(), Some(path.clone()));
+        assert!(chat.image_overlay.is_some());
+
+        // Press -> Release inside frame does not close.
+        assert!(chat.input(b"\x1b[<0;20;10M\x1b[<0;20;10m"));
+        assert!(chat.image_overlay.is_some());
+
+        // Press on Close stays open until Release on Close.
+        assert!(chat.input(b"\x1b[<0;73;3M"));
+        assert!(chat.image_overlay.is_some());
+        assert_eq!(
+            chat.image_overlay
+                .as_ref()
+                .unwrap()
+                .button_state(OverlayTarget::Close),
+            OverlayButtonState::Pressed
+        );
+        assert!(chat.input(b"\x1b[<0;73;3m"));
+        assert!(chat.image_overlay.is_none());
+
+        // Pressing Esc closes (after escape_pending expires).
+        chat.open_image_overlay(path.clone());
+        assert!(chat.input(b"\x1b"));
+        assert!(chat.escape_pending());
+        assert!(chat.expire_escape());
+        assert!(chat.image_overlay.is_none());
+
+        // Press -> Release outside modal frame closes; press outside + release inside cancels.
+        chat.open_image_overlay(path.clone());
+        chat.image_overlay.as_mut().unwrap().frame_rect = Some((2, 1, 76, 22));
+        assert!(chat.input(b"\x1b[<0;1;1M\x1b[<0;20;10m"));
+        assert!(chat.image_overlay.is_some());
+        assert!(chat.input(b"\x1b[<0;1;1M\x1b[<0;1;1m"));
+        assert!(chat.image_overlay.is_none());
+
+        // Pressing 'q' closes; Ctrl+D exits app.
+        chat.open_image_overlay(path.clone());
+        assert!(chat.input(b"q"));
+        assert!(chat.image_overlay.is_none());
+        chat.open_image_overlay(path);
+        assert!(!chat.input(&[4]));
     }
 }

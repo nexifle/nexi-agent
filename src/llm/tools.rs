@@ -335,6 +335,8 @@ pub struct Tools {
     pub(crate) memory: Option<crate::memory::Memory>,
     /// Live runtime toggle shared across supervisor and subagents.
     pub(crate) memory_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the active terminal renders local Markdown images inline.
+    pub(crate) inline_images: Arc<std::sync::atomic::AtomicBool>,
     /// Separate edit session tracking revisions for `read_memory`/`edit_memory`.
     memory_session: EditSession,
     /// Aliased memory tools built when `memory` is attached.
@@ -523,6 +525,7 @@ impl Tools {
             read_limits,
             memory: None,
             memory_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            inline_images: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             memory_session,
             memory_tools: None,
             memory_snapshot: Default::default(),
@@ -635,6 +638,16 @@ impl Tools {
             "- Stay calm, direct and practical. Skip filler, flattery and jargon.\n",
             "- Reply in the user's language and format. When the user asks for nothing specific, lead with the outcome and stay short.\n",
             "- Write GitHub-flavored Markdown. Use a table when options or fields are being compared, and plain sentences for short answers.\n",
+        ));
+        if self
+            .inline_images
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            text.push_str(
+                "- This terminal renders local Markdown images inline (PNG, JPEG, GIF, WebP). When showing a local or generated image adds clarity, embed it with `![alt](path)` using a workspace-relative or absolute file path; users can click it to open an overlay.\n",
+            );
+        }
+        text.push_str(concat!(
             "- Open a tool-using turn with one brief line on the goal and the next step, in the user's language and without narrating tool names. Add another only when the plan shifts or a new phase starts; routine steps stay quiet, since consecutive actions are already grouped.\n",
             "- Send that line in the same response as the tool call: a text-only reply ends your turn, so never promise to check something without also calling a tool.\n",
             "- State what you verified, what failed, and what is still open. Name the decisions you made on your own and gaps in your checks.\n",
@@ -2120,6 +2133,22 @@ models = ["m"]
         );
         assert!(!configured.contains("inherit your current model and effort"));
         team.close();
+    }
+
+    #[test]
+    fn instructions_include_inline_images_only_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let off = tools.instructions_with(false);
+        assert!(!off.contains("renders local Markdown images inline"));
+        assert!(!off.contains("![alt](path)"));
+
+        tools
+            .inline_images
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let on = tools.instructions_with(false);
+        assert!(on.contains("renders local Markdown images inline"));
+        assert!(on.contains("![alt](path)"));
     }
 
     #[test]
