@@ -17,7 +17,8 @@ pub(crate) struct Background {
 }
 
 impl Background {
-    // Keep selection and confirmation attached to an ID as jobs leave the running group.
+    // Follow the newest row by default. Keep an explicit selection, open detail,
+    // or stop confirmation attached to its command when the list reorders.
     pub fn sync(&mut self, commands: &[Info]) {
         let selected = self.entries.get(self.selected).map(|entry| &entry.0);
         let index = commands.iter().position(|info| Some(&info.id) == selected);
@@ -34,7 +35,11 @@ impl Background {
         if index != Some(self.selected) {
             self.hovered = None;
         }
-        self.selected = index.unwrap_or(0);
+        let follow_top = self.selected == 0
+            && !self.manual
+            && self.detail.is_none()
+            && self.confirming.is_none();
+        self.selected = if follow_top { 0 } else { index.unwrap_or(0) };
         self.entries = commands
             .iter()
             .map(|info| (info.id.clone(), info.status == Status::Running))
@@ -78,7 +83,7 @@ impl Background {
             .offset
             .saturating_add_signed(delta)
             .min(self.entries.len().saturating_sub(self.visible));
-        self.manual = true;
+        self.manual = self.offset != 0 || self.selected != 0;
         self.hovered = Some(self.offset + row - self.first_row);
     }
 
@@ -200,6 +205,44 @@ mod tests {
 
     fn background(chat: &Chat) -> &Background {
         &chat.workspace.as_ref().unwrap().background
+    }
+
+    #[test]
+    fn newest_commands_stay_visible_until_the_user_navigates_away() {
+        let mut bg = Background::default();
+        let mut jobs = Vec::new();
+        let job = |id: usize| -> Info {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("cmd-{id}"), "owner": "supervisor", "command": "true",
+                "cwd": ".", "started_ms": id, "elapsed_ms": 0, "background": true,
+                "user_backgrounded": false, "status": "running"
+            }))
+            .unwrap()
+        };
+        for id in 1..=6 {
+            jobs.insert(0, job(id));
+            bg.sync(&jobs);
+            assert_eq!(bg.window(10, 2), 0);
+            assert_eq!(bg.selected, 0);
+        }
+        bg.select(1);
+        jobs.insert(0, job(7));
+        bg.sync(&jobs);
+        assert_eq!(bg.selected, 2);
+        assert_eq!(bg.window(10, 2), 1);
+        bg.select(-isize::MAX);
+        assert_eq!(bg.window(10, 2), 0);
+        bg.scroll(10, 1);
+        jobs.insert(0, job(8));
+        bg.sync(&jobs);
+        assert_eq!(bg.window(10, 2), 1);
+        assert_eq!(bg.running(), Some(&jobs[1].id));
+        bg.select(-isize::MAX);
+        bg.key(b'x');
+        jobs.insert(0, job(9));
+        bg.sync(&jobs);
+        assert_eq!(bg.confirming.as_ref(), Some(&jobs[1].id));
+        assert_eq!(bg.running(), bg.confirming.as_ref());
     }
 
     #[test]
