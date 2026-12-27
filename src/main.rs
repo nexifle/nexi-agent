@@ -186,6 +186,32 @@ fn wait_input(
     Ok(Some(rustix::io::read(input, buffer)?))
 }
 
+fn handle_link_target(
+    chat: &mut Chat,
+    target: &view::LinkTarget,
+    inline_images_supported: bool,
+    open: impl FnOnce(&std::ffi::OsStr) -> io::Result<()>,
+) {
+    match target {
+        view::LinkTarget::Image(path) => {
+            if inline_images_supported {
+                chat.open_image_overlay(path.clone());
+            } else if let Err(error) = open(path.as_os_str()) {
+                chat.messages
+                    .push(('!', format!("Failed to open image ({error})")));
+                chat.scroll.push(chat::Scroll::Bottom);
+            }
+        }
+        view::LinkTarget::Url(url) => {
+            if let Err(error) = open(std::ffi::OsStr::new(url.as_ref())) {
+                chat.messages
+                    .push(('!', format!("Failed to open link ({error})")));
+                chat.scroll.push(chat::Scroll::Bottom);
+            }
+        }
+    }
+}
+
 fn open_target(target: &std::ffi::OsStr) -> io::Result<()> {
     use std::process::{Command, Stdio};
     let opener = if cfg!(target_os = "macos") {
@@ -976,18 +1002,12 @@ fn main() -> anyhow::Result<()> {
             if let Some((col, row)) = chat.link_click.take()
                 && let Some(target) = renderer.link_at(col, row)
             {
-                match target {
-                    view::LinkTarget::Image(path) => {
-                        chat.open_image_overlay(path.clone());
-                    }
-                    view::LinkTarget::Url(url) => {
-                        if let Err(error) = open_target(std::ffi::OsStr::new(url.as_ref())) {
-                            chat.messages
-                                .push(('!', format!("Failed to open link ({error})")));
-                            chat.scroll.push(chat::Scroll::Bottom);
-                        }
-                    }
-                }
+                handle_link_target(
+                    &mut chat,
+                    target,
+                    renderer.inline_images_supported(),
+                    open_target,
+                );
             }
             if let Some(path) = chat.take_open_external_image() {
                 match open_target(path.as_os_str()) {
@@ -1667,5 +1687,43 @@ mod tests {
         assert_eq!(reopened.messages.len(), 6);
         assert_eq!(reopened.messages[4].1, "prompt C");
         assert_eq!(reopened.messages[5].1, "reply C");
+    }
+
+    #[test]
+    fn image_link_click_opens_overlay_only_when_inline_images_supported() {
+        let path = std::path::PathBuf::from("/tmp/example-image.png");
+        let target = view::LinkTarget::Image(path.clone());
+
+        // Supported terminal: opens in-TUI overlay without invoking external opener.
+        let mut chat = Chat::default();
+        let mut opened = Vec::new();
+        handle_link_target(&mut chat, &target, true, |os| {
+            opened.push(os.to_owned());
+            Ok(())
+        });
+        assert_eq!(
+            chat.image_overlay.as_ref().map(|o| o.path.as_path()),
+            Some(path.as_path())
+        );
+        assert!(opened.is_empty());
+
+        // Unsupported terminal: skips overlay and opens the image externally.
+        let mut chat = Chat::default();
+        let mut opened = Vec::new();
+        handle_link_target(&mut chat, &target, false, |os| {
+            opened.push(os.to_owned());
+            Ok(())
+        });
+        assert!(chat.image_overlay.is_none());
+        assert_eq!(opened, vec![path.as_os_str().to_owned()]);
+
+        // Unsupported terminal opener failure: reports error without opening overlay.
+        let mut chat = Chat::default();
+        handle_link_target(&mut chat, &target, false, |_| Err(io::Error::other("boom")));
+        assert!(chat.image_overlay.is_none());
+        assert_eq!(
+            chat.messages.last(),
+            Some(&('!', "Failed to open image (boom)".to_owned()))
+        );
     }
 }
