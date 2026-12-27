@@ -30,7 +30,7 @@ pub(super) fn specs() -> Result<[ToolSpec; 4], ToolError> {
             object(
                 json!({
                     "command":{"type":"string","minLength":1},
-                    "cwd":{"type":"string","description":"Directory inside the workspace. Defaults to the launch directory."},
+                    "cwd":{"type":"string","description":"Working directory (absolute, relative or ~/). Defaults to the launch directory."},
                     "background":{"type":"boolean","default":false},
                     "timeout_ms":{"type":"integer","minimum":0,"description":"Wall-clock limit in ms. Default: 30000 foreground, unlimited background. Set 0 for unlimited. Moving a running command to the background keeps its original limit."}
                 }),
@@ -254,10 +254,10 @@ impl Tools {
                     .context("Expected a non-empty command")?;
                 let cwd = arg::<String>(input, "cwd")?;
                 let directory = Workspace(self.root.clone())
-                    .resolve_workspace(cwd.as_deref().unwrap_or("."))
+                    .resolve(cwd.as_deref().unwrap_or("."))
                     .ok()
                     .filter(|path| path.is_dir())
-                    .context("Use a directory inside the workspace")?;
+                    .context("Use an existing directory without symlinks or embedded ..")?;
                 self.commands.run(
                     &owner,
                     command,

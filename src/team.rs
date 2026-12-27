@@ -6302,11 +6302,11 @@ thinking.support = "disabled"
                 .any(|line| line.contains(DETAIL_NOTE_PREFIX))
         );
 
-        // Root Tools can read the external detail JSON file without a Revision header.
+        // Root Tools can read the external detail JSON file with a Revision header.
         let read_out = root_tools.call("r1", "read", &json!({"path": p1}).to_string());
         assert!(!read_out.is_error(), "{}", read_out.content());
         assert!(read_out.content().contains("first reply"));
-        assert!(!read_out.content().contains("Revision: "));
+        assert!(read_out.content().starts_with("Revision: "));
 
         // Second turn completion produces a distinct snapshot file.
         f.team.0.state.lock().unwrap().agents[1].status = Status::Running;

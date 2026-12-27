@@ -1918,7 +1918,7 @@ mod tests {
         assert!(ws_out.contains("workspace body"));
         assert!(ws_out.starts_with("Revision: "), "{ws_out}");
         assert!(detail_out.contains("\"stopped\""), "{detail_out}");
-        assert!(!detail_out.contains("Revision: "), "{detail_out}");
+        assert!(detail_out.starts_with("Revision: "), "{detail_out}");
     }
 
     #[test]

@@ -248,7 +248,7 @@ mod tests {
             false,
         );
         std::os::unix::fs::symlink("note", dir.path().join("alias")).unwrap();
-        for forbidden in ["alias", "../note"] {
+        for forbidden in ["alias", "nested/../note"] {
             assert!(matches!(
                 futures_executor::block_on(host.lookup(forbidden)),
                 Ok(ReadNode::OutsideWorkspace)

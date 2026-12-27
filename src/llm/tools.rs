@@ -657,7 +657,7 @@ impl Tools {
             "## Workspace\n",
             "Use the launch directory in the initial context as the workspace root for read, write, edit and exec. ",
             "Relative paths resolve from this root. Read accepts any accessible regular file, including absolute paths, .. and links. ",
-            "Keep write and edit inside the workspace or /tmp, and exec cwd inside the workspace, without links or parent components. Each exec starts here unless you specify cwd.\n",
+            "Read, write, edit and exec cwd accept absolute paths, ~/ and leading ../ outside the workspace. Omit the @ mention marker. Avoid links and embedded .. for write, edit and exec cwd. Each exec starts here unless you specify cwd.\n",
             "Use exec with background=true for long-running work (or foreground when you need the result immediately). A running command is not a successful result. ",
             "If the user moves a command to the background, keep its command_id; do not restart it. ",
             "After starting one, continue independent work or end your turn noting it is still running; completion notifies you even when idle—do not poll with list_commands, command_output, or sleep. ",
@@ -1637,58 +1637,53 @@ fn resolve_under(base: &Path, relative: &Path) -> io::Result<PathBuf> {
 struct Workspace(PathBuf);
 
 impl Workspace {
-    pub(super) fn resolve_workspace(&self, path: &str) -> io::Result<PathBuf> {
-        let path = Path::new(path);
-        let relative = if path.is_absolute() {
-            path.strip_prefix(&self.0)
-                .map_err(|_| io::ErrorKind::PermissionDenied)?
+    fn expand(&self, raw: &str) -> io::Result<PathBuf> {
+        let path = Path::new(raw);
+        let (mut base, mut rest) = if let Ok(rest) = path.strip_prefix("~") {
+            (std::env::home_dir().ok_or(io::ErrorKind::NotFound)?, rest)
         } else {
-            path
+            (self.0.clone(), path)
         };
-        resolve_under(&self.0, relative)
-    }
-
-    fn resolve_with_root(&self, path: &str) -> io::Result<(PathBuf, PathBuf)> {
-        let path = Path::new(path);
-        if path.is_absolute() {
-            if let Ok(relative) = path.strip_prefix(&self.0) {
-                return Ok((self.0.clone(), resolve_under(&self.0, relative)?));
-            }
-            if let Some(tmp) = tmp_root()
-                && let Ok(relative) = path
-                    .strip_prefix("/tmp")
-                    .or_else(|_| path.strip_prefix(&tmp))
-            {
-                return Ok((tmp.clone(), resolve_under(&tmp, relative)?));
-            }
-            return Err(io::ErrorKind::PermissionDenied.into());
+        while let Ok(tail) = rest.strip_prefix("..") {
+            base.pop();
+            rest = tail;
         }
-        Ok((self.0.clone(), resolve_under(&self.0, path)?))
+        let path = base.join(rest);
+        // Preserve directory-only syntax instead of silently targeting a file.
+        if (raw.ends_with('/') || raw.ends_with("/.")) && !path.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(path)
     }
 
-    fn resolve(&self, path: &str) -> io::Result<PathBuf> {
-        self.resolve_with_root(path).map(|(_, file)| file)
+    fn resolve(&self, raw: &str) -> io::Result<PathBuf> {
+        let path = self.expand(raw)?;
+        // /tmp is a system symlink on macOS.
+        if let Ok(relative) = path.strip_prefix("/tmp")
+            && let Some(tmp) = tmp_root()
+        {
+            return resolve_under(&tmp, relative);
+        }
+        let relative = path
+            .strip_prefix("/")
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        resolve_under(Path::new("/"), relative)
     }
 
-    // Nexi writers sharing this workspace coordinate through the directory inode.
+    // Coordinate writers even when they launched from different workspaces.
     fn commit(
         &self,
         path: &str,
         expected: Option<(&FileVersion, &str)>,
         content: &str,
     ) -> Result<FileVersion, ApplyError> {
-        let lock = File::open(&self.0).map_err(|_| ApplyError::Io)?;
-        lock.lock().map_err(|_| ApplyError::Io)?;
-        let (root, file) = self
-            .resolve_with_root(path)
-            .map_err(|_| ApplyError::UnsafePath)?;
-        let parent = file
-            .parent()
-            .filter(|_| file != root)
-            .ok_or(ApplyError::UnsafePath)?;
+        let file = self.resolve(path).map_err(|_| ApplyError::UnsafePath)?;
+        let parent = file.parent().ok_or(ApplyError::UnsafePath)?;
         if expected.is_none() {
             fs::create_dir_all(parent).map_err(|_| ApplyError::Io)?;
         }
+        let lock = File::open(parent).map_err(|_| ApplyError::Io)?;
+        lock.lock().map_err(|_| ApplyError::Io)?;
         let possibly_unchanged = expected.is_some_and(|(_, before)| before == content)
             || (expected.is_none()
                 && file
@@ -1805,7 +1800,10 @@ impl Workspace {
         // Keep the normalized path for edit revisions. All other paths are read-only.
         match self.resolve(path) {
             Ok(file) => (lookup_file(&file, true), false),
-            Err(_) => (lookup_file(&self.0.join(path), false), true),
+            Err(_) => match self.expand(path) {
+                Ok(file) => (lookup_file(&file, false), true),
+                Err(_) => (Ok(ReadNode::Absent), true),
+            },
         }
     }
 }
@@ -2036,7 +2034,7 @@ mod tests {
         ));
         assert!(base.contains("do not acknowledge or narrate them"));
         assert!(base.contains(
-            "Keep write and edit inside the workspace or /tmp, and exec cwd inside the workspace, without links or parent components."
+            "Read, write, edit and exec cwd accept absolute paths, ~/ and leading ../ outside the workspace."
         ));
         assert!(base.contains("<workspace_instructions>"));
         assert!(base.contains("<workspace_state>"));
@@ -2201,8 +2199,46 @@ models = ["m"]
         for path in [root.join("README.md"), "../README.md".into(), "link".into()] {
             let out = tools.call("r", "read", &json!({"path":path}).to_string());
             assert!(out.content().contains("project"), "{}", out.content());
-            assert!(!out.content().contains("Revision: "));
+            assert_eq!(
+                out.content().contains("Revision: "),
+                path != Path::new("link")
+            );
         }
+    }
+
+    #[test]
+    fn sibling_project_supports_all_workspace_tools() {
+        let base = external_tempdir();
+        let launch = base.path().join("launch");
+        fs::create_dir(&launch).unwrap();
+        let tools = Tools::new(&launch).unwrap();
+        let path = "../fx/note";
+        let write = tools.call(
+            "w",
+            "write",
+            &json!({"path":path,"content":"first"}).to_string(),
+        );
+        assert!(!write.is_error(), "{}", write.content());
+        let read = tools.call("r", "read", &json!({"path":path}).to_string());
+        let rev = read
+            .content()
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("Revision: ")
+            .unwrap();
+        let edit = tools.call("e", "edit", &json!({"path":path,"rev":rev,"edits":[{"op":"replace","range":[1,1],"text":"second"}]}).to_string());
+        assert!(!edit.is_error(), "{}", edit.content());
+        let exec = tools.call("x", "exec", r#"{"cwd":"../fx/","command":"cat note"}"#);
+        assert!(
+            !exec.is_error() && exec.content().contains("second"),
+            "{}",
+            exec.content()
+        );
+        assert_eq!(
+            Workspace(launch).expand("~/projects/me/fx/").unwrap(),
+            std::env::home_dir().unwrap().join("projects/me/fx")
+        );
     }
 
     #[test]
@@ -2422,12 +2458,7 @@ models = ["m"]
         let other = external_tempdir();
         std::os::unix::fs::symlink(other.path(), dir.path().join("link")).unwrap();
         let tools = Tools::new(dir.path()).unwrap();
-        let missing = other.path().join("missing");
-        let parent = format!(
-            "../{}/missing",
-            other.path().file_name().unwrap().to_string_lossy()
-        );
-        for path in [&parent, "link/file", missing.to_str().unwrap()] {
+        for path in ["../nonexistent/../missing", "link/file", "link/missing"] {
             assert!(
                 tools
                     .call(
@@ -2474,15 +2505,12 @@ models = ["m"]
         );
         assert!(!result.is_error(), "{}", result.content());
         assert_eq!(fs::read(sub.join("file")).unwrap(), b"nested");
-        assert!(
-            tools
-                .call("2", "exec", r#"{"command":"true","cwd":".."}"#)
-                .is_error()
-        );
+        let parent = tools.call("2", "exec", r#"{"command":"pwd","cwd":".."}"#);
+        assert!(!parent.is_error(), "{}", parent.content());
     }
 
     #[test]
-    fn external_reads_allow_regular_files_without_granting_writes() {
+    fn external_regular_files_are_editable_but_links_are_read_only() {
         let ws_dir = tempfile::tempdir().unwrap();
         let sess_base = external_tempdir();
         let real_home = sess_base.path().join("real-home");
@@ -2533,15 +2561,15 @@ models = ["m"]
         fs::write(&outside, "{}").unwrap();
         fs::hard_link(&outside, real_agents.join("hard.json")).unwrap();
 
-        // Both canonical and symlinked-HOME paths succeed without a Revision header.
+        // Only the direct path receives a revision.
         for candidate in [snapshot.clone(), link_agents.join("worker-1.json")] {
             let out = read(&tools, &candidate);
             assert!(!out.is_error(), "{candidate:?}: {}", out.content());
             assert!(out.content().contains("\"all good\""), "{}", out.content());
-            assert!(!out.content().contains("Revision: "), "{}", out.content());
+            assert_eq!(out.content().contains("Revision: "), candidate == snapshot);
         }
 
-        // Pagination (offset/limit) works on external files without a Revision header.
+        // Pagination also supplies a revision.
         let page = tools.call(
             "rp",
             "read",
@@ -2558,7 +2586,7 @@ models = ["m"]
             "{}",
             page.content()
         );
-        assert!(!page.content().contains("Revision: "), "{}", page.content());
+        assert!(page.content().contains("Revision: "), "{}", page.content());
 
         // External reads follow normal filesystem paths.
         for candidate in [
@@ -2575,7 +2603,10 @@ models = ["m"]
         ] {
             let out = read(&tools, &candidate);
             assert!(!out.is_error(), "{candidate:?}: {}", out.content());
-            assert!(!out.content().contains("Revision: "));
+            let readonly = ["../agents.json", "link.json", "hard.json"]
+                .iter()
+                .any(|name| candidate == real_agents.join(name));
+            assert_eq!(out.content().contains("Revision: "), !readonly);
         }
         for bad in [
             real_agents.join("dir.json"),
@@ -2614,11 +2645,12 @@ models = ["m"]
             assert!(!out.content().contains("Revision: "));
         }
 
-        // write, edit, and exec cwd stay strictly inside the workspace root.
+        // The same external file is writable directly but not through a link.
         let write_out = tools.call(
             "w",
             "write",
-            &json!({"path": snapshot, "content": "overwritten"}).to_string(),
+            &json!({"path": link_agents.join("worker-1.json"), "content": "overwritten"})
+                .to_string(),
         );
         assert!(write_out.is_error(), "{}", write_out.content());
         assert_eq!(fs::read_to_string(&snapshot).unwrap(), payload);
@@ -2640,7 +2672,7 @@ models = ["m"]
             "exec",
             &json!({"cwd": real_agents, "command": "pwd"}).to_string(),
         );
-        assert!(exec_out.is_error(), "{}", exec_out.content());
+        assert!(!exec_out.is_error(), "{}", exec_out.content());
     }
 
     #[test]
@@ -2831,13 +2863,13 @@ models = ["m"]
         );
         assert_eq!(fs::read_to_string(&hard_src).unwrap(), "shared\n");
 
-        // exec cwd remains restricted to the workspace.
+        // The temporary directory is also a valid command cwd.
         let exec_out = tools.call(
             "x",
             "exec",
             &json!({"cwd": tmp_dir.path(), "command": "pwd"}).to_string(),
         );
-        assert!(exec_out.is_error(), "{}", exec_out.content());
+        assert!(!exec_out.is_error(), "{}", exec_out.content());
     }
 }
 
