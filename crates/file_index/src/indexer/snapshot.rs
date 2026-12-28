@@ -124,9 +124,8 @@ pub fn save(path: &Path, trees: &[Tree]) -> Result<(), SaveError> {
         let _ = fs::remove_file(&temp);
         return Err(SaveError::Io(error));
     }
-    if let Ok(dir_file) = fs::File::open(dir) {
-        let _ = dir_file.sync_all();
-    }
+    // `.snapshot` is a rebuildable cache verified by SHA-256 on load, so atomic
+    // temp-file + rename is sufficient without forcing SSD flash fsync barriers.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -148,7 +147,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let mut file = options.open(path)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
     Ok(())
 }
 

@@ -2295,7 +2295,7 @@ impl Chat {
         }
         if regained {
             self.schedule_immediate_skill_scan();
-            self.mention.refresh_workspace();
+            self.mention.refresh_workspace_on_focus();
         }
     }
 

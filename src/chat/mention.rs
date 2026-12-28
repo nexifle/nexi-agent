@@ -111,6 +111,9 @@ pub struct Mention {
     refreshed_this_open: bool,
     /// Tracks whether the user moved selection manually since the query changed.
     selection_moved: bool,
+    /// Cooldown timestamp for focus-regain workspace refreshes to avoid
+    /// redundant rescans/snapshot rewrites when switching tabs rapidly.
+    last_focus_refresh: Option<std::time::Instant>,
 }
 
 impl Default for Mention {
@@ -142,6 +145,7 @@ impl Default for Mention {
             pressed: None,
             refreshed_this_open: false,
             selection_moved: false,
+            last_focus_refresh: None,
         }
     }
 }
@@ -230,6 +234,24 @@ impl Mention {
         if !self.attached || !self.index_activated || self.index.is_loading() {
             return;
         }
+        self.index.refresh();
+    }
+
+    /// Focus-regain refresh throttled with a 30s cooldown to avoid unnecessary
+    /// workspace rescans and disposable snapshot rewrites on rapid tab switches.
+    pub(crate) fn refresh_workspace_on_focus(&mut self) {
+        if !self.attached || !self.index_activated || self.index.is_loading() {
+            return;
+        }
+        const FOCUS_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+        let now = std::time::Instant::now();
+        if self
+            .last_focus_refresh
+            .is_some_and(|prev| now.duration_since(prev) < FOCUS_REFRESH_COOLDOWN)
+        {
+            return;
+        }
+        self.last_focus_refresh = Some(now);
         self.index.refresh();
     }
 

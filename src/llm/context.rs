@@ -525,115 +525,155 @@ impl Index {
     }
 }
 
-const ARCHIVE_RAM_BUDGET: usize = 256 * 1024;
-
 enum ArchiveSlot {
     Memory(Box<[u8]>),
-    Spilled { offset: u64, len: usize },
+    Journal {
+        line_offset: u64,
+        line_len: usize,
+        event_index: usize,
+        split_member: Option<usize>,
+    },
 }
 
-/// On-demand archive store for context events. Keeps hot small events in memory
-/// up to `ARCHIVE_RAM_BUDGET`, then spills cold/attached records into an
-/// unlinked temp file inside the session directory (`0600`) and reads them back
-/// via lock-free positional `read_exact_at`.
+/// On-demand archive store for context events. Persisted events are paged
+/// directly from the append-only `context-{id}.jsonl` file via positional
+/// reads — zero extra spill files and zero duplicate SSD writes.
 struct ArchiveStore {
     slots: Vec<ArchiveSlot>,
-    spill_dir: Option<std::path::PathBuf>,
-    spill_file: Option<File>,
-    spill_len: u64,
+    session_dir: Option<std::path::PathBuf>,
+    journal_file: Option<File>,
     memory_bytes: usize,
+    last_line: std::cell::RefCell<Option<(u64, Vec<SavedEvent>)>>,
 }
 
 impl ArchiveStore {
     fn new() -> Self {
         Self {
             slots: Vec::new(),
-            spill_dir: None,
-            spill_file: None,
-            spill_len: 0,
+            session_dir: None,
+            journal_file: None,
             memory_bytes: 0,
+            last_line: std::cell::RefCell::new(None),
         }
     }
 
-    fn set_spill_dir(&mut self, dir: std::path::PathBuf) {
-        self.spill_dir = Some(dir);
-    }
-
-    fn ensure_spill_file(&mut self) -> Option<&mut File> {
-        if self.spill_file.is_none() {
-            let dir = self.spill_dir.as_deref()?;
-            let file = tempfile::tempfile_in(dir).ok()?;
-            self.spill_file = Some(file);
+    fn set_journal(&mut self, path: &std::path::Path) {
+        self.session_dir = path.parent().map(std::path::Path::to_owned);
+        if self.journal_file.is_none() && path.try_exists().unwrap_or(false) {
+            self.journal_file = File::open(path).ok();
         }
-        self.spill_file.as_mut()
     }
 
-    fn write_spilled(&mut self, bytes: &[u8]) -> Option<ArchiveSlot> {
-        let offset = self.spill_len;
-        let file = self.ensure_spill_file()?;
-        if std::os::unix::fs::FileExt::write_all_at(file, bytes, offset).is_err() {
-            return None;
-        }
-        self.spill_len = offset.saturating_add(bytes.len() as u64);
-        Some(ArchiveSlot::Spilled {
-            offset,
-            len: bytes.len(),
-        })
-    }
-
-    fn push(&mut self, bytes: Vec<u8>) -> usize {
+    fn push_memory(&mut self, bytes: Vec<u8>) -> usize {
         let slot = self.slots.len();
-        let entry = if self.spill_dir.is_some()
-            && (self.spill_file.is_some()
-                || self.memory_bytes.saturating_add(bytes.len()) > ARCHIVE_RAM_BUDGET)
-            && let Some(spilled) = self.write_spilled(&bytes)
-        {
-            spilled
-        } else {
-            self.memory_bytes = self.memory_bytes.saturating_add(bytes.len());
-            ArchiveSlot::Memory(bytes.into_boxed_slice())
-        };
-        self.slots.push(entry);
+        self.memory_bytes = self.memory_bytes.saturating_add(bytes.len());
+        self.slots
+            .push(ArchiveSlot::Memory(bytes.into_boxed_slice()));
         slot
     }
 
-    fn spill_cold(&mut self) {
-        if self.spill_dir.is_none() || self.memory_bytes == 0 {
-            return;
-        }
-        for idx in 0..self.slots.len() {
-            let bytes = match &self.slots[idx] {
-                ArchiveSlot::Memory(b) => b.len(),
-                ArchiveSlot::Spilled { .. } => continue,
-            };
-            let ArchiveSlot::Memory(buf) = std::mem::replace(
-                &mut self.slots[idx],
-                ArchiveSlot::Spilled { offset: 0, len: 0 },
-            ) else {
-                unreachable!()
-            };
-            if let Some(spilled) = self.write_spilled(&buf) {
-                self.slots[idx] = spilled;
-                self.memory_bytes = self.memory_bytes.saturating_sub(bytes);
-            } else {
-                self.slots[idx] = ArchiveSlot::Memory(buf);
-                break;
+    fn push_journal(
+        &mut self,
+        line_offset: u64,
+        line_len: usize,
+        event_index: usize,
+        split_member: Option<usize>,
+    ) -> usize {
+        let slot = self.slots.len();
+        self.slots.push(ArchiveSlot::Journal {
+            line_offset,
+            line_len,
+            event_index,
+            split_member,
+        });
+        slot
+    }
+
+    fn bind_journal_slot(
+        &mut self,
+        slot: usize,
+        line_offset: u64,
+        line_len: usize,
+        event_index: usize,
+        split_member: Option<usize>,
+    ) {
+        if let Some(entry) = self.slots.get_mut(slot) {
+            if let ArchiveSlot::Memory(bytes) = entry {
+                self.memory_bytes = self.memory_bytes.saturating_sub(bytes.len());
             }
+            *entry = ArchiveSlot::Journal {
+                line_offset,
+                line_len,
+                event_index,
+                split_member,
+            };
         }
+    }
+
+    fn clear_read_cache(&self) {
+        *self.last_line.borrow_mut() = None;
     }
 
     fn get(&self, slot: usize) -> Result<Cow<'_, [u8]>> {
         let entry = self.slots.get(slot).context("Unknown context batch")?;
         match entry {
             ArchiveSlot::Memory(bytes) => Ok(Cow::Borrowed(bytes.as_ref())),
-            ArchiveSlot::Spilled { offset, len } => {
-                let file = self
-                    .spill_file
-                    .as_ref()
-                    .context("Archive spill file unavailable")?;
-                let mut buf = vec![0u8; *len];
-                std::os::unix::fs::FileExt::read_exact_at(file, &mut buf, *offset)?;
-                Ok(Cow::Owned(buf))
+            ArchiveSlot::Journal {
+                line_offset,
+                line_len,
+                event_index,
+                split_member,
+            } => {
+                let mut cache = self.last_line.borrow_mut();
+                if cache.as_ref().is_none_or(|(off, _)| *off != *line_offset) {
+                    let file = self
+                        .journal_file
+                        .as_ref()
+                        .context("Context journal unavailable")?;
+                    let dir = self
+                        .session_dir
+                        .as_deref()
+                        .context("Missing session directory")?;
+                    let mut raw = vec![0u8; *line_len];
+                    std::os::unix::fs::FileExt::read_exact_at(file, &mut raw, *line_offset)?;
+                    let turn: Vec<SavedEvent> = crate::storage::record::decode(dir, &raw)?;
+                    *cache = Some((*line_offset, turn));
+                }
+                let (_, turn) = cache.as_ref().expect("cache populated");
+                let event = turn
+                    .get(*event_index)
+                    .context("Missing context event in journal line")?;
+                let bytes = match split_member {
+                    None => {
+                        if event.split && event.observations.len() > 1 {
+                            serde_json::to_vec(&event.message)?
+                        } else {
+                            serde_json::to_vec(&(&event.message, &event.observations))?
+                        }
+                    }
+                    Some(idx) => {
+                        let Message::Exchange {
+                            endpoint,
+                            model,
+                            items,
+                        } = &event.message
+                        else {
+                            anyhow::bail!("Expected a tool exchange");
+                        };
+                        let mut records = split_items(items, &event.observations)?;
+                        ensure!(*idx < records.len(), "Invalid split event member index");
+                        let record = Message::Exchange {
+                            endpoint: endpoint.clone(),
+                            model: model.clone(),
+                            items: records.swap_remove(*idx),
+                        };
+                        serde_json::to_vec(&(
+                            record,
+                            std::slice::from_ref(&event.observations[*idx]),
+                        ))?
+                    }
+                };
+                Ok(Cow::Owned(bytes))
             }
         }
     }
@@ -826,9 +866,7 @@ impl Engine {
     pub(crate) fn attach(&mut self, path: &std::path::Path) -> Result<u64> {
         use std::io::{BufRead, BufReader};
         self.journal = Some(path.to_owned());
-        if let Some(dir) = path.parent() {
-            self.archive.set_spill_dir(dir.to_owned());
-        }
+        self.archive.set_journal(path);
         if !path.try_exists()? {
             return Ok(0);
         }
@@ -839,14 +877,16 @@ impl Engine {
         let mut offset = 0;
         loop {
             line.clear();
+            let line_start = offset;
             if reader.read_until(b'\n', &mut line)? == 0 {
                 break;
             }
             if !line.ends_with(b"\n") {
-                file.set_len(offset)?;
+                file.set_len(line_start)?;
                 break;
             }
-            offset += line.len() as u64;
+            let line_len = line.len();
+            offset += line_len as u64;
             if line == COMPACT {
                 self.compact_recent();
                 continue;
@@ -855,50 +895,128 @@ impl Engine {
                 path.parent().context("Missing session directory")?,
                 &line,
             )?;
-            for event in turn {
+            for (event_index, event) in turn.iter().enumerate() {
                 for o in &event.observations {
                     revision = revision.max(o.revision);
                 }
-                let save = if event.split {
-                    Self::archive_records
-                } else {
-                    Self::archive
-                };
-                save(
-                    self,
-                    &event.message,
-                    &event.observations,
-                    event.aborted,
-                    event.compact_before,
-                )?;
+                self.index_journal_event(event, line_start, line_len, event_index)?;
                 if let Some(window) = event.window {
                     self.window = window;
                 }
             }
         }
-        self.archive.spill_cold();
+        self.archive.clear_read_cache();
         Ok(revision)
     }
 
+    fn index_journal_event(
+        &mut self,
+        event: &SavedEvent,
+        line_start: u64,
+        line_len: usize,
+        event_index: usize,
+    ) -> Result<()> {
+        let scope = match &event.message {
+            Message::Exchange {
+                endpoint, model, ..
+            } => Some((endpoint.clone(), model.clone())),
+            _ => None,
+        };
+        if event.split && event.observations.len() > 1 {
+            let Message::Exchange {
+                endpoint,
+                model,
+                items,
+            } = &event.message
+            else {
+                anyhow::bail!("Expected a tool exchange");
+            };
+            let records = split_items(items, &event.observations)?;
+            let envelope_slot = self
+                .archive
+                .push_journal(line_start, line_len, event_index, None);
+            let batch = Batch {
+                first: self.len() + 1,
+                last: self.len() + records.len(),
+                slot: envelope_slot,
+            };
+            for (member_idx, (items, observation)) in
+                records.into_iter().zip(&event.observations).enumerate()
+            {
+                let slot =
+                    self.archive
+                        .push_journal(line_start, line_len, event_index, Some(member_idx));
+                self.entries.push(Entry {
+                    batch: Some(batch),
+                    slot,
+                    scope: scope.clone(),
+                    aborted: event.aborted,
+                    compact_before: event.compact_before && member_idx == 0,
+                    notice: false,
+                    durable: false,
+                });
+                let id = self.len();
+                if !event.aborted {
+                    let record = Message::Exchange {
+                        endpoint: endpoint.clone(),
+                        model: model.clone(),
+                        items,
+                    };
+                    self.reduce(id, &record, std::slice::from_ref(observation));
+                }
+            }
+            if event.compact_before && !event.aborted {
+                self.compact_recent();
+            }
+        } else {
+            let slot = self
+                .archive
+                .push_journal(line_start, line_len, event_index, None);
+            self.entries.push(Entry {
+                batch: None,
+                slot,
+                scope,
+                aborted: event.aborted,
+                compact_before: event.compact_before,
+                notice: matches!(event.message, Message::Notice(_)),
+                durable: false,
+            });
+            let id = self.len();
+            if !event.aborted {
+                self.reduce(id, &event.message, &event.observations);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn persist(&mut self, start: usize) -> Result<()> {
-        let Some(path) = &self.journal else {
+        let Some(path) = self.journal.clone() else {
             return Ok(());
         };
         let mut turn = Vec::new();
+        let mut slot_bindings: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
         for i in start..self.len() {
             let entry = &self.entries[i];
-            let (message, observations) = if let Some(batch) = entry.batch {
+            let (message, observations, binding) = if let Some(batch) = entry.batch {
                 if i + 1 != batch.first {
                     continue;
                 }
                 let mut observations = vec![];
+                let mut members = Vec::with_capacity(batch.last - batch.first + 1);
                 for id in batch.first..=batch.last {
                     observations.extend(self.read(id)?.1);
+                    members.push(self.entries[id - 1].slot);
                 }
-                (batch.read(&self.archive)?, observations)
+                (
+                    batch.read(&self.archive)?,
+                    observations,
+                    (turn.len(), Some(batch.slot), members),
+                )
             } else {
-                self.read(i + 1)?
+                let (message, observations) = self.read(i + 1)?;
+                (message, observations, (turn.len(), None, vec![entry.slot]))
             };
+            slot_bindings.push(binding);
             turn.push(SavedEvent {
                 window: None,
                 split: entry.batch.is_some(),
@@ -919,14 +1037,34 @@ impl Engine {
             &turn,
         )?;
         line.push(b'\n');
-        self.append_record(&line)?;
-        self.archive.spill_cold();
+        let line_len = line.len();
+        let line_start = self.append_record(&line)?;
+        self.archive.set_journal(&path);
+        for (event_index, envelope_slot, member_slots) in slot_bindings {
+            if let Some(env_slot) = envelope_slot {
+                self.archive
+                    .bind_journal_slot(env_slot, line_start, line_len, event_index, None);
+                for (member_idx, slot) in member_slots.into_iter().enumerate() {
+                    self.archive.bind_journal_slot(
+                        slot,
+                        line_start,
+                        line_len,
+                        event_index,
+                        Some(member_idx),
+                    );
+                }
+            } else if let Some(&slot) = member_slots.first() {
+                self.archive
+                    .bind_journal_slot(slot, line_start, line_len, event_index, None);
+            }
+        }
+        self.archive.clear_read_cache();
         Ok(())
     }
 
-    fn append_record(&self, line: &[u8]) -> Result<()> {
+    fn append_record(&self, line: &[u8]) -> Result<u64> {
         let Some(path) = &self.journal else {
-            return Ok(());
+            return Ok(0);
         };
         use std::os::unix::fs::OpenOptionsExt;
         let mut file = File::options()
@@ -939,7 +1077,7 @@ impl Engine {
             file.set_len(start)?;
             return Err(error.into());
         }
-        Ok(())
+        Ok(start)
     }
     pub(super) fn len(&self) -> usize {
         self.entries.len()
@@ -1004,7 +1142,7 @@ impl Engine {
         };
         let records = split_items(items, observations)?;
         let bytes = serde_json::to_vec(message)?;
-        let slot = self.archive.push(bytes);
+        let slot = self.archive.push_memory(bytes);
         let batch = Batch {
             first: self.len() + 1,
             last: self.len() + records.len(),
@@ -1038,7 +1176,7 @@ impl Engine {
         compact_before: bool,
     ) -> Result<Id> {
         let bytes = serde_json::to_vec(&(message, observations))?;
-        let slot = self.archive.push(bytes);
+        let slot = self.archive.push_memory(bytes);
         let scope = match message {
             Message::Exchange {
                 endpoint, model, ..
@@ -1548,6 +1686,17 @@ impl Engine {
         tools: &Tools,
         body: &mut Value,
     ) -> Result<()> {
+        let result = self.project_for_compaction_inner(client, tools, body);
+        self.archive.clear_read_cache();
+        result
+    }
+
+    fn project_for_compaction_inner(
+        &mut self,
+        client: &Llm,
+        tools: &Tools,
+        body: &mut Value,
+    ) -> Result<()> {
         let backup = body.clone();
         match self.project(client, tools, body) {
             Ok(_) => return Ok(()),
@@ -1746,6 +1895,17 @@ impl Engine {
     }
 
     pub(super) fn project(
+        &mut self,
+        client: &Llm,
+        tools: &Tools,
+        body: &mut Value,
+    ) -> Result<Projection> {
+        let result = self.project_inner(client, tools, body);
+        self.archive.clear_read_cache();
+        result
+    }
+
+    fn project_inner(
         &mut self,
         client: &Llm,
         tools: &Tools,
@@ -6615,7 +6775,7 @@ mod mcp_tests {
     }
 
     #[test]
-    fn attached_archive_spills_cold_records_and_reads_them_back_identically() {
+    fn attached_archive_pages_directly_from_journal_without_extra_writes() {
         let dir = tempfile::tempdir().unwrap();
         let journal = dir.path().join("context-0.jsonl");
         let large_text = "x".repeat(40_000);
@@ -6629,12 +6789,67 @@ mod mcp_tests {
             };
             expected_ids.push(writer.ingest(&msg, &[]).unwrap());
         }
+        // Also persist a multi-observation split Exchange batch to cover split_member paging.
+        let batch_start = writer.len();
+        let batch_msg = Message::Exchange {
+            endpoint: "https://example.test/v1".into(),
+            model: "m".into(),
+            items: vec![
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}},
+                        {"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"b\"}"}}
+                    ]
+                }),
+                json!({"role": "tool", "tool_call_id": "c1", "content": "alpha"}),
+                json!({"role": "tool", "tool_call_id": "c2", "content": "beta"}),
+            ],
+        };
+        let obs = vec![
+            Observation {
+                kind: "read".into(),
+                entity: "a".into(),
+                failed: false,
+                exit: None,
+                revision: 1,
+                note: None,
+                resolved: false,
+                dependencies: vec![],
+                images: 0,
+                call: None,
+            },
+            Observation {
+                kind: "read".into(),
+                entity: "b".into(),
+                failed: false,
+                exit: None,
+                revision: 1,
+                note: None,
+                resolved: false,
+                dependencies: vec![],
+                images: 0,
+                call: None,
+            },
+        ];
+        let batch_first = writer.ingest(&batch_msg, &obs).unwrap();
         writer.persist(0).unwrap();
         assert_eq!(writer.archive.memory_bytes, 0);
+
+        let before_meta = std::fs::metadata(&journal).unwrap();
+        let before_len = before_meta.len();
+        let before_mtime = before_meta.modified().unwrap();
 
         let mut reader = Engine::new().unwrap();
         reader.attach(&journal).unwrap();
         assert_eq!(reader.archive.memory_bytes, 0);
+
+        // Resume must not modify context-0.jsonl or create any spill/temp files.
+        let after_meta = std::fs::metadata(&journal).unwrap();
+        assert_eq!(after_meta.len(), before_len);
+        assert_eq!(after_meta.modified().unwrap(), before_mtime);
+
         for (i, id) in expected_ids.into_iter().enumerate() {
             let (msg, obs) = reader.read(id).unwrap();
             assert!(obs.is_empty());
@@ -6647,7 +6862,33 @@ mod mcp_tests {
             assert!(text.contains(&format!("turn-{i}:")));
         }
 
-        // Unlinked spill file leaves no temp files besides context-0.jsonl and content-addressed blobs.
+        // Verify both members of the split batch round-trip and render properly.
+        assert_eq!(batch_first, batch_start + 1);
+        let (m1, o1) = reader.read(batch_first).unwrap();
+        let (m2, o2) = reader.read(batch_first + 1).unwrap();
+        assert_eq!(o1[0].entity, "a");
+        assert_eq!(o2[0].entity, "b");
+        let batch = reader.entries[batch_first - 1].batch.unwrap();
+        let mut selected = BTreeMap::new();
+        selected.insert(
+            batch_first,
+            match m1 {
+                Message::Exchange { items, .. } => items,
+                _ => panic!(),
+            },
+        );
+        selected.insert(
+            batch_first + 1,
+            match m2 {
+                Message::Exchange { items, .. } => items,
+                _ => panic!(),
+            },
+        );
+        let rendered = batch.render(&reader.archive, &mut selected).unwrap();
+        let joined = Value::Array(rendered).to_string();
+        assert!(joined.contains("alpha") && joined.contains("beta"));
+
+        // Zero temp/spill files besides context-0.jsonl and content-addressed blobs.
         let unexpected: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

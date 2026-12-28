@@ -244,8 +244,8 @@ impl Drop for Terminal {
     }
 }
 
-fn shutdown_gracefully(chat: &mut Chat, terminal: &mut Terminal) {
-    if chat.waiting {
+fn shutdown_gracefully(chat: &mut Chat, terminal: &mut Terminal, chat_save_pending: bool) {
+    if chat.waiting || chat_save_pending {
         let _ = chat.save_chat();
     }
     if let Some(team) = &chat.team {
@@ -744,7 +744,11 @@ fn run() -> anyhow::Result<ExitCode> {
     let mut was_busy = false;
     let mut was_overlay_open = false;
     let mut was_unfocused = false;
+    const ACTIVE_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
     let mut last_trim: Option<std::time::Instant> = None;
+    let mut last_team_save: Option<std::time::Instant> = None;
+    let mut last_chat_save: Option<std::time::Instant> = None;
+    let mut chat_save_pending = false;
     let maybe_trim = |last_trim: &mut Option<std::time::Instant>, force: bool| {
         let now = std::time::Instant::now();
         if force
@@ -757,7 +761,7 @@ fn run() -> anyhow::Result<ExitCode> {
     };
     loop {
         if let Some(sig) = shutdown.signal() {
-            shutdown_gracefully(&mut chat, &mut terminal);
+            shutdown_gracefully(&mut chat, &mut terminal, chat_save_pending);
             return Ok(signal_exit_code(sig));
         }
         if shutdown.take_resized() {
@@ -777,6 +781,8 @@ fn run() -> anyhow::Result<ExitCode> {
         }
         if chat.take_shell_save_needed() {
             chat.save_chat()?;
+            chat_save_pending = false;
+            last_chat_save = Some(std::time::Instant::now());
         }
         // `/mcp` saves and reloads reconcile the store without granting trust.
         if chat.take_mcp_change().is_some() {
@@ -790,6 +796,8 @@ fn run() -> anyhow::Result<ExitCode> {
                 active.set_memory_enabled(chat.effective_memory_enabled());
             }
             chat.save_chat()?;
+            chat_save_pending = false;
+            last_chat_save = Some(std::time::Instant::now());
             previous_size = None;
         }
         // A wizard save applies to the running session without a restart: the
@@ -812,6 +820,8 @@ fn run() -> anyhow::Result<ExitCode> {
                                     chat.model_override = Some(fallback);
                                     sync_session_state(&mut chat, Some(active))?;
                                     chat.save_chat()?;
+                                    chat_save_pending = false;
+                                    last_chat_save = Some(std::time::Instant::now());
                                 }
                                 Err(error) => {
                                     chat.messages.push(('!', error.to_string()));
@@ -885,7 +895,11 @@ fn run() -> anyhow::Result<ExitCode> {
             for (owner, message) in chat.command_registry.drain_completions() {
                 team.background_completed(&owner, message);
             }
-            team.save(false)?;
+            let team_idle = !chat.waiting && chat.running_agents == 0;
+            if team_idle || last_team_save.is_none_or(|t| t.elapsed() >= ACTIVE_SAVE_INTERVAL) {
+                team.save(false)?;
+                last_team_save = Some(std::time::Instant::now());
+            }
             if let Some(count) = team.running_count_if_changed() {
                 if chat.panel.is_some()
                     || chat.workspace.as_ref().is_some_and(|pane| {
@@ -904,14 +918,15 @@ fn run() -> anyhow::Result<ExitCode> {
         // failed client rebuild here, which must reach the chat as an error.
         if let Some(session) = &session {
             // Batch queued deltas into one frame while keeping input responsive.
-            let mut save = false;
+            let mut save_immediate = false;
+            let mut save_progress = false;
             let mut notification = None;
             for _ in 0..512 {
                 let Some(event) = session.poll()? else { break };
                 match event {
                     session::Event::Progress(progress) => {
                         let before = chat.messages.len();
-                        save |= matches!(
+                        save_progress |= matches!(
                             progress,
                             llm::Progress::AnswerReady { .. }
                                 | llm::Progress::Commentary(_)
@@ -919,7 +934,7 @@ fn run() -> anyhow::Result<ExitCode> {
                         );
                         chat.progress(progress);
                         if chat.messages.len() != before {
-                            save = true;
+                            save_progress = true;
                         }
                     }
                     session::Event::Delta(text, usage, estimate) => {
@@ -941,7 +956,7 @@ fn run() -> anyhow::Result<ExitCode> {
                             chat.cancel_compaction();
                             session.send(prompt)?;
                         }
-                        save = true;
+                        save_immediate = true;
                     }
                     session::Event::CompactionFinished { manual, result } => {
                         chat.finish_compaction(manual, result);
@@ -949,7 +964,7 @@ fn run() -> anyhow::Result<ExitCode> {
                             session.send(prompt)?;
                         }
                         maybe_trim(&mut last_trim, false);
-                        save = true;
+                        save_immediate = true;
                     }
                 }
                 previous_size = None;
@@ -967,13 +982,23 @@ fn run() -> anyhow::Result<ExitCode> {
             {
                 tab::notify(success)?;
             }
-            if save {
+            if save_immediate
+                || ((save_progress || chat_save_pending)
+                    && (!chat.waiting
+                        || last_chat_save.is_none_or(|t| t.elapsed() >= ACTIVE_SAVE_INTERVAL)))
+            {
                 chat.save_chat()?;
+                chat_save_pending = false;
+                last_chat_save = Some(std::time::Instant::now());
+            } else if save_progress {
+                chat_save_pending = true;
             }
         }
         let (skill_chat_changed, skill_notices) = chat.drain_skill_notices();
         if skill_chat_changed {
             chat.save_chat()?;
+            chat_save_pending = false;
+            last_chat_save = Some(std::time::Instant::now());
             previous_size = None;
         }
         for notice in skill_notices {
@@ -1103,7 +1128,7 @@ fn run() -> anyhow::Result<ExitCode> {
         };
         let count = match wait_input(&stdin(), shutdown.wake_fd(), &mut buffer[..], wait_timeout)? {
             InputWait::Shutdown | InputWait::Eof => {
-                shutdown_gracefully(&mut chat, &mut terminal);
+                shutdown_gracefully(&mut chat, &mut terminal, chat_save_pending);
                 return Ok(shutdown
                     .signal()
                     .map(signal_exit_code)
@@ -1111,7 +1136,7 @@ fn run() -> anyhow::Result<ExitCode> {
             }
             InputWait::Timeout => {
                 if let Some(sig) = shutdown.signal() {
-                    shutdown_gracefully(&mut chat, &mut terminal);
+                    shutdown_gracefully(&mut chat, &mut terminal, chat_save_pending);
                     return Ok(signal_exit_code(sig));
                 }
                 0
@@ -1139,6 +1164,8 @@ fn run() -> anyhow::Result<ExitCode> {
                     && (!keep_running || matches!(chat.session_action, Some(SessionAction::New))))
             {
                 chat.save_chat()?;
+                chat_save_pending = false;
+                last_chat_save = Some(std::time::Instant::now());
             }
             if !keep_running {
                 if let Some(team) = &chat.team {
@@ -1164,6 +1191,8 @@ fn run() -> anyhow::Result<ExitCode> {
                     Ok(()) => {
                         sync_session_state(&mut chat, session.as_ref())?;
                         chat.save_chat()?;
+                        chat_save_pending = false;
+                        last_chat_save = Some(std::time::Instant::now());
                         if !had_session && session.is_some() {
                             attach_fresh_mcp(&mut chat, session.as_ref(), &mut local_mcp);
                         }
