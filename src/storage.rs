@@ -2,6 +2,8 @@
 pub(crate) mod migrate;
 #[path = "storage/record.rs"]
 pub mod record;
+#[path = "storage/recovery.rs"]
+pub(crate) mod recovery;
 use anyhow::{Context, Result, ensure};
 use arboard::{Clipboard, ImageData};
 use chrono::{Local, NaiveDate};
@@ -79,14 +81,37 @@ impl SessionDir {
     pub fn writable_path(&self) -> Result<&Path> {
         let mut lock = self.lock.lock().unwrap();
         if lock.is_none() {
+            let parent = self.path.parent().unwrap();
+            // Sync the session entry, project and store on every attempt, plus
+            // any store ancestor this creation has to make, but stop at the
+            // first one that already exists.
+            let mut syncs = vec![parent.to_owned(), self.project.clone()];
+            let mut ancestor = self.project.parent();
+            while let Some(dir) = ancestor {
+                if !syncs.iter().any(|known| known == dir) {
+                    syncs.push(dir.to_owned());
+                }
+                if dir.exists() {
+                    break;
+                }
+                ancestor = dir.parent();
+            }
             DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
-                .create(self.path.parent().unwrap())?;
+                .create(parent)?;
             DirBuilder::new()
                 .mode(0o700)
                 .create(&self.path)
                 .with_context(|| format!("Failed to create session at {}", self.path.display()))?;
+            for dir in &syncs {
+                if let Err(error) = sync_dir(dir) {
+                    // Never keep a session folder whose entry could not be made
+                    // durable, and never accept a preexisting one.
+                    let _ = fs::remove_dir(&self.path);
+                    return Err(error);
+                }
+            }
             *lock = Some(Self::acquire_lock(&self.path)?);
             migrate::write_project_file(&self.project, &self.cwd);
         }
@@ -108,6 +133,7 @@ impl SessionDir {
     }
 
     fn save_image(&mut self, image: ImageData<'_>) -> Result<Paste> {
+        use std::io::Write;
         let number = self.images + 1;
         let path = self.writable_path()?.join(format!("image-{number}.png"));
         let file = OpenOptions::new()
@@ -116,17 +142,24 @@ impl SessionDir {
             .mode(0o600)
             .open(&path)?;
         let result = (|| -> Result<()> {
-            let mut encoder = png::Encoder::new(
-                BufWriter::new(file),
-                image.width.try_into()?,
-                image.height.try_into()?,
-            );
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_compression(png::Compression::Fast);
-            let mut writer = encoder.write_header()?;
-            writer.write_image_data(&image.bytes)?;
-            writer.finish()?;
+            let mut buffered = BufWriter::new(&file);
+            {
+                let mut encoder = png::Encoder::new(
+                    &mut buffered,
+                    image.width.try_into()?,
+                    image.height.try_into()?,
+                );
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.set_compression(png::Compression::Fast);
+                let mut writer = encoder.write_header()?;
+                writer.write_image_data(&image.bytes)?;
+                writer.finish()?;
+            }
+            buffered.flush()?;
+            note_sync()?;
+            file.sync_all()?;
+            sync_dir(path.parent().unwrap())?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -291,6 +324,11 @@ pub fn append_journal(path: &Path, committed: u64, data: &[u8]) -> Result<u64> {
         file.set_len(committed)?;
     }
     file.write_all(data)?;
+    note_sync()?;
+    file.sync_data()?;
+    if committed == 0 {
+        sync_dir(path.parent().unwrap())?;
+    }
     Ok(committed + data.len() as u64)
 }
 
@@ -309,14 +347,94 @@ pub fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<&fs::File>) -> Result<()>,
 ) -> Result<()> {
+    let temp = stage_write(path, write)?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+/// Replace `path` with a freshly staged file for commit-critical snapshots:
+/// the staged contents are synced before the rename and the parent directory
+/// after it, so a crash leaves either the old file or the new one. An error
+/// after the rename means the new file is already in place.
+pub fn durable_write(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&fs::File>) -> Result<()>,
+) -> Result<()> {
+    synced_write(path, write)?;
+    sync_dir(path.parent().unwrap())
+}
+
+/// Stage, sync and rename one file. The parent directory sync is left to the
+/// caller, so a batch of files in one directory shares it.
+pub(crate) fn synced_write(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&fs::File>) -> Result<()>,
+) -> Result<()> {
+    let temp = stage_write(path, write)?;
+    note_sync()?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+fn stage_write(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&fs::File>) -> Result<()>,
+) -> Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     let mut out = BufWriter::new(temp.as_file());
     write(&mut out)?;
     out.flush()?;
     drop(out);
-    temp.persist(path)?;
+    Ok(temp)
+}
+
+/// Make a directory entry durable: creations and renames below `dir` are lost
+/// in a power loss until the directory itself is synced.
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    note_sync()?;
+    fs::File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// Every durability sync passes through here, so tests can count syncs and
+/// fail a chosen one without a real disk fault.
+fn note_sync() -> Result<()> {
+    #[cfg(test)]
+    faults::check()?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod faults {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_AT: Cell<usize> = const { Cell::new(0) };
+        static SYNCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset(fail_at: usize) {
+        FAIL_AT.with(|fail| fail.set(fail_at));
+        SYNCS.with(|syncs| syncs.set(0));
+    }
+
+    pub(crate) fn syncs() -> usize {
+        SYNCS.with(|syncs| syncs.get())
+    }
+
+    pub(super) fn check() -> anyhow::Result<()> {
+        let count = SYNCS.with(|syncs| {
+            let count = syncs.get() + 1;
+            syncs.set(count);
+            count
+        });
+        if FAIL_AT.with(|fail| fail.get()) == count {
+            anyhow::bail!("Injected storage sync failure");
+        }
+        Ok(())
+    }
 }
 
 impl SessionDir {
@@ -824,5 +942,118 @@ mod tests {
         };
         assert_eq!(number, 4);
         assert_eq!(path, sibling.path.join("image-4.png"));
+    }
+
+    #[test]
+    fn durable_write_syncs_staged_file_before_rename_and_parent_after() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        faults::reset(0);
+        atomic_write(&path, |out| Ok(out.write_all(b"old")?)).unwrap();
+        assert_eq!(faults::syncs(), 0);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+
+        faults::reset(1);
+        let error = durable_write(&path, |out| Ok(out.write_all(b"new")?)).unwrap_err();
+        assert!(error.to_string().contains("Injected"), "{error}");
+        assert_eq!(faults::syncs(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+
+        faults::reset(2);
+        assert!(durable_write(&path, |out| Ok(out.write_all(b"new")?)).is_err());
+        assert_eq!(faults::syncs(), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        faults::reset(0);
+        durable_write(&path, |out| Ok(out.write_all(b"new")?)).unwrap();
+        assert_eq!(faults::syncs(), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn append_journal_syncs_once_and_publishes_new_names_before_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("journal.jsonl");
+        faults::reset(0);
+        assert_eq!(append_journal(&path, 0, b"").unwrap(), 0);
+        assert_eq!(faults::syncs(), 0);
+        assert!(!path.exists());
+
+        // A new journal syncs its bytes, then its directory entry.
+        faults::reset(2);
+        assert!(append_journal(&path, 0, b"abc").is_err());
+        assert_eq!(faults::syncs(), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"abc");
+
+        // Retrying the same first batch syncs the data and the name again.
+        faults::reset(0);
+        assert_eq!(append_journal(&path, 0, b"abc").unwrap(), 3);
+        assert_eq!(faults::syncs(), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"abc");
+
+        // Later batches sync only their own bytes, not the directory.
+        faults::reset(0);
+        assert_eq!(append_journal(&path, 3, b"def").unwrap(), 6);
+        assert_eq!(faults::syncs(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"abcdef");
+
+        // A failed sync leaves the written suffix for the next save to replace.
+        faults::reset(1);
+        assert!(append_journal(&path, 6, b"gh").is_err());
+        assert_eq!(faults::syncs(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"abcdefgh");
+        faults::reset(0);
+        assert_eq!(append_journal(&path, 6, b"xy").unwrap(), 8);
+        assert_eq!(faults::syncs(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"abcdefxy");
+
+        // An uncommitted suffix is truncated before the next batch.
+        fs::write(&path, b"abcdefxyZZ").unwrap();
+        faults::reset(0);
+        assert_eq!(append_journal(&path, 8, b"ij").unwrap(), 10);
+        assert_eq!(faults::syncs(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"abcdefxyij");
+    }
+
+    #[test]
+    fn failed_session_creation_removes_its_folder_and_retry_syncs_ancestors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let project = temp.path().join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let session = SessionDir::pending_for(&root, &project, today);
+        faults::reset(3);
+        assert!(session.writable_path().is_err());
+        assert_eq!(faults::syncs(), 3);
+        assert!(!session.path.exists());
+        faults::reset(0);
+        let path = session.writable_path().unwrap().to_owned();
+        assert_eq!(faults::syncs(), 3);
+        assert!(path.is_dir());
+        assert_eq!(path.parent().unwrap(), session.project.join("2026-01-05"));
+    }
+
+    #[test]
+    fn writable_path_rejects_a_preexisting_session_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let project = temp.path().join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let session = SessionDir::pending_for(&root, &project, today);
+        fs::create_dir_all(&session.path).unwrap();
+        let marker = session.path.join("keep");
+        fs::write(&marker, b"kept").unwrap();
+        faults::reset(0);
+        let error = session.writable_path().unwrap_err();
+        assert!(
+            error.to_string().contains("Failed to create session"),
+            "{error}"
+        );
+        assert_eq!(faults::syncs(), 0);
+        assert_eq!(fs::read(&marker).unwrap(), b"kept");
     }
 }

@@ -76,7 +76,7 @@ fn store(root: &Path, bytes: &[u8], image: bool) -> Result<String> {
     if path.try_exists()? {
         load(root, &id)?;
     } else {
-        super::atomic_write(&path, |out| {
+        super::synced_write(&path, |out| {
             #[cfg(all(
                 target_os = "linux",
                 not(any(target_arch = "sparc", target_arch = "sparc64"))
@@ -134,6 +134,11 @@ pub fn encode(root: &Path, record: &impl Serialize) -> Result<Vec<u8>> {
         }
         Ok(())
     })?;
+    if shared {
+        // Every referenced blob needs its name on disk before the caller
+        // commits a record that points at it; one sync covers the batch.
+        super::sync_dir(root)?;
+    }
     if !shared {
         return Ok(raw);
     }
@@ -207,5 +212,47 @@ mod tests {
         assert!(bytes.len() < 256);
         fs::write(&original, b"changed").unwrap();
         assert_eq!(decode::<Vec<String>>(root, &bytes).unwrap(), value);
+    }
+    #[test]
+    fn new_blobs_sync_before_the_record_and_dedup_only_syncs_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = "first".repeat(LIMIT);
+        let second = "second".repeat(LIMIT);
+        let value = vec![first, second];
+        crate::storage::faults::reset(0);
+        let bytes = encode(root, &value).unwrap();
+        assert_eq!(crate::storage::faults::syncs(), 3);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+        assert_eq!(decode::<Vec<String>>(root, &bytes).unwrap(), value);
+
+        crate::storage::faults::reset(0);
+        assert_eq!(encode(root, &value).unwrap(), bytes);
+        assert_eq!(crate::storage::faults::syncs(), 1);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn failed_blob_syncs_publish_nothing_and_a_failed_parent_sync_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let big = "x".repeat(LIMIT);
+        let one = [big.clone()];
+        crate::storage::faults::reset(1);
+        assert!(encode(root, &one).is_err());
+        assert_eq!(crate::storage::faults::syncs(), 1);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+
+        crate::storage::faults::reset(2);
+        assert!(encode(root, &one).is_err());
+        assert_eq!(crate::storage::faults::syncs(), 2);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+
+        crate::storage::faults::reset(0);
+        let last = [big];
+        let bytes = encode(root, &last).unwrap();
+        assert_eq!(crate::storage::faults::syncs(), 1);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+        assert_eq!(decode::<Vec<String>>(root, &bytes).unwrap().len(), 1);
     }
 }

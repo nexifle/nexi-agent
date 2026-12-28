@@ -865,12 +865,31 @@ impl Engine {
     // boundaries so recall references remain stable across process restarts.
     pub(crate) fn attach(&mut self, path: &std::path::Path) -> Result<u64> {
         use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         self.journal = Some(path.to_owned());
+        // Recovery can truncate a torn trailing line, so the journal inode must
+        // never be reached through a link. O_NONBLOCK avoids blocking on a FIFO.
+        let file = match File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.archive.set_journal(path);
+                return Ok(0);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "Invalid context journal file"
+        );
         self.archive.set_journal(path);
-        if !path.try_exists()? {
-            return Ok(0);
-        }
-        let file = File::options().read(true).write(true).open(path)?;
         let mut reader = BufReader::new(&file);
         let mut line = Vec::new();
         let mut revision = 0;
@@ -883,6 +902,7 @@ impl Engine {
             }
             if !line.ends_with(b"\n") {
                 file.set_len(line_start)?;
+                file.sync_data()?;
                 break;
             }
             let line_len = line.len();
@@ -1062,23 +1082,51 @@ impl Engine {
         Ok(())
     }
 
+    // One append plus one sync_data commits a whole turn batch or compact marker;
+    // events inside the batch never trigger their own sync.
     fn append_record(&self, line: &[u8]) -> Result<u64> {
         let Some(path) = &self.journal else {
             return Ok(0);
         };
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // Direct nofollow/nonblock open plus fstat avoids a path-based race.
         let mut file = File::options()
             .append(true)
             .create(true)
             .mode(0o600)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
             .open(path)?;
-        let start = file.metadata()?.len();
-        if let Err(error) = file.write_all(line) {
-            file.set_len(start)?;
-            return Err(error.into());
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "Invalid context journal file"
+        );
+        let start = meta.len();
+        let result = file
+            .write_all(line)
+            .and_then(|()| file.sync_data())
+            .map_err(anyhow::Error::from)
+            .and_then(|()| {
+                if start == 0 {
+                    let parent = path.parent().context("Missing session directory")?;
+                    crate::storage::sync_dir(parent)?;
+                }
+                Ok(())
+            });
+        if let Err(error) = result {
+            // Discard uncommitted bytes so a retry replays the turn once.
+            return match file.set_len(start) {
+                Ok(()) => Err(error),
+                Err(rollback) => Err(anyhow::anyhow!(
+                    "Failed to append context journal: {error}; rollback failed: {rollback}"
+                )),
+            };
         }
         Ok(start)
     }
+
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -2935,7 +2983,7 @@ pub(crate) fn copy_journal(
             }
         }
     }
-    crate::storage::atomic_write(&dst_dir.join(file_name), |writer| {
+    crate::storage::durable_write(&dst_dir.join(file_name), |writer| {
         Ok(writer.write_all(&out)?)
     })
 }
@@ -3107,6 +3155,84 @@ mod tests {
                 .unwrap(),
             4
         );
+    }
+
+    #[test]
+    fn journal_mutation_rejects_symlinks_and_hardlinks_without_duplicate_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context-0.jsonl");
+        let mut engine = Engine::new().unwrap();
+        engine.attach(&path).unwrap();
+        engine
+            .ingest(
+                &Message::User {
+                    text: "first".into(),
+                    images: vec![],
+                },
+                &[],
+            )
+            .unwrap();
+        engine.persist(0).unwrap();
+        let original = std::fs::read(&path).unwrap();
+
+        // A hardlink is rejected before recovery or appending can touch its inode.
+        let alias = dir.path().join("alias.jsonl");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(Engine::new().unwrap().attach(&path).is_err());
+        engine
+            .ingest(&Message::Assistant("second".into()), &[])
+            .unwrap();
+        assert!(engine.persist(1).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(&alias).unwrap(), original);
+
+        // After the failure, a retry commits the pending event exactly once.
+        std::fs::remove_file(&alias).unwrap();
+        engine.persist(1).unwrap();
+        let mut restored = Engine::new().unwrap();
+        restored.attach(&path).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored.task, "first");
+        assert!(matches!(
+            restored.read(2).unwrap().0,
+            Message::Assistant(text) if text == "second"
+        ));
+
+        // A symlink is rejected for attach/recovery and for appends too.
+        let real = dir.path().join("real.jsonl");
+        std::fs::rename(&path, &real).unwrap();
+        let before = std::fs::read(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert!(Engine::new().unwrap().attach(&path).is_err());
+        engine
+            .ingest(&Message::Assistant("third".into()), &[])
+            .unwrap();
+        assert!(engine.persist(2).is_err());
+        assert_eq!(std::fs::read(&real).unwrap(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn failed_directory_sync_leaves_no_turn_for_duplicate_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context-0.jsonl");
+        let mut engine = Engine::new().unwrap();
+        engine.attach(&path).unwrap();
+        engine.ingest(&user("first"), &[]).unwrap();
+        // The short user record creates no blob, so the first sync is the new
+        // journal's parent directory sync.
+        crate::storage::faults::reset(1);
+        let failed = engine.persist(0);
+        let syncs = crate::storage::faults::syncs();
+        crate::storage::faults::reset(0);
+        assert!(failed.is_err());
+        assert_eq!(syncs, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        engine.persist(0).unwrap();
+        let mut restored = Engine::new().unwrap();
+        restored.attach(&path).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored.task, "first");
     }
 
     use super::*;

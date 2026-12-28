@@ -452,7 +452,7 @@ pub(crate) fn copy_team_state(src_dir: &std::path::Path, dst_dir: &std::path::Pa
             dst_data.extend(crate::storage::record::encode(dst_dir, &(id, entries))?);
             dst_data.push(b'\n');
         }
-        crate::storage::atomic_write(&dst_dir.join("agent-log.jsonl"), |out| {
+        crate::storage::durable_write(&dst_dir.join("agent-log.jsonl"), |out| {
             Ok(out.write_all(&dst_data)?)
         })?;
         agents[0].log_bytes = Some(dst_data.len() as u64);
@@ -475,7 +475,7 @@ pub(crate) fn copy_team_state(src_dir: &std::path::Path, dst_dir: &std::path::Pa
         }
     }
     let encoded = serde_json::to_vec(&agents)?;
-    crate::storage::atomic_write(&dst_dir.join("agents.json"), |out| {
+    crate::storage::durable_write(&dst_dir.join("agents.json"), |out| {
         Ok(out.write_all(&encoded)?)
     })?;
     for id in 1..agents.len() {
@@ -807,22 +807,35 @@ impl Team {
         };
         s.directory = Some(directory.clone());
         if path.try_exists()? {
-            let mut agents: Vec<Agent> = serde_json::from_reader(std::fs::File::open(path)?)?;
+            ensure!(
+                path.symlink_metadata().is_ok_and(|meta| meta.is_file()),
+                "Invalid session team file"
+            );
+            let raw = std::fs::read(&path)?;
+            let mut agents: Vec<Agent> = serde_json::from_slice(&raw)?;
             ensure!(
                 !agents.is_empty() && agents[0].parent.is_none(),
                 "Invalid session team"
             );
+            let mut repaired = None;
             if let Some(bytes) = agents[0].log_bytes {
-                use std::io::BufRead;
+                let mut valid_end = 0;
                 if bytes > 0 {
-                    let path = directory.path().join("agent-log.jsonl");
-                    for line in crate::storage::journal_reader(&path, bytes)?.lines() {
+                    let log_path = directory.path().join("agent-log.jsonl");
+                    let mut journal = crate::storage::recovery::Journal::open(&log_path, bytes)?;
+                    while let Some(line) = journal.next_committed(&mut valid_end)? {
                         let (id, entries): (usize, Vec<String>) =
-                            crate::storage::record::decode(directory.path(), line?.as_bytes())?;
+                            crate::storage::record::decode(directory.path(), line.as_bytes())?;
                         let agent = agents.get_mut(id).context("Unknown agent in log")?;
                         agent.log.extend(entries);
                         agent.saved_lines = agent.log.len();
                     }
+                }
+                if valid_end != bytes {
+                    agents[0].log_bytes = Some(valid_end);
+                    repaired = Some(format!(
+                        "agent log ends at byte {valid_end} before committed byte {bytes}"
+                    ));
                 }
                 s.saved_state = serde_json::to_vec(&agents)?;
             }
@@ -846,6 +859,19 @@ impl Team {
                     agent.log.push("Interrupted".into());
                     agent.status = Status::Idle;
                 }
+            }
+            if let Some(reason) = repaired {
+                let original: serde_json::Value = serde_json::from_slice(&raw)?;
+                let mut updated = original.clone();
+                updated[0]["log_bytes"] =
+                    serde_json::json!(agents[0].log_bytes.unwrap_or_default());
+                crate::storage::recovery::repair_snapshot(
+                    &path,
+                    &crate::storage::recovery::backup_path(directory.path(), "agents.json"),
+                    &original,
+                    &updated,
+                    &reason,
+                )?;
             }
             s.agents = agents;
         }
@@ -913,19 +939,25 @@ impl Team {
             let state = serde_json::to_vec(&s.agents);
             s.agents[0].log_bytes = previous;
             let state = state?;
-            if state != s.saved_state {
+            let renamed = state != s.saved_state;
+            if renamed {
                 use std::io::Write;
-                crate::storage::atomic_write(&root.join("agents.json"), |out| {
+                crate::storage::synced_write(&root.join("agents.json"), |out| {
                     Ok(out.write_all(&state)?)
                 })?;
                 s.saved_state = state;
             }
+            // Publish state before the directory sync so a failed sync never
+            // makes a retry rewrite bytes that were already renamed into place.
             s.agents[0].log_bytes = Some(end);
             for agent in &mut s.agents {
                 agent.saved_lines = agent.log.len();
             }
             s.save = false;
             self.0.sync_flags(&s);
+            if renamed {
+                crate::storage::sync_dir(&root)?;
+            }
         }
         Ok(())
     }
@@ -2577,6 +2609,260 @@ mod tests {
             b"[0,[\"third\"]]\n"
         );
         resumed.close();
+    }
+
+    #[test]
+    fn torn_agent_log_recovers_complete_records_and_repairs_agents_once() {
+        use serde_json::json;
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::new(false);
+        let root = f._dir.path();
+        let dir = crate::storage::SessionDir::pending(root, chrono::Local::now().date_naive());
+        let client = f.team.0.state.lock().unwrap().client.clone();
+        let team = Team::new(client.clone(), root.into());
+        team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
+        team.0.state.lock().unwrap().agents[0]
+            .log
+            .push("first".into());
+        team.save(true).unwrap();
+        team.0.state.lock().unwrap().agents[0]
+            .log
+            .push("second".into());
+        team.save(true).unwrap();
+        drop(team);
+
+        let agents_path = dir.path().join("agents.json");
+        let log_path = dir.path().join("agent-log.jsonl");
+        let backup_path = dir.path().join("agents.recovery.json");
+        let full = std::fs::read(&log_path).unwrap();
+        let mut original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&agents_path).unwrap()).unwrap();
+        original[0]["future_field"] = json!({"keep": true});
+        std::fs::write(&agents_path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let committed = original[0]["log_bytes"].as_u64().unwrap();
+        assert_eq!(committed, full.len() as u64);
+        let keep = full[..full.len() - 1]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .unwrap()
+            + 1;
+        assert!(keep < committed as usize);
+        std::fs::write(&log_path, &full[..keep]).unwrap();
+        let log_inode = log_path.metadata().unwrap().ino();
+
+        let team = Team::new(client.clone(), root.into());
+        team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
+        {
+            let s = team.0.state.lock().unwrap();
+            assert_eq!(s.agents[0].log, ["first"]);
+            assert_eq!(s.agents[0].log_bytes, Some(keep as u64));
+        }
+        assert_eq!(std::fs::read(&log_path).unwrap(), full[..keep]);
+        assert_eq!(log_path.metadata().unwrap().ino(), log_inode);
+        let repaired: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&agents_path).unwrap()).unwrap();
+        assert_eq!(repaired[0]["log_bytes"], json!(keep as u64));
+        assert_eq!(repaired[0]["future_field"], json!({"keep": true}));
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&backup_path).unwrap()).unwrap();
+        assert_eq!(record["snapshot"], json!("agents.json"));
+        assert_eq!(record["original"][0]["log_bytes"], json!(committed));
+        assert_eq!(record["original"][0]["future_field"], json!({"keep": true}));
+        drop(team);
+
+        let agents_inode = agents_path.metadata().unwrap().ino();
+        let backup_inode = backup_path.metadata().unwrap().ino();
+        let team = Team::new(client.clone(), root.into());
+        team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
+        assert_eq!(agents_path.metadata().unwrap().ino(), agents_inode);
+        assert_eq!(backup_path.metadata().unwrap().ino(), backup_inode);
+        assert_eq!(team.0.state.lock().unwrap().agents[0].log, ["first"]);
+
+        team.0.state.lock().unwrap().agents[0]
+            .log
+            .push("third".into());
+        team.save(true).unwrap();
+        drop(team);
+        let team = Team::new(client, root.into());
+        team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
+        let s = team.0.state.lock().unwrap();
+        assert_eq!(s.agents[0].log, ["first", "third"]);
+        assert_eq!(
+            s.agents[0].log_bytes,
+            Some(std::fs::metadata(&log_path).unwrap().len())
+        );
+    }
+
+    #[test]
+    fn torn_agent_log_drops_a_partial_line_and_appends_after_recovery() {
+        use serde_json::json;
+        let f = Fixture::new(false);
+        let root = f._dir.path();
+        let dir = crate::storage::SessionDir::pending(root, chrono::Local::now().date_naive());
+        let client = f.team.0.state.lock().unwrap().client.clone();
+        let team = Team::new(client.clone(), root.into());
+        team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
+        team.0.state.lock().unwrap().agents[0]
+            .log
+            .push("first".into());
+        team.save(true).unwrap();
+        team.0.state.lock().unwrap().agents[0]
+            .log
+            .push("second".into());
+        team.save(true).unwrap();
+        drop(team);
+
+        let agents_path = dir.path().join("agents.json");
+        let log_path = dir.path().join("agent-log.jsonl");
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&agents_path).unwrap()).unwrap();
+        let committed = meta[0]["log_bytes"].as_u64().unwrap() as usize;
+        let full = std::fs::read(&log_path).unwrap();
+        let cut = committed - 3;
+        let valid_end = full[..cut]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        assert!(valid_end < cut && cut < committed);
+        std::fs::write(&log_path, &full[..cut]).unwrap();
+        let truncated = std::fs::read(&log_path).unwrap();
+
+        let team = Team::new(client.clone(), root.into());
+        team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
+        {
+            let s = team.0.state.lock().unwrap();
+            assert_eq!(s.agents[0].log, ["first"]);
+            assert_eq!(s.agents[0].log_bytes, Some(valid_end as u64));
+        }
+        assert_eq!(std::fs::read(&log_path).unwrap(), truncated);
+        let repaired: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&agents_path).unwrap()).unwrap();
+        assert_eq!(repaired[0]["log_bytes"], json!(valid_end as u64));
+        assert!(dir.path().join("agents.recovery.json").is_file());
+        drop(team);
+
+        let team = Team::new(client.clone(), root.into());
+        team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
+        team.0.state.lock().unwrap().agents[0]
+            .log
+            .push("third".into());
+        team.save(true).unwrap();
+        drop(team);
+        let appended = std::fs::read(&log_path).unwrap();
+        assert!(appended.starts_with(&truncated[..valid_end]));
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&agents_path).unwrap()).unwrap();
+        assert_eq!(meta[0]["log_bytes"], json!(appended.len() as u64));
+        let team = Team::new(client, root.into());
+        team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
+        assert_eq!(
+            team.0.state.lock().unwrap().agents[0].log,
+            ["first", "third"]
+        );
+    }
+
+    #[test]
+    fn damaged_agent_state_fails_closed_without_writing() {
+        use serde_json::json;
+        let f = Fixture::new(false);
+        let root = f._dir.path();
+        let client = f.team.0.state.lock().unwrap().client.clone();
+        let saved = || {
+            let dir = crate::storage::SessionDir::pending(root, chrono::Local::now().date_naive());
+            let team = Team::new(client.clone(), root.into());
+            team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
+            team.0.state.lock().unwrap().agents[0]
+                .log
+                .push("first".into());
+            team.save(true).unwrap();
+            drop(team);
+            dir
+        };
+        let assert_fails_closed = |dir: &crate::storage::SessionDir| {
+            let agents_path = dir.path().join("agents.json");
+            let log_path = dir.path().join("agent-log.jsonl");
+            let backup_path = dir.path().join("agents.recovery.json");
+            let agents_before = std::fs::read(&agents_path).ok();
+            let log_before = std::fs::read(&log_path).ok();
+            let team = Team::new(client.clone(), root.into());
+            assert!(team.attach(dir, &mut Tools::new(root).unwrap()).is_err());
+            assert_eq!(std::fs::read(&agents_path).ok(), agents_before);
+            assert_eq!(std::fs::read(&log_path).ok(), log_before);
+            assert!(!backup_path.exists());
+        };
+        let set_log_bytes = |dir: &crate::storage::SessionDir, bytes: u64| {
+            let agents_path = dir.path().join("agents.json");
+            let mut meta: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&agents_path).unwrap()).unwrap();
+            meta[0]["log_bytes"] = json!(bytes);
+            std::fs::write(&agents_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        };
+
+        // Malformed complete JSON with a newline.
+        let dir = saved();
+        let log_path = dir.path().join("agent-log.jsonl");
+        let mut damaged = std::fs::read(&log_path).unwrap();
+        damaged.extend_from_slice(b"not-json\n");
+        std::fs::write(&log_path, &damaged).unwrap();
+        set_log_bytes(&dir, damaged.len() as u64);
+        assert_fails_closed(&dir);
+
+        // Unknown agent ID in a complete record.
+        let dir = saved();
+        let log_path = dir.path().join("agent-log.jsonl");
+        let mut damaged = std::fs::read(&log_path).unwrap();
+        damaged.extend_from_slice(b"[7,[\"x\"]]\n");
+        std::fs::write(&log_path, &damaged).unwrap();
+        set_log_bytes(&dir, damaged.len() as u64);
+        assert_fails_closed(&dir);
+
+        // Missing blob referenced by a log record.
+        let dir = saved();
+        let log_path = dir.path().join("agent-log.jsonl");
+        let mut damaged = std::fs::read(&log_path).unwrap();
+        damaged.extend_from_slice(
+            format!(
+                "{}\n",
+                json!({"shared_v1": [0, [format!("~text:{}", "0".repeat(64))]]})
+            )
+            .as_bytes(),
+        );
+        std::fs::write(&log_path, &damaged).unwrap();
+        set_log_bytes(&dir, damaged.len() as u64);
+        assert_fails_closed(&dir);
+
+        // Invalid agents.json is not overwritten or backed up.
+        let dir = saved();
+        std::fs::write(dir.path().join("agents.json"), b"{broken").unwrap();
+        assert_fails_closed(&dir);
+
+        // Missing log with a committed offset is rejected, not reset to zero.
+        let dir = saved();
+        std::fs::remove_file(dir.path().join("agent-log.jsonl")).unwrap();
+        assert_fails_closed(&dir);
+    }
+
+    #[test]
+    fn clean_team_open_and_noop_save_do_no_writes() {
+        let f = Fixture::new(false);
+        let root = f._dir.path();
+        let dir = crate::storage::SessionDir::pending(root, chrono::Local::now().date_naive());
+        let client = f.team.0.state.lock().unwrap().client.clone();
+        let team = Team::new(client.clone(), root.into());
+        team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
+        team.0.state.lock().unwrap().agents[0]
+            .log
+            .push("first".into());
+        team.save(true).unwrap();
+        drop(team);
+
+        crate::storage::faults::reset(0);
+        let team = Team::new(client, root.into());
+        team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
+        assert_eq!(crate::storage::faults::syncs(), 0);
+        assert!(!dir.path().join("agents.recovery.json").exists());
+        team.save(true).unwrap();
+        assert_eq!(crate::storage::faults::syncs(), 0);
     }
 
     #[test]

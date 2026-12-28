@@ -1,7 +1,9 @@
 use super::*;
-use crate::storage::{Summary, append_journal, atomic_write, journal_reader, same_directory};
+use crate::storage::{
+    Summary, append_journal, atomic_write, durable_write, same_directory, sync_dir, synced_write,
+};
 use anyhow::{Context, Result, ensure};
-use std::io::{BufRead, Write};
+use std::io::Write;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
@@ -158,7 +160,7 @@ fn copy_image_into(target_dir: &mut SessionDir, old_path: &Path) -> Result<PathB
             .is_ok_and(|m| m.file_type().is_file())
     {
         let data = std::fs::read(old_path)?;
-        atomic_write(&dst_path, |out| Ok(out.write_all(&data)?))?;
+        durable_write(&dst_path, |out| Ok(out.write_all(&data)?))?;
     }
     if let Some(number) = file_name
         .to_str()
@@ -339,11 +341,11 @@ impl Chat {
             data.push(b'\n');
         }
         let bytes = if initial {
-            atomic_write(&path, |out| Ok(out.write_all(&data)?))?;
+            synced_write(&path, |out| Ok(out.write_all(&data)?))?;
             data.len() as u64
         } else {
             let end = append_journal(&path, self.journal.bytes, &data)?;
-            atomic_write(&root.join("metadata.json"), |out| {
+            synced_write(&root.join("metadata.json"), |out| {
                 serde_json::to_writer(
                     out,
                     &Metadata {
@@ -361,6 +363,9 @@ impl Chat {
             unchanged: self.messages.len(),
             metadata,
         };
+        // Publish state before the directory sync so a failed sync never makes
+        // a retry rewrite bytes that were already renamed into place.
+        sync_dir(root)?;
         Ok(())
     }
 
@@ -391,22 +396,39 @@ impl Chat {
 
     pub fn restore_chat(&mut self, dir: SessionDir) -> Result<()> {
         let path = dir.path().join("chat.jsonl");
-        if path.try_exists()? {
-            let meta_path = dir.path().join("metadata.json");
-            let meta = if meta_path.try_exists()? {
-                Some(serde_json::from_reader::<_, Metadata>(
-                    std::fs::File::open(meta_path)?,
-                )?)
-            } else {
-                None
+        let meta_path = dir.path().join("metadata.json");
+        let meta_raw = if meta_path.try_exists()? {
+            ensure!(
+                meta_path.symlink_metadata().is_ok_and(|m| m.is_file()),
+                "Invalid session metadata"
+            );
+            Some(std::fs::read(&meta_path)?)
+        } else {
+            None
+        };
+        if path.try_exists()? || meta_raw.is_some() {
+            ensure!(
+                path.symlink_metadata().is_ok_and(|m| m.is_file()),
+                "Missing session journal"
+            );
+            let meta = match &meta_raw {
+                Some(raw) => Some(
+                    serde_json::from_slice::<Metadata>(raw).context("Damaged session metadata")?,
+                ),
+                None => None,
             };
-            let mut bytes = match &meta {
+            let committed = match &meta {
                 Some(value) => value.bytes,
                 None => path.metadata()?.len(),
             };
-            let mut lines = journal_reader(&path, bytes)?.lines();
-            let header = lines.next().context("Missing session header")??;
-            let usage_line = lines.next().context("Missing usage")??;
+            let mut journal = crate::storage::recovery::Journal::open(&path, committed)?;
+            let mut valid_end = 0;
+            let header = journal
+                .next_committed(&mut valid_end)?
+                .context("Missing session header")?;
+            let usage_line = journal
+                .next_committed(&mut valid_end)?
+                .context("Missing usage")?;
             let base: Summary = serde_json::from_str(&header)?;
             let base_count = base.messages;
             let indexed = meta.is_some();
@@ -418,37 +440,23 @@ impl Chat {
                 same_directory(&summary.cwd, &std::env::current_dir()?),
                 "Session belongs to another working directory"
             );
+            let original_messages = summary.messages;
             summary.updated = 0;
-            let metadata = serde_json::to_vec(&(&summary, &saved_usage))?;
-            let (usage, estimate, totals, cache_target) = match saved_usage {
-                SavedUsage::Current(usage, estimate, totals, cache_target) => (
-                    usage,
-                    estimate,
-                    totals,
-                    cache_target.map(|target| target.sanitized()),
-                ),
-                SavedUsage::V2(usage, estimate, totals) => (usage, estimate, totals, None),
-                SavedUsage::Legacy(usage, estimate) => (
-                    usage,
-                    estimate,
-                    SessionUsage::from_request(usage, estimate),
-                    None,
-                ),
-            };
             let mut messages = Vec::new();
             let mut attachments = BTreeMap::new();
             let mut activities = BTreeMap::new();
             let mut rows = Vec::<Row>::new();
-            let mut base_bytes = header.len() + usage_line.len() + 2;
             for _ in 0..base_count {
-                let line = lines.next().context("Incomplete session")??;
-                base_bytes += line.len() + 1;
+                let line = journal
+                    .next_committed(&mut valid_end)?
+                    .context("Incomplete session")?;
                 rows.push(crate::storage::record::decode(dir.path(), line.as_bytes())?);
             }
+            let base_end = valid_end;
             if indexed {
-                for line in lines {
+                while let Some(line) = journal.next_committed(&mut valid_end)? {
                     let (id, row): (usize, Row) =
-                        crate::storage::record::decode(dir.path(), line?.as_bytes())?;
+                        crate::storage::record::decode(dir.path(), line.as_bytes())?;
                     ensure!(id <= rows.len(), "Invalid transcript index");
                     if id == rows.len() {
                         rows.push(row);
@@ -456,10 +464,13 @@ impl Chat {
                         rows[id] = row;
                     }
                 }
+                if journal.is_short() {
+                    // A torn tail can drop committed rows. Keep the rows that
+                    // are present and commit their count with the repaired offset.
+                    let recovered = rows.len().min(summary.messages);
+                    summary.messages = recovered;
+                }
                 rows.truncate(summary.messages);
-            } else {
-                // A crash before the first metadata commit may leave extra rows.
-                bytes = bytes.min(base_bytes as u64);
             }
             for Row((mark, mut text), items, group, _legacy_submission_time) in rows {
                 ensure!(
@@ -511,6 +522,42 @@ impl Chat {
                 messages.push((mark, text));
             }
             ensure!(messages.len() == summary.messages, "Incomplete session");
+            let metadata = serde_json::to_vec(&(&summary, &saved_usage))?;
+            let (usage, estimate, totals, cache_target) = match saved_usage {
+                SavedUsage::Current(usage, estimate, totals, cache_target) => (
+                    usage,
+                    estimate,
+                    totals,
+                    cache_target.map(|target| target.sanitized()),
+                ),
+                SavedUsage::V2(usage, estimate, totals) => (usage, estimate, totals, None),
+                SavedUsage::Legacy(usage, estimate) => (
+                    usage,
+                    estimate,
+                    SessionUsage::from_request(usage, estimate),
+                    None,
+                ),
+            };
+            let bytes = if indexed { valid_end } else { base_end };
+            if let Some(raw) = &meta_raw
+                && (bytes != committed || summary.messages != original_messages)
+            {
+                let original: serde_json::Value = serde_json::from_slice(raw)?;
+                let mut updated = original.clone();
+                updated["bytes"] = serde_json::json!(bytes);
+                updated["messages"] = serde_json::json!(summary.messages);
+                let reason = format!(
+                    "journal ends at byte {bytes} before committed byte {committed}; recovered {} of {original_messages} messages",
+                    summary.messages
+                );
+                crate::storage::recovery::repair_snapshot(
+                    &meta_path,
+                    &crate::storage::recovery::backup_path(dir.path(), "metadata.json"),
+                    &original,
+                    &updated,
+                    &reason,
+                )?;
+            }
             self.journal = Transcript {
                 bytes,
                 unchanged: messages.len(),
@@ -980,6 +1027,316 @@ mod tests {
         let mut chat = Chat::default();
         chat.restore_chat(SessionDir::resume(dir).unwrap()).unwrap();
         assert_eq!(chat.messages[2].1, "next");
+    }
+
+    #[test]
+    fn torn_chat_journal_recovers_complete_rows_and_repairs_metadata_once() {
+        use serde_json::json;
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"first prompt\r");
+        chat.save_chat().unwrap();
+        chat.messages.push(('●', "first answer".into()));
+        chat.save_chat().unwrap();
+        chat.messages.push(('●', "second answer".into()));
+        chat.save_chat().unwrap();
+        let dir = chat.directory.as_ref().unwrap().path().to_owned();
+        drop(chat);
+        let journal = dir.join("chat.jsonl");
+        let meta = dir.join("metadata.json");
+        let backup = dir.join("metadata.recovery.json");
+        let full = std::fs::read(&journal).unwrap();
+        let mut meta_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+        meta_json["unknown_future"] = json!({"keep": true});
+        std::fs::write(&meta, serde_json::to_vec(&meta_json).unwrap()).unwrap();
+        let committed = meta_json["bytes"].as_u64().unwrap();
+        assert_eq!(meta_json["messages"], json!(3));
+        let keep = full[..full.len() - 1]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .unwrap()
+            + 1;
+        assert!(keep < committed as usize);
+        std::fs::write(&journal, &full[..keep]).unwrap();
+        let journal_inode = journal.metadata().unwrap().ino();
+
+        let mut chat = Chat::default();
+        chat.restore_chat(SessionDir::resume(dir.clone()).unwrap())
+            .unwrap();
+        assert_eq!(
+            chat.messages,
+            [
+                ('›', "first prompt".to_owned()),
+                ('●', "first answer".to_owned())
+            ]
+        );
+        assert_eq!(std::fs::read(&journal).unwrap(), full[..keep]);
+        assert_eq!(journal.metadata().unwrap().ino(), journal_inode);
+        let repaired: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+        assert_eq!(repaired["bytes"], json!(keep as u64));
+        assert_eq!(repaired["messages"], json!(2));
+        assert_eq!(repaired["unknown_future"], json!({"keep": true}));
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
+        assert_eq!(record["snapshot"], json!("metadata.json"));
+        assert_eq!(record["original"]["messages"], json!(3));
+        assert_eq!(record["original"]["bytes"], json!(committed));
+        assert_eq!(record["original"]["unknown_future"], json!({"keep": true}));
+        drop(chat);
+
+        let meta_inode = meta.metadata().unwrap().ino();
+        let backup_inode = backup.metadata().unwrap().ino();
+        let mut chat = Chat::default();
+        chat.restore_chat(SessionDir::resume(dir.clone()).unwrap())
+            .unwrap();
+        assert_eq!(meta.metadata().unwrap().ino(), meta_inode);
+        assert_eq!(backup.metadata().unwrap().ino(), backup_inode);
+        assert_eq!(chat.messages.len(), 2);
+
+        chat.messages.push(('●', "after recovery".into()));
+        chat.save_chat().unwrap();
+        drop(chat);
+        let mut chat = Chat::default();
+        chat.restore_chat(SessionDir::resume(dir.clone()).unwrap())
+            .unwrap();
+        assert_eq!(chat.messages.len(), 3);
+        assert_eq!(chat.messages[2].1, "after recovery");
+        let repaired: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+        assert_eq!(repaired["messages"], json!(3));
+        assert_eq!(
+            repaired["bytes"].as_u64().unwrap(),
+            std::fs::metadata(&journal).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn torn_chat_journal_drops_a_partial_line_without_rewriting_it_on_open() {
+        use serde_json::json;
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"first prompt\r");
+        chat.save_chat().unwrap();
+        chat.messages.push(('●', "first answer".into()));
+        chat.save_chat().unwrap();
+        let dir = chat.directory.as_ref().unwrap().path().to_owned();
+        drop(chat);
+        let journal = dir.join("chat.jsonl");
+        let meta = dir.join("metadata.json");
+        let backup = dir.join("metadata.recovery.json");
+        let full = std::fs::read(&journal).unwrap();
+        let cut = full.len() - 3;
+        let valid_end = full[..cut]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        assert!(valid_end < cut);
+        std::fs::write(&journal, &full[..cut]).unwrap();
+        let truncated = std::fs::read(&journal).unwrap();
+
+        let mut chat = Chat::default();
+        chat.restore_chat(SessionDir::resume(dir.clone()).unwrap())
+            .unwrap();
+        assert_eq!(chat.messages, [('›', "first prompt".to_owned())]);
+        assert_eq!(std::fs::read(&journal).unwrap(), truncated);
+        let repaired: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+        assert_eq!(repaired["bytes"], json!(valid_end as u64));
+        assert_eq!(repaired["messages"], json!(1));
+        assert!(backup.is_file());
+        drop(chat);
+
+        let meta_inode = meta.metadata().unwrap().ino();
+        let mut chat = Chat::default();
+        chat.restore_chat(SessionDir::resume(dir.clone()).unwrap())
+            .unwrap();
+        assert_eq!(meta.metadata().unwrap().ino(), meta_inode);
+        assert_eq!(chat.messages.len(), 1);
+
+        chat.messages.push(('●', "fresh answer".into()));
+        chat.save_chat().unwrap();
+        drop(chat);
+        let mut chat = Chat::default();
+        chat.restore_chat(SessionDir::resume(dir.clone()).unwrap())
+            .unwrap();
+        assert_eq!(
+            chat.messages,
+            [
+                ('›', "first prompt".to_owned()),
+                ('●', "fresh answer".to_owned())
+            ]
+        );
+        let appended = std::fs::read(&journal).unwrap();
+        assert!(appended.starts_with(&truncated[..valid_end]));
+        let repaired: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+        assert_eq!(repaired["bytes"].as_u64().unwrap(), appended.len() as u64);
+    }
+
+    fn saved_two_message_chat(root: &Path) -> (PathBuf, Vec<u8>) {
+        let mut chat = new_chat(root);
+        chat.input(b"first prompt\r");
+        chat.save_chat().unwrap();
+        chat.messages.push(('●', "first answer".into()));
+        chat.save_chat().unwrap();
+        let dir = chat.directory.as_ref().unwrap().path().to_owned();
+        let full = std::fs::read(dir.join("chat.jsonl")).unwrap();
+        (dir, full)
+    }
+
+    fn assert_damaged_chat_fails_closed(dir: &Path) {
+        let journal = dir.join("chat.jsonl");
+        let meta = dir.join("metadata.json");
+        let backup = dir.join("metadata.recovery.json");
+        let journal_before = std::fs::read(&journal).ok();
+        let meta_before = std::fs::read(&meta).ok();
+        let mut chat = Chat::default();
+        assert!(
+            chat.restore_chat(SessionDir::resume(dir.to_owned()).unwrap())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&journal).ok(), journal_before);
+        assert_eq!(std::fs::read(&meta).ok(), meta_before);
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn damaged_chat_journals_fail_closed_without_writing() {
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+
+        // Malformed complete JSON line with its newline still in place.
+        let (dir, full) = saved_two_message_chat(root.path());
+        let keep = full[..full.len() - 1]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .unwrap()
+            + 1;
+        let mut damaged = full[..keep].to_vec();
+        damaged.extend_from_slice(b"not-json\n");
+        std::fs::write(dir.join("chat.jsonl"), &damaged).unwrap();
+        assert_damaged_chat_fails_closed(&dir);
+
+        // Transcript index gaps are rejected.
+        let (dir, full) = saved_two_message_chat(root.path());
+        let mut damaged = full.clone();
+        damaged
+            .extend_from_slice(format!("{}\n", json!([5, [["●", "gap"], null, null]])).as_bytes());
+        std::fs::write(dir.join("chat.jsonl"), &damaged).unwrap();
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("metadata.json")).unwrap()).unwrap();
+        meta["bytes"] = json!(damaged.len());
+        std::fs::write(
+            dir.join("metadata.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        assert_damaged_chat_fails_closed(&dir);
+
+        // A shared record with a missing blob is rejected.
+        let (dir, full) = saved_two_message_chat(root.path());
+        let mut damaged = full.clone();
+        damaged.extend_from_slice(
+            format!(
+                "{}\n",
+                json!({"shared_v1": [0, [format!("~text:{}", "0".repeat(64))]]})
+            )
+            .as_bytes(),
+        );
+        std::fs::write(dir.join("chat.jsonl"), &damaged).unwrap();
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("metadata.json")).unwrap()).unwrap();
+        meta["bytes"] = json!(damaged.len());
+        std::fs::write(
+            dir.join("metadata.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        assert_damaged_chat_fails_closed(&dir);
+
+        // A torn journal that lost initial base rows is not repaired.
+        let (dir, full) = saved_two_message_chat(root.path());
+        let after_header = full.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let after_usage = full[after_header..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap()
+            + after_header
+            + 1;
+        std::fs::write(dir.join("chat.jsonl"), &full[..after_usage]).unwrap();
+        assert_damaged_chat_fails_closed(&dir);
+
+        // Metadata without its transcript cannot open a trustworthy base.
+        let (dir, _) = saved_two_message_chat(root.path());
+        std::fs::remove_file(dir.join("chat.jsonl")).unwrap();
+        assert_damaged_chat_fails_closed(&dir);
+
+        // Corrupt metadata fails closed instead of being rebuilt.
+        let (dir, _) = saved_two_message_chat(root.path());
+        std::fs::write(dir.join("metadata.json"), b"{broken").unwrap();
+        assert_damaged_chat_fails_closed(&dir);
+    }
+
+    #[test]
+    fn chat_save_publishes_committed_state_before_directory_sync() {
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"first\r");
+        chat.save_chat().unwrap();
+        let dir = chat.directory.as_ref().unwrap().path().to_owned();
+        chat.messages.push(('●', "answer one".into()));
+        // Fault 3 is the directory sync after the metadata snapshot rename.
+        crate::storage::faults::reset(3);
+        let result = chat.save_chat();
+        crate::storage::faults::reset(0);
+        assert!(result.is_err());
+        let published = std::fs::read(dir.join("chat.jsonl")).unwrap();
+        assert_eq!(chat.journal.bytes, published.len() as u64);
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("metadata.json")).unwrap()).unwrap();
+        assert_eq!(meta["bytes"], json!(published.len() as u64));
+
+        chat.messages.push(('●', "answer two".into()));
+        chat.save_chat().unwrap();
+        let appended = std::fs::read(dir.join("chat.jsonl")).unwrap();
+        assert!(appended.starts_with(&published) && appended.len() > published.len());
+        drop(chat);
+        let mut loaded = Chat::default();
+        loaded
+            .restore_chat(SessionDir::resume(dir).unwrap())
+            .unwrap();
+        assert_eq!(loaded.messages.len(), 3);
+        assert_eq!(loaded.messages[1].1, "answer one");
+        assert_eq!(loaded.messages[2].1, "answer two");
+    }
+
+    #[test]
+    fn clean_chat_open_and_noop_save_do_no_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = new_chat(root.path());
+        chat.input(b"first prompt\r");
+        chat.save_chat().unwrap();
+        chat.messages.push(('●', "first answer".into()));
+        chat.save_chat().unwrap();
+        let dir = chat.directory.as_ref().unwrap().path().to_owned();
+        crate::storage::faults::reset(0);
+        chat.save_chat().unwrap();
+        assert_eq!(crate::storage::faults::syncs(), 0);
+        drop(chat);
+
+        crate::storage::faults::reset(0);
+        let mut loaded = Chat::default();
+        loaded
+            .restore_chat(SessionDir::resume(dir.clone()).unwrap())
+            .unwrap();
+        assert_eq!(crate::storage::faults::syncs(), 0);
+        assert!(!dir.join("metadata.recovery.json").exists());
+        assert_eq!(loaded.messages.len(), 2);
     }
 
     #[test]
