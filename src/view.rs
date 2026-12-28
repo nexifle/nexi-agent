@@ -864,7 +864,9 @@ struct ImageCard {
 
 struct ImageSlot {
     path: PathBuf,
-    image: Arc<images::TranscriptImage>,
+    max_cols: u16,
+    columns: u16,
+    rows: u16,
     card: Option<ImageCard>,
 }
 
@@ -1121,12 +1123,18 @@ impl History {
             {
                 let max_cols = width.min(u16::MAX as usize) as u16;
                 for (range, path) in &md_links {
-                    cache.request(path);
-                    if let Some(img) = cache.fitted_inline(path, max_cols, g.protocol, cell_size) {
+                    cache.request_meta(path);
+                    if let Some(Ok(meta)) = cache.metadata(path)
+                        && let Some((columns, rows)) = images::TranscriptImage::fit_inline_size(
+                            meta, max_cols, g.protocol, cell_size,
+                        )
+                    {
                         let slot = slots.len();
                         slots.push(ImageSlot {
                             path: path.clone(),
-                            image: img,
+                            max_cols,
+                            columns,
+                            rows,
                             card: None,
                         });
                         fitted_items.push((range.clone(), true, slot));
@@ -1143,9 +1151,14 @@ impl History {
                         .and_then(|d| d.images.get(idx))
                         .unwrap_or(raw_range)
                         .clone();
-                    cache.request(path);
-                    if let Some(img) =
-                        cache.fitted_inline(path, max_img_cols, g.protocol, cell_size)
+                    cache.request_meta(path);
+                    if let Some(Ok(meta)) = cache.metadata(path)
+                        && let Some((columns, rows)) = images::TranscriptImage::fit_inline_size(
+                            meta,
+                            max_img_cols,
+                            g.protocol,
+                            cell_size,
+                        )
                     {
                         let label = text
                             .get(raw_range.clone())
@@ -1153,27 +1166,27 @@ impl History {
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!("#image {}", idx + 1));
-                        let meta = cache.metadata(path).and_then(Result::ok).map(|m| {
-                            format!(
-                                "{} · {} × {} · {}",
-                                m.format_label,
-                                m.source_size.0,
-                                m.source_size.1,
-                                image_overlay::format_size(m.file_bytes)
-                            )
-                        });
+                        let meta_label = Some(format!(
+                            "{} · {} × {} · {}",
+                            meta.format_label,
+                            meta.source_size.0,
+                            meta.source_size.1,
+                            image_overlay::format_size(meta.file_bytes)
+                        ));
                         let header_min_w =
-                            label.width() + meta.as_ref().map_or(0, |s| 2 + s.width()) + 2;
+                            label.width() + meta_label.as_ref().map_or(0, |s| 2 + s.width()) + 2;
                         let max_inner = width.saturating_sub(2 * pad_x);
-                        let inner_w = usize::from(img.columns).max(header_min_w).min(max_inner);
+                        let inner_w = usize::from(columns).max(header_min_w).min(max_inner);
                         let card_width = (inner_w + 2 * pad_x).min(width);
                         let slot = slots.len();
                         slots.push(ImageSlot {
                             path: path.to_path_buf(),
-                            image: img,
+                            max_cols: max_img_cols,
+                            columns,
+                            rows,
                             card: Some(ImageCard {
                                 label,
-                                meta,
+                                meta: meta_label,
                                 card_width,
                                 pad_x,
                             }),
@@ -1206,7 +1219,7 @@ impl History {
                 let filled_card = self.surface.is_some();
                 let push_slot = |rows: &mut Vec<MessageImageRow>, slot: usize, after_text: bool| {
                     let s = &slots[slot];
-                    let img_rows = usize::from(s.image.rows);
+                    let img_rows = usize::from(s.rows);
                     if s.card.is_some() {
                         rows.push(MessageImageRow::Spacer);
                         if filled_card {
@@ -2349,6 +2362,10 @@ impl History {
         let doc = history.documents.get(&id);
         let mut offset = start.saturating_sub(usize::from(history.padded));
         if let Some(layout) = history.image_layouts.get(&id) {
+            if (history.padded && start == 0) || start == usize::MAX {
+                frame.push_str(RESET);
+                return;
+            }
             match layout.rows.get(offset) {
                 Some(MessageImageRow::Spacer) => {
                     frame.push_str(RESET);
@@ -2440,8 +2457,8 @@ impl History {
                     let col_1based = gutter + TEXT_COL;
                     if let Some(card) = &slot_data.card {
                         let inner_w = card.card_width.saturating_sub(2 * card.pad_x);
-                        let img_offset = card.pad_x
-                            + inner_w.saturating_sub(usize::from(slot_data.image.columns)) / 2;
+                        let img_offset =
+                            card.pad_x + inner_w.saturating_sub(usize::from(slot_data.columns)) / 2;
                         if surface != BASE {
                             write!(
                                 frame,
@@ -2485,7 +2502,7 @@ impl History {
                     }
                     links.push(LinkHit {
                         row,
-                        columns: col_1based..col_1based + usize::from(slot_data.image.columns),
+                        columns: col_1based..col_1based + usize::from(slot_data.columns),
                         target: LinkTarget::Image(slot_data.path.clone()),
                     });
                     image_slices.push(ImageSlice {
@@ -2802,6 +2819,7 @@ pub struct Renderer {
     desired_images: Vec<images::ImagePlacement>,
     image_slices: Vec<ImageSlice>,
     image_force_redraw: bool,
+    images_reconcile_needed: bool,
 }
 
 fn draw_steers(frame: &mut String, chat: &Chat, top: usize, height: usize, cols: usize) {
@@ -2993,26 +3011,46 @@ fn composer_limit(rows: usize) -> usize {
     }
 }
 
-fn group_image_slices(history: &History, slices: &[ImageSlice]) -> Vec<images::ImagePlacement> {
+fn resolve_image_placements(
+    history: &History,
+    slices: &[ImageSlice],
+    graphics: Option<images::TerminalGraphics>,
+    cell_size: Option<(u32, u32)>,
+    cache: &mut images::decode::ImageCache,
+) -> Vec<images::ImagePlacement> {
+    let Some(graphics) =
+        graphics.filter(|g| g.protocol != images::ImageProtocol::Sixel || cell_size.is_some())
+    else {
+        return Vec::new();
+    };
     let mut placements: Vec<images::ImagePlacement> = Vec::new();
     let mut cur: Option<(usize, usize, usize, usize, usize, usize)> = None;
     let flush = |cur: Option<(usize, usize, usize, usize, usize, usize)>,
-                 placements: &mut Vec<images::ImagePlacement>| {
+                 placements: &mut Vec<images::ImagePlacement>,
+                 cache: &mut images::decode::ImageCache| {
         if let Some((msg_id, slot, first_row, last_row, col, y)) = cur
             && let Some(slot_data) = history
                 .image_layouts
                 .get(&msg_id)
                 .and_then(|l| l.slots.get(slot))
         {
-            let rows = (last_row - first_row + 1).min(u16::MAX as usize) as u16;
-            placements.push(images::ImagePlacement {
-                image: Arc::clone(&slot_data.image),
-                x: col,
-                y,
-                cols: slot_data.image.columns,
-                rows,
-                first_row,
-            });
+            cache.request(&slot_data.path);
+            if let Some(image) = cache.fitted_inline(
+                &slot_data.path,
+                slot_data.max_cols,
+                graphics.protocol,
+                cell_size,
+            ) {
+                let rows = (last_row - first_row + 1).min(u16::MAX as usize) as u16;
+                placements.push(images::ImagePlacement {
+                    image,
+                    x: col,
+                    y,
+                    cols: slot_data.columns,
+                    rows,
+                    first_row,
+                });
+            }
         }
     };
     for &s in slices {
@@ -3026,12 +3064,12 @@ fn group_image_slices(history: &History, slices: &[ImageSlice]) -> Vec<images::I
                 cur = Some((mid, sl, first, s.image_row, col, y));
             }
             _ => {
-                flush(cur, &mut placements);
+                flush(cur, &mut placements, cache);
                 cur = Some((s.msg_id, s.slot, s.image_row, s.image_row, s.col, s.row));
             }
         }
     }
-    flush(cur, &mut placements);
+    flush(cur, &mut placements, cache);
     placements
 }
 
@@ -3100,10 +3138,13 @@ impl Renderer {
     }
 
     pub fn poll_images(&mut self) -> bool {
-        if self.image_cache.poll() {
+        let polled = self.image_cache.poll();
+        if polled.meta_changed {
             self.history.images_dirty = true;
+        }
+        if polled.meta_changed || polled.pixels_ready {
             self.overlay_frame = None;
-            self.size = (0, 0);
+            self.images_reconcile_needed = true;
             true
         } else {
             self.overlay_placeholders_pending
@@ -3484,6 +3525,8 @@ impl Renderer {
     pub fn render(&mut self, chat: &mut Chat, size: (usize, usize)) -> &str {
         let refresh_placeholders = std::mem::take(&mut self.overlay_placeholders_pending);
         if chat.image_overlay.is_some() {
+            self.images_reconcile_needed = false;
+            self.image_slices.clear();
             self.agents_frame = None;
             self.agent_transcript = None;
             self.resume_frame = None;
@@ -3555,10 +3598,24 @@ impl Renderer {
         }
         let mut animated_only = false;
         let mut viewport_repainted = false;
+        let reconcile_needed = std::mem::take(&mut self.images_reconcile_needed);
         if layout.header == 0 {
             self.render_chat_inner(chat, size, &mut animated_only, &mut viewport_repainted);
-            if animated_only && self.graphics.is_some() {
+            if animated_only
+                && self.graphics.is_some()
+                && !reconcile_needed
+                && !self.image_force_redraw
+            {
                 return &self.frame;
+            }
+            if reconcile_needed && !viewport_repainted {
+                self.desired_images = resolve_image_placements(
+                    &self.history,
+                    &self.image_slices,
+                    self.graphics,
+                    self.cell_size,
+                    &mut self.image_cache,
+                );
             }
             let force = std::mem::take(&mut self.image_force_redraw);
             let res = self.image_layer.reconcile(
@@ -3654,10 +3711,20 @@ impl Renderer {
         } else {
             self.frame.clear();
             self.links.clear();
+            self.image_slices.clear();
             self.desired_images.clear();
             if !bg_modal_open {
                 self.selection_map.clear();
             }
+        }
+        if reconcile_needed && !viewport_repainted && layout.chat_cols > 0 && !bg_modal_open {
+            self.desired_images = resolve_image_placements(
+                &self.history,
+                &self.image_slices,
+                self.graphics,
+                self.cell_size,
+                &mut self.image_cache,
+            );
         }
         let shifted_images: Vec<images::ImagePlacement> = if bg_modal_open {
             Vec::new()
@@ -3693,7 +3760,8 @@ impl Renderer {
         self.workspace
             .draw(&self.frame, rows, changed, pane.focused);
         chat.workspace = Some(pane);
-        if animated_only && self.graphics.is_some() {
+        if animated_only && self.graphics.is_some() && !reconcile_needed && !self.image_force_redraw
+        {
             return &self.workspace.frame;
         }
         let force = std::mem::take(&mut self.image_force_redraw);
@@ -3781,6 +3849,7 @@ impl Renderer {
             self.resume_frame = None;
             self.chrome = None;
             self.links.clear();
+            self.image_slices.clear();
             self.desired_images.clear();
             frame.push_str("\x1b[?25l");
             let transcript = self.agent_transcript.get_or_insert_with(Default::default);
@@ -3822,6 +3891,7 @@ impl Renderer {
             self.agents_frame = None;
             self.chrome = None;
             self.links.clear();
+            self.image_slices.clear();
             self.desired_images.clear();
             self.selection = None;
             self.selection_map.clear();
@@ -4195,7 +4265,13 @@ impl Renderer {
                 (frame, &mut self.links, &mut self.image_slices),
                 (shimmer, self.selection.as_ref()),
             );
-            self.desired_images = group_image_slices(&self.history, &self.image_slices);
+            self.desired_images = resolve_image_placements(
+                &self.history,
+                &self.image_slices,
+                self.graphics,
+                self.cell_size,
+                &mut self.image_cache,
+            );
             if resized {
                 self.image_force_redraw = true;
             }
@@ -9832,7 +9908,7 @@ mod tests {
         let card = layout.slots[0].card.as_ref().unwrap();
         let inner_w = card.card_width.saturating_sub(2 * card.pad_x);
         let expected_offset =
-            card.pad_x + inner_w.saturating_sub(usize::from(layout.slots[0].image.columns)) / 2;
+            card.pad_x + inner_w.saturating_sub(usize::from(layout.slots[0].columns)) / 2;
         assert_eq!(
             placement.x,
             (r.viewport.gutter + TEXT_COL + expected_offset).saturating_sub(1)
@@ -9956,5 +10032,201 @@ mod tests {
             "expected blank Text row right after first card, got {:?}",
             rows_blank.get(first_end_blank + 1)
         );
+    }
+
+    fn drain_images(r: &mut Renderer, chat: &mut Chat, size: (usize, usize), max_iters: usize) {
+        let _ = r.render(chat, size);
+        let mut completed = false;
+        for _ in 0..max_iters {
+            if r.poll_images() {
+                let _ = r.render(chat, size);
+            }
+            if !r.images_busy() {
+                completed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            completed,
+            "image cache failed to settle within {max_iters} iterations"
+        );
+    }
+
+    #[test]
+    fn more_than_32_images_stabilizes_without_eviction_thrash() {
+        let dir = tempfile::tempdir().unwrap();
+        let total = 40usize;
+        let paths: Vec<PathBuf> = (0..total)
+            .map(|i| {
+                let path = dir.path().join(format!("shot_{i:02}.png"));
+                write_solid_png(&path, 160, 80);
+                path
+            })
+            .collect();
+
+        let mut chat = Chat::default();
+        chat.root = dir.path().to_path_buf();
+        chat.workspace = Some(crate::chat::workspace::Workspace::new(
+            dir.path().to_path_buf(),
+        ));
+        for (i, path) in paths[..total - 2].iter().enumerate() {
+            chat.attach_image(i + 1, path.clone());
+            chat.input(b"\r");
+        }
+        // Final user message with two pasted images, mirroring the bug report.
+        chat.input(b"alignmentnya masih jelek ");
+        chat.attach_image(total - 1, paths[total - 2].clone());
+        chat.attach_image(total, paths[total - 1].clone());
+        chat.input(b"\r");
+        chat.messages.push(('●', "Reply after screenshots.".into()));
+
+        let mut r = Renderer::default();
+        r.set_background([18, 20, 26]);
+        r.set_graphics(Some(images::TerminalGraphics {
+            protocol: images::ImageProtocol::Kitty,
+            virtual_image_base: None,
+            tmux_passthrough: false,
+            retains_image_data: true,
+        }));
+        r.set_cell_size(Some((8, 16)));
+        let size = (120, 36);
+
+        drain_images(&mut r, &mut chat, size, 1000);
+        assert_eq!(r.history.image_layouts.len(), total - 1);
+        let pair_msg_id = total - 2;
+        assert_eq!(
+            r.history
+                .image_layouts
+                .get(&pair_msg_id)
+                .unwrap()
+                .slots
+                .len(),
+            2
+        );
+        let steady_desired = r.desired_images.clone();
+        assert!(!steady_desired.is_empty());
+        let steady_total = r.viewport.total;
+
+        // Idle renders must stay settled and keep layout and placements intact.
+        for _ in 0..5 {
+            assert!(!r.poll_images());
+            let frame = r.render(&mut chat, size);
+            assert!(!frame.contains("\x1b[2J"));
+            assert_eq!(r.history.image_layouts.len(), total - 1);
+            assert_eq!(r.viewport.total, steady_total);
+            assert!(r.desired_images == steady_desired);
+        }
+
+        // Scrolling up and back down keeps every layout entry and settles again.
+        chat.scroll.push(Scroll::Top);
+        drain_images(&mut r, &mut chat, size, 500);
+        assert_eq!(r.history.image_layouts.len(), total - 1);
+        assert_eq!(r.viewport.total, steady_total);
+        assert!(!r.images_busy());
+
+        chat.scroll.push(Scroll::Bottom);
+        drain_images(&mut r, &mut chat, size, 500);
+        assert_eq!(r.history.image_layouts.len(), total - 1);
+        assert_eq!(r.viewport.total, steady_total);
+        assert!(r.desired_images == steady_desired);
+    }
+
+    #[test]
+    fn poll_images_does_not_clear_screen_or_reupload_existing_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let img1 = dir.path().join("one.png");
+        let img2 = dir.path().join("two.png");
+        write_solid_png(&img1, 160, 80);
+        write_solid_png(&img2, 160, 80);
+
+        let mut chat = Chat::default();
+        chat.root = dir.path().to_path_buf();
+        chat.attach_image(1, img1.clone());
+        chat.input(b"\r");
+
+        let mut r = Renderer::default();
+        r.set_background([18, 20, 26]);
+        r.set_graphics(Some(images::TerminalGraphics {
+            protocol: images::ImageProtocol::Kitty,
+            virtual_image_base: None,
+            tmux_passthrough: false,
+            retains_image_data: true,
+        }));
+        r.set_cell_size(Some((8, 16)));
+        let size = (100, 40);
+
+        drain_images(&mut r, &mut chat, size, 500);
+        assert_eq!(r.desired_images.len(), 1);
+        let first_id = r.image_layer.has_retained();
+        assert!(first_id);
+
+        // Append a second image and observe every frame emitted while it loads.
+        chat.attach_image(2, img2);
+        chat.input(b"\r");
+        let first_frame = r.render(&mut chat, size).to_owned();
+        assert!(
+            !first_frame.contains("\x1b[2J"),
+            "appending a second image must not clear the screen"
+        );
+        let mut saw_second_upload = false;
+        for _ in 0..500 {
+            if r.poll_images() {
+                let frame = r.render(&mut chat, size);
+                assert!(
+                    !frame.contains("\x1b[2J"),
+                    "poll_images completion must not clear the screen"
+                );
+                let uploads = frame.matches("\x1b_Ga=T,").count();
+                assert!(
+                    uploads <= 1,
+                    "must not re-upload existing image alongside new image (uploads={uploads})"
+                );
+                if uploads == 1 {
+                    saw_second_upload = true;
+                }
+            }
+            if !r.images_busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            saw_second_upload,
+            "expected new image to upload once decoded"
+        );
+        assert_eq!(r.desired_images.len(), 2);
+    }
+
+    #[test]
+    fn standalone_markdown_image_in_padded_mode_has_single_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("banner.png");
+        write_solid_png(&img_path, 160, 96);
+
+        let mut chat = Chat::default();
+        chat.root = dir.path().to_path_buf();
+        chat.messages.push(('●', "![Banner](banner.png)".into()));
+
+        let mut r = Renderer::default();
+        r.set_graphics(Some(images::TerminalGraphics {
+            protocol: images::ImageProtocol::Kitty,
+            virtual_image_base: None,
+            tmux_passthrough: false,
+            retains_image_data: true,
+        }));
+        r.set_cell_size(Some((8, 16)));
+        r.image_cache
+            .insert_for_test(img_path.clone(), decode_for_test(&img_path));
+
+        let frame = r.render(&mut chat, (80, 24));
+        let uploads = frame.matches("\x1b_Ga=T,").count();
+        assert!(r.history.padded, "expected padded mode at 80x24");
+        assert_eq!(
+            r.desired_images.len(),
+            1,
+            "standalone markdown image must not duplicate row 0 onto padding row"
+        );
+        assert_eq!(uploads, 1, "expected exactly one Kitty upload");
     }
 }
