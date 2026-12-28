@@ -8,7 +8,7 @@ use super::{Body, Chat, History, Scroll, slash};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_setfl},
-    process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
+    process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, setsid, waitid},
 };
 use std::{
     io::{self, PipeReader, Read},
@@ -218,15 +218,21 @@ impl Process {
     fn spawn(command: &str, cwd: &Path) -> io::Result<Self> {
         let (pipe, writer) = io::pipe()?;
         fcntl_setfl(&pipe, OFlags::NONBLOCK)?;
-        let child = Command::new("/bin/sh")
-            .arg("-c")
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
             .arg(command)
             .current_dir(cwd)
-            .process_group(0)
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
-            .stderr(writer)
-            .spawn()?;
+            .stderr(writer);
+        // SAFETY: setsid() is async-signal-safe, allocates nothing, and touches
+        // no parent state; it starts a new session/process group (pgid == pid)
+        // and detaches the child from the host's controlling terminal (/dev/tty)
+        // so interactive subshells cannot steal the TTY and trigger SIGTTIN.
+        unsafe {
+            cmd.pre_exec(|| setsid().map(|_| ()).map_err(io::Error::from));
+        }
+        let child = cmd.spawn()?;
         Ok(Self {
             child,
             pipe,
@@ -759,5 +765,34 @@ mod tests {
             ('$', "echo shell-saved\nshell-saved".into())
         );
         assert_eq!(restored.messages[3], ('$', "sleep 30\nInterrupted".into()));
+    }
+
+    #[test]
+    fn shell_process_is_session_leader_without_controlling_tty() {
+        let cwd = std::env::current_dir().unwrap();
+        let process = Process::spawn(
+            "ps -o sid=,pgid=,pid= -p $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi",
+            &cwd,
+        )
+        .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(JobState::new()));
+        supervise(process, cancel, state.clone());
+        let guard = state.lock().unwrap();
+        let output = decode_output(&guard.raw, guard.truncated);
+        let mut lines = output.lines().map(str::trim).filter(|l| !l.is_empty());
+        let ids: Vec<i32> = lines
+            .next()
+            .expect("ps output")
+            .split_whitespace()
+            .map(|n| n.parse().expect("numeric id"))
+            .collect();
+        assert_eq!(ids.len(), 3, "unexpected ps line: {output:?}");
+        assert_eq!(ids[0], ids[2], "child must be session leader (sid == pid)");
+        assert_eq!(
+            ids[1], ids[2],
+            "child must be process group leader (pgid == pid)"
+        );
+        assert_eq!(lines.next(), Some("TTY_CLOSED"), "{output:?}");
     }
 }

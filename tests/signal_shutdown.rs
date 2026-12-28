@@ -286,3 +286,37 @@ fn raw_ctrl_c_clears_draft_then_exits_zero() {
     assert_eq!(status.code(), Some(0));
     app.assert_terminal_restored();
 }
+
+#[test]
+fn shell_command_in_real_pty_cannot_steal_tty_or_trigger_sigttin() {
+    let mut app = PtyChild::spawn();
+    app.wait_ready();
+    // Send command text and Enter separately so read_input does not coalesce
+    // the burst as an unmarked paste.
+    app.write_input(
+        b"!if ( : < /dev/tty ) 2>/dev/null; then printf 'TTY_%s\\n' OPEN; else printf 'TTY_%s\\n' CLOSED; fi",
+    );
+    app.drain_until(Duration::from_millis(100), |_| false);
+    app.write_input(b"\r");
+    let saw_closed = app.drain_until(Duration::from_secs(3), |out| {
+        contains_bytes(out, b"TTY_CLOSED")
+    });
+    assert!(
+        saw_closed,
+        "expected TTY_CLOSED in PTY output; captured {} bytes",
+        app.output.len()
+    );
+    assert!(
+        !contains_bytes(&app.output, b"TTY_OPEN"),
+        "child command opened /dev/tty inside PTY"
+    );
+    assert!(
+        app.child.try_wait().expect("try_wait").is_none(),
+        "nexi exited unexpectedly after shell command"
+    );
+    app.write_input(b"\x04");
+    let status = app.wait_exit(Duration::from_secs(5));
+    assert_eq!(status.signal(), None);
+    assert_eq!(status.code(), Some(0));
+    app.assert_terminal_restored();
+}

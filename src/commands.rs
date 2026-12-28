@@ -9,7 +9,7 @@ use log::{CommandLog, InlineRead, LogPage, LogRead, LogSearch};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_setfl},
-    process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
+    process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, setsid, waitid},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -662,8 +662,8 @@ impl Process {
     fn spawn(command: &str, cwd: &Path) -> io::Result<Self> {
         let (pipe, writer) = io::pipe()?;
         fcntl_setfl(&pipe, OFlags::NONBLOCK)?;
-        let child = Command::new("/bin/sh")
-            .arg("-c")
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
             .arg(command)
             .current_dir(cwd)
             .env_clear()
@@ -672,11 +672,17 @@ impl Process {
                     .into_iter()
                     .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
             )
-            .process_group(0)
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
-            .stderr(writer)
-            .spawn()?;
+            .stderr(writer);
+        // SAFETY: setsid() is async-signal-safe, allocates nothing, and touches
+        // no parent state; it starts a new session/process group (pgid == pid)
+        // and detaches the child from the host's controlling terminal (/dev/tty)
+        // so interactive subshells cannot steal the TTY and trigger SIGTTIN.
+        unsafe {
+            cmd.pre_exec(|| setsid().map(|_| ()).map_err(io::Error::from));
+        }
+        let child = cmd.spawn()?;
         Ok(Self {
             child,
             pipe,
@@ -1104,6 +1110,38 @@ mod tests {
         // A finished command still names itself while its output is readable.
         registry.stop(ROOT, &task.id).unwrap();
         assert_eq!(registry.label(&task.id), label);
+        registry.shutdown();
+    }
+
+    #[test]
+    fn spawned_command_is_session_leader_without_controlling_tty() {
+        let registry = Registry::default();
+        let cwd = std::env::current_dir().unwrap();
+        let info = registry
+            .run(
+                ROOT,
+                "ps -o sid=,pgid=,pid= -p $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi",
+                &cwd,
+                false,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        let (_, read) = registry.read(ROOT, &info.id, 0, 4096, false).unwrap();
+        let mut lines = read.output.lines().map(str::trim).filter(|l| !l.is_empty());
+        let ids: Vec<i32> = lines
+            .next()
+            .expect("ps output")
+            .split_whitespace()
+            .map(|n| n.parse().expect("numeric id"))
+            .collect();
+        assert_eq!(ids.len(), 3, "unexpected ps line: {:?}", read.output);
+        assert_eq!(ids[0], ids[2], "child must be session leader (sid == pid)");
+        assert_eq!(
+            ids[1], ids[2],
+            "child must be process group leader (pgid == pid)"
+        );
+        assert_eq!(lines.next(), Some("TTY_CLOSED"), "{}", read.output);
         registry.shutdown();
     }
 }
