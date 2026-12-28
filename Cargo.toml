@@ -38,4 +38,5 @@ nexi_file_index = { path = "crates/file_index" }
 security-framework = "3.7"
 
 [dev-dependencies]
+rustix = { version = "1", features = ["pty"] }
 tiny_http = "0.12"

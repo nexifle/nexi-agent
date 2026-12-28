@@ -16,30 +16,188 @@ mod wizard;
 
 use chat::{Chat, SessionAction};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 use std::io::{self, IsTerminal, Write, stdin, stdout};
+use std::process::ExitCode;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicI32, Ordering},
+};
+
+fn retry_intr<T>(mut op: impl FnMut() -> rustix::io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn signal_exit_code(sig: i32) -> ExitCode {
+    ExitCode::from(u8::try_from(128 + sig).unwrap_or(1))
+}
+
+struct ShutdownWatcher {
+    signal: Arc<AtomicI32>,
+    terminal_restored: Arc<AtomicBool>,
+    wake: std::io::PipeReader,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ShutdownWatcher {
+    fn install() -> io::Result<Self> {
+        let (wake_read, wake_write) = io::pipe()?;
+        fcntl_setfl(&wake_read, OFlags::NONBLOCK)?;
+        fcntl_setfl(&wake_write, OFlags::NONBLOCK)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let signal_flag = Arc::new(AtomicI32::new(0));
+        let terminal_restored = Arc::new(AtomicBool::new(false));
+        let thread_signal = Arc::clone(&signal_flag);
+        let thread_restored = Arc::clone(&terminal_restored);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<io::Result<()>>();
+        let thread = std::thread::Builder::new()
+            .name("nexi-signal".to_owned())
+            .spawn(move || {
+                runtime.block_on(async move {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    let mut terminate = match signal(SignalKind::terminate()) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err));
+                            return;
+                        }
+                    };
+                    let mut interrupt = match signal(SignalKind::interrupt()) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err));
+                            return;
+                        }
+                    };
+                    let mut hangup = match signal(SignalKind::hangup()) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(()));
+                    let mut wake_write = Some(wake_write);
+                    loop {
+                        let sig = tokio::select! {
+                            _ = &mut stop_rx => break,
+                            event = terminate.recv() => {
+                                if event.is_none() {
+                                    break;
+                                }
+                                SignalKind::terminate().as_raw_value()
+                            }
+                            event = interrupt.recv() => {
+                                if event.is_none() {
+                                    break;
+                                }
+                                SignalKind::interrupt().as_raw_value()
+                            }
+                            event = hangup.recv() => {
+                                if event.is_none() {
+                                    break;
+                                }
+                                SignalKind::hangup().as_raw_value()
+                            }
+                        };
+                        if thread_signal
+                            .compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            if let Some(mut writer) = wake_write.take() {
+                                let _ = writer.write_all(&[1]);
+                            }
+                        } else if thread_restored.load(Ordering::Acquire) {
+                            // Allow a second termination signal to abort hung post-restore teardown.
+                            std::process::exit(128 + sig);
+                        }
+                    }
+                });
+            })?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                signal: signal_flag,
+                terminal_restored,
+                wake: wake_read,
+                stop: Some(stop_tx),
+                thread: Some(thread),
+            }),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(io::Error::other("signal watcher failed to start"))
+            }
+        }
+    }
+
+    fn signal(&self) -> Option<i32> {
+        let sig = self.signal.load(Ordering::SeqCst);
+        (sig != 0).then_some(sig)
+    }
+
+    fn wake_fd(&self) -> &std::io::PipeReader {
+        &self.wake
+    }
+
+    fn restored_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.terminal_restored)
+    }
+}
+
+impl Drop for ShutdownWatcher {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 struct Terminal {
     original: Termios,
     graphics: Option<view::images::TerminalGraphics>,
+    restored: bool,
+    restored_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Terminal {
     fn enter(
         color_level: view::shimmer::ColorLevel,
         graphics: Option<view::images::TerminalGraphics>,
+        restored_flag: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
         if !stdin().is_terminal() || !stdout().is_terminal() {
             return Err(io::Error::other("Run nexi in an interactive terminal."));
         }
-        let original = termios::tcgetattr(stdin())?;
+        let original = retry_intr(|| termios::tcgetattr(stdin()))?;
         let mut raw = original.clone();
         raw.make_raw();
         // Wake periodically to detect resizes even without keyboard input.
         raw.special_codes[SpecialCodeIndex::VMIN] = 0;
         raw.special_codes[SpecialCodeIndex::VTIME] = 2;
-        termios::tcsetattr(stdin(), OptionalActions::Now, &raw)?;
-        let terminal = Self { original, graphics };
+        retry_intr(|| termios::tcsetattr(stdin(), OptionalActions::Now, &raw))?;
+        let terminal = Self {
+            original,
+            graphics,
+            restored: false,
+            restored_flag,
+        };
         stdout().write_all(tab::ENTER)?;
         // Request distinct modified Enter keys via xterm modifyOtherKeys and Kitty.
         stdout().write_all(b"\x1b[?1049h\x1b[?2004h\x1b[>4;1m\x1b[>1u\x1b[?1006h\x1b[?1002h")?;
@@ -58,11 +216,13 @@ impl Terminal {
         stdout().flush()?;
         Ok(terminal)
     }
-}
 
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        let _ = termios::tcsetattr(stdin(), OptionalActions::Now, &self.original);
+    fn restore(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        let _ = retry_intr(|| termios::tcsetattr(stdin(), OptionalActions::Now, &self.original));
         if let Some(graphics) = self.graphics
             && matches!(
                 graphics.protocol,
@@ -73,11 +233,30 @@ impl Drop for Terminal {
             let _ = stdout().write_all(clear.as_bytes());
         }
         let _ = stdout().write_all(
-            b"\x1b[0m\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[<u\x1b[>4m\x1b[?1049l",
+            b"\x1b[0m\x1b[?2026l\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[<u\x1b[>4m\x1b[?1049l",
         );
         let _ = stdout().write_all(tab::LEAVE);
         let _ = stdout().flush();
+        if let Some(flag) = &self.restored_flag {
+            flag.store(true, Ordering::Release);
+        }
     }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+fn shutdown_gracefully(chat: &mut Chat, terminal: &mut Terminal) {
+    if chat.waiting {
+        let _ = chat.save_chat();
+    }
+    if let Some(team) = &chat.team {
+        let _ = team.save(chat.waiting || chat.running_agents > 0);
+    }
+    terminal.restore();
 }
 
 // DEC mode 2026 synchronized output lets supporting terminals present each
@@ -146,8 +325,17 @@ fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> 
         tv_nsec: 8_000_000,
     };
     let mut fds = [PollFd::new(input, PollFlags::IN)];
-    while poll(&mut fds, Some(&timeout))? != 0 {
-        let count = rustix::io::read(input, &mut buffer[..])?;
+    loop {
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => break,
+            Ok(_) => {}
+            Err(err) => return Err(err.into()),
+        }
+        let count = match rustix::io::read(input, &mut buffer[..]) {
+            Ok(count) => count,
+            Err(rustix::io::Errno::INTR) => break,
+            Err(err) => return Err(err.into()),
+        };
         let next = &buffer[..count];
         if count == 0 || !plain_text(next) {
             chat.insert_paste(burst);
@@ -167,23 +355,60 @@ fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> 
     Ok(true)
 }
 
-// While a response or wizard task is in flight the loop must not block on
-// stdin: wait briefly, then return to the top so `chat.tick()` can drain the
-// async reply and repaint. `None` means "nothing readable yet".
+#[derive(Debug, PartialEq, Eq)]
+enum InputWait {
+    Read(usize),
+    Timeout,
+    Shutdown,
+    Eof,
+}
+
+// Wait for terminal input or a shutdown signal without blocking indefinitely,
+// so `chat.tick()`, resizes, and termination signals are all handled promptly.
 fn wait_input(
     input: &impl std::os::fd::AsFd,
+    wake: &impl std::os::fd::AsFd,
     buffer: &mut [u8],
     timeout: std::time::Duration,
-) -> io::Result<Option<usize>> {
+) -> io::Result<InputWait> {
     let timeout = Timespec {
         tv_sec: timeout.as_secs().min(i64::MAX as u64) as _,
         tv_nsec: timeout.subsec_nanos() as _,
     };
-    let mut fds = [PollFd::new(input, PollFlags::IN)];
-    if poll(&mut fds, Some(&timeout))? == 0 {
-        return Ok(None);
+    let mut fds = [
+        PollFd::new(input, PollFlags::IN),
+        PollFd::new(wake, PollFlags::IN),
+    ];
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => return Ok(InputWait::Timeout),
+        Ok(_) => {}
+        Err(err) => return Err(err.into()),
     }
-    Ok(Some(rustix::io::read(input, buffer)?))
+    if !fds[1].revents().is_empty() {
+        return Ok(InputWait::Shutdown);
+    }
+    let input_events = fds[0].revents();
+    if input_events.intersects(PollFlags::HUP | PollFlags::ERR)
+        && !input_events.contains(PollFlags::IN)
+    {
+        return Ok(InputWait::Eof);
+    }
+    if !input_events.contains(PollFlags::IN) {
+        return Ok(InputWait::Timeout);
+    }
+    match rustix::io::read(input, buffer) {
+        Ok(0) => {
+            if input_events.contains(PollFlags::HUP) {
+                Ok(InputWait::Eof)
+            } else {
+                Ok(InputWait::Timeout)
+            }
+        }
+        Ok(count) => Ok(InputWait::Read(count)),
+        Err(rustix::io::Errno::INTR) => Ok(InputWait::Timeout),
+        Err(rustix::io::Errno::IO) => Ok(InputWait::Eof),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn handle_link_target(
@@ -409,7 +634,17 @@ fn current_mcp(
         .or_else(|| local.handle())
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> anyhow::Result<ExitCode> {
     // `nexi mcp ...` is a plain CLI: dispatch before the session directory,
     // argument parsing and raw terminal, so pipes and missing configs work.
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -419,14 +654,18 @@ fn main() -> anyhow::Result<()> {
     {
         std::process::exit(mcp::cli::run(&raw_args[1..]));
     }
+    let shutdown = ShutdownWatcher::install()?;
     let mut directory = storage::SessionDir::open()?;
     let start = session::Session::load(&mut directory)?;
     let mut session = start.session;
     let loaded_config = start.config;
     let loaded_path = start.path;
+    if let Some(sig) = shutdown.signal() {
+        return Ok(signal_exit_code(sig));
+    }
     let color_level = view::shimmer::ColorLevel::from_env();
     let graphics = view::images::TerminalGraphics::detect();
-    let terminal = Terminal::enter(color_level, graphics)?;
+    let mut terminal = Terminal::enter(color_level, graphics, Some(shutdown.restored_flag()))?;
     let mut chat = Chat::default();
     chat.restore_chat(directory)?;
     // Prompt history is global: every session of this user shares it.
@@ -465,7 +704,7 @@ fn main() -> anyhow::Result<()> {
     let mut renderer = view::Renderer::default();
     renderer.set_color_level(color_level);
     renderer.set_graphics(graphics);
-    if let Ok(initial_size) = termios::tcgetwinsize(stdout()) {
+    if let Ok(initial_size) = retry_intr(|| termios::tcgetwinsize(stdout())) {
         let cell = view::images::protocol::checked_cell_size(
             initial_size.ws_col,
             initial_size.ws_row,
@@ -489,6 +728,10 @@ fn main() -> anyhow::Result<()> {
     let mut frame_packet = Vec::new();
     let mut tab = tab::Tab::default();
     loop {
+        if let Some(sig) = shutdown.signal() {
+            shutdown_gracefully(&mut chat, &mut terminal);
+            return Ok(signal_exit_code(sig));
+        }
         if let Some(pane) = &mut chat.workspace
             && pane.tick(std::time::Instant::now(), chat.waiting)
         {
@@ -731,7 +974,7 @@ fn main() -> anyhow::Result<()> {
             shimmer_clock.reset();
             renderer.set_shimmer_tick(0);
         }
-        let size = termios::tcgetwinsize(stdout())?;
+        let size = retry_intr(|| termios::tcgetwinsize(stdout()))?;
         let dimensions = (size.ws_col as usize, size.ws_row as usize);
         if let Some(cell) = view::images::protocol::checked_cell_size(
             size.ws_col,
@@ -788,17 +1031,29 @@ fn main() -> anyhow::Result<()> {
             || chat.mention_busy()
             || renderer.images_busy()
             || animate_shimmer;
-        let count = if busy {
-            wait_input(
-                &stdin(),
-                &mut buffer[..],
-                std::time::Duration::from_millis(50),
-            )?
-            .unwrap_or_default()
+        let wait_timeout = if busy {
+            std::time::Duration::from_millis(50)
         } else if let Some(timeout) = chat.skill_refresh_wait() {
-            wait_input(&stdin(), &mut buffer[..], timeout)?.unwrap_or_default()
+            timeout.min(std::time::Duration::from_millis(200))
         } else {
-            rustix::io::read(stdin(), &mut buffer[..])?
+            std::time::Duration::from_millis(200)
+        };
+        let count = match wait_input(&stdin(), shutdown.wake_fd(), &mut buffer[..], wait_timeout)? {
+            InputWait::Shutdown | InputWait::Eof => {
+                shutdown_gracefully(&mut chat, &mut terminal);
+                return Ok(shutdown
+                    .signal()
+                    .map(signal_exit_code)
+                    .unwrap_or(ExitCode::SUCCESS));
+            }
+            InputWait::Timeout => {
+                if let Some(sig) = shutdown.signal() {
+                    shutdown_gracefully(&mut chat, &mut terminal);
+                    return Ok(signal_exit_code(sig));
+                }
+                0
+            }
+            InputWait::Read(count) => count,
         };
         if count == 0 {
             if chat.expire_escape() {
@@ -826,7 +1081,8 @@ fn main() -> anyhow::Result<()> {
                 if let Some(team) = &chat.team {
                     team.save(chat.waiting || chat.running_agents > 0)?;
                 }
-                return Ok(());
+                terminal.restore();
+                return Ok(ExitCode::SUCCESS);
             }
             if let Some(id) = chat
                 .workspace
@@ -1725,5 +1981,84 @@ mod tests {
             chat.messages.last(),
             Some(&('!', "Failed to open image (boom)".to_owned()))
         );
+    }
+
+    #[test]
+    fn wait_input_wakes_immediately_on_shutdown_pipe() {
+        let (input, _writer) = UnixStream::pair().unwrap();
+        let (wake_read, mut wake_write) = io::pipe().unwrap();
+        rustix::fs::fcntl_setfl(&wake_read, OFlags::NONBLOCK).unwrap();
+        rustix::fs::fcntl_setfl(&wake_write, OFlags::NONBLOCK).unwrap();
+        let mut buf = [0u8; 64];
+
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let _ = wake_write.write_all(&[1]);
+        });
+        let start = std::time::Instant::now();
+        let outcome = wait_input(
+            &input,
+            &wake_read,
+            &mut buf,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(outcome, InputWait::Shutdown);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "expected immediate wake, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn wait_input_reads_input_and_detects_eof() {
+        let (input, mut writer) = UnixStream::pair().unwrap();
+        let (wake_read, _wake_write) = io::pipe().unwrap();
+        rustix::fs::fcntl_setfl(&wake_read, OFlags::NONBLOCK).unwrap();
+        let mut buf = [0u8; 64];
+
+        let timeout = wait_input(
+            &input,
+            &wake_read,
+            &mut buf,
+            std::time::Duration::from_millis(20),
+        )
+        .unwrap();
+        assert_eq!(timeout, InputWait::Timeout);
+
+        writer.write_all(b"hi").unwrap();
+        let read = wait_input(
+            &input,
+            &wake_read,
+            &mut buf,
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap();
+        assert_eq!(read, InputWait::Read(2));
+        assert_eq!(&buf[..2], b"hi");
+
+        drop(writer);
+        let eof = wait_input(
+            &input,
+            &wake_read,
+            &mut buf,
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap();
+        assert_eq!(eof, InputWait::Eof);
+    }
+
+    #[test]
+    fn signal_exit_code_maps_unix_signals() {
+        use tokio::signal::unix::SignalKind;
+        let term = SignalKind::terminate().as_raw_value();
+        let int = SignalKind::interrupt().as_raw_value();
+        let hup = SignalKind::hangup().as_raw_value();
+        assert_eq!(signal_exit_code(term), ExitCode::from((128 + term) as u8));
+        assert_eq!(signal_exit_code(int), ExitCode::from((128 + int) as u8));
+        assert_eq!(signal_exit_code(hup), ExitCode::from((128 + hup) as u8));
     }
 }
