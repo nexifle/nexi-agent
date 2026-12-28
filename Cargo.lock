@@ -974,6 +974,7 @@ dependencies = [
  "futures-executor",
  "httpdate",
  "image",
+ "libc",
  "nexi_file_index",
  "png",
  "pulldown-cmark",

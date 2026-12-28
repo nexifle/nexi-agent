@@ -107,6 +107,9 @@ pub(crate) struct Workspace {
     pub snapshot: Option<Snapshot>,
     refresh_at: [Option<Instant>; 3],
     refresh_job: Option<RefreshJob>,
+    unchanged_streak: u32,
+    was_waiting: bool,
+    unfocused: bool,
     stats_cache: UntrackedStats,
     diff_job: Option<DiffJob>,
     loaded_diff: Option<(DiffRequest, Option<Diff>)>,
@@ -144,6 +147,9 @@ impl Workspace {
             snapshot: None,
             refresh_at: [None; 3],
             refresh_job: None,
+            unchanged_streak: 0,
+            was_waiting: false,
+            unfocused: false,
             stats_cache: UntrackedStats::default(),
             diff_job: None,
             loaded_diff: None,
@@ -251,9 +257,56 @@ impl Workspace {
         }
     }
 
-    fn schedule_next_refresh(&mut self, now: Instant, completed: Refresh) {
+    pub fn set_unfocused(&mut self, unfocused: bool) {
+        let regained = self.unfocused && !unfocused;
+        self.unfocused = unfocused;
+        if regained {
+            self.on_focus_regained();
+        }
+    }
+
+    pub fn on_focus_regained(&mut self) {
+        self.unchanged_streak = 0;
+        self.refresh_at = [None; 3];
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.refresh_job.is_some() || self.diff_job.is_some()
+    }
+
+    pub fn next_refresh_wait(&self, now: Instant, waiting: bool) -> Option<Duration> {
+        if self.is_busy() {
+            return Some(Duration::from_millis(50));
+        }
+        if waiting {
+            return Some(Duration::from_millis(250));
+        }
+        if self.unfocused {
+            return None;
+        }
+        let kind = self.refresh_kind();
+        Some(
+            self.refresh_at[kind as usize]
+                .map_or(Duration::ZERO, |at| at.saturating_duration_since(now)),
+        )
+    }
+
+    fn schedule_next_refresh(
+        &mut self,
+        now: Instant,
+        completed: Refresh,
+        changed: bool,
+        waiting: bool,
+    ) {
+        if changed || waiting || self.focused {
+            self.unchanged_streak = 0;
+        } else {
+            self.unchanged_streak = self.unchanged_streak.saturating_add(1).min(3);
+        }
+        let multiplier = 1u32 << self.unchanged_streak;
         for (kind, interval) in REFRESH_INTERVALS.into_iter().take(completed as usize + 1) {
-            self.refresh_at[kind as usize] = Some(now + interval);
+            let backed_off = (interval * multiplier).min(Duration::from_secs(30));
+            self.refresh_at[kind as usize] = Some(now + backed_off);
         }
     }
 
@@ -299,21 +352,33 @@ impl Workspace {
             self.started = None;
         }
         let mut redraw = previous_elapsed != self.elapsed;
+        if self.was_waiting && !waiting {
+            self.unchanged_streak = 0;
+            self.refresh_at = [None; 3];
+        }
+        self.was_waiting = waiting;
 
         if let Some((kind, job)) = self.refresh_job.take() {
             match job.try_recv() {
                 Ok((snapshot, cache)) => {
-                    self.schedule_next_refresh(now, kind);
                     self.stats_cache = cache;
-                    redraw |= self.apply_snapshot(snapshot, kind);
+                    let changed = self.apply_snapshot(snapshot, kind);
+                    self.schedule_next_refresh(now, kind, changed, waiting);
+                    redraw |= changed;
                     self.refresh_diff |= kind == Refresh::Files;
                 }
-                Err(TryRecvError::Disconnected) => self.schedule_next_refresh(now, kind),
+                Err(TryRecvError::Disconnected) => {
+                    // Preserve base intervals without backoff when a job drops unexpectedly.
+                    self.schedule_next_refresh(now, kind, true, waiting);
+                }
                 Err(TryRecvError::Empty) => self.refresh_job = Some((kind, job)),
             }
         }
         let kind = self.refresh_kind();
-        if self.refresh_job.is_none() && self.refresh_at[kind as usize].is_none_or(|at| now >= at) {
+        if (!self.unfocused || waiting)
+            && self.refresh_job.is_none()
+            && self.refresh_at[kind as usize].is_none_or(|at| now >= at)
+        {
             let cwd = self.cwd.clone();
             let mut cache = std::mem::take(&mut self.stats_cache);
             self.refresh_job = Some((
@@ -364,6 +429,7 @@ impl Workspace {
         self.focused = !self.focused;
         self.shown = Some(self.focused);
         self.diff_open = false;
+        self.unchanged_streak = 0;
     }
 
     pub fn escape(&mut self) -> bool {

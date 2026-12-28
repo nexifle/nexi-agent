@@ -472,6 +472,25 @@ pub struct Llm {
     pub effort: Option<String>,
 }
 
+/// Lazily constructed process-wide Tokio runtime shared by all LLM clients
+/// and the MCP manager so concurrent instances do not spawn duplicate reactors.
+pub(crate) fn shared_runtime() -> Result<std::sync::Arc<tokio::runtime::Runtime>> {
+    static SHARED_RUNTIME: std::sync::OnceLock<
+        std::result::Result<std::sync::Arc<tokio::runtime::Runtime>, String>,
+    > = std::sync::OnceLock::new();
+    let slot = SHARED_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(4)
+            .thread_name("nexi-io")
+            .enable_all()
+            .build()
+            .map(std::sync::Arc::new)
+            .map_err(|err| format!("Could not start the async I/O runtime: {err}"))
+    });
+    slot.clone().map_err(|err| anyhow::anyhow!(err))
+}
+
 impl Llm {
     #[cfg(test)]
     pub fn new(provider: &Provider, model: &str) -> Result<Self> {
@@ -520,14 +539,11 @@ impl Llm {
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .build()?;
-        // Keep the connection driver running between reads and across cloned clients.
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()?;
+        // Share one connection driver runtime across all clients in this process.
+        let runtime = shared_runtime()?;
         Ok(Self {
             http,
-            runtime: std::sync::Arc::new(runtime),
+            runtime,
             endpoint,
             key,
             headers,

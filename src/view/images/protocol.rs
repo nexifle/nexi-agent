@@ -37,7 +37,7 @@ const ROW_DIACRITICS: [char; 128] = [
     '\u{0823}', '\u{0825}', '\u{0826}', '\u{0827}', '\u{0829}', '\u{082a}', '\u{082b}', '\u{082c}',
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImageProtocol {
     Kitty,
     KittyLocalFile,

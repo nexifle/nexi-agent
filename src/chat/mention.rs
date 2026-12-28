@@ -81,6 +81,7 @@ struct FolderJob {
 /// The `@` picker state, including the background index and the folder job.
 pub struct Mention {
     index: FileIndex,
+    index_activated: bool,
     attached: bool,
     workspace_root: String,
     workspace_label: String,
@@ -116,6 +117,7 @@ impl Default for Mention {
     fn default() -> Self {
         Self {
             index: FileIndex::new(),
+            index_activated: false,
             attached: false,
             workspace_root: String::new(),
             workspace_label: String::new(),
@@ -178,7 +180,7 @@ impl Mention {
             Some(dir) => FileIndex::with_cache_dir(dir),
             None => FileIndex::new(),
         };
-        self.index.ensure_scope_epoch(&self.scope, self.scope_epoch);
+        self.index_activated = false;
         self.revision = None;
         self.recent_cache.clear();
         self.recent_key = None;
@@ -214,9 +216,18 @@ impl Mention {
         self.episode = self.episode.wrapping_add(1);
     }
 
+    /// Lazily starts the background file index on first `@` mention lookup.
+    pub(crate) fn ensure_index_started(&mut self) {
+        if !self.attached || self.index_activated {
+            return;
+        }
+        self.index_activated = true;
+        self.index.ensure_scope_epoch(&self.scope, self.scope_epoch);
+    }
+
     /// Requests a background refresh of the attached workspace index when idle.
     pub(crate) fn refresh_workspace(&mut self) {
-        if !self.attached || self.index.is_loading() {
+        if !self.attached || !self.index_activated || self.index.is_loading() {
             return;
         }
         self.index.refresh();
@@ -795,6 +806,7 @@ impl Chat {
         self.mention.cancel_job();
         let query = self.mention.query.clone();
         if query_mode(&query) == QueryMode::WorkspaceIndex {
+            self.mention.ensure_index_started();
             if !self.mention.refreshed_this_open {
                 self.mention.refreshed_this_open = true;
                 self.mention.refresh_workspace();
@@ -1224,6 +1236,7 @@ mod tests {
         chat.composer.width = 60;
         chat.attach_mention_workspace(dir.path(), None);
         if ready {
+            chat.mention.ensure_index_started();
             wait_for(&mut chat, |chat| {
                 chat.mention.index.state() == State::Ready && chat.mention.index.count() > 0
             });
@@ -1297,6 +1310,21 @@ mod tests {
         });
         assert_eq!(chat.mention.rows[0].path, "src");
         assert_eq!(chat.mention.selected, 1);
+    }
+
+    #[test]
+    fn mention_index_starts_lazily_on_first_at_lookup() {
+        let dir = workspace();
+        let mut chat = attached(&dir, false);
+        assert_eq!(chat.mention.index.state(), State::Idle);
+        assert!(!chat.mention.index_activated);
+        // Refreshing workspace while never activated stays idle.
+        chat.mention.refresh_workspace();
+        assert_eq!(chat.mention.index.state(), State::Idle);
+        // Typing `@` activates the background index.
+        chat.input(b"@main");
+        assert!(chat.mention.index_activated);
+        assert_ne!(chat.mention.index.state(), State::Idle);
     }
 
     #[test]

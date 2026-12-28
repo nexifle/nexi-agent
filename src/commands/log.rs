@@ -227,11 +227,16 @@ impl CommandLog {
         if let Some(mut file) = self.file.take() {
             file.flush()?;
         }
+        // Finished logs are served from disk segments; release the in-memory ring buffer.
+        self.tail = VecDeque::new();
         Ok(())
     }
 
     fn bytes(&self, mut offset: usize, end: usize) -> io::Result<Vec<u8>> {
-        if offset >= self.len - self.tail.len() {
+        if offset >= end {
+            return Ok(Vec::new());
+        }
+        if !self.tail.is_empty() && offset >= self.len - self.tail.len() {
             return Ok(self
                 .tail
                 .range(offset - (self.len - self.tail.len())..)
@@ -694,6 +699,29 @@ mod tests {
         assert!(log.search("absent", 5)?.matches.is_empty());
         assert!(log.search("", 5)?.matches.is_empty());
         assert_eq!(log.search("error:", 1)?.matches.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn finish_releases_tail_buffer_while_disk_reads_stay_intact() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut log = CommandLog::new(dir.path().join("cmd.log"))?;
+        let payload = "alpha beta gamma\n".repeat(4096);
+        log.append(payload.as_bytes())?;
+        assert!(!log.tail.is_empty());
+        assert!(log.tail.capacity() > 0);
+        log.finish()?;
+        assert!(log.tail.is_empty());
+        assert_eq!(log.tail.capacity(), 0);
+
+        let read = log.read(0, 64, false)?;
+        assert_eq!(read.output, &payload[..64]);
+        let page = log.page(Some(0), 2)?;
+        assert_eq!(page.lines[0], "alpha beta gamma");
+        let inline = log.inline(256)?;
+        assert!(!inline.head.is_empty() && !inline.tail.is_empty());
+        let search = log.search("gamma", 5)?;
+        assert_eq!(search.matches.len(), 5);
         Ok(())
     }
 }

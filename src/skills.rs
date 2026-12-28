@@ -162,6 +162,110 @@ pub(crate) fn discover_with_home(root: &Path, home: Option<&Path>) -> BTreeMap<S
     skills
 }
 
+type FileStamp = (u64, u64, i64, i64, i64, i64);
+
+fn stamp_from_meta(meta: &std::fs::Metadata) -> FileStamp {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Fingerprint {
+    roots: Vec<(PathBuf, Option<FileStamp>)>,
+    entries: Vec<(PathBuf, String, Option<FileStamp>, Option<FileStamp>)>,
+}
+
+/// Lightweight metadata-only snapshot of all candidate skill directories and
+/// `SKILL.md` files. Lets the idle refresh loop skip spawning a scan thread or
+/// reading any `SKILL.md` content when nothing on disk has changed.
+pub(crate) fn fingerprint(root: &Path) -> Fingerprint {
+    let home = std::env::home_dir();
+    fingerprint_with_home(root, home.as_deref())
+}
+
+pub(crate) fn fingerprint_with_home(root: &Path, home: Option<&Path>) -> Fingerprint {
+    let mut seen = BTreeSet::new();
+    let mut roots = Vec::with_capacity(PROJECT_ROOTS.len() + HOME_ROOTS.len());
+    let mut entries = Vec::new();
+    for components in PROJECT_ROOTS {
+        fingerprint_root(root, components, &mut seen, &mut roots, &mut entries);
+    }
+    if let Some(home) = home {
+        for components in HOME_ROOTS {
+            fingerprint_root(home, components, &mut seen, &mut roots, &mut entries);
+        }
+    }
+    Fingerprint { roots, entries }
+}
+
+fn fingerprint_root(
+    base: &Path,
+    components: &[&str],
+    seen: &mut BTreeSet<PathBuf>,
+    roots: &mut Vec<(PathBuf, Option<FileStamp>)>,
+    entries: &mut Vec<(PathBuf, String, Option<FileStamp>, Option<FileStamp>)>,
+) {
+    let path = base.join(root_path(components));
+    if !seen.insert(path.clone()) {
+        return;
+    }
+    let Some(dir) = open_below(base, components) else {
+        roots.push((path, None));
+        return;
+    };
+    let dir_stamp = dir.metadata().ok().map(|m| stamp_from_meta(&m));
+    roots.push((path.clone(), dir_stamp));
+    let Ok(dir_entries) = Dir::read_from(&dir) else {
+        return;
+    };
+    let mut names = Vec::new();
+    for (index, entry) in dir_entries.enumerate() {
+        if index >= MAX_DIR_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry else {
+            break;
+        };
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if valid_name(name) {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort_unstable();
+    for name in names {
+        let Some(skill_dir) = open_child_dir(&dir, &name) else {
+            entries.push((path.clone(), name, None, None));
+            continue;
+        };
+        let child_stamp = skill_dir.metadata().ok().map(|m| stamp_from_meta(&m));
+        let skill_md_stamp = rustix::fs::statat(
+            &skill_dir,
+            SKILL_FILE,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .ok()
+        .map(|s| {
+            (
+                s.st_dev,
+                s.st_ino,
+                s.st_mtime,
+                s.st_mtime_nsec as i64,
+                s.st_ctime,
+                s.st_ctime_nsec as i64,
+            )
+        });
+        entries.push((path.clone(), name, child_stamp, skill_md_stamp));
+    }
+}
+
 fn scan_root(
     base: &Path,
     components: &[&str],
@@ -1080,5 +1184,33 @@ mod tests {
             model.model_text(),
             "<skill_catalog_update>\n{\"added\":[\"public-new\",\"turned\"],\"removed\":[]}\n</skill_catalog_update>"
         );
+    }
+
+    #[test]
+    fn fingerprint_detects_skill_changes_without_reading_bodies() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let empty_fp = fingerprint_with_home(root.path(), Some(home.path()));
+        assert_eq!(
+            empty_fp,
+            fingerprint_with_home(root.path(), Some(home.path()))
+        );
+
+        let skill_dir = root.path().join(".nexi-agent/skills/alpha");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let after_dir_fp = fingerprint_with_home(root.path(), Some(home.path()));
+        assert_ne!(empty_fp, after_dir_fp);
+
+        std::fs::write(skill_dir.join("SKILL.md"), "description: Alpha\n\nBody").unwrap();
+        let after_file_fp = fingerprint_with_home(root.path(), Some(home.path()));
+        assert_ne!(after_dir_fp, after_file_fp);
+        assert_eq!(
+            after_file_fp,
+            fingerprint_with_home(root.path(), Some(home.path()))
+        );
+
+        std::fs::remove_dir_all(&skill_dir).unwrap();
+        let after_remove_fp = fingerprint_with_home(root.path(), Some(home.path()));
+        assert_ne!(after_file_fp, after_remove_fp);
     }
 }

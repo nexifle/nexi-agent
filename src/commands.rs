@@ -233,6 +233,7 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     revision: AtomicU64,
+    running_count: AtomicUsize,
     // One cap for every agent of the session, children included: they all
     // share this registry.
     limit: AtomicUsize,
@@ -244,6 +245,7 @@ impl Default for Shared {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             revision: AtomicU64::new(0),
+            running_count: AtomicUsize::new(0),
             limit: AtomicUsize::new(log::READ_LIMIT),
         }
     }
@@ -297,6 +299,10 @@ impl Drop for Lease {
 pub struct Registry(Arc<Lease>);
 
 impl Registry {
+    pub fn has_running(&self) -> bool {
+        self.0.shared.running_count.load(Ordering::Acquire) > 0
+    }
+
     /// Transcript label for one command id. Ids are unique per session, so a
     /// label never depends on which owner is asking.
     pub fn label(&self, id: &str) -> String {
@@ -512,7 +518,8 @@ impl Registry {
         };
         job.persist()?;
         let worker = shared.clone();
-        thread::Builder::new()
+        shared.running_count.fetch_add(1, Ordering::AcqRel);
+        let spawned = thread::Builder::new()
             .name(job.info.id.clone())
             .spawn(move || {
                 worker.supervise(
@@ -523,7 +530,11 @@ impl Registry {
                     started,
                     timeout_ms.map(Duration::from_millis),
                 );
-            })?;
+            });
+        if let Err(err) = spawned {
+            shared.running_count.fetch_sub(1, Ordering::AcqRel);
+            return Err(err.into());
+        }
         state.jobs.insert(num, job);
         shared.notify();
         loop {
@@ -793,6 +804,7 @@ impl Shared {
         let mut state = self.state.lock().unwrap();
         let job = state.jobs.get_mut(&num).unwrap();
         job.active = None;
+        self.running_count.fetch_sub(1, Ordering::AcqRel);
         job.info.status = status;
         job.info.discarded_bytes = discarded;
         job.info.exit_code = exit.and_then(|s| s.code());

@@ -525,6 +525,120 @@ impl Index {
     }
 }
 
+const ARCHIVE_RAM_BUDGET: usize = 256 * 1024;
+
+enum ArchiveSlot {
+    Memory(Box<[u8]>),
+    Spilled { offset: u64, len: usize },
+}
+
+/// On-demand archive store for context events. Keeps hot small events in memory
+/// up to `ARCHIVE_RAM_BUDGET`, then spills cold/attached records into an
+/// unlinked temp file inside the session directory (`0600`) and reads them back
+/// via lock-free positional `read_exact_at`.
+struct ArchiveStore {
+    slots: Vec<ArchiveSlot>,
+    spill_dir: Option<std::path::PathBuf>,
+    spill_file: Option<File>,
+    spill_len: u64,
+    memory_bytes: usize,
+}
+
+impl ArchiveStore {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            spill_dir: None,
+            spill_file: None,
+            spill_len: 0,
+            memory_bytes: 0,
+        }
+    }
+
+    fn set_spill_dir(&mut self, dir: std::path::PathBuf) {
+        self.spill_dir = Some(dir);
+    }
+
+    fn ensure_spill_file(&mut self) -> Option<&mut File> {
+        if self.spill_file.is_none() {
+            let dir = self.spill_dir.as_deref()?;
+            let file = tempfile::tempfile_in(dir).ok()?;
+            self.spill_file = Some(file);
+        }
+        self.spill_file.as_mut()
+    }
+
+    fn write_spilled(&mut self, bytes: &[u8]) -> Option<ArchiveSlot> {
+        let offset = self.spill_len;
+        let file = self.ensure_spill_file()?;
+        if std::os::unix::fs::FileExt::write_all_at(file, bytes, offset).is_err() {
+            return None;
+        }
+        self.spill_len = offset.saturating_add(bytes.len() as u64);
+        Some(ArchiveSlot::Spilled {
+            offset,
+            len: bytes.len(),
+        })
+    }
+
+    fn push(&mut self, bytes: Vec<u8>) -> usize {
+        let slot = self.slots.len();
+        let entry = if self.spill_dir.is_some()
+            && (self.spill_file.is_some()
+                || self.memory_bytes.saturating_add(bytes.len()) > ARCHIVE_RAM_BUDGET)
+            && let Some(spilled) = self.write_spilled(&bytes)
+        {
+            spilled
+        } else {
+            self.memory_bytes = self.memory_bytes.saturating_add(bytes.len());
+            ArchiveSlot::Memory(bytes.into_boxed_slice())
+        };
+        self.slots.push(entry);
+        slot
+    }
+
+    fn spill_cold(&mut self) {
+        if self.spill_dir.is_none() || self.memory_bytes == 0 {
+            return;
+        }
+        for idx in 0..self.slots.len() {
+            let bytes = match &self.slots[idx] {
+                ArchiveSlot::Memory(b) => b.len(),
+                ArchiveSlot::Spilled { .. } => continue,
+            };
+            let ArchiveSlot::Memory(buf) = std::mem::replace(
+                &mut self.slots[idx],
+                ArchiveSlot::Spilled { offset: 0, len: 0 },
+            ) else {
+                unreachable!()
+            };
+            if let Some(spilled) = self.write_spilled(&buf) {
+                self.slots[idx] = spilled;
+                self.memory_bytes = self.memory_bytes.saturating_sub(bytes);
+            } else {
+                self.slots[idx] = ArchiveSlot::Memory(buf);
+                break;
+            }
+        }
+    }
+
+    fn get(&self, slot: usize) -> Result<Cow<'_, [u8]>> {
+        let entry = self.slots.get(slot).context("Unknown context batch")?;
+        match entry {
+            ArchiveSlot::Memory(bytes) => Ok(Cow::Borrowed(bytes.as_ref())),
+            ArchiveSlot::Spilled { offset, len } => {
+                let file = self
+                    .spill_file
+                    .as_ref()
+                    .context("Archive spill file unavailable")?;
+                let mut buf = vec![0u8; *len];
+                std::os::unix::fs::FileExt::read_exact_at(file, &mut buf, *offset)?;
+                Ok(Cow::Owned(buf))
+            }
+        }
+    }
+}
+
 // A batch is a transport envelope only. Each indexed observation can be
 // selected, versioned and recalled without any of its siblings.
 #[derive(Clone, Copy)]
@@ -539,7 +653,7 @@ impl Batch {
     // Only the selected calls, their (possibly paged) outputs and images vary.
     fn render(
         self,
-        archive: &[Box<[u8]>],
+        archive: &ArchiveStore,
         selected: &mut BTreeMap<Id, Vec<Value>>,
     ) -> Result<Vec<Value>> {
         let Message::Exchange { items, .. } = self.read(archive)? else {
@@ -584,9 +698,9 @@ impl Batch {
         Ok(result)
     }
 
-    fn read(self, archive: &[Box<[u8]>]) -> Result<Message> {
-        let bytes = archive.get(self.slot).context("Unknown context batch")?;
-        Ok(serde_json::from_slice(bytes)?)
+    fn read(self, archive: &ArchiveStore) -> Result<Message> {
+        let bytes = archive.get(self.slot)?;
+        Ok(serde_json::from_slice(bytes.as_ref())?)
     }
 }
 
@@ -672,7 +786,7 @@ pub(super) struct Projection {
 
 pub(crate) struct Engine {
     journal: Option<std::path::PathBuf>,
-    archive: Vec<Box<[u8]>>,
+    archive: ArchiveStore,
     entries: Vec<Entry>,
     index: Index,
     scope: Scope,
@@ -691,7 +805,7 @@ impl Engine {
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
             journal: None,
-            archive: Vec::new(),
+            archive: ArchiveStore::new(),
             entries: vec![],
             index: Index::default(),
             scope: Default::default(),
@@ -712,6 +826,9 @@ impl Engine {
     pub(crate) fn attach(&mut self, path: &std::path::Path) -> Result<u64> {
         use std::io::{BufRead, BufReader};
         self.journal = Some(path.to_owned());
+        if let Some(dir) = path.parent() {
+            self.archive.set_spill_dir(dir.to_owned());
+        }
         if !path.try_exists()? {
             return Ok(0);
         }
@@ -759,6 +876,7 @@ impl Engine {
                 }
             }
         }
+        self.archive.spill_cold();
         Ok(revision)
     }
 
@@ -801,7 +919,9 @@ impl Engine {
             &turn,
         )?;
         line.push(b'\n');
-        self.append_record(&line)
+        self.append_record(&line)?;
+        self.archive.spill_cold();
+        Ok(())
     }
 
     fn append_record(&self, line: &[u8]) -> Result<()> {
@@ -884,8 +1004,7 @@ impl Engine {
         };
         let records = split_items(items, observations)?;
         let bytes = serde_json::to_vec(message)?;
-        let slot = self.archive.len();
-        self.archive.push(bytes.into_boxed_slice());
+        let slot = self.archive.push(bytes);
         let batch = Batch {
             first: self.len() + 1,
             last: self.len() + records.len(),
@@ -918,9 +1037,8 @@ impl Engine {
         aborted: bool,
         compact_before: bool,
     ) -> Result<Id> {
-        let bytes = serde_json::to_vec(&(message, observations))?.into_boxed_slice();
-        let slot = self.archive.len();
-        self.archive.push(bytes);
+        let bytes = serde_json::to_vec(&(message, observations))?;
+        let slot = self.archive.push(bytes);
         let scope = match message {
             Message::Exchange {
                 endpoint, model, ..
@@ -975,16 +1093,17 @@ impl Engine {
         self.recent.push_back(id);
     }
 
-    fn raw(&self, id: Id) -> Result<&[u8]> {
+    fn raw(&self, id: Id) -> Result<Cow<'_, [u8]>> {
         let entry = self
             .entries
             .get(id.wrapping_sub(1))
             .context("Unknown context event")?;
-        Ok(&self.archive[entry.slot])
+        self.archive.get(entry.slot)
     }
 
     fn read(&self, id: Id) -> Result<(Message, Vec<Observation>)> {
-        Ok(serde_json::from_slice(self.raw(id)?)?)
+        let bytes = self.raw(id)?;
+        Ok(serde_json::from_slice(bytes.as_ref())?)
     }
 
     fn visible(&self, id: Id) -> bool {
@@ -1050,7 +1169,7 @@ impl Engine {
                 return Ok(Cow::Owned(serde_json::to_vec(&(sanitized, observations))?));
             }
         }
-        Ok(Cow::Borrowed(raw))
+        Ok(raw)
     }
 
     fn is_foreign_exchange(&self, id: Id) -> bool {
@@ -3742,7 +3861,10 @@ mod tests {
             };
             offset = next;
         }
-        assert_eq!(assembled.as_bytes(), tools.context.borrow().raw(1).unwrap());
+        assert_eq!(
+            assembled.as_bytes(),
+            tools.context.borrow().raw(1).unwrap().as_ref()
+        );
         client.model = "different".into();
         frame(&client, &tools);
         let mut foreign_offset = 0;
@@ -4026,7 +4148,7 @@ mod tests {
             assert_eq!(latest["ref"], format!("event:{edit_id}"));
             assert_eq!(
                 latest["data"].as_str().unwrap().as_bytes(),
-                engine.raw(edit_id).unwrap()
+                engine.raw(edit_id).unwrap().as_ref()
             );
 
             let previous: Value = serde_json::from_str(
@@ -6490,5 +6612,47 @@ mod mcp_tests {
         let compact_json = compact_body["messages"].to_string();
         assert!(!compact_json.contains("opaque-a-blob"), "{compact_json}");
         assert!(compact_json.contains("PRE-CKPT-SENTINEL"), "{compact_json}");
+    }
+
+    #[test]
+    fn attached_archive_spills_cold_records_and_reads_them_back_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("context-0.jsonl");
+        let large_text = "x".repeat(40_000);
+        let mut writer = Engine::new().unwrap();
+        writer.attach(&journal).unwrap();
+        let mut expected_ids = Vec::new();
+        for i in 0..10 {
+            let msg = Message::User {
+                text: format!("turn-{i}:{large_text}"),
+                images: vec![],
+            };
+            expected_ids.push(writer.ingest(&msg, &[]).unwrap());
+        }
+        writer.persist(0).unwrap();
+        assert_eq!(writer.archive.memory_bytes, 0);
+
+        let mut reader = Engine::new().unwrap();
+        reader.attach(&journal).unwrap();
+        assert_eq!(reader.archive.memory_bytes, 0);
+        for (i, id) in expected_ids.into_iter().enumerate() {
+            let (msg, obs) = reader.read(id).unwrap();
+            assert!(obs.is_empty());
+            match msg {
+                Message::User { text, .. } => assert_eq!(text, format!("turn-{i}:{large_text}")),
+                _ => panic!("expected user message"),
+            }
+            let recalled = reader.recall_bytes(id).unwrap();
+            let text = std::str::from_utf8(recalled.as_ref()).unwrap();
+            assert!(text.contains(&format!("turn-{i}:")));
+        }
+
+        // Unlinked spill file leaves no temp files besides context-0.jsonl and content-addressed blobs.
+        let unexpected: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "context-0.jsonl" && !name.starts_with("blob-"))
+            .collect();
+        assert!(unexpected.is_empty(), "unexpected files: {unexpected:?}");
     }
 }

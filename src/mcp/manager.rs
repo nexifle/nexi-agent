@@ -600,9 +600,8 @@ struct Shared {
     /// Serializes file observation with application so concurrent reconciles
     /// cannot apply an older snapshot after a newer one.
     observe: Mutex<()>,
-    /// Lazily built Tokio runtime kept alive for the manager's lifetime, so
-    /// transport clients never outlive their reactor.
-    runtime: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>>,
+    /// Lazily acquired handle to the process-wide Tokio runtime.
+    runtime: std::sync::OnceLock<Result<Arc<tokio::runtime::Runtime>, String>>,
     #[cfg(test)]
     stub: Option<Stub>,
     #[cfg(test)]
@@ -865,17 +864,12 @@ impl Shared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    /// Manager-wide Tokio runtime, built on first use.
+    /// Process-wide Tokio runtime, acquired on first use.
     fn tokio(&self) -> Result<&tokio::runtime::Runtime, String> {
         let slot = self.runtime.get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .thread_name("nexi-mcp")
-                .build()
-                .map_err(|_| "Could not start the MCP runtime".to_owned())
+            crate::llm::shared_runtime().map_err(|_| "Could not start the MCP runtime".to_owned())
         });
-        slot.as_ref().map_err(|reason| reason.clone())
+        slot.as_deref().map_err(|reason| reason.clone())
     }
 
     /// Run one close on the manager runtime without blocking the caller.
@@ -1652,8 +1646,7 @@ impl Drop for Shared {
             for transport in transports {
                 let _ = runtime.block_on(transport.close());
             }
-            // Never block an async context on a runtime drop.
-            runtime.shutdown_background();
+            // The runtime is shared process-wide, so do not shut it down here.
         }
     }
 }

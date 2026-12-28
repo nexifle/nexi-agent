@@ -2283,10 +2283,18 @@ impl Chat {
         self.workspace.as_ref().is_some_and(|pane| pane.focused)
     }
 
+    pub fn is_unfocused(&self) -> bool {
+        self.unfocused
+    }
+
     fn set_unfocused(&mut self, unfocused: bool) {
         let regained = self.unfocused && !unfocused;
         self.unfocused = unfocused;
+        if let Some(pane) = &mut self.workspace {
+            pane.set_unfocused(unfocused);
+        }
         if regained {
+            self.schedule_immediate_skill_scan();
             self.mention.refresh_workspace();
         }
     }

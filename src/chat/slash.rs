@@ -20,8 +20,9 @@ type SkillScan = (PathBuf, BTreeMap<String, crate::skills::Skill>);
 #[derive(Default)]
 pub(super) struct SkillRefresh {
     job: Option<Receiver<SkillScan>>,
-    next_scan: Option<Instant>,
+    pub(super) next_scan: Option<Instant>,
     slash_open: bool,
+    fingerprint: Option<crate::skills::Fingerprint>,
 }
 
 pub struct Registry {
@@ -187,9 +188,11 @@ impl Chat {
     /// `.agents` skills.
     pub fn attach_skill_root(&mut self, root: &Path) {
         self.commands.skill_root = Some(root.to_path_buf());
+        let fp = crate::skills::fingerprint(root);
         let discovered = crate::skills::discover(root);
         self.apply_discovered_skills(&discovered);
         self.commands.skills_snapshot = Some(discovered);
+        self.commands.refresh.fingerprint = Some(fp);
         self.commands.refresh.slash_open = self.slash_menu_active();
         self.commands.refresh.next_scan = None;
         self.skill_chat_notices.clear();
@@ -222,6 +225,9 @@ impl Chat {
         self.commands.skill_root.as_ref()?;
         if self.commands.refresh.job.is_some() {
             return Some(Duration::from_millis(50));
+        }
+        if self.unfocused && !self.slash_menu_active() {
+            return None;
         }
         let Some(due) = self.commands.refresh.next_scan else {
             return Some(self.skill_refresh_interval());
@@ -370,6 +376,10 @@ impl Chat {
         }
     }
 
+    pub(super) fn schedule_immediate_skill_scan(&mut self) {
+        self.commands.refresh.next_scan = Some(Instant::now());
+    }
+
     pub(super) fn tick_skills(&mut self) -> bool {
         self.tick_skills_at(Instant::now())
     }
@@ -409,6 +419,9 @@ impl Chat {
             }
         }
         if self.commands.refresh.job.is_none() {
+            if self.unfocused && !slash_open {
+                return redraw;
+            }
             if self.commands.refresh.next_scan.is_none() {
                 self.commands.refresh.next_scan = Some(now + self.skill_refresh_interval());
             }
@@ -418,6 +431,14 @@ impl Chat {
                 .next_scan
                 .is_some_and(|due| now >= due)
             {
+                if let Some(root) = self.commands.skill_root.as_deref() {
+                    let fp = crate::skills::fingerprint(root);
+                    if self.commands.refresh.fingerprint.as_ref() == Some(&fp) {
+                        self.commands.refresh.next_scan = Some(now + self.skill_refresh_interval());
+                        return redraw;
+                    }
+                    self.commands.refresh.fingerprint = Some(fp);
+                }
                 self.start_skill_scan();
             }
         }
@@ -1444,6 +1465,40 @@ mod tests {
         );
         assert!(!chat.tick_skills_at(idle_due + Duration::from_millis(500)));
         assert!(chat.commands.refresh.job.is_none());
+    }
+
+    #[test]
+    fn skills_refresh_skips_unchanged_scans_and_pauses_while_unfocused() {
+        let root = tempfile::tempdir().unwrap();
+        write_skill(root.path(), "nexi-fp-alpha", "Alpha");
+        let mut chat = Chat::default();
+        chat.attach_skill_root(root.path());
+        let now = Instant::now();
+        assert!(!chat.tick_skills_at(now));
+        let due = now + Duration::from_secs(1);
+        assert!(!chat.tick_skills_at(due));
+        // Unchanged fingerprint skips spawning a background thread.
+        assert!(chat.commands.refresh.job.is_none());
+        assert_eq!(
+            chat.commands.refresh.next_scan,
+            Some(due + Duration::from_secs(1))
+        );
+
+        // Unfocused idle sessions suppress periodic scanning and wake timer.
+        chat.set_unfocused(true);
+        assert!(chat.skill_refresh_wait().is_none());
+        write_skill(root.path(), "nexi-fp-beta", "Beta");
+        assert!(!chat.tick_skills_at(due + Duration::from_secs(10)));
+        assert!(chat.commands.refresh.job.is_none());
+
+        // Regaining focus schedules an immediate scan.
+        chat.set_unfocused(false);
+        assert!(chat.skill_refresh_wait().is_some());
+        assert!(wait_for_skill_scan(
+            &mut chat,
+            Instant::now() + Duration::from_millis(10)
+        ));
+        assert!(chat.commands.entries.contains_key("/nexi-fp-beta"));
     }
 
     #[test]

@@ -713,8 +713,23 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     revision: std::sync::atomic::AtomicU64,
+    dirty_save: std::sync::atomic::AtomicBool,
+    dirty_ui: std::sync::atomic::AtomicBool,
+    has_root_mail: std::sync::atomic::AtomicBool,
     memory_enabled: Arc<std::sync::atomic::AtomicBool>,
     root: PathBuf,
+}
+
+impl Shared {
+    fn sync_flags(&self, s: &State) {
+        use std::sync::atomic::Ordering;
+        self.dirty_save.store(s.save, Ordering::Release);
+        self.dirty_ui.store(s.dirty, Ordering::Release);
+        self.has_root_mail.store(
+            !s.closed && !s.agents[0].inbox_kinds.is_empty(),
+            Ordering::Release,
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -734,6 +749,9 @@ impl Team {
             root,
             changed: Condvar::new(),
             revision: Default::default(),
+            dirty_save: std::sync::atomic::AtomicBool::new(false),
+            dirty_ui: std::sync::atomic::AtomicBool::new(true),
+            has_root_mail: std::sync::atomic::AtomicBool::new(false),
             memory_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             state: Mutex::new(State {
                 directory: None,
@@ -866,6 +884,9 @@ impl Team {
     }
 
     pub fn save(&self, force: bool) -> Result<()> {
+        if !force && !self.0.dirty_save.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
         let mut s = self.0.state.lock().unwrap();
         if (s.save || force)
             && let Some(dir) = &s.directory
@@ -904,6 +925,7 @@ impl Team {
                 agent.saved_lines = agent.log.len();
             }
             s.save = false;
+            self.0.sync_flags(&s);
         }
         Ok(())
     }
@@ -943,6 +965,7 @@ impl Team {
         s.client = client;
         s.config_gen = s.config_gen.wrapping_add(1);
         s.clients.clear();
+        self.0.sync_flags(&s);
         self.0.changed.notify_all();
     }
 
@@ -978,12 +1001,14 @@ impl Team {
         s.agents[id].receive_with_kind(text, MailKind::Background);
         s.save = true;
         s.dirty = true;
+        self.0.sync_flags(&s);
         self.0.changed.notify_all();
     }
 
     pub(crate) fn pending_mail(&self) -> bool {
-        let s = self.0.state.lock().unwrap();
-        !s.closed && !s.agents[0].inbox_kinds.is_empty()
+        self.0
+            .has_root_mail
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn set_memory_enabled(&self, enabled: bool) {
@@ -1017,13 +1042,19 @@ impl Team {
                 .store(true, std::sync::atomic::Ordering::Release);
             agent.interrupt_action("Interrupted");
         }
+        self.0.sync_flags(&state);
         self.0.changed.notify_all();
     }
     pub fn running_count_if_changed(&self) -> Option<usize> {
-        let mut state = self.0.state.lock().unwrap();
-        if !std::mem::take(&mut state.dirty) {
+        if !self.0.dirty_ui.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
+        let mut state = self.0.state.lock().unwrap();
+        if !std::mem::take(&mut state.dirty) {
+            self.0.sync_flags(&state);
+            return None;
+        }
+        self.0.sync_flags(&state);
         // Slot 0 is the root supervisor conversation.
         Some(
             state
@@ -1246,6 +1277,7 @@ impl Team {
             .push(format!("Assigned {child_path} · {task}"));
         s.save = true;
         s.dirty = true;
+        self.0.sync_flags(&s);
         Ok(id)
     }
     pub fn send(&self, from: Option<usize>, to: usize, text: &str) -> Result<()> {
@@ -1282,6 +1314,7 @@ impl Team {
         }
         s.save = true;
         s.dirty = true;
+        self.0.sync_flags(&s);
         self.0.changed.notify_all();
         Ok(())
     }
@@ -1394,6 +1427,7 @@ impl Team {
         s.agents[caller].log.push(log_line);
         s.save = true;
         s.dirty = true;
+        self.0.sync_flags(&s);
         self.0.changed.notify_all();
 
         drop(s);
@@ -1527,6 +1561,7 @@ impl Team {
         }
         s.save = true;
         s.dirty = true;
+        self.0.sync_flags(&s);
         self.0.changed.notify_all();
         drop(s);
         if status == Status::Stopped {
@@ -1819,6 +1854,7 @@ impl Member {
                 }
                 let Some(error) = error else {
                     s.dirty |= changed;
+                    self.team.0.sync_flags(&s);
                     return Ok(());
                 };
                 format!("Error · {error}")
@@ -1827,6 +1863,7 @@ impl Member {
                 if let Some(exec) = agent.running_action().and_then(|a| a.exec.as_mut()) {
                     exec.output = output;
                     s.dirty = true;
+                    self.team.0.sync_flags(&s);
                 }
                 return Ok(());
             }
@@ -1837,6 +1874,7 @@ impl Member {
                 {
                     action.diff = Some(diff);
                     s.dirty = true;
+                    self.team.0.sync_flags(&s);
                 }
                 return Ok(());
             }
@@ -1844,6 +1882,7 @@ impl Member {
                 if let Some(action) = agent.running_action().filter(|a| is_mcp_tool(&a.name)) {
                     action.mcp = Some(detail);
                     s.dirty = true;
+                    self.team.0.sync_flags(&s);
                 }
                 return Ok(());
             }
@@ -1854,6 +1893,7 @@ impl Member {
         }
         s.save = true;
         s.dirty = true;
+        self.team.0.sync_flags(&s);
         Ok(())
     }
     fn restore_input(&self, text: &str) {
@@ -1867,6 +1907,7 @@ impl Member {
         s.agents[self.id].inbox.insert(0, text.to_owned());
         s.save = true;
         s.dirty = true;
+        self.team.0.sync_flags(&s);
     }
     fn run(&self, mut tools: Tools) {
         let shared = &self.team.0;
@@ -1886,7 +1927,9 @@ impl Member {
                 let me = &mut s.agents[self.id];
                 me.background_turn = me.inbox_kinds.contains(&MailKind::Background);
                 me.inbox_kinds.clear();
-                std::mem::take(&mut me.inbox).join("\n")
+                let joined = std::mem::take(&mut me.inbox).join("\n");
+                shared.sync_flags(&s);
+                joined
             };
             let client = match self.client_for_turn() {
                 Ok(client) => client,
@@ -1913,6 +1956,7 @@ impl Member {
                         let mut s = shared.state.lock().unwrap();
                         s.agents[self.id].draft.push_str(delta);
                         s.dirty = true;
+                        shared.sync_flags(&s);
                     }
                     Ok(())
                 },
@@ -1963,6 +2007,7 @@ impl Member {
                 me.background_turn |= kinds.contains(&MailKind::Background);
                 s.save |= !lines.is_empty();
                 s.dirty |= changed;
+                shared.sync_flags(&s);
                 if lines.is_empty() {
                     return Ok(None);
                 }
@@ -2009,6 +2054,7 @@ impl Member {
             }
             s.agents[self.id].status = Status::Waiting;
             s.dirty = true;
+            shared.sync_flags(&s);
             s = shared.changed.wait(s).unwrap();
         }
     }

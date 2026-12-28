@@ -259,7 +259,6 @@ pub(super) fn draw(
         };
     };
     let path = overlay.path.clone();
-    cache.request(&path);
 
     let p = Palette::for_level(style.level);
     let unit_x = cols_per_row(cell_size);
@@ -460,13 +459,12 @@ pub(super) fn draw(
             };
             let fit_width = inner_width.saturating_sub(2 * img_pad_x);
             let fit_height = canvas_height.saturating_sub(2 * img_pad_y);
-            if let Some(img) = cache.fitted_overlay(
-                &path,
-                fit_width.min(u16::MAX as usize) as u16,
-                fit_height.min(u16::MAX as usize) as u16,
-                g.protocol,
-                cell_size,
-            ) {
+            let fit_cols = fit_width.min(u16::MAX as usize) as u16;
+            let fit_rows = fit_height.min(u16::MAX as usize) as u16;
+            cache.request_overlay(&path, fit_cols, fit_rows, g.protocol, cell_size);
+            if let Some(img) =
+                cache.fitted_overlay(&path, fit_cols, fit_rows, g.protocol, cell_size)
+            {
                 let x = inner_left + inner_width.saturating_sub(usize::from(img.columns)) / 2;
                 let y = canvas_top + canvas_height.saturating_sub(usize::from(img.rows)) / 2;
                 placement = Some(ImagePlacement {

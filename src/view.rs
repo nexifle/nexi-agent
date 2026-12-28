@@ -3034,7 +3034,12 @@ fn resolve_image_placements(
                 .get(&msg_id)
                 .and_then(|l| l.slots.get(slot))
         {
-            cache.request(&slot_data.path);
+            cache.request_inline(
+                &slot_data.path,
+                slot_data.max_cols,
+                graphics.protocol,
+                cell_size,
+            );
             if let Some(image) = cache.fitted_inline(
                 &slot_data.path,
                 slot_data.max_cols,
@@ -3129,6 +3134,21 @@ impl Renderer {
             self.history.images_dirty = true;
             self.image_force_redraw = true;
             self.size = (0, 0);
+        }
+    }
+
+    pub fn trim_oversized_buffers(&mut self) {
+        const MAX_RETAINED: usize = 64 * 1024;
+        const TARGET: usize = 16 * 1024;
+        for buf in [
+            &mut self.frame,
+            &mut self.output_frame,
+            &mut self.workspace.frame,
+        ] {
+            if buf.capacity() > MAX_RETAINED {
+                buf.clear();
+                buf.shrink_to(TARGET);
+            }
         }
     }
 
@@ -3570,6 +3590,7 @@ impl Renderer {
             return &self.output_frame;
         }
         if self.overlay_frame.take().is_some() {
+            self.image_cache.clear_overlays();
             self.size = (0, 0);
             self.workspace.layout = crate::chat::workspace::Layout::default();
             self.image_force_redraw = true;
@@ -3646,7 +3667,7 @@ impl Renderer {
                 .as_ref()
                 .is_none_or(|pane| pane.background.detail.is_none())
         {
-            self.workspace.backdrop.clear();
+            self.workspace.backdrop = Vec::new();
         }
         if let Some(pane) = chat.workspace.as_mut()
             && pane.background.detail.is_some()

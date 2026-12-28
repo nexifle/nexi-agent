@@ -18,7 +18,8 @@ use std::time::SystemTime;
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_CACHE_ENTRIES: usize = 32;
+const MAX_CACHE_ENTRIES: usize = 16;
+const MAX_PIXEL_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PADDED_PIXELS: u64 = 2048 * 2048;
 
 /// Resolve a Markdown image destination to a local path, rejecting remote URLs and queries.
@@ -356,6 +357,10 @@ fn fit_spec(
 }
 
 impl TranscriptImage {
+    pub(crate) fn byte_len(&self) -> usize {
+        self.pixels.as_raw().len()
+    }
+
     pub(crate) fn fit_inline_size(
         meta: ImageMeta,
         max_cols: u16,
@@ -519,21 +524,41 @@ fn pad_to_cells(pixels: RgbaImage, cell_width: u32, cell_height: u32) -> RgbaIma
 type InlineKey = (u16, ImageProtocol, Option<(u32, u32)>);
 type OverlayKey = (u16, u16, ImageProtocol, Option<(u32, u32)>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FitKey {
+    Inline(InlineKey),
+    Overlay(OverlayKey),
+}
+
+impl FitKey {
+    fn is_overlay(self) -> bool {
+        matches!(self, Self::Overlay(_))
+    }
+
+    fn same_kind(self, other: Self) -> bool {
+        self.is_overlay() == other.is_overlay()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PollResult {
     pub meta_changed: bool,
     pub pixels_ready: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum LoadKind {
     Meta,
-    Pixels,
+    Fit(FitKey),
 }
 
 enum LoadPayload {
     Meta(Result<ImageMeta, String>),
-    Pixels(Result<DecodedImage, String>),
+    Fitted {
+        key: FitKey,
+        meta: Result<ImageMeta, String>,
+        image: Result<Arc<TranscriptImage>, String>,
+    },
 }
 
 type LoadResult = (PathBuf, Option<ImageFile>, LoadPayload);
@@ -543,23 +568,27 @@ struct MetaEntry {
     meta: Result<ImageMeta, String>,
 }
 
-struct PixelEntry {
+struct FittedEntry {
     file: Option<ImageFile>,
-    decoded: Arc<DecodedImage>,
-    fitted_inline: Option<(InlineKey, Arc<TranscriptImage>)>,
-    fitted_overlay: Option<(OverlayKey, Arc<TranscriptImage>)>,
+    image: Arc<TranscriptImage>,
+    bytes: usize,
 }
 
-/// Two-tier asynchronous image cache: unbounded per-session header metadata for
-/// stable transcript layout, plus a bounded LRU pixel cache for visible images.
+/// Two-tier asynchronous image cache: per-session header metadata for stable
+/// transcript layout, plus a byte-bounded LRU cache of fitted cell-sized
+/// rasters. Full-resolution decoded bitmaps are dropped on the worker thread
+/// immediately after thumbnailing so concurrent instances stay small.
 #[derive(Default)]
 pub(crate) struct ImageCache {
     meta_entries: HashMap<PathBuf, MetaEntry>,
-    pixel_entries: HashMap<PathBuf, PixelEntry>,
-    pixel_order: VecDeque<PathBuf>,
-    pixel_queue: VecDeque<PathBuf>,
+    fitted_entries: HashMap<(PathBuf, FitKey), FittedEntry>,
+    fitted_order: VecDeque<(PathBuf, FitKey)>,
+    fitted_bytes: usize,
+    pixel_queue: VecDeque<(PathBuf, FitKey)>,
     meta_queue: VecDeque<PathBuf>,
     in_flight: Option<(PathBuf, LoadKind, mpsc::Receiver<LoadResult>)>,
+    #[cfg(test)]
+    test_decoded: HashMap<PathBuf, Arc<DecodedImage>>,
 }
 
 impl ImageCache {
@@ -572,12 +601,10 @@ impl ImageCache {
             if entry.file == ImageFile::at(path) {
                 return;
             }
-            self.meta_entries.remove(path);
-            self.pixel_entries.remove(path);
-            self.pixel_order.retain(|p| p != path);
+            self.invalidate_path(path);
         }
         if self.in_flight.as_ref().is_some_and(|(p, _, _)| p == path)
-            || self.pixel_queue.iter().any(|p| p == path)
+            || self.pixel_queue.iter().any(|(p, _)| p == path)
             || self.meta_queue.iter().any(|p| p == path)
         {
             return;
@@ -586,16 +613,43 @@ impl ImageCache {
         self.pump();
     }
 
-    pub(crate) fn request(&mut self, path: &Path) {
+    pub(crate) fn request_inline(
+        &mut self,
+        path: &Path,
+        max_cols: u16,
+        protocol: ImageProtocol,
+        cell_size: Option<(u32, u32)>,
+    ) {
+        self.request_fit(path, FitKey::Inline((max_cols, protocol, cell_size)));
+    }
+
+    pub(crate) fn request_overlay(
+        &mut self,
+        path: &Path,
+        max_cols: u16,
+        max_rows: u16,
+        protocol: ImageProtocol,
+        cell_size: Option<(u32, u32)>,
+    ) {
+        self.request_fit(
+            path,
+            FitKey::Overlay((max_cols, max_rows, protocol, cell_size)),
+        );
+    }
+
+    fn request_fit(&mut self, path: &Path, key: FitKey) {
         let current_file = ImageFile::at(path);
-        if let Some(entry) = self.pixel_entries.get(path) {
+        #[cfg(test)]
+        if self.test_decoded.contains_key(path) {
+            return;
+        }
+        let cache_key = (path.to_path_buf(), key);
+        if let Some(entry) = self.fitted_entries.get(&cache_key) {
             if entry.file == current_file {
-                self.touch_pixel(path);
+                self.touch_fitted(&cache_key);
                 return;
             }
-            self.pixel_entries.remove(path);
-            self.pixel_order.retain(|p| p != path);
-            self.meta_entries.remove(path);
+            self.invalidate_path(path);
         } else if self
             .meta_entries
             .get(path)
@@ -606,14 +660,43 @@ impl ImageCache {
         if self
             .in_flight
             .as_ref()
-            .is_some_and(|(p, kind, _)| p == path && *kind == LoadKind::Pixels)
-            || self.pixel_queue.iter().any(|p| p == path)
+            .is_some_and(|(p, kind, _)| p == path && *kind == LoadKind::Fit(key))
+            || self
+                .pixel_queue
+                .iter()
+                .any(|(p, queued)| p == path && *queued == key)
         {
             return;
         }
         self.meta_queue.retain(|p| p != path);
-        self.pixel_queue.push_back(path.to_path_buf());
+        self.pixel_queue
+            .retain(|(p, queued)| !(p == path && queued.same_kind(key)));
+        self.pixel_queue.push_back((path.to_path_buf(), key));
         self.pump();
+    }
+
+    /// Immediately evict all cached fullscreen overlay rasters when the overlay closes.
+    pub(crate) fn clear_overlays(&mut self) {
+        let overlay_keys: Vec<(PathBuf, FitKey)> = self
+            .fitted_entries
+            .keys()
+            .filter(|(_, key)| key.is_overlay())
+            .cloned()
+            .collect();
+        for key in overlay_keys {
+            self.remove_fitted(&key);
+        }
+        self.pixel_queue.retain(|(_, key)| !key.is_overlay());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_pixel_bytes(&self) -> usize {
+        self.fitted_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_pixel_count(&self) -> usize {
+        self.fitted_entries.len()
     }
 
     pub(crate) fn poll(&mut self) -> PollResult {
@@ -631,29 +714,24 @@ impl ImageCache {
                             self.meta_entries.insert(path, MetaEntry { file, meta });
                             result.meta_changed = meta_changed;
                         }
-                        LoadPayload::Pixels(decoded) => {
-                            let new_meta = decoded
-                                .as_ref()
-                                .map(DecodedImage::meta)
-                                .map_err(Clone::clone);
+                        LoadPayload::Fitted { key, meta, image } => {
                             let meta_changed = self
                                 .meta_entries
                                 .get(&path)
-                                .is_none_or(|prev| prev.file != file || prev.meta != new_meta);
+                                .is_none_or(|prev| prev.file != file || prev.meta != meta);
                             self.meta_entries.insert(
                                 path.clone(),
                                 MetaEntry {
                                     file: file.clone(),
-                                    meta: new_meta,
+                                    meta,
                                 },
                             );
-                            match decoded {
-                                Ok(decoded_img) => {
-                                    self.insert_pixel(path, file, decoded_img);
+                            match image {
+                                Ok(fitted) => {
+                                    self.insert_fitted(path, key, file, fitted);
                                 }
                                 Err(_) => {
-                                    self.pixel_entries.remove(&path);
-                                    self.pixel_order.retain(|p| p != &path);
+                                    self.remove_fitted(&(path, key));
                                 }
                             }
                             result.meta_changed = meta_changed;
@@ -686,28 +764,8 @@ impl ImageCache {
         protocol: ImageProtocol,
         cell_size: Option<(u32, u32)>,
     ) -> Option<Arc<TranscriptImage>> {
-        let fitted = {
-            let entry = self.pixel_entries.get_mut(path)?;
-            let key = (max_cols, protocol, cell_size);
-            if let Some((cached_key, img)) = &entry.fitted_inline
-                && *cached_key == key
-            {
-                Arc::clone(img)
-            } else {
-                let img = TranscriptImage::fit_from_decoded(
-                    &entry.decoded,
-                    max_cols,
-                    None,
-                    protocol,
-                    PreviewKind::Inline,
-                    cell_size,
-                )?;
-                entry.fitted_inline = Some((key, Arc::clone(&img)));
-                img
-            }
-        };
-        self.touch_pixel(path);
-        Some(fitted)
+        let fit_key = FitKey::Inline((max_cols, protocol, cell_size));
+        self.get_fitted(path, fit_key)
     }
 
     pub(crate) fn fitted_overlay(
@@ -718,63 +776,98 @@ impl ImageCache {
         protocol: ImageProtocol,
         cell_size: Option<(u32, u32)>,
     ) -> Option<Arc<TranscriptImage>> {
-        let fitted = {
-            let entry = self.pixel_entries.get_mut(path)?;
-            let key = (max_cols, max_rows, protocol, cell_size);
-            if let Some((cached_key, img)) = &entry.fitted_overlay
-                && *cached_key == key
-            {
-                Arc::clone(img)
-            } else {
-                let img = TranscriptImage::fit_from_decoded(
-                    &entry.decoded,
-                    max_cols,
-                    Some(max_rows),
-                    protocol,
-                    PreviewKind::Overlay,
-                    cell_size,
-                )?;
-                entry.fitted_overlay = Some((key, Arc::clone(&img)));
-                img
-            }
-        };
-        self.touch_pixel(path);
-        Some(fitted)
+        let fit_key = FitKey::Overlay((max_cols, max_rows, protocol, cell_size));
+        self.get_fitted(path, fit_key)
     }
 
-    fn touch_pixel(&mut self, path: &Path) {
-        if self.pixel_order.back().map(PathBuf::as_path) != Some(path) {
-            self.pixel_order.retain(|p| p != path);
-            self.pixel_order.push_back(path.to_path_buf());
+    fn get_fitted(&mut self, path: &Path, key: FitKey) -> Option<Arc<TranscriptImage>> {
+        let cache_key = (path.to_path_buf(), key);
+        if let Some(entry) = self.fitted_entries.get(&cache_key) {
+            let image = Arc::clone(&entry.image);
+            self.touch_fitted(&cache_key);
+            return Some(image);
+        }
+        #[cfg(test)]
+        if let Some(decoded) = self.test_decoded.get(path).cloned() {
+            let img = fit_from_key(&decoded, key)?;
+            self.insert_fitted(
+                path.to_path_buf(),
+                key,
+                ImageFile::at(path),
+                Arc::clone(&img),
+            );
+            return Some(img);
+        }
+        None
+    }
+
+    fn invalidate_path(&mut self, path: &Path) {
+        self.meta_entries.remove(path);
+        let keys: Vec<(PathBuf, FitKey)> = self
+            .fitted_entries
+            .keys()
+            .filter(|(p, _)| p == path)
+            .cloned()
+            .collect();
+        for key in keys {
+            self.remove_fitted(&key);
         }
     }
 
-    fn insert_pixel(&mut self, path: PathBuf, file: Option<ImageFile>, decoded: DecodedImage) {
-        if !self.pixel_entries.contains_key(&path)
-            && self.pixel_entries.len() >= MAX_CACHE_ENTRIES
-            && let Some(oldest) = self.pixel_order.pop_front()
+    fn remove_fitted(&mut self, key: &(PathBuf, FitKey)) {
+        if let Some(removed) = self.fitted_entries.remove(key) {
+            self.fitted_bytes = self.fitted_bytes.saturating_sub(removed.bytes);
+            self.fitted_order.retain(|k| k != key);
+        }
+    }
+
+    fn touch_fitted(&mut self, key: &(PathBuf, FitKey)) {
+        if self.fitted_order.back() != Some(key) {
+            self.fitted_order.retain(|k| k != key);
+            self.fitted_order.push_back(key.clone());
+        }
+    }
+
+    fn insert_fitted(
+        &mut self,
+        path: PathBuf,
+        key: FitKey,
+        file: Option<ImageFile>,
+        image: Arc<TranscriptImage>,
+    ) {
+        // Drop any older fitted raster of the same kind for this path so resizes do not pile up.
+        let stale: Vec<(PathBuf, FitKey)> = self
+            .fitted_entries
+            .keys()
+            .filter(|(p, existing)| *p == path && existing.same_kind(key) && *existing != key)
+            .cloned()
+            .collect();
+        for old_key in stale {
+            self.remove_fitted(&old_key);
+        }
+        let cache_key = (path, key);
+        self.remove_fitted(&cache_key);
+        let bytes = image.byte_len();
+        while (self.fitted_entries.len() >= MAX_CACHE_ENTRIES
+            || self.fitted_bytes.saturating_add(bytes) > MAX_PIXEL_CACHE_BYTES)
+            && let Some(oldest) = self.fitted_order.pop_front()
         {
-            self.pixel_entries.remove(&oldest);
+            if let Some(removed) = self.fitted_entries.remove(&oldest) {
+                self.fitted_bytes = self.fitted_bytes.saturating_sub(removed.bytes);
+            }
         }
-        self.pixel_order.retain(|p| p != &path);
-        self.pixel_order.push_back(path.clone());
-        self.pixel_entries.insert(
-            path,
-            PixelEntry {
-                file,
-                decoded: Arc::new(decoded),
-                fitted_inline: None,
-                fitted_overlay: None,
-            },
-        );
+        self.fitted_bytes = self.fitted_bytes.saturating_add(bytes);
+        self.fitted_order.push_back(cache_key.clone());
+        self.fitted_entries
+            .insert(cache_key, FittedEntry { file, image, bytes });
     }
 
     fn pump(&mut self) {
         if self.in_flight.is_some() {
             return;
         }
-        let (path, kind) = if let Some(path) = self.pixel_queue.pop_front() {
-            (path, LoadKind::Pixels)
+        let (path, kind) = if let Some((path, key)) = self.pixel_queue.pop_front() {
+            (path, LoadKind::Fit(key))
         } else if let Some(path) = self.meta_queue.pop_front() {
             (path, LoadKind::Meta)
         } else {
@@ -782,19 +875,43 @@ impl ImageCache {
         };
         let (tx, rx) = mpsc::sync_channel(1);
         let worker_path = path.clone();
+        let worker_kind = kind.clone();
         if std::thread::Builder::new()
             .name("nexi-image-decode".into())
             .spawn(move || {
                 let file = ImageFile::at(&worker_path);
-                let payload = match kind {
+                let payload = match worker_kind {
                     LoadKind::Meta => LoadPayload::Meta(match &file {
                         Some(info) => info.read_metadata(),
                         None => Err("file is missing, unreadable, or too large".into()),
                     }),
-                    LoadKind::Pixels => LoadPayload::Pixels(match &file {
-                        Some(info) => info.read_decoded(),
-                        None => Err("file is missing, unreadable, or too large".into()),
-                    }),
+                    LoadKind::Fit(key) => {
+                        // Fit immediately and drop the full-resolution DecodedImage
+                        // on the worker thread before sending back to the UI.
+                        match &file {
+                            Some(info) => match info.read_decoded() {
+                                Ok(decoded) => {
+                                    let meta = Ok(decoded.meta());
+                                    let image = fit_from_key(&decoded, key)
+                                        .ok_or_else(|| "cannot fit image".to_owned());
+                                    LoadPayload::Fitted { key, meta, image }
+                                }
+                                Err(err) => LoadPayload::Fitted {
+                                    key,
+                                    meta: Err(err.clone()),
+                                    image: Err(err),
+                                },
+                            },
+                            None => {
+                                let err = "file is missing, unreadable, or too large".to_owned();
+                                LoadPayload::Fitted {
+                                    key,
+                                    meta: Err(err.clone()),
+                                    image: Err(err),
+                                }
+                            }
+                        }
+                    }
                 };
                 let _ = tx.send((worker_path, file, payload));
             })
@@ -815,7 +932,30 @@ impl ImageCache {
                 meta,
             },
         );
-        self.insert_pixel(path, file, decoded);
+        self.test_decoded.insert(path, Arc::new(decoded));
+    }
+}
+
+fn fit_from_key(decoded: &DecodedImage, key: FitKey) -> Option<Arc<TranscriptImage>> {
+    match key {
+        FitKey::Inline((max_cols, protocol, cell_size)) => TranscriptImage::fit_from_decoded(
+            decoded,
+            max_cols,
+            None,
+            protocol,
+            PreviewKind::Inline,
+            cell_size,
+        ),
+        FitKey::Overlay((max_cols, max_rows, protocol, cell_size)) => {
+            TranscriptImage::fit_from_decoded(
+                decoded,
+                max_cols,
+                Some(max_rows),
+                protocol,
+                PreviewKind::Overlay,
+                cell_size,
+            )
+        }
     }
 }
 
@@ -924,7 +1064,7 @@ mod tests {
         write_test_png(&path, 32, 32);
 
         let mut cache = ImageCache::default();
-        cache.request(&path);
+        cache.request_inline(&path, 40, ImageProtocol::Kitty, Some((8, 16)));
         assert!(cache.is_loading());
         for _ in 0..100 {
             if cache.poll().pixels_ready {
@@ -940,7 +1080,7 @@ mod tests {
         );
 
         let missing = dir.path().join("missing.png");
-        cache.request(&missing);
+        cache.request_inline(&missing, 40, ImageProtocol::Kitty, Some((8, 16)));
         for _ in 0..100 {
             if cache.poll().pixels_ready {
                 break;
@@ -1017,11 +1157,11 @@ mod tests {
                 path.display()
             );
         }
-        assert!(cache.pixel_entries.is_empty());
+        assert_eq!(cache.cached_pixel_count(), 0);
 
         // Fill pixel cache to capacity.
         for path in &paths[..MAX_CACHE_ENTRIES] {
-            cache.request(path);
+            cache.request_inline(path, 40, ImageProtocol::Kitty, Some((8, 16)));
         }
         for _ in 0..500 {
             if !cache.is_loading() {
@@ -1030,7 +1170,7 @@ mod tests {
             let _ = cache.poll();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert_eq!(cache.pixel_entries.len(), MAX_CACHE_ENTRIES);
+        assert_eq!(cache.cached_pixel_count(), MAX_CACHE_ENTRIES);
 
         // Touch entry 0 so entry 1 becomes least recently used.
         assert!(
@@ -1038,7 +1178,12 @@ mod tests {
                 .fitted_inline(&paths[0], 40, ImageProtocol::Kitty, Some((8, 16)))
                 .is_some()
         );
-        cache.request(&paths[MAX_CACHE_ENTRIES]);
+        cache.request_inline(
+            &paths[MAX_CACHE_ENTRIES],
+            40,
+            ImageProtocol::Kitty,
+            Some((8, 16)),
+        );
         for _ in 0..200 {
             if !cache.is_loading() {
                 break;
@@ -1046,18 +1191,81 @@ mod tests {
             let _ = cache.poll();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert_eq!(cache.pixel_entries.len(), MAX_CACHE_ENTRIES);
+        assert_eq!(cache.cached_pixel_count(), MAX_CACHE_ENTRIES);
+        let key0 = (
+            paths[0].clone(),
+            FitKey::Inline((40, ImageProtocol::Kitty, Some((8, 16)))),
+        );
+        let key1 = (
+            paths[1].clone(),
+            FitKey::Inline((40, ImageProtocol::Kitty, Some((8, 16)))),
+        );
+        let key_new = (
+            paths[MAX_CACHE_ENTRIES].clone(),
+            FitKey::Inline((40, ImageProtocol::Kitty, Some((8, 16)))),
+        );
         assert!(
-            cache.pixel_entries.contains_key(&paths[0]),
+            cache.fitted_entries.contains_key(&key0),
             "LRU touch should keep entry 0 cached"
         );
         assert!(
-            !cache.pixel_entries.contains_key(&paths[1]),
+            !cache.fitted_entries.contains_key(&key1),
             "entry 1 should have been evicted"
         );
-        assert!(cache.pixel_entries.contains_key(&paths[MAX_CACHE_ENTRIES]));
+        assert!(cache.fitted_entries.contains_key(&key_new));
         for path in &paths {
             assert!(matches!(cache.metadata(path), Some(Ok(_))));
         }
+
+        // Overlay entries are cleared immediately when the overlay closes,
+        // without touching inline entries.
+        cache.request_overlay(&paths[0], 80, 40, ImageProtocol::Kitty, Some((8, 16)));
+        for _ in 0..200 {
+            if !cache.is_loading() {
+                break;
+            }
+            let _ = cache.poll();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let overlay_key = (
+            paths[0].clone(),
+            FitKey::Overlay((80, 40, ImageProtocol::Kitty, Some((8, 16)))),
+        );
+        assert!(cache.fitted_entries.contains_key(&overlay_key));
+        cache.clear_overlays();
+        assert!(!cache.fitted_entries.contains_key(&overlay_key));
+        assert!(cache.fitted_entries.contains_key(&key0));
+        assert!(cache.cached_pixel_bytes() <= MAX_PIXEL_CACHE_BYTES);
+    }
+
+    #[test]
+    fn cache_evicts_by_byte_budget_and_drops_source_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.png");
+        write_test_png(&path, 400, 400);
+        let decoded = ImageFile::at(&path).unwrap().read_decoded().unwrap();
+        let mut cache = ImageCache::default();
+        let mut total_bytes = 0usize;
+        for i in 0..8u16 {
+            let p = dir.path().join(format!("slot_{i}.png"));
+            let img = TranscriptImage::fit_from_decoded(
+                &decoded,
+                200,
+                Some(100),
+                ImageProtocol::Kitty,
+                PreviewKind::Overlay,
+                Some((8, 16)),
+            )
+            .unwrap();
+            total_bytes += img.byte_len();
+            cache.insert_fitted(
+                p,
+                FitKey::Overlay((200, 100, ImageProtocol::Kitty, Some((8, 16)))),
+                None,
+                img,
+            );
+        }
+        assert!(total_bytes > 0);
+        assert!(cache.cached_pixel_bytes() <= MAX_PIXEL_CACHE_BYTES);
     }
 }
