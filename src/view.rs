@@ -3548,7 +3548,6 @@ impl Renderer {
             self.images_reconcile_needed = false;
             self.image_slices.clear();
             self.agents_frame = None;
-            self.agent_transcript = None;
             self.resume_frame = None;
             self.chrome = None;
             self.links.clear();
@@ -3904,6 +3903,13 @@ impl Renderer {
                     input_text: &mut self.agent_input_text,
                 },
             );
+            // Transcript columns already include the roster inset, but rows are local.
+            for mut link in transcript.renderer.links.drain(..) {
+                if matches!(link.target, LinkTarget::Image(_)) {
+                    link.row += transcript.top;
+                    self.links.push(link);
+                }
+            }
             if let Some(sel) = self.selection
                 && !self.selection_map.contains_region(sel.region)
             {

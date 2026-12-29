@@ -419,6 +419,7 @@ fn draw_snapshot_selected(
             .map(|team| team.agent_actions(p.selected))
             .unwrap_or_default();
         transcript.update(a, actions, p, (x, body_top, w));
+        transcript.chat.root.clone_from(&chat.root);
         transcript.renderer.viewport.hovered_action_index = transcript.hovered_action(chat.pointer);
         let total = transcript.renderer.viewport.total;
         let end = total - p.offset;
@@ -1606,8 +1607,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn subagent_view_selection_bounds_header_message_inspector_and_input() {
+    fn worker_chat(log: &[&str]) -> (tempfile::TempDir, Chat, crate::team::Team) {
         use crate::{
             config::Provider,
             llm::{Llm, tools::Tools},
@@ -1622,7 +1622,7 @@ mod tests {
             dir.writable_path().unwrap().join("agents.json"),
             json!([
                 {"name": "supervisor", "parent": null, "status": "Running", "log": [], "inbox": [], "draft": ""},
-                {"name": "worker", "parent": 0, "status": "Idle", "log": ["Task · check", "Result · all good"], "inbox": [], "draft": ""}
+                {"name": "worker", "parent": 0, "status": "Idle", "log": log, "inbox": [], "draft": ""}
             ])
             .to_string(),
         )
@@ -1638,7 +1638,50 @@ mod tests {
             .unwrap();
         let mut chat = Chat::default();
         chat.team = Some(team.clone());
+        chat.root = temp.path().into();
         chat.input(b"/agents\r");
+        (temp, chat, team)
+    }
+
+    #[test]
+    fn agent_image_clicks_use_screen_coordinates_and_restore_expanded_group() {
+        let (temp, mut chat, _team) = worker_chat(&[
+            "Task · check",
+            "Tool · exec ls",
+            "Tool · read_image base.png",
+        ]);
+        let mut r = Renderer::default();
+        let size = (160, 32);
+        r.render(&mut chat, size);
+        let transcript = r.agent_transcript.as_ref().unwrap();
+        let x = transcript.x + 4;
+        let y = transcript.top + transcript.renderer.viewport.height;
+        chat.input(format!("\x1b[<0;{x};{y}M").as_bytes());
+        r.exec_input(&mut chat);
+        let path = temp.path().join("base.png");
+        for (code, size) in [(0, size), (16, (100, 24))] {
+            let frame = r.render(&mut chat, size);
+            assert!(frame.contains("\x1b[4mbase.png"), "{frame:?}");
+            let transcript = r.agent_transcript.as_ref().unwrap();
+            let x = transcript.x + TEXT_COL + "Read ".len() - 1;
+            let y = transcript.top + transcript.renderer.viewport.height;
+            assert_eq!(r.link_at(x, y - 2), None);
+            chat.input(format!("\x1b[<{code};{x};{y}M\x1b[<{code};{x};{y}m").as_bytes());
+            r.exec_input(&mut chat);
+            let (col, row) = chat.link_click.take().unwrap();
+            assert_eq!(r.link_at(col, row), Some(&LinkTarget::Image(path.clone())));
+            chat.open_image_overlay(path.clone());
+            r.render(&mut chat, size);
+            assert!(r.links.is_empty());
+            chat.input(b"\x1b");
+            chat.expire_escape();
+            assert!(chat.panel.is_some());
+        }
+    }
+
+    #[test]
+    fn subagent_view_selection_bounds_header_message_inspector_and_input() {
+        let (_temp, mut chat, team) = worker_chat(&["Task · check", "Result · all good"]);
         let mut r = Renderer::default();
         let size = (100, 24);
         r.render(&mut chat, size);

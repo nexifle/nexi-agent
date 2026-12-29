@@ -351,10 +351,19 @@ impl Chat {
             ) => {
                 p.roster_drag = None;
                 if p.mode == Mode::Browse {
+                    self.link_click = Some((col, row));
                     p.transcript_scroll.push(event);
                 }
                 self.selection_events
                     .push(SelectionEvent::Press { col, row });
+            }
+            Some(Scroll::Press {
+                col,
+                row,
+                ctrl: true,
+            }) if p.mode == Mode::Browse => {
+                self.link_click = Some((col, row));
+                self.selection_events.push(SelectionEvent::Clear);
             }
             Some(Scroll::Drag { row, .. }) if let Some(grab) = p.roster_drag => {
                 let next = p.roster.scroll_target(row.saturating_sub(2), grab);
