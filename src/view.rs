@@ -2814,7 +2814,7 @@ pub struct Renderer {
     image_cache: images::decode::ImageCache,
     image_layer: images::ImageLayer,
     overlay_frame: Option<String>,
-    overlay_placeholders_pending: bool,
+    overlay_refresh_pending: bool,
     output_frame: String,
     desired_images: Vec<images::ImagePlacement>,
     image_slices: Vec<ImageSlice>,
@@ -3167,12 +3167,12 @@ impl Renderer {
             self.images_reconcile_needed = true;
             true
         } else {
-            self.overlay_placeholders_pending
+            self.overlay_refresh_pending
         }
     }
 
     pub fn images_busy(&self) -> bool {
-        self.overlay_placeholders_pending || self.image_cache.is_loading()
+        self.overlay_refresh_pending || self.image_cache.is_loading()
     }
 
     pub fn set_color_level(&mut self, level: shimmer::ColorLevel) {
@@ -3543,7 +3543,7 @@ impl Renderer {
     }
 
     pub fn render(&mut self, chat: &mut Chat, size: (usize, usize)) -> &str {
-        let refresh_placeholders = std::mem::take(&mut self.overlay_placeholders_pending);
+        let refresh_overlay = std::mem::take(&mut self.overlay_refresh_pending);
         if chat.image_overlay.is_some() {
             self.images_reconcile_needed = false;
             self.image_slices.clear();
@@ -3572,13 +3572,20 @@ impl Renderer {
             }
             self.desired_images = overlay.placement.into_iter().collect();
             let force = std::mem::take(&mut self.image_force_redraw) || changed;
-            // tmux can paint the placeholder cells before Kitty processes the upload.
-            // Refresh just those cells once, even if no more input arrives.
-            self.overlay_placeholders_pending = force
+            // Kitty can defer displaying the upload until the next terminal update.
+            // Refresh tmux placeholders or reassert the hidden cursor once on idle.
+            self.overlay_refresh_pending = force
                 && !self.desired_images.is_empty()
                 && self
                     .graphics
+                    .is_some_and(|g| g.protocol == images::ImageProtocol::Kitty);
+            let refresh_placeholders = refresh_overlay
+                && self
+                    .graphics
                     .is_some_and(|g| g.virtual_image_base.is_some());
+            if refresh_overlay && !refresh_placeholders && !changed {
+                text.push_str("\x1b[?25l");
+            }
             let res = self.image_layer.reconcile(
                 self.graphics,
                 &self.desired_images,
@@ -9458,6 +9465,63 @@ mod tests {
     }
 
     #[test]
+    fn relative_image_reads_remain_clickable_after_switching_chats() {
+        use crate::llm::Progress;
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = Chat::default();
+        chat.root = dir.path().to_owned();
+        chat.workspace = Some(crate::chat::workspace::Workspace::new(chat.root.clone()));
+        chat.switch_chat(crate::storage::SessionDir::pending(
+            dir.path(),
+            chrono::Local::now().date_naive(),
+        ))
+        .unwrap();
+        assert_eq!(chat.root, dir.path());
+        let paths = ["docs/screenshots/chat.png", "docs/screenshots/empty.png"];
+        for path in paths {
+            chat.progress(Progress::Started {
+                name: "read".into(),
+                target: path.into(),
+                edit_ops: None,
+            });
+            chat.progress(Progress::Finished {
+                error: None,
+                name: Some("read_image"),
+                target: None,
+            });
+        }
+        let mut renderer = Renderer::default();
+        renderer.render(&mut chat, (192, 36));
+        let header = chat.workspace.as_ref().unwrap().layout.header;
+        // Expand the completed group, just as a user would after resuming.
+        let first = renderer
+            .viewport
+            .height
+            .saturating_sub(renderer.viewport.total);
+        let group = (first..renderer.viewport.height)
+            .find(|row| {
+                matches!(
+                    renderer.history.activity_at(&chat, row - first),
+                    Some((_, _, activity::Row::Header))
+                )
+            })
+            .unwrap();
+        chat.input(format!("\x1b[<0;8;{}M", group + header + 1).as_bytes());
+        renderer.exec_input(&mut chat);
+        renderer.render(&mut chat, (192, 36));
+        assert_eq!(renderer.links.len(), paths.len());
+        for (hit, path) in renderer.links.iter().zip(paths) {
+            let x = hit.columns.start;
+            let y = hit.row + header + 1;
+            chat.input(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+            let (col, row) = chat.link_click.take().unwrap();
+            assert_eq!(
+                renderer.link_at(col, row),
+                Some(&LinkTarget::Image(dir.path().join(path)))
+            );
+        }
+    }
+    #[test]
     fn read_image_path_keeps_its_full_click_target_after_resize() {
         use crate::llm::Progress;
         let mut chat = Chat::default();
@@ -9568,6 +9632,10 @@ mod tests {
         let overlay_frame = r.render(&mut chat, (80, 24));
         assert!(overlay_frame.contains("banner.png"));
         assert!(overlay_frame.contains("\x1b_Ga=T,"));
+        assert!(r.poll_images());
+        assert_eq!(r.render(&mut chat, (80, 24)), "\x1b[?25l");
+        assert!(!r.poll_images());
+        assert!(r.render(&mut chat, (80, 24)).is_empty());
 
         // Closing the overlay restores the transcript and its inline image.
         chat.close_image_overlay();

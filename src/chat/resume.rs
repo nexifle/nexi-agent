@@ -373,6 +373,8 @@ impl Chat {
     pub fn switch_chat(&mut self, dir: SessionDir) -> Result<()> {
         let mut next = Self::default();
         next.restore_chat(dir)?;
+        next.root = std::mem::take(&mut self.root);
+        next.inline_images_supported = self.inline_images_supported;
         next.workdir = std::mem::take(&mut self.workdir);
         next.config = std::mem::take(&mut self.config);
         next.config_path = std::mem::take(&mut self.config_path);
