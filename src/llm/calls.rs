@@ -172,11 +172,49 @@ enum TargetSpec {
     Name,
     /// Deferred MCP proxy tool (`search`, `open`, `run`).
     Toolbox,
+    Search,
     /// Background shell follow-up: the argument is a command id, so the
     /// transcript names the command instead of the opaque id alone.
     Command,
 }
 
+fn search_target(query: &str, regex: bool, path: Option<&str>, glob: Option<&str>) -> String {
+    if query.is_empty() {
+        return String::new();
+    }
+    let mut label = if regex {
+        format!("/{query}/")
+    } else {
+        query.to_owned()
+    };
+    let path = path.filter(|p| !p.is_empty() && *p != ".");
+    let glob = glob.filter(|g| !g.is_empty());
+    if path.is_some() || glob.is_some() {
+        label.push_str(" in ");
+        if let Some(path) = path {
+            label.push_str(path);
+            if glob.is_some() && !path.ends_with('/') {
+                label.push('/');
+            }
+        }
+        if let Some(glob) = glob {
+            label.push_str(glob);
+        }
+    }
+    label
+}
+
+fn search_streaming_target(raw: &str) -> String {
+    let Some(query) = extract_partial_json_string(raw, "query") else {
+        return String::new();
+    };
+    search_target(
+        &query,
+        partial_value_start(raw, "regex").is_some_and(|i| raw[i..].starts_with("true")),
+        extract_partial_json_string(raw, "path").as_deref(),
+        extract_partial_json_string(raw, "glob").as_deref(),
+    )
+}
 fn toolbox_target(args: &Value) -> String {
     if let Some(tool) = args["run"].as_str() {
         let clean = crate::mcp::protocol::sanitize_line(tool, 64);
@@ -257,6 +295,7 @@ fn target_spec(name: &str) -> TargetSpec {
         return TargetSpec::Toolbox;
     }
     match name {
+        "search" => TargetSpec::Search,
         "exec" => TargetSpec::Field("command"),
         "list_commands" => TargetSpec::Literal("commands"),
         "command_output" | "stop_command" => TargetSpec::Command,
@@ -463,6 +502,15 @@ fn skip_json_value(bytes: &[u8], i: &mut usize) -> bool {
 /// is still incomplete), stopping cleanly before incomplete escapes/surrogates,
 /// at the first newline, or at [`MAX_PARTIAL_TARGET_BYTES`].
 fn extract_partial_json_string(raw: &str, key: &str) -> Option<String> {
+    let mut i = partial_value_start(raw, key)?;
+    if raw.as_bytes().get(i) != Some(&b'"') {
+        return None;
+    }
+    let (value, _, _) = read_json_string(raw, &mut i, MAX_PARTIAL_TARGET_BYTES, true);
+    (!value.is_empty()).then_some(value)
+}
+
+fn partial_value_start(raw: &str, key: &str) -> Option<usize> {
     let bytes = raw.as_bytes();
     let mut i = 0;
     skip_ws(bytes, &mut i);
@@ -486,11 +534,7 @@ fn extract_partial_json_string(raw: &str, key: &str) -> Option<String> {
         i += 1;
         skip_ws(bytes, &mut i);
         if !truncated && found == key {
-            if bytes.get(i) != Some(&b'"') {
-                return None;
-            }
-            let (value, _, _) = read_json_string(raw, &mut i, MAX_PARTIAL_TARGET_BYTES, true);
-            return (!value.is_empty()).then_some(value);
+            return Some(i);
         }
         if !skip_json_value(bytes, &mut i) {
             return None;
@@ -668,6 +712,7 @@ impl Calls {
                         // so a preview shows the reserved alias itself.
                         TargetSpec::Name => call.name.clone(),
                         TargetSpec::Toolbox => toolbox_streaming_target(&call.arguments),
+                        TargetSpec::Search => search_streaming_target(&call.arguments),
                         // A partial id can match an earlier command, so the
                         // preview keeps the raw argument until the call starts.
                         TargetSpec::Command => {
@@ -819,6 +864,12 @@ impl Calls {
                     .mcp_provenance(&call.name)
                     .unwrap_or_else(|| call.name.clone()),
                 TargetSpec::Toolbox => toolbox_target(&args),
+                TargetSpec::Search => search_target(
+                    args["query"].as_str().unwrap_or_default(),
+                    args["regex"] == true,
+                    args["path"].as_str(),
+                    args["glob"].as_str(),
+                ),
             };
             let mcp_call = is_mcp_call(&call.name);
             let mcp_fallback_target = mcp_call.then(|| target.clone());
@@ -1964,6 +2015,24 @@ mod tests {
         assert!(detail_out.starts_with("Revision: "), "{detail_out}");
     }
 
+    #[test]
+    fn search_labels_include_query_and_scope_while_streaming() {
+        assert!(matches!(target_spec("search"), TargetSpec::Search));
+        for (raw, expected) in [
+            (r#"{"path":"src","query":""#, ""),
+            (r#"{"query":"time"#, "time"),
+            (r#"{"query":"timeout","path":"src"#, "timeout in src"),
+            (r#"{"query":"timeout","glob":"*.rs"}"#, "timeout in *.rs"),
+            (
+                r#"{"regex":true,"path":"src/","query":"fn \\w+","glob":"*.rs"}"#,
+                r"/fn \w+/ in src/*.rs",
+            ),
+            (r#"{"query":"你好","path":".","regex":tru"#, "你好"),
+            (r#"{"query":"你好","regex":true"#, "/你好/"),
+        ] {
+            assert_eq!(search_streaming_target(raw), expected, "{raw}");
+        }
+    }
     #[test]
     fn extract_partial_json_string_handles_escapes_nesting_and_limits() {
         assert_eq!(

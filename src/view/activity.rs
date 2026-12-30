@@ -309,6 +309,7 @@ fn stays_visible(action: &Action) -> bool {
 pub(super) fn action_label(action: &Action) -> &str {
     let (active, done) = match action.name.as_str() {
         "read" | "read_image" => ("Reading", "Read"),
+        "search" => ("Searching", "Searched"),
         "read_result" => ("Paging result", "Paged result"),
         "exec" => ("Running", "Ran"),
         "command_output" => ("Reading output", "Read output"),
@@ -377,11 +378,19 @@ mod tests {
     }
 
     #[test]
+    fn search_labels_distinguish_running_and_completed_calls() {
+        let mut search = action("search", "timeout in src", ActionState::Running);
+        assert_eq!(action_label(&search), "Searching");
+        search.state = ActionState::Succeeded;
+        assert_eq!(action_label(&search), "Searched");
+    }
+    #[test]
     fn every_builtin_tool_reads_as_its_own_verb() {
         // Advertised built-ins must never fall back to the generic verb that
         // only MCP aliases and `toolbox` are supposed to use.
         let builtin = [
             "read",
+            "search",
             "read_result",
             "exec",
             "list_commands",
