@@ -725,19 +725,7 @@ fn action_label(action: &Action) -> String {
     if action.name == "exec" && !action.target.is_empty() {
         return label(crate::commands::command_preview(&action.target));
     }
-    let name = match action.name.as_str() {
-        "" => "Preparing tool",
-        "exec" => "Run",
-        "read" | "read_image" => "Read",
-        "edit" => "Edit",
-        "write" => "Write",
-        "list_memory" => "List memory",
-        "read_memory" => "Read memory",
-        "write_memory" => "Write memory",
-        "edit_memory" => "Edit memory",
-        "delete_memory" => "Delete memory",
-        name => name,
-    };
+    let name = crate::tool_display::display(&action.name).compact;
     let target = &action.target;
     if let Some(ops) = &action.edit_ops {
         return format!("{} ({}) {}", label(name), label(ops), label(target));
@@ -2004,6 +1992,13 @@ mod tests {
         );
     }
 
+    #[test]
+    fn search_keeps_its_scope_in_the_sidebar() {
+        let mut action = Action::started("search".into(), "/timeout/ in src/*.rs".into(), None);
+        assert_eq!(action_label(&action), "Search /timeout/ in src/*.rs");
+        action.finish(None, None, None);
+        assert_eq!(action_label(&action), "Search /timeout/ in src/*.rs");
+    }
     #[test]
     fn memory_actions_render_friendly_labels_in_sidebar() {
         for (tool, target, expected) in [

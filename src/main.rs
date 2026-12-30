@@ -11,6 +11,7 @@ mod skills;
 mod storage;
 mod tab;
 mod team;
+mod tool_display;
 mod usage;
 mod view;
 mod wizard;

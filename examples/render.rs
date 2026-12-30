@@ -22,6 +22,8 @@ mod skills;
 mod storage;
 #[path = "../src/team.rs"]
 mod team;
+#[path = "../src/tool_display.rs"]
+mod tool_display;
 #[path = "../src/usage.rs"]
 mod usage;
 #[path = "../src/view.rs"]

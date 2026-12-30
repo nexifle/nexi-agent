@@ -3,6 +3,7 @@ use super::{
     Api, context,
     tools::{Executed, Tools, skill_cached_message, skill_name_from_args},
 };
+use crate::tool_display::{TargetSpec, display};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rust_agent_tool::ToolSpec;
@@ -164,20 +165,6 @@ fn build_mcp_label(base: &str, is_error: bool, elapsed: std::time::Duration) -> 
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-enum TargetSpec {
-    Field(&'static str),
-    Literal(&'static str),
-    /// Sanitized provenance instead of a model argument: an MCP alias never
-    /// shows an argument value as its transcript target.
-    Name,
-    /// Deferred MCP proxy tool (`search`, `open`, `run`).
-    Toolbox,
-    Search,
-    /// Background shell follow-up: the argument is a command id, so the
-    /// transcript names the command instead of the opaque id alone.
-    Command,
-}
-
 fn search_target(query: &str, regex: bool, path: Option<&str>, glob: Option<&str>) -> String {
     if query.is_empty() {
         return String::new();
@@ -254,7 +241,7 @@ fn toolbox_streaming_target(raw: &str) -> String {
 
 // Only expose known operation names and counts, never provider-supplied text.
 fn edit_summary(name: &str, args: &Value) -> Option<String> {
-    if !matches!(name, "edit" | "edit_memory") {
+    if !matches!(display(name).category, crate::tool_display::Category::Edit) {
         return None;
     }
     let mut counts: Vec<(&str, usize)> = Vec::new();
@@ -288,33 +275,8 @@ fn edit_summary(name: &str, args: &Value) -> Option<String> {
 }
 
 fn target_spec(name: &str) -> TargetSpec {
-    if name.starts_with(crate::mcp::manager::PREFIX) {
-        return TargetSpec::Name;
-    }
-    if name == crate::mcp::manager::TOOLBOX {
-        return TargetSpec::Toolbox;
-    }
-    match name {
-        "search" => TargetSpec::Search,
-        "exec" => TargetSpec::Field("command"),
-        "list_commands" => TargetSpec::Literal("commands"),
-        "command_output" | "stop_command" => TargetSpec::Command,
-        "context_recall" => TargetSpec::Field("ref"),
-        "context_record" => TargetSpec::Field("entity"),
-        "read_result" => TargetSpec::Field("handle"),
-        "list_memory" => TargetSpec::Literal("memories"),
-        "read_memory" | "write_memory" | "edit_memory" | "delete_memory" => {
-            TargetSpec::Field("path")
-        }
-        "spawn_agent" => TargetSpec::Field("name"),
-        "send_message" | "stop_agent" => TargetSpec::Field("to"),
-        "load_skill" => TargetSpec::Field("name"),
-        "list_agents" => TargetSpec::Literal("team"),
-        "list_models" => TargetSpec::Literal("models"),
-        _ => TargetSpec::Field("path"),
-    }
+    display(name).target
 }
-
 fn skip_ws(bytes: &[u8], i: &mut usize) {
     while matches!(bytes.get(*i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
         *i += 1;
@@ -2016,6 +1978,34 @@ mod tests {
     }
 
     #[test]
+    fn search_preview_and_execution_share_the_same_target() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let mut calls = Calls::default();
+        let args = json!({"query":"timeout", "regex":true, "path":"src", "glob":"*.rs"});
+        calls.chat_delta(&json!({"tool_calls":[{"index":0,"id":"c1","function":{"name":"search","arguments":args.to_string()}}]}));
+        let preview = calls.streaming_calls();
+        assert_eq!(preview[0].target, "/timeout/ in src/*.rs");
+        let mut started = None;
+        calls
+            .run(
+                Api::ChatCompletions,
+                &tools,
+                &mut json!({"messages":[]}),
+                "",
+                false,
+                |event| {
+                    if let Progress::Started { target, .. } = event {
+                        started = Some(target);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(started.as_ref(), Some(&preview[0].target));
+    }
+    #[test]
     fn search_labels_include_query_and_scope_while_streaming() {
         assert!(matches!(target_spec("search"), TargetSpec::Search));
         for (raw, expected) in [
@@ -2642,6 +2632,44 @@ mod mcp_tests {
 #[cfg(test)]
 mod skill_tests {
     use super::*;
+
+    #[test]
+    fn every_advertised_builtin_has_display_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        write_skill(
+            &workspace,
+            "demo",
+            "---\ndescription: Demo skill\n---\nbody\n",
+        );
+        let mut tools = Tools::new(&workspace).unwrap();
+        tools
+            .attach_memory(crate::memory::Memory::new(
+                temp.path().join("sessions/repo-123456"),
+                workspace,
+            ))
+            .unwrap();
+        let defs = definitions(Api::Responses, &tools, None);
+        for spec in defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(&crate::team::definitions())
+        {
+            let name = spec["name"].as_str().unwrap();
+            let metadata = display(name);
+            assert_ne!(metadata.running, "Calling", "{name}");
+            assert_ne!(metadata.done, "Called", "{name}");
+            assert_ne!(metadata.compact, name, "{name}");
+            if let TargetSpec::Field(key) = metadata.target {
+                assert!(
+                    spec["parameters"]["properties"].get(key).is_some(),
+                    "{name}: {key}"
+                );
+            }
+        }
+    }
 
     fn write_skill(root: &std::path::Path, name: &str, content: &str) {
         let dir = root.join(".agents/skills").join(name);

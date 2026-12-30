@@ -158,20 +158,14 @@ pub(super) fn draw(
             }
             let arrow = if layout.expanded { "▾" } else { "▸" };
             if !layout.active && !running {
-                let mut counts = [0usize; 5];
+                use crate::tool_display::Category;
+                let mut counts = [0usize; Category::SUMMARY.len()];
                 for action in &group.actions {
-                    let category = match action.name.as_str() {
-                        "read" | "read_image" | "read_memory" => 0,
-                        "exec" => 1,
-                        "write" | "write_memory" => 2,
-                        "edit" | "edit_memory" => 3,
-                        _ => 4,
-                    };
-                    counts[category] += 1;
+                    counts[crate::tool_display::display(&action.name).category as usize] += 1;
                 }
-                let summary = counts
+                let summary = Category::SUMMARY
                     .into_iter()
-                    .zip(["read", "command", "write", "edit", "action"])
+                    .map(|(category, label)| (counts[category as usize], label))
                     .filter(|(n, _)| *n > 0)
                     .map(|(n, label)| format!("{n} {label}{}", if n == 1 { "" } else { "s" }))
                     .collect::<Vec<_>>()
@@ -307,43 +301,12 @@ fn stays_visible(action: &Action) -> bool {
 }
 
 pub(super) fn action_label(action: &Action) -> &str {
-    let (active, done) = match action.name.as_str() {
-        "read" | "read_image" => ("Reading", "Read"),
-        "search" => ("Searching", "Searched"),
-        "read_result" => ("Paging result", "Paged result"),
-        "exec" => ("Running", "Ran"),
-        "command_output" => ("Reading output", "Read output"),
-        // Retained for rendering persisted legacy transcripts.
-        "wait_command" => ("Waiting for", "Waited for"),
-        "stop_command" => ("Stopping command", "Stopped command"),
-        "write" => ("Writing", "Wrote"),
-        "edit" => ("Editing", "Edited"),
-        "list_memory" => ("Listing memory", "Listed memory"),
-        "read_memory" => ("Reading memory", "Read memory"),
-        "write_memory" => ("Writing memory", "Wrote memory"),
-        "edit_memory" => ("Editing memory", "Edited memory"),
-        "delete_memory" => ("Deleting memory", "Deleted memory"),
-        "context_recall" => ("Recalling", "Recalled"),
-        "context_record" => ("Recording", "Recorded"),
-        "spawn_agent" => ("Starting", "Started"),
-        "send_message" => ("Messaging", "Messaged"),
-        "stop_agent" => ("Stopping", "Stopped"),
-        "list_agents" | "list_models" | "list_commands" => ("Listing", "Listed"),
-        // Retained for rendering persisted legacy transcripts.
-        "wait_agent" => ("Waiting for", "Checked"),
-        "receive_mail" => ("Receiving", "Received"),
-        "complete_agent" => ("Completing", "Completed"),
-        "load_skill" => ("Loading skill", "Loaded skill"),
-        "skill_cached" => ("Skill already loaded", "Skill already loaded"),
-        // MCP aliases and `toolbox` carry their own name as the target, so the
-        // generic verb is all the label needs.
-        _ => ("Calling", "Called"),
-    };
+    let display = crate::tool_display::display(&action.name);
     match &action.state {
-        ActionState::Running => active,
+        ActionState::Running => display.running,
         ActionState::Failed(reason) if reason == "Interrupted" => "Stopped",
         ActionState::Failed(reason) => reason,
-        ActionState::Succeeded => done,
+        ActionState::Succeeded => display.done,
     }
 }
 
@@ -385,36 +348,13 @@ mod tests {
         assert_eq!(action_label(&search), "Searched");
     }
     #[test]
-    fn every_builtin_tool_reads_as_its_own_verb() {
-        // Advertised built-ins must never fall back to the generic verb that
-        // only MCP aliases and `toolbox` are supposed to use.
-        let builtin = [
-            "read",
-            "search",
-            "read_result",
-            "exec",
-            "list_commands",
-            "command_output",
-            "stop_command",
+    fn legacy_tools_keep_their_verbs() {
+        for name in [
             "wait_command",
-            "write",
-            "edit",
-            "list_memory",
-            "read_memory",
-            "write_memory",
-            "edit_memory",
-            "delete_memory",
-            "context_recall",
-            "context_record",
-            "load_skill",
-            "spawn_agent",
-            "list_agents",
-            "send_message",
             "wait_agent",
-            "list_models",
-            "stop_agent",
-        ];
-        for name in builtin {
+            "receive_mail",
+            "complete_agent",
+        ] {
             let running = action(name, "target", ActionState::Running);
             assert_ne!(action_label(&running), "Calling", "{name}");
             let done = action(name, "target", ActionState::Succeeded);
