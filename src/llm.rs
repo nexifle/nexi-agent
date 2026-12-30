@@ -2943,6 +2943,7 @@ mod tests {
                 "read",
                 "write",
                 "edit",
+                "search",
                 "exec",
                 "list_commands",
                 "command_output",

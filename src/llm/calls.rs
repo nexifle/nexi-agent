@@ -1542,7 +1542,7 @@ mod tests {
                         .unwrap()
                         .unwrap();
                     let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-                    assert_eq!(body["tools"].as_array().unwrap().len(), 10);
+                    assert_eq!(body["tools"].as_array().unwrap().len(), 11);
                     let prompt = if chat {
                         &body["messages"][1]["content"]
                     } else {
@@ -2893,10 +2893,17 @@ mod skill_tests {
                 .map(|d| d.get("function").unwrap_or(d))
                 .find(|f| f["name"] == "edit_memory")
                 .unwrap();
-            assert_eq!(&memory["parameters"], sdk.input_schema());
+            let mut expected = sdk.input_schema().clone();
+            assert_eq!(expected["required"], json!(["path", "edits"]));
+            expected["required"] = json!(["path", "rev", "edits"]);
+            expected["properties"]["edits"]["description"] =
+                memory["parameters"]["properties"]["edits"]["description"].clone();
+            assert_eq!(memory["parameters"], expected);
             let description = memory["description"].as_str().unwrap();
             assert!(description.contains("read_memory"));
-            assert!(description.ends_with(sdk.description()));
+            assert!(description.contains("Read first."));
+            assert!(!description.contains("Omit `rev`"));
+            assert!(sdk.description().contains("Omit `rev` only"));
         }
         let defs = definitions(Api::ChatCompletions, &tools, None);
         let names: Vec<&str> = defs

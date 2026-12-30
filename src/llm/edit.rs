@@ -7,6 +7,95 @@ use rust_agent_tool::{
 use serde_json::Value;
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub(super) fn workspace_spec(
+    spec: &rust_agent_tool::ToolSpec,
+) -> Result<rust_agent_tool::ToolSpec, rust_agent_tool::ToolError> {
+    let mut schema = spec.input_schema().clone();
+    schema["required"] = serde_json::json!(["path", "edits"]);
+    schema["properties"]["edits"]["description"] =
+        Value::String("One atomic batch. Follow `next` on errors.".into());
+    let description = r#"Atomically edit an existing UTF-8 file. Omit `rev` only for ONE `substitute` without `range` or rebase: `from` must match exactly once in the current file. Use enough surrounding text to identify the intended occurrence.
+Otherwise use `rev` and original 1-based inclusive lines from the same search or read. Check both ends of each range and ref. Never mix revisions; nonconflicting changes rebase by default. Ranged substitute requires exactly `expect` literal matches (default 1); narrow the range on mismatch, never inflate `expect`. Matches and write spans must not overlap. `after:0` inserts at start. Keep insertion points outside targets; `boundary:"ordered"` allows shared insertions and replace/delete/compose endpoints, not `move` or `substitute`.
+Generate only new text. For an enclosure, use one compose with `join:"lines"`, opener, one ref for the entire unchanged body, and closer. Example: {"op":"compose","range":[2,5],"join":"lines","parts":[{"text":"{"},{"ref":[2,5],"indent":2},{"text":"}"}]}. Use one ref per intact group to reorder. `join:"exact"` adds no separators; use it to preserve unterminated EOF. Specify `newline` for mixed endings. Optional `guard` must match all supplied conditions literally; `prev` is the line before insertion.
+Request `feedback:"diff"` on the modifying call for a patch. Follow `next`: revise the batch in its original coordinates, reread for read_target/read_file, stop for stop. If `committed_unverified`, verify by reading; never resend. `read_required:true` means coordinates are uncertain. Check results against the request before continuing."#;
+    rust_agent_tool::ToolSpec::new("edit", description, schema)
+}
+
+/// Never repair an explicit bad revision. Only the single literal form may
+/// obtain a private base; the SDK still checks freshness and performs the CAS.
+pub(super) fn workspace(
+    host: super::Workspace,
+    session: &EditSession,
+    id: &str,
+    mut input: Value,
+) -> Executed {
+    if input.get("rev").is_none() {
+        match literal_base(&host, session, &input) {
+            Ok(rev) => {
+                input["rev"] = Value::String(rev);
+                input["rebase"] = Value::Bool(false);
+            }
+            Err(message) => {
+                return Executed::error(
+                    serde_json::json!({"status":"error","next":"read_file","message":message})
+                        .to_string(),
+                );
+            }
+        }
+    }
+    run(host, session, id, input)
+}
+
+fn literal_base(
+    host: &super::Workspace,
+    session: &EditSession,
+    input: &Value,
+) -> Result<String, &'static str> {
+    const NEED_REV: &str = "Use a revision from search or read. Without rev, send one unique literal substitute without range or rebase.";
+    const UNAVAILABLE: &str = "Cannot obtain an editable text snapshot.";
+    let Some([op]) = input["edits"].as_array().map(Vec::as_slice) else {
+        return Err(NEED_REV);
+    };
+    if op["op"] != "substitute"
+        || op.get("range").is_some()
+        || op.get("expect").is_some_and(|v| v != 1)
+        || input.get("rebase").is_some_and(|v| v != false)
+        || !op["to"].is_string()
+    {
+        return Err(NEED_REV);
+    }
+    let from = op["from"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(NEED_REV)?;
+    let path = input["path"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.trim() == *s)
+        .ok_or(NEED_REV)?;
+    let file = host.resolve(path).map_err(|_| UNAVAILABLE)?;
+    let snapshot = super::snapshot(&file, true).map_err(|_| UNAVAILABLE)?;
+    let text = std::str::from_utf8(&snapshot.1).map_err(|_| UNAVAILABLE)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // Count overlapping candidates too (e.g. "aa" in "aaa"). Normalize
+    // logical lines before comparing, just as the SDK does for CRLF files.
+    let normalized;
+    let (text, from) = if from.contains('\n') && (text.contains('\r') || from.contains('\r')) {
+        normalized = (text.replace("\r\n", "\n"), from.replace("\r\n", "\n"));
+        (normalized.0.as_str(), normalized.1.as_str())
+    } else {
+        (text, from)
+    };
+    let first = text
+        .find(from)
+        .ok_or("Literal not found. Check the current text.")?;
+    if text.rfind(from) != Some(first) {
+        return Err(
+            "Ambiguous literal. Include more surrounding text or use a revision and range.",
+        );
+    }
+    snapshot.register(path, session).ok_or(UNAVAILABLE)
+}
+
 struct Commit {
     path: String,
     before: String,
@@ -142,6 +231,89 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_literal_preserves_crlf_and_returns_a_usable_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "\u{feff}one\r\n二\r\nthree\r\n").unwrap();
+        let args = json!({"path":"file","edits":[{"op":"substitute","from":"one\n二","to":"updated\n二"}]});
+        let result = tools.execute("1", "edit", &args.to_string(), 0);
+        assert!(
+            result.attempted && result.edit_diff.is_some(),
+            "{}",
+            result.output.content()
+        );
+        let out: Value = serde_json::from_str(result.output.content()).unwrap();
+        assert_eq!(out["rebased"], false);
+        let next = json!({"path":"file","rev":out["rev"],"edits":[{"op":"delete","range":[3,3]}]});
+        assert!(!tools.call("2", "edit", &next.to_string()).is_error());
+        assert_eq!(
+            fs::read_to_string(file).unwrap(),
+            "\u{feff}updated\r\n二\r\n"
+        );
+        let spec = &tools.edit_spec;
+        assert_eq!(spec.input_schema()["required"], json!(["path", "edits"]));
+        assert!(spec.description().contains("Omit `rev` only"));
+        assert!(!spec.description().contains("Read first."));
+    }
+
+    #[test]
+    fn hybrid_rejects_ambiguous_missing_or_coordinate_based_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let file = dir.path().join("file");
+        let original = "aaa\ntwo\ntwo\nthree\n";
+        fs::write(&file, original).unwrap();
+        let op = json!({"op":"substitute","from":"three","to":"changed"});
+        for mut args in [
+            json!({"edits":[{"op":"delete","range":[1,1]}]}),
+            json!({"edits":[{"op":"substitute","from":"aa","to":"X"}]}),
+            json!({"edits":[{"op":"substitute","from":"two","to":"X"}]}),
+            json!({"edits":[{"op":"substitute","from":"missing","to":"X"}]}),
+            json!({"edits":[{"op":"substitute","from":"two","to":"X","expect":2}]}),
+            json!({"edits":[{"op":"substitute","from":"three","to":"X","range":[4,4]}]}),
+            json!({"edits":[op,op]}),
+            json!({"rev":"bad","edits":[op]}),
+            json!({"rev":null,"edits":[op]}),
+            json!({"rebase":true,"edits":[op]}),
+        ] {
+            args["path"] = json!("file");
+            let result = tools.execute("test", "edit", &args.to_string(), 0);
+            assert!(result.output.is_error() && !result.attempted, "{args}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        }
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(
+            tools
+                .call(
+                    "link",
+                    "edit",
+                    &json!({"path":"link","edits":[op]}).to_string()
+                )
+                .is_error()
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn hybrid_private_base_rejects_concurrent_changes_even_outside_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let host = Workspace(tools.root.clone());
+        let file = dir.path().join("file");
+        fs::write(&file, "before\ntarget").unwrap();
+        let mut args =
+            json!({"path":"file","edits":[{"op":"substitute","from":"target","to":"changed"}]});
+        args["rev"] = json!(literal_base(&host, &tools.session, &args).unwrap());
+        args["rebase"] = json!(false);
+        fs::write(&file, "concurrent\ntarget").unwrap();
+        let result = run(host, &tools.session, "race", args);
+        assert!(result.output.is_error() && !result.attempted);
+        assert_eq!(fs::read_to_string(file).unwrap(), "concurrent\ntarget");
+    }
+
+    #[test]
     fn workspace_and_memory_share_the_sdk_contract_but_not_revisions() {
         let temp = tempfile::tempdir().unwrap();
         let mut tools = Tools::new(temp.path()).unwrap();
@@ -156,6 +328,17 @@ mod tests {
             );
             assert!(!written.is_error(), "{}", written.content());
         }
+        let unversioned =
+            json!({"path":path,"edits":[{"op":"substitute","from":"two","to":"TWO"}]});
+        assert!(
+            tools
+                .call("m", "edit_memory", &unversioned.to_string())
+                .is_error()
+        );
+        assert_eq!(
+            fs::read_to_string(memory.dir().join(path)).unwrap(),
+            "one\ntwo\nthree\n"
+        );
         let workspace_rev = revision(&tools, "read", path);
         let memory_rev = revision(&tools, "read_memory", path);
         for (tool, root, rev, foreign) in [

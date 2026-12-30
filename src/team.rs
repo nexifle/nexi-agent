@@ -2964,9 +2964,9 @@ mod tests {
                 .expect("provider request");
             let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
             let expected_tools = if self.team.0.state.lock().unwrap().directory.is_some() {
-                17
+                18
             } else {
-                15
+                16
             };
             assert_eq!(body["tools"].as_array().unwrap().len(), expected_tools);
             assert!(
@@ -3684,7 +3684,7 @@ mod tests {
                     .unwrap()
                     .expect("provider request");
                 let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-                assert_eq!(body["tools"].as_array().unwrap().len(), 15);
+                assert_eq!(body["tools"].as_array().unwrap().len(), 16);
                 let text = body[key].to_string();
                 if text
                     .contains("You are supervisor/lead/reviewer. Your invoker is supervisor/lead.")

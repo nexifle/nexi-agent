@@ -1119,6 +1119,7 @@ mod tests {
                         "read",
                         "write",
                         "edit",
+                        "search",
                         "exec",
                         "list_commands",
                         "command_output",
@@ -1992,7 +1993,14 @@ mod tests {
             server
                 .recv_timeout(Duration::from_secs(3))
                 .unwrap()
-                .unwrap()
+                .unwrap_or_else(|| {
+                    for (_, _, event) in session.replies.try_iter() {
+                        if let Event::Finished(Err(error)) = event {
+                            panic!("Session failed: {error:#}");
+                        }
+                    }
+                    panic!("Expected a provider request");
+                })
                 .respond(tiny_http::Response::from_string(body))
                 .unwrap();
         };
