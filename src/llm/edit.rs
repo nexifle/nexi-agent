@@ -12,13 +12,7 @@ pub(super) fn workspace_spec(
 ) -> Result<rust_agent_tool::ToolSpec, rust_agent_tool::ToolError> {
     let mut schema = spec.input_schema().clone();
     schema["required"] = serde_json::json!(["path", "edits"]);
-    schema["properties"]["edits"]["description"] =
-        Value::String("One atomic batch. Follow `next` on errors.".into());
-    let description = r#"Atomically edit an existing UTF-8 file. Omit `rev` only for ONE `substitute` without `range` or rebase: `from` must match exactly once in the current file. Use enough surrounding text to identify the intended occurrence.
-Otherwise use `rev` and original 1-based inclusive lines from the same search or read. Check both ends of each range and ref. Never mix revisions; nonconflicting changes rebase by default. Ranged substitute requires exactly `expect` literal matches (default 1); narrow the range on mismatch, never inflate `expect`. Matches and write spans must not overlap. `after:0` inserts at start. Keep insertion points outside targets; `boundary:"ordered"` allows shared insertions and replace/delete/compose endpoints, not `move` or `substitute`.
-Generate only new text. For an enclosure, use one compose with `join:"lines"`, opener, one ref for the entire unchanged body, and closer. Example: {"op":"compose","range":[2,5],"join":"lines","parts":[{"text":"{"},{"ref":[2,5],"indent":2},{"text":"}"}]}. Use one ref per intact group to reorder. `join:"exact"` adds no separators; use it to preserve unterminated EOF. Specify `newline` for mixed endings. Optional `guard` must match all supplied conditions literally; `prev` is the line before insertion.
-Request `feedback:"diff"` on the modifying call for a patch. Follow `next`: revise the batch in its original coordinates, reread for read_target/read_file, stop for stop. If `committed_unverified`, verify by reading; never resend. `read_required:true` means coordinates are uncertain. Check results against the request before continuing."#;
-    rust_agent_tool::ToolSpec::new("edit", description, schema)
+    rust_agent_tool::ToolSpec::new(spec.name(), spec.description(), schema)
 }
 
 /// Never repair an explicit bad revision. Only the single literal form may
@@ -253,8 +247,8 @@ mod tests {
         );
         let spec = &tools.edit_spec;
         assert_eq!(spec.input_schema()["required"], json!(["path", "edits"]));
-        assert!(spec.description().contains("Omit `rev` only"));
-        assert!(!spec.description().contains("Read first."));
+        let sdk = EditTool::new(Workspace(tools.root.clone()), tools.session.clone()).unwrap();
+        assert_eq!(spec.description(), sdk.spec().description());
     }
 
     #[test]

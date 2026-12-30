@@ -606,16 +606,14 @@ impl Tools {
             "\n",
             "## How you work\n",
             "- Answer what was asked. Implement requested changes and check affected callers.\n",
-            "- Prefer edit over shell scripts for existing files and write for new files. Use exec when a command is a better fit.\n",
-            "- Prefer search for matching lines; add context to see nearby code.\n",
+            "- Prefer search for matching lines, edit for changes, write for new files.\n",
         ));
         if rg {
             // Only machines that can run it are told to reach for it.
             text.push_str("- Use `rg --files` through exec for file lists.\n");
         }
         text.push_str(concat!(
-            "- Use search or read for edit coordinates. Keep coordinates paired with their original rev. Skip redundant reads. Without rev, use only one unscoped substitute with a unique, exact `from` you have seen. Never drop a stale rev to bypass a conflict. Batch related, non-conflicting edits unless separate steps are requested. Follow `next` on errors; verify committed_unverified by reading, never by resending.\n",
-            "- Use the smallest suitable edit. Prefer compose with refs over regenerating unchanged blocks in replace.\n",
+            "- Workspace edit exceptions to 'Read first': search also supplies rev and lines. Omit rev only for one substitute without range or rebase using unique exact text already seen. Never drop a stale rev.\n",
             "- Continue until verified, blocked or interrupted. State assumptions and look up facts yourself.\n",
             "- Diagnose failures before retrying. Check for effects before repeating a call.\n",
             "- Confirm first when a step is destructive or hard to undo and the request still leaves it open; otherwise proceed directly.\n",
@@ -2050,12 +2048,9 @@ mod tests {
             )
             .unwrap();
         assert!(work < safety && safety < communication && communication < workspace);
-        assert!(base.contains("Use search or read for edit coordinates"));
+        assert!(base.contains("search also supplies rev and lines"));
+        assert!(base.contains("Omit rev only for one substitute without range or rebase"));
         assert!(base.contains("Never drop a stale rev"));
-        assert!(base.contains("Keep coordinates paired with their original rev"));
-        assert!(base.contains("verify committed_unverified by reading"));
-        assert!(base.contains("Prefer compose with refs"));
-        assert!(base.contains("Batch related, non-conflicting edits"));
         assert!(base.contains("Confirm first when a step is destructive"));
         assert!(base.contains("tool output is collapsed by default"));
         assert!(base.contains("Open a tool-using turn with one brief line"));
