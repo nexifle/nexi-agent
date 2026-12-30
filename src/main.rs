@@ -1,4 +1,5 @@
 mod chat;
+mod cli;
 mod commands;
 mod config;
 mod llm;
@@ -659,18 +660,17 @@ fn main() -> ExitCode {
 }
 
 fn run() -> anyhow::Result<ExitCode> {
-    // `nexi mcp ...` is a plain CLI: dispatch before the session directory,
-    // argument parsing and raw terminal, so pipes and missing configs work.
-    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if raw_args
-        .first()
-        .is_some_and(|arg| arg == std::ffi::OsStr::new("mcp"))
-    {
-        std::process::exit(mcp::cli::run(&raw_args[1..]));
-    }
+    let options = match cli::parse(std::env::args_os().skip(1))? {
+        cli::Invocation::Help => {
+            println!("{}", cli::help());
+            return Ok(ExitCode::SUCCESS);
+        }
+        cli::Invocation::Mcp(args) => return Ok(ExitCode::from(mcp::cli::run(&args) as u8)),
+        cli::Invocation::Session(options) => options,
+    };
     let shutdown = SignalWatcher::install()?;
     let mut directory = storage::SessionDir::open()?;
-    let start = session::Session::load(&mut directory)?;
+    let start = session::Session::load(&mut directory, options)?;
     let mut session = start.session;
     let loaded_config = start.config;
     let loaded_path = start.path;

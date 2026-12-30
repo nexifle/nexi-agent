@@ -94,6 +94,13 @@ pub struct Session {
 #[allow(unused_imports, reason = "re-exported for the startup tests")]
 pub(crate) use crate::view::LOCAL_NOTE;
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SessionOptions {
+    pub resume: Option<String>,
+    pub model: Option<String>,
+    pub image_paths: Vec<String>,
+}
+
 /// Outcome of [`Session::load`].
 ///
 /// A configuration that resolves to nothing is not an error: the app opens in
@@ -276,33 +283,15 @@ fn selection_values(provider: &Provider, model: &str) -> (Option<String>, Option
 }
 
 impl Session {
-    pub fn load(directory: &mut crate::storage::SessionDir) -> Result<Start> {
-        let mut args = env::args().skip(1).peekable();
-        let mut resume = None;
-        let mut model = None;
-        let mut paths = Vec::new();
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--resume" | "resume" => {
-                    resume = Some(args.next_if(|s| !s.starts_with('-')).unwrap_or_default());
-                }
-                _ if arg.starts_with("--resume=") => resume = Some(arg[9..].to_owned()),
-                "--model" => {
-                    model = Some(
-                        args.next()
-                            .context("--model requires a provider/model argument")?,
-                    )
-                }
-                "--image" => paths.push(args.next().context("--image requires a file path")?),
-                "--help" | "-h" => {
-                    println!(
-                        "nexi [--resume [ID]] [--model provider/model] [--image FILE]...\nnexi resume [ID]\nnexi mcp list|show|add|auth|login|logout|credentials|enable|disable|remove|test|--help\nResume the latest session in this directory or specify a unique ID prefix.\nManage MCP tool servers in $XDG_CONFIG_HOME/nexi-agent/mcp.toml (default: ~/.config/nexi-agent/mcp.toml).\nModels can read files anywhere with your permissions, change workspace files, and run unrestricted shell commands automatically.\nConfig: $XDG_CONFIG_HOME/nexi-agent/config.toml (default: ~/.config/nexi-agent/config.toml)"
-                    );
-                    std::process::exit(0);
-                }
-                _ => bail!("Unknown argument: {arg}"),
-            }
-        }
+    pub fn load(
+        directory: &mut crate::storage::SessionDir,
+        options: SessionOptions,
+    ) -> Result<Start> {
+        let SessionOptions {
+            resume,
+            mut model,
+            image_paths: paths,
+        } = options;
         if let Some(id) = resume {
             *directory = directory.select(&id)?;
         }
@@ -331,9 +320,8 @@ impl Session {
         Self::start_in(config, path, model, images, Some(directory))
     }
 
-    /// Pure startup: everything `Session::load` does after it has parsed the
-    /// command line, so the tests can build a session against a mock server
-    /// without touching `env::args` or the real configuration path.
+    /// Start from supplied configuration and images without reading the default
+    /// configuration path or restoring a session directory.
     pub(crate) fn start(
         config: Config,
         path: PathBuf,
@@ -430,7 +418,7 @@ impl Session {
         })
     }
 
-    /// Build a session outside `Session::load`, which parses `env::args`.
+    /// Build a session from an in-memory configuration.
     /// Used by the host when the first valid configuration lands in local mode,
     /// and by the tests that prove a reconfigure reaches the new base URL.
     #[allow(dead_code, reason = "session seam behind the live-reload tests")]

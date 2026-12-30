@@ -20,67 +20,153 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(crate) const USAGE: &str = "\
-Manage MCP (Model Context Protocol) tool servers.
+struct Verb {
+    name: &'static str,
+    forms: &'static [&'static str],
+    summary_args: &'static str,
+    summary: &'static str,
+    parse: fn(&str, &[OsString]) -> Result<Parsed, CliError>,
+}
 
-Usage:
-  nexi mcp list
-  nexi mcp show NAME
-  nexi mcp add NAME [--disabled] [--always-loaded] [--cwd DIR] [--env CHILD=SOURCE]... -- PROGRAM [ARG...]
-  nexi mcp add NAME [--disabled] [--always-loaded] --url URL [AUTH] [HEADER...]
-  nexi mcp auth NAME AUTH
-  nexi mcp login NAME [--token-stdin | --from-env VAR] [--child CHILD] [--header HEADER] [--no-browser]
-  nexi mcp logout NAME
-  nexi mcp credentials [--store auto|keyring|file] [--path PATH | --default-path]
-  nexi mcp enable NAME
-  nexi mcp disable NAME
-  nexi mcp remove NAME [--force]
-  nexi mcp test NAME
-  nexi mcp --help
+const VERBS: &[Verb] = &[
+    Verb {
+        name: "list",
+        forms: &[""],
+        summary_args: "",
+        summary: "List configured servers (never starts a server)",
+        parse: |_, args| match args {
+            [] => Ok(Parsed::List),
+            _ => Err(usage("list takes no arguments")),
+        },
+    },
+    Verb {
+        name: "show",
+        forms: &[" NAME"],
+        summary_args: " NAME",
+        summary: "Show one server's safe configuration summary",
+        parse: |verb, args| single_name(args, verb).map(Parsed::Show),
+    },
+    Verb {
+        name: "add",
+        forms: &[
+            " NAME [--disabled] [--always-loaded] [--cwd DIR]
+               [--env CHILD=SOURCE]... -- PROGRAM [ARG...]",
+            " NAME [--disabled] [--always-loaded] --url URL [AUTH] [HEADER...]",
+        ],
+        summary_args: " NAME ...",
+        summary: "Add a server. Choose exactly one transport:
+                  -- PROGRAM [ARG...] or --url URL",
+        parse: |_, args| parse_add(args),
+    },
+    Verb {
+        name: "auth",
+        forms: &[" NAME AUTH"],
+        summary_args: " NAME ...",
+        summary: "Set HTTP authentication to --bearer-env, --stored,
+                  --oauth or --none",
+        parse: |_, args| parse_auth(args),
+    },
+    Verb {
+        name: "login",
+        forms: &[" NAME [--token-stdin | --from-env VAR]
+                 [--child CHILD] [--header HEADER] [--no-browser]"],
+        summary_args: " NAME",
+        summary: "Store a credential. Type it without echo at the prompt,
+                  read one line with --token-stdin, or use --from-env VAR.
+                  OAuth prints the browser URL and waits for the callback
+                  or cancellation.",
+        parse: |_, args| parse_login(args),
+    },
+    Verb {
+        name: "logout",
+        forms: &[" NAME"],
+        summary_args: " NAME",
+        summary: "Remove stored credentials but keep the server configured",
+        parse: |verb, args| single_name(args, verb).map(Parsed::Logout),
+    },
+    Verb {
+        name: "credentials",
+        forms: &[" [--store auto|keyring|file]
+                       [--path PATH | --default-path]"],
+        summary_args: "",
+        summary: "Show or configure where stored MCP credentials are kept",
+        parse: |_, args| parse_credentials(args),
+    },
+    Verb {
+        name: "enable",
+        forms: &[" NAME"],
+        summary_args: " NAME",
+        summary: "Enable a server (repeating is a no-op)",
+        parse: |verb, args| single_name(args, verb).map(Parsed::Enable),
+    },
+    Verb {
+        name: "disable",
+        forms: &[" NAME"],
+        summary_args: " NAME",
+        summary: "Disable a server (repeating is a no-op)",
+        parse: |verb, args| single_name(args, verb).map(Parsed::Disable),
+    },
+    Verb {
+        name: "remove",
+        forms: &[" NAME [--force]"],
+        summary_args: " NAME",
+        summary: "Remove a server entry and its stored credentials",
+        parse: |_, args| parse_remove(args),
+    },
+    Verb {
+        name: "test",
+        forms: &[" NAME"],
+        summary_args: " NAME",
+        summary: "Probe discovery only; prints the sanitized target first",
+        parse: |verb, args| single_name(args, verb).map(Parsed::Test),
+    },
+];
 
+fn write_help(out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Manage MCP (Model Context Protocol) tool servers.\n\nUsage:"
+    )?;
+    for verb in VERBS {
+        for form in verb.forms {
+            writeln!(out, "  nexi mcp {}{form}", verb.name)?;
+        }
+    }
+    writeln!(out, "  nexi mcp --help\n\nCommands:")?;
+    for verb in VERBS {
+        let label = format!("{}{}", verb.name, verb.summary_args);
+        writeln!(out, "  {label:<16}{}", verb.summary)?;
+    }
+    out.write_all(
+        b"
 AUTH is one of:
   --bearer-env SOURCE [--auth-header NAME] [--auth-prefix PREFIX]
   --stored [--auth-header NAME] [--auth-prefix PREFIX]
   --oauth [--client-id ID] [--client-secret-env ENV] [--scope SCOPE]...
           [--callback-port PORT] [--login-timeout SECS]
-  --none                (default for add)
+  --none  (default for add)
 
-HEADER is any repeatable combination of (http only):
+HEADER options (HTTP only, repeatable in any combination):
   --header NAME=VALUE
   --header-env NAME=ENV_VAR
   --header-stored NAME
 
-Configuration: $XDG_CONFIG_HOME/nexi-agent/mcp.toml
-(default: ~/.config/nexi-agent/mcp.toml).
-
-Commands:
-  list            List configured servers (never starts a server)
-  show NAME       Show one server's safe configuration summary
-  add NAME ...    Add a server; requires exactly one of -- PROGRAM [ARG...] or --url URL
-  auth NAME ...   Set HTTP authentication to --bearer-env, --stored, --oauth or --none
-  login NAME      Store a credential: prompts without echo on a terminal (or reads
-                  one line with --token-stdin, or from --from-env VAR); OAuth prints
-                  the browser URL and waits for the callback until cancelled
-  logout NAME     Remove stored credentials for a server (the entry stays configured)
-  credentials     Show or configure where stored MCP credentials are kept
-  enable NAME     Enable a server (repeating is a no-op)
-  disable NAME    Disable a server (repeating is a no-op)
-  remove NAME     Remove a server entry and its stored credentials
-  test NAME       Probe discovery only; prints the sanitized target first
-
 Options:
-  --cwd DIR                 Working directory for the server (stdio only; absolute or ~/...)
+  --cwd DIR                 Server working directory (stdio only; absolute
+                            path or ~/...)
   --env CHILD=SOURCE        Bind child variable to a parent variable or @stored
                             (stdio, repeatable; @stored is filled by login)
   --url URL                 Streamable HTTP endpoint
-  --bearer-env SOURCE       Parent variable holding the auth credential (http only)
-  --stored                  Store the auth credential in the credential store (http)
+  --bearer-env SOURCE       Parent variable holding the HTTP auth credential
+  --stored                  Keep the HTTP credential in the credential store
   --auth-header NAME        Custom header name for --bearer-env or --stored
   --auth-prefix PREFIX      Custom header prefix for --bearer-env or --stored
-  --header NAME=VALUE       Extra literal HTTP header (repeatable, http only)
-  --header-env NAME=VAR     Extra HTTP header read from an environment variable (repeatable)
-  --header-stored NAME      Extra HTTP header stored via login (repeatable, http only)
-  --oauth                   Sign in with OAuth (http only)
+  --header NAME=VALUE       Literal HTTP header (repeatable, HTTP only)
+  --header-env NAME=VAR     Read an HTTP header from an environment variable
+                            (repeatable)
+  --header-stored NAME      Store an HTTP header via login (repeatable,
+                            HTTP only)
+  --oauth                   Sign in with OAuth (HTTP only)
   --client-id ID            OAuth client id; omit for dynamic registration
   --client-secret-env ENV   Parent variable holding the OAuth client secret
   --scope SCOPE             OAuth scope to request (repeatable)
@@ -88,20 +174,28 @@ Options:
   --login-timeout SECS      OAuth login timeout in seconds (30-600)
   --none                    Anonymous HTTP access
   --disabled                Add the server disabled
-  --always-loaded           Advertise this server's schemas directly (up to 64 KiB budget)
+  --always-loaded           Advertise server schemas directly (up to 64 KiB)
   --token-stdin             Read a stored secret as one line from standard input
   --from-env VAR            Read a stored secret from environment variable VAR
-  --child CHILD             Stdio child variable to store (needed with several @stored bindings)
+  --child CHILD             Stdio child variable to store (required with
+                            multiple @stored bindings)
   --header HEADER           HTTP @stored header to store during login
-  --no-browser              Do not launch a browser automatically during OAuth login
+  --no-browser              Do not open a browser during OAuth login
   --store MODE              Credential store mode: auto, keyring or file
   --path PATH               Custom credential file path (absolute or ~/...)
   --default-path            Reset credential file path to the default location
-  --force                   Remove an entry even when the credential store is unavailable
+  --force                   Remove an entry even when the credential store
+                            is unavailable
   --                        End option parsing; everything after is literal argv
 
-Exit status: 0 success, 2 usage error, 1 other failure.
-";
+Configuration:
+  $XDG_CONFIG_HOME/nexi-agent/mcp.toml
+  Default: ~/.config/nexi-agent/mcp.toml
+
+Exit status: 0 success, 1 other failure, 2 usage error.
+",
+    )
+}
 
 const MAX_ECHO_CHARS: usize = 48;
 
@@ -764,27 +858,17 @@ fn parse(args: &[OsString]) -> Result<Parsed, CliError> {
         return Err(usage("missing command; see nexi mcp --help"));
     };
     let command = utf8(command, "command")?;
-    match command {
-        "--help" | "-h" => match rest {
+    if matches!(command, "--help" | "-h") {
+        return match rest {
             [] => Ok(Parsed::Help),
             _ => Err(usage("--help takes no arguments")),
-        },
-        "list" => match rest {
-            [] => Ok(Parsed::List),
-            _ => Err(usage("list takes no arguments")),
-        },
-        "show" => Ok(Parsed::Show(single_name(rest, "show")?)),
-        "add" => parse_add(rest),
-        "auth" => parse_auth(rest),
-        "login" => parse_login(rest),
-        "logout" => Ok(Parsed::Logout(single_name(rest, "logout")?)),
-        "credentials" => parse_credentials(rest),
-        "enable" => Ok(Parsed::Enable(single_name(rest, "enable")?)),
-        "disable" => Ok(Parsed::Disable(single_name(rest, "disable")?)),
-        "remove" => parse_remove(rest),
-        "test" => Ok(Parsed::Test(single_name(rest, "test")?)),
-        other => Err(usage(format!("unknown command: {}", display(other)))),
+        };
     }
+    let verb = VERBS
+        .iter()
+        .find(|verb| verb.name == command)
+        .ok_or_else(|| usage(format!("unknown command: {}", display(command))))?;
+    (verb.parse)(verb.name, rest)
 }
 
 /// Process environment seen by the CLI. Injected in tests so paths and
@@ -1224,7 +1308,7 @@ fn dispatch(
 ) -> Result<(), CliError> {
     match parsed {
         Parsed::Help => {
-            out.write_all(USAGE.as_bytes()).map_err(io_failure)?;
+            write_help(out).map_err(io_failure)?;
             Ok(())
         }
         Parsed::List => {
@@ -2440,6 +2524,34 @@ mod tests {
         let (code, _, stderr) = run_cmd(&["list"], &env, &FakeProbe::default());
         assert_eq!(code, 1);
         assert!(stderr.contains("home directory"));
+    }
+
+    #[test]
+    fn help_lists_each_registered_usage_form_and_one_summary_per_verb() {
+        let mut output = Vec::new();
+        write_help(&mut output).unwrap();
+        let help = String::from_utf8(output).unwrap();
+        let (usage, commands) = help.split_once("\nCommands:\n").unwrap();
+        let commands = commands.split_once("\n\n").unwrap().0;
+        for verb in VERBS {
+            let forms = usage
+                .lines()
+                .filter_map(|line| line.strip_prefix("  nexi mcp "));
+            assert_eq!(
+                forms
+                    .filter(|form| form.split_whitespace().next() == Some(verb.name))
+                    .count(),
+                verb.forms.len()
+            );
+            let prefix = format!("  {} ", verb.name);
+            assert_eq!(
+                commands
+                    .lines()
+                    .filter(|line| line.starts_with(&prefix))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]
