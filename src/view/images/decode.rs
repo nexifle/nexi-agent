@@ -40,6 +40,12 @@ pub(crate) fn resolve_local_image_path(dest: &str, root: &Path) -> Option<PathBu
         }
         return url.to_file_path().ok();
     }
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = Path::new(dest).components().next() {
+        return (matches!(prefix.kind(), std::path::Prefix::Disk(_))
+            && Path::new(dest).is_absolute())
+        .then(|| PathBuf::from(dest));
+    }
     // Reject remote or non-file URI schemes such as http:, https:, data:, mailto:.
     if let Ok(url) = reqwest::Url::parse(dest)
         && url.scheme() != "file"
@@ -982,14 +988,12 @@ mod tests {
             resolve_local_image_path("/tmp/demo.png", root),
             Some(PathBuf::from("/tmp/demo.png"))
         );
-        assert_eq!(
-            resolve_local_image_path("file:///tmp/demo.png", root),
-            Some(PathBuf::from("/tmp/demo.png"))
-        );
-        assert_eq!(
-            resolve_local_image_path("file://localhost/tmp/demo.png", root),
-            Some(PathBuf::from("/tmp/demo.png"))
-        );
+        let local = std::env::temp_dir().join("demo.png");
+        let url = reqwest::Url::from_file_path(&local).unwrap();
+        let localhost = url.as_str().replacen("file:///", "file://localhost/", 1);
+        for dest in [local.to_str().unwrap(), url.as_str(), &localhost] {
+            assert_eq!(resolve_local_image_path(dest, root).as_ref(), Some(&local));
+        }
         assert!(resolve_local_image_path("file://remote.example/a.png", root).is_none());
         assert!(resolve_local_image_path("https://example.org/a.png", root).is_none());
         assert!(resolve_local_image_path("http://example.org/a.png", root).is_none());

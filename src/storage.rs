@@ -1,22 +1,26 @@
 #[path = "storage/cli.rs"]
 pub(crate) mod cli;
+#[cfg(target_os = "macos")]
+#[path = "storage/macos_clipboard.rs"]
+mod macos_clipboard;
 #[path = "storage/migrate.rs"]
 pub(crate) mod migrate;
 #[path = "storage/record.rs"]
 pub mod record;
 #[path = "storage/recovery.rs"]
 pub(crate) mod recovery;
+use crate::platform::NoFollow;
+use crate::platform::PrivateMode;
 use anyhow::{Context, Result, ensure};
-use arboard::{Clipboard, ImageData};
+#[cfg(not(target_os = "macos"))]
+use arboard::Clipboard;
+use arboard::ImageData;
 use chrono::{Local, NaiveDate};
+
 use std::{
     env,
     fs::{self, DirBuilder, OpenOptions},
     io::BufWriter,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, OpenOptionsExt},
-    },
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -108,10 +112,10 @@ impl SessionDir {
             }
             DirBuilder::new()
                 .recursive(true)
-                .mode(0o700)
+                .private_mode(0o700)
                 .create(parent)?;
             DirBuilder::new()
-                .mode(0o700)
+                .private_mode(0o700)
                 .create(&self.path)
                 .with_context(|| format!("Failed to create session at {}", self.path.display()))?;
             for dir in &syncs {
@@ -129,20 +133,58 @@ impl SessionDir {
     }
 
     pub fn paste(&mut self) -> Result<Paste> {
-        let mut clipboard = Clipboard::new().context("Desktop clipboard unavailable")?;
-        match clipboard.get_image() {
-            Ok(image) => self
-                .save_image(image)
-                .context("Failed to save clipboard image"),
-            Err(_) => Ok(Paste::Text(
-                clipboard
-                    .get_text()
-                    .context("The clipboard contains no image or text")?,
-            )),
+        #[cfg(target_os = "macos")]
+        {
+            match macos_clipboard::read()? {
+                macos_clipboard::ClipboardPayload::Png(bytes) => self
+                    .save_png_bytes(&bytes)
+                    .context("Failed to save clipboard image"),
+                macos_clipboard::ClipboardPayload::Rgba(image) => self
+                    .save_image(image)
+                    .context("Failed to save clipboard image"),
+                macos_clipboard::ClipboardPayload::Text(text) => Ok(Paste::Text(text)),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut clipboard = Clipboard::new().context("Desktop clipboard unavailable")?;
+            match clipboard.get_image() {
+                Ok(image) => self
+                    .save_image(image)
+                    .context("Failed to save clipboard image"),
+                Err(_) => Ok(Paste::Text(
+                    clipboard
+                        .get_text()
+                        .context("The clipboard contains no image or text")?,
+                )),
+            }
         }
     }
 
     fn save_image(&mut self, image: ImageData<'_>) -> Result<Paste> {
+        self.write_image_file(|buffered| {
+            let mut encoder =
+                png::Encoder::new(buffered, image.width.try_into()?, image.height.try_into()?);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(&image.bytes)?;
+            writer.finish()?;
+            Ok(())
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn save_png_bytes(&mut self, bytes: &[u8]) -> Result<Paste> {
+        use std::io::Write;
+        self.write_image_file(|buffered| Ok(buffered.write_all(bytes)?))
+    }
+
+    fn write_image_file(
+        &mut self,
+        write: impl FnOnce(&mut BufWriter<&fs::File>) -> Result<()>,
+    ) -> Result<Paste> {
         use std::io::Write;
         let number = self
             .images
@@ -152,23 +194,11 @@ impl SessionDir {
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
-            .mode(0o600)
+            .private_mode(0o600)
             .open(&path)?;
         let result = (|| -> Result<()> {
             let mut buffered = BufWriter::new(&file);
-            {
-                let mut encoder = png::Encoder::new(
-                    &mut buffered,
-                    image.width.try_into()?,
-                    image.height.try_into()?,
-                );
-                encoder.set_color(png::ColorType::Rgba);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder.set_compression(png::Compression::Fast);
-                let mut writer = encoder.write_header()?;
-                writer.write_image_data(&image.bytes)?;
-                writer.finish()?;
-            }
+            write(&mut buffered)?;
             buffered.flush()?;
             note_sync()?;
             file.sync_all()?;
@@ -257,7 +287,7 @@ pub fn project_key(cwd: &Path) -> String {
         .map(|n| clean_component(&n.to_string_lossy()))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "project".to_owned());
-    let digest = ring::digest::digest(&ring::digest::SHA256, path.as_os_str().as_bytes());
+    let digest = ring::digest::digest(&ring::digest::SHA256, path.as_os_str().as_encoded_bytes());
     let hash: String = digest
         .as_ref()
         .iter()
@@ -320,22 +350,27 @@ impl Summary {
 /// an uncommitted suffix, which readers ignore and the next writer removes.
 pub fn append_journal(path: &Path, committed: u64, data: &[u8]) -> Result<u64> {
     use std::io::Write;
-    use std::os::unix::fs::MetadataExt;
     if data.is_empty() {
         return Ok(committed);
     }
     let mut file = OpenOptions::new()
         .create(committed == 0)
-        .append(true)
-        .mode(0o600)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .append(cfg!(unix))
+        .write(true)
+        .private_mode(0o600)
+        .no_follow()
         .open(path)?;
     let meta = file.metadata()?;
-    ensure!(meta.is_file() && meta.nlink() == 1, "Invalid journal file");
+    ensure!(
+        meta.is_file() && single!(meta, file),
+        "Invalid journal file"
+    );
     ensure!(meta.len() >= committed, "Incomplete journal");
     if meta.len() > committed {
         file.set_len(committed)?;
     }
+    #[cfg(windows)]
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(committed))?;
     file.write_all(data)?;
     note_sync()?;
     file.sync_data()?;
@@ -396,6 +431,11 @@ fn stage_write(
 /// in a power loss until the directory itself is synced.
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     note_sync()?;
+    #[cfg(windows)]
+    {
+        dir.metadata()?;
+    }
+    #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
@@ -550,7 +590,7 @@ impl SessionDir {
     fn resolve(&self, selector: &str, recover: bool) -> Result<Summary> {
         let latest = matches!(selector, "" | "last");
         let folder = selector
-            .contains('/')
+            .contains(std::path::is_separator)
             .then(|| fs::canonicalize(selector).context("Cannot resolve session folder"))
             .transpose()?;
         let mut matches = self.summaries(recover)?.into_iter().filter(|info| {
@@ -599,10 +639,19 @@ impl SessionDir {
     }
 
     fn acquire_lock(path: &Path) -> Result<SessionLock> {
+        ensure!(
+            path.symlink_metadata()?.is_dir(),
+            "Invalid session directory"
+        );
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(unix)]
         let lock = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
             .open(path)?;
+        #[cfg(windows)]
+        let lock = crate::platform::directory_lock(path)?;
         lock.try_lock()
             .context("Session is already open or cannot be locked")?;
         Ok(SessionLock(lock))
@@ -637,17 +686,34 @@ impl SessionDir {
 
     /// Roll back only a sibling whose directory we actually created and locked.
     pub(crate) fn discard_created(&self) {
-        use std::os::unix::fs::MetadataExt;
         if let Some(lock) = self.lock.lock().unwrap().as_ref()
-            && let Ok(owned) = lock.0.metadata()
-            && let Ok(current) = self.path.symlink_metadata()
-            && (owned.dev(), owned.ino()) == (current.dev(), current.ino())
+            && lock.matches(&self.path).unwrap_or(false)
         {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
 }
 
+impl SessionLock {
+    fn matches(&self, path: &Path) -> std::io::Result<bool> {
+        let current = path.symlink_metadata()?;
+        if !current.is_dir() {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let owned = self.0.metadata()?;
+            Ok((owned.dev(), owned.ino()) == (current.dev(), current.ino()))
+        }
+        #[cfg(windows)]
+        {
+            // Windows uses a separate lock file keyed by directory identity.
+            let lock = crate::platform::directory_lock(path)?;
+            Ok(crate::windows::identity(&self.0)? == crate::windows::identity(&lock)?)
+        }
+    }
+}
 pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut data = Vec::new();
@@ -656,10 +722,7 @@ pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn open_regular(path: &Path) -> Result<fs::File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let file = OpenOptions::new().read(true).no_follow().open(path)?;
     ensure!(file.metadata()?.is_file(), "Invalid session file");
     Ok(file)
 }
@@ -667,6 +730,9 @@ pub(crate) fn open_regular(path: &Path) -> Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::windows::symlink;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
@@ -745,6 +811,7 @@ mod tests {
             };
             assert_eq!(number, usize::from(i));
             assert_eq!(path, session.path.join(format!("image-{i}.png")));
+            #[cfg(unix)]
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
             let data = fs::read(&path).unwrap();
             let mut reader = png::Decoder::new(std::io::Cursor::new(data))
@@ -778,6 +845,7 @@ mod tests {
             json["cwd"],
             serde_json::json!(fs::canonicalize(&project).unwrap())
         );
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&marker).unwrap().permissions().mode() & 0o077,
             0
@@ -905,11 +973,15 @@ mod tests {
             let moved = root.join(project_key(&project_cwd)).join(date).join(id);
             assert!(moved.is_dir());
             let transcript = fs::read_to_string(moved.join("chat.jsonl")).unwrap();
-            assert!(
-                transcript.contains(&format!("{}/image-1.png", moved.display())),
-                "{transcript}"
+            let row: serde_json::Value =
+                serde_json::from_str(transcript.lines().nth(2).unwrap()).unwrap();
+            assert_eq!(
+                row[1][0]["body"]["Image"],
+                format!("{}/image-1.png", moved.display())
             );
-            assert!(!transcript.contains(&format!("{}/image-", legacy.display())));
+            assert!(!transcript.contains(
+                &serde_json::to_string(&format!("{}/image-1.png", legacy.display())).unwrap()
+            ));
             if metadata {
                 let json: serde_json::Value =
                     serde_json::from_slice(&fs::read(moved.join("metadata.json")).unwrap())
@@ -926,7 +998,8 @@ mod tests {
         let moved_marker =
             fs::read_to_string(root.join(project_key(&project_cwd)).join("project.json")).unwrap();
         let cwd = fs::canonicalize(&project_cwd).unwrap();
-        assert!(moved_marker.contains(&cwd.display().to_string()));
+        let marker: serde_json::Value = serde_json::from_str(&moved_marker).unwrap();
+        assert_eq!(marker["cwd"], serde_json::json!(cwd));
         let listed = SessionDir::pending_for(
             &root,
             &project_cwd,

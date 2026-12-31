@@ -3320,6 +3320,7 @@ fn depth_exceeds(value: &Value, limit: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::private_temp as tempfile;
     use crate::mcp::protocol::{
         BoxFuture, ProtocolMode, RpcNotification, RpcPayload, RpcResponse, TransportKind,
         WireNotification, WireRequest,
@@ -3479,8 +3480,27 @@ mod tests {
         })
     }
 
+    #[cfg(windows)]
+    fn true_program() -> String {
+        // The fake transport reviews a real executable but never launches it.
+        std::env::current_exe()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[cfg(unix)]
+    fn true_program() -> &'static str {
+        if std::path::Path::new("/bin/true").is_file() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        }
+    }
+
     fn stdio_server() -> Server {
-        Server::new_stdio("/bin/true", Vec::new(), BTreeMap::new(), true)
+        Server::new_stdio(true_program(), Vec::new(), BTreeMap::new(), true)
     }
 
     fn manager(path: &std::path::Path, peer: &Arc<Peer>, env: Lookup) -> Handle {
@@ -3562,7 +3582,7 @@ mod tests {
         store
             .add(
                 "local",
-                Server::new_stdio("/bin/true", Vec::new(), BTreeMap::new(), false),
+                Server::new_stdio(true_program(), Vec::new(), BTreeMap::new(), false),
             )
             .unwrap();
         let http = crate::mcp::store::Http::new(
@@ -4330,7 +4350,7 @@ mod tests {
         let env = [("APP_KEY".to_owned(), "@stored".to_owned())]
             .into_iter()
             .collect();
-        Server::new_stdio("/bin/true", Vec::new(), env, true)
+        Server::new_stdio(true_program(), Vec::new(), env, true)
     }
 
     fn wait_failed(handle: &Handle, name: &str) -> String {
@@ -4713,8 +4733,10 @@ mod tests {
         assert!(source.extra_headers().is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn stdio_auto_respawns_once_with_legacy_initialize_on_pre_frame_eof() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let count_file = dir.path().join("spawns");
@@ -4745,6 +4767,7 @@ done
             count_file.display()
         );
         std::fs::write(&script_path, body).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let server = Server::with_enabled(
@@ -4771,6 +4794,7 @@ done
             fail_count.display()
         );
         std::fs::write(&fail_script, fail_body).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let fail_server = Server::with_enabled(
             crate::mcp::store::Transport::Stdio(crate::mcp::store::Stdio {

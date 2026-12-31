@@ -277,7 +277,7 @@ mod tests {
             assert_eq!(fs::read_to_string(&file).unwrap(), original);
         }
         let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&file, &link).unwrap();
+        crate::platform::symlink(&file, &link).unwrap();
         assert!(
             tools
                 .call(
@@ -424,7 +424,7 @@ mod tests {
             &FileVersion::new(&version.canonical_path, "different"),
             false,
         );
-        std::os::unix::fs::symlink("note", dir.path().join("alias")).unwrap();
+        crate::platform::symlink("note", dir.path().join("alias")).unwrap();
         for forbidden in ["alias", "nested/../note"] {
             assert!(matches!(
                 futures_executor::block_on(host.lookup(forbidden)),

@@ -1092,7 +1092,7 @@ mod tests {
                 .tree
                 .sources
                 .iter()
-                .any(|source| source.path.ends_with("info/exclude"))
+                .any(|source| Path::new(&source.path).ends_with("info/exclude"))
         );
     }
 

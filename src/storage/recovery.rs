@@ -6,12 +6,13 @@
 //! snapshot ahead of the journal. Callers scan complete lines, validate every
 //! record against the session state, and only then repair the snapshot.
 
+use crate::platform::NoFollow;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
+
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -26,9 +27,7 @@ impl Journal {
     pub(crate) fn open(path: &Path, committed: u64) -> Result<Self> {
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            )
+            .no_follow()
             .open(path)?;
         let meta = file.metadata()?;
         ensure!(meta.is_file(), "Invalid journal file");

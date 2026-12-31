@@ -1565,7 +1565,7 @@ mod tests {
                         prompt
                             .as_str()
                             .unwrap()
-                            .contains(dir.path().canonicalize().unwrap().to_str().unwrap())
+                            .contains(&json!(dir.path().canonicalize().unwrap()).to_string())
                     );
                     assert_eq!(body["tool_choice"], "auto");
                     assert_eq!(body["stream"] == true, stream);

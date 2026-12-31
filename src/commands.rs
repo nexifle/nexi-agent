@@ -3,22 +3,25 @@
 #[path = "commands/log.rs"]
 pub(crate) mod log;
 
+use crate::platform::PrivateMode;
 use crate::storage::{SessionDir, atomic_write};
 use anyhow::{Context, Result, ensure};
 use log::{CommandLog, InlineRead, LogPage, LogRead, LogSearch};
+#[cfg(unix)]
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_setfl},
     process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, setsid, waitid},
 };
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::{
     collections::{BTreeMap, HashSet},
     fmt, fs,
     io::{self, PipeReader, Read},
-    os::unix::{fs::DirBuilderExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ExitStatus, Stdio},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -186,7 +189,7 @@ impl State {
         if let Some(session) = &self.directory {
             let path = session.writable_path()?.join("commands");
             if !path.try_exists()? {
-                fs::DirBuilder::new().mode(0o700).create(&path)?;
+                fs::DirBuilder::new().private_mode(0o700).create(&path)?;
             }
             ensure!(
                 path.symlink_metadata()?.is_dir(),
@@ -664,6 +667,8 @@ impl Registry {
 /// A combined stdout/stderr pipe preserves the ordering of writes without
 /// buffering an unbounded channel. Never wait for EOF from an escaped writer.
 struct Process {
+    #[cfg(windows)]
+    job: crate::windows::Job,
     child: Child,
     pipe: PipeReader,
     eof: bool,
@@ -673,11 +678,15 @@ struct Process {
 impl Process {
     fn spawn(command: &str, cwd: &Path) -> io::Result<Self> {
         let (pipe, writer) = io::pipe()?;
+        #[cfg(unix)]
         fcntl_setfl(&pipe, OFlags::NONBLOCK)?;
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(command)
-            .current_dir(cwd)
+        #[cfg(unix)]
+        let mut cmd = std::process::Command::new("/bin/sh");
+        #[cfg(windows)]
+        let mut cmd = crate::windows::shell(command);
+        #[cfg(unix)]
+        cmd.arg("-c").arg(command);
+        cmd.current_dir(cwd)
             .env_clear()
             .envs(
                 ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]
@@ -691,12 +700,20 @@ impl Process {
         // no parent state; it starts a new session/process group (pgid == pid)
         // and detaches the child from the host's controlling terminal (/dev/tty)
         // so interactive subshells cannot steal the TTY and trigger SIGTTIN.
+        #[cfg(unix)]
         unsafe {
             cmd.pre_exec(|| setsid().map(|_| ()).map_err(io::Error::from));
         }
+        #[cfg(unix)]
         let child = cmd.spawn()?;
+        #[cfg(windows)]
+        let mut child = cmd.spawn()?;
+        #[cfg(windows)]
+        let job = crate::windows::Job::attach(&mut child)?;
         Ok(Self {
             child,
+            #[cfg(windows)]
+            job,
             pipe,
             reaped: false,
             eof: false,
@@ -706,17 +723,33 @@ impl Process {
     fn exited(&self) -> io::Result<bool> {
         // Keep the leader waitable until its process group has been signalled.
         // With try_wait the PID could already have been reused at that point.
+        #[cfg(unix)]
         let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-        Ok(waitid(WaitId::Pid(Pid::from_child(&self.child)), flags)?.is_some())
+        #[cfg(unix)]
+        {
+            Ok(waitid(WaitId::Pid(Pid::from_child(&self.child)), flags)?.is_some())
+        }
+        #[cfg(windows)]
+        {
+            crate::windows::exited(&self.child)
+        }
     }
 
     fn reap(&mut self) -> io::Result<ExitStatus> {
+        #[cfg(unix)]
         let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
+        #[cfg(windows)]
+        self.job.kill();
         let status = self.child.wait()?;
         self.reaped = true;
         Ok(status)
     }
 
+    #[cfg(windows)]
+    fn wait_for_output(&self, delay: Duration) {
+        std::thread::sleep(delay)
+    }
+    #[cfg(unix)]
     fn wait_for_output(&self, delay: Duration) {
         // Do not throttle a producer to one pipeful per cancellation interval.
         // A command may also close its output long before exiting; polling a
@@ -738,6 +771,10 @@ impl Process {
         let mut progress = false;
         // Recheck cancellation and deadlines even with a continuously full pipe.
         for _ in 0..32 {
+            #[cfg(windows)]
+            if !crate::windows::pipe_ready(&self.pipe)? {
+                return Ok(false);
+            }
             match self.pipe.read(&mut buf) {
                 Ok(0) => {
                     self.eof = true;
@@ -1125,14 +1162,30 @@ mod tests {
         registry.shutdown();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn spawned_command_runs_in_its_own_job() {
+        let mut process =
+            super::Process::spawn("sleep 30", &std::env::current_dir().unwrap()).unwrap();
+        assert!(process.job.contains(&process.child));
+        process.job.kill();
+        assert!(!process.child.wait().unwrap().success());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn spawned_command_is_session_leader_without_controlling_tty() {
         let registry = Registry::default();
         let cwd = std::env::current_dir().unwrap();
+        let command = if cfg!(target_os = "macos") {
+            "python3 -c 'import os, sys; p = int(sys.argv[1]); print(os.getsid(p), os.getpgid(p), p)' $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi"
+        } else {
+            "ps -o sid=,pgid=,pid= -p $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi"
+        };
         let info = registry
             .run(
                 ROOT,
-                "ps -o sid=,pgid=,pid= -p $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi",
+                command,
                 &cwd,
                 false,
                 None,

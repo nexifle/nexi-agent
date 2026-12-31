@@ -95,7 +95,7 @@ fn read_checked(path: &Path, meta: &fs::Metadata, max_bytes: usize) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{Outcome, read_absolute, read_at, read_user_absolute};
+    use super::{Outcome, read_absolute, read_at};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -170,7 +170,7 @@ mod tests {
                 Outcome::Unavailable(reason) => assert_eq!(reason, "not_regular_file"),
                 _ => panic!("expected the symlink to be refused"),
             }
-            match read_user_absolute(&tmp.path().join("link"), 16) {
+            match super::read_user_absolute(&tmp.path().join("link"), 16) {
                 Outcome::Content(bytes) => assert_eq!(bytes, b"abc"),
                 _ => panic!("expected the user read to follow the link"),
             }

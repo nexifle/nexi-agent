@@ -50,7 +50,9 @@ pub fn discover(start: &Path) -> Result<Option<Layout>, DiscoverError> {
                 String::new()
             } else {
                 match normalized.strip_prefix(&found.worktree_root) {
-                    Ok(relative) => relative.to_string_lossy().into_owned(),
+                    Ok(relative) => relative
+                        .to_string_lossy()
+                        .replace(std::path::MAIN_SEPARATOR, "/"),
                     Err(_) => String::new(),
                 }
             };

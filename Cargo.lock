@@ -1032,6 +1032,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "base64 0.22.1",
+ "bitflags",
  "bytes",
  "chrono",
  "futures-executor",
@@ -1040,6 +1041,9 @@ dependencies = [
  "image",
  "libc",
  "nexi_file_index",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "png",
  "pulldown-cmark",
  "regex",
@@ -1058,6 +1062,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

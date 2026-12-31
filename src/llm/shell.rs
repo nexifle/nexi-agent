@@ -412,7 +412,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let tools = Tools::new(root.path()).unwrap();
         fs::create_dir(root.path().join("dir")).unwrap();
-        std::os::unix::fs::symlink("dir", root.path().join("link")).unwrap();
+        crate::platform::symlink("dir", root.path().join("link")).unwrap();
         for args in [
             json!({"command":" "}),
             json!({"command":"true", "timeout_ms":-1}),
@@ -493,11 +493,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert!(
-            output
-                .content()
-                .contains(&page.paths[0].to_string_lossy().to_string())
-        );
+        assert!(output.content().contains(&json!(page.paths[0]).to_string()));
 
         // Every offset the result names pages the output exactly.
         let page = |args: Value| tools.call("2", "command_output", &args.to_string());
@@ -660,8 +656,17 @@ mod tests {
         assert!(page.is_error(), "{}", page.content());
         let page = tools.call("3", "command_output", &json!({"command_id":id}).to_string());
         assert!(!page.is_error(), "{}", page.content());
+        let body = page
+            .content()
+            .split_once('\n')
+            .unwrap()
+            .1
+            .rsplit_once("\n[Output truncated.")
+            .unwrap()
+            .0;
+        assert!(body.len() <= limit, "{}", body.len());
         assert!(
-            page.content().len() <= limit + 512,
+            page.content().len() <= limit + 1024,
             "{}",
             page.content().len()
         );

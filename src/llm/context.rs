@@ -1,6 +1,8 @@
 //! Per-agent reversible projection. Each tool observation has an event ID.
 //! The original provider envelope is preserved for complete batches.
 use super::{Llm, Message, Tools};
+use crate::platform::NoFollow;
+use crate::platform::PrivateMode;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -635,7 +637,10 @@ impl ArchiveStore {
                         .as_deref()
                         .context("Missing session directory")?;
                     let mut raw = vec![0u8; *line_len];
+                    #[cfg(unix)]
                     std::os::unix::fs::FileExt::read_exact_at(file, &mut raw, *line_offset)?;
+                    #[cfg(windows)]
+                    crate::windows::read_exact_at(file, &mut raw, *line_offset)?;
                     let turn: Vec<SavedEvent> = crate::storage::record::decode(dir, &raw)?;
                     *cache = Some((*line_offset, turn));
                 }
@@ -865,16 +870,14 @@ impl Engine {
     // boundaries so recall references remain stable across process restarts.
     pub(crate) fn attach(&mut self, path: &std::path::Path) -> Result<u64> {
         use std::io::{BufRead, BufReader};
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
         self.journal = Some(path.to_owned());
         // Recovery can truncate a torn trailing line, so the journal inode must
         // never be reached through a link. O_NONBLOCK avoids blocking on a FIFO.
         let file = match File::options()
             .read(true)
             .write(true)
-            .custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            )
+            .no_follow()
             .open(path)
         {
             Ok(file) => file,
@@ -886,7 +889,7 @@ impl Engine {
         };
         let meta = file.metadata()?;
         ensure!(
-            meta.is_file() && meta.nlink() == 1,
+            meta.is_file() && single!(meta, file),
             "Invalid context journal file"
         );
         self.archive.set_journal(path);
@@ -1088,22 +1091,23 @@ impl Engine {
         let Some(path) = &self.journal else {
             return Ok(0);
         };
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
         // Direct nofollow/nonblock open plus fstat avoids a path-based race.
         let mut file = File::options()
-            .append(true)
+            .append(cfg!(unix))
+            .write(true)
             .create(true)
-            .mode(0o600)
-            .custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            )
+            .private_mode(0o600)
+            .no_follow()
             .open(path)?;
         let meta = file.metadata()?;
         ensure!(
-            meta.is_file() && meta.nlink() == 1,
+            meta.is_file() && single!(meta, file),
             "Invalid context journal file"
         );
         let start = meta.len();
+        #[cfg(windows)]
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0))?;
         let result = file
             .write_all(line)
             .and_then(|()| file.sync_data())
@@ -3202,7 +3206,7 @@ mod tests {
         let real = dir.path().join("real.jsonl");
         std::fs::rename(&path, &real).unwrap();
         let before = std::fs::read(&real).unwrap();
-        std::os::unix::fs::symlink(&real, &path).unwrap();
+        crate::platform::symlink(&real, &path).unwrap();
         assert!(Engine::new().unwrap().attach(&path).is_err());
         engine
             .ingest(&Message::Assistant("third".into()), &[])

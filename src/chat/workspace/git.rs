@@ -1,8 +1,11 @@
+use crate::platform::NoFollow;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -40,12 +43,26 @@ pub(crate) struct FileStamp {
 
 impl FileStamp {
     fn new(metadata: &Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            size: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        #[cfg(unix)]
+        {
+            Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                size: metadata.len(),
+                modified: (metadata.mtime(), metadata.mtime_nsec()),
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            Self {
+                device: 0,
+                inode: metadata.creation_time(),
+                size: metadata.len(),
+                modified: (metadata.last_write_time() as i64, 0),
+                changed: (metadata.file_attributes().into(), 0),
+            }
         }
     }
 }
@@ -110,10 +127,13 @@ pub(super) fn project(dir: &Path) -> String {
 }
 
 fn validated_path(bytes: &[u8]) -> Option<OsString> {
+    #[cfg(unix)]
     let path = Path::new(OsStr::from_bytes(bytes));
+    #[cfg(windows)]
+    let path = Path::new(std::str::from_utf8(bytes).ok()?);
     path.components()
         .all(|part| matches!(part, std::path::Component::Normal(_)))
-        .then(|| OsString::from_vec(bytes.to_vec()))
+        .then(|| path.as_os_str().to_owned())
 }
 
 fn working_tree_status(output: &[u8]) -> Vec<ChangedFile> {
@@ -191,22 +211,17 @@ fn tracked_diff(root: &Path, base: &str) -> Command {
 }
 
 fn untracked_contents(root: &Path, path: &OsStr) -> io::Result<Option<Vec<u8>>> {
-    use std::os::unix::fs::OpenOptionsExt;
     let path = root.join(path);
     let kind = path.symlink_metadata()?.file_type();
     if kind.is_symlink() {
-        return Ok(Some(path.read_link()?.into_os_string().into_vec()));
+        return Ok(Some(
+            path.read_link()?.into_os_string().into_encoded_bytes(),
+        ));
     }
     if !kind.is_file() {
         return Ok(None);
     }
-    let file = File::options()
-        .read(true)
-        .custom_flags(
-            rustix::fs::OFlags::NOFOLLOW.bits().cast_signed()
-                | rustix::fs::OFlags::NONBLOCK.bits().cast_signed(),
-        )
-        .open(path)?;
+    let file = File::options().read(true).no_follow().open(path)?;
     if !file.metadata()?.is_file() {
         return Ok(None);
     }
@@ -227,7 +242,10 @@ pub(super) fn snapshot(dir: &Path, refresh: Refresh, cache: &mut UntrackedStats)
             error: false,
         };
     };
+    #[cfg(unix)]
     let root = PathBuf::from(OsString::from_vec(line(&root).to_vec()));
+    #[cfg(windows)]
+    let root = PathBuf::from(String::from_utf8_lossy(line(&root)).as_ref());
     let branch = git(&root, &["symbolic-ref", "--short", "HEAD"])
         .or_else(|| git(&root, &["rev-parse", "--short", "HEAD"]))
         .map(|output| String::from_utf8_lossy(line(&output)).into_owned());
@@ -284,7 +302,7 @@ fn load_tracked_stats(root: &Path, files: &mut [ChangedFile]) -> bool {
         .as_ref()
         .map_or_else(BTreeMap::new, |output| numstat(&output.stdout));
     for file in files.iter_mut().filter(|file| !file.untracked) {
-        if let Some(stats) = counts.get(file.path.as_bytes()) {
+        if let Some(stats) = counts.get(file.path.as_encoded_bytes()) {
             file.stats = *stats;
         }
     }
@@ -410,6 +428,7 @@ pub(super) fn diff(root: &Path, path: &OsStr, untracked: bool) -> Option<Diff> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn nul_delimited_paths_keep_tabs_newlines_and_invalid_utf8() {
         let files = working_tree_status(b" M a\tb\n.txt\x00?? -n\xff\x00");
@@ -445,7 +464,15 @@ mod tests {
         std::fs::write(root.join("tracked"), "old\nstaged\n").unwrap();
         run(&["add", "tracked"]);
         std::fs::write(root.join("tracked"), "old\nstaged\nworking\n").unwrap();
-        std::fs::write(root.join(":bonus\tfile"), "first\nlast").unwrap();
+        std::fs::write(
+            root.join(if cfg!(windows) {
+                "bonus file"
+            } else {
+                ":bonus\tfile"
+            }),
+            "first\nlast",
+        )
+        .unwrap();
 
         let header = snapshot(root, Refresh::Header, &mut cache);
         assert_eq!(header.branch.as_deref(), Some("workspace-test"));
@@ -507,7 +534,7 @@ mod tests {
         let target = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(target.path(), "excluded file data").unwrap();
         let link = OsStr::new("link");
-        std::os::unix::fs::symlink(target.path(), root.path().join(link)).unwrap();
+        crate::platform::symlink(target.path(), root.path().join(link)).unwrap();
         let patch = diff(root.path(), link, true).unwrap();
         assert!(
             patch

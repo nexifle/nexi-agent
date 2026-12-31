@@ -1802,8 +1802,8 @@ impl Config {
             ensure_private_parent(&lock_dir)?;
             (path.to_path_buf(), lock_dir)
         };
-        let directory =
-            fs::File::open(&lock_dir).with_context(|| lock_dir.display().to_string())?;
+        let directory = crate::platform::directory_lock(&lock_dir)
+            .with_context(|| lock_dir.display().to_string())?;
         directory
             .lock()
             .with_context(|| lock_dir.display().to_string())?;
@@ -1833,7 +1833,8 @@ impl Config {
         use toml_edit::{DocumentMut, Item};
         let resolved = path.canonicalize()?;
         let path = resolved.as_path();
-        let directory = fs::File::open(path.parent().context("Missing config directory")?)?;
+        let directory =
+            crate::platform::directory_lock(path.parent().context("Missing config directory")?)?;
         directory.lock()?;
         let mut doc = fs::read_to_string(path)?
             .parse::<DocumentMut>()
@@ -2913,7 +2914,8 @@ impl Config {
         };
         let target = resolved.as_path();
         let lock_dir = non_empty_parent(target);
-        let directory = fs::File::open(lock_dir).with_context(|| lock_dir.display().to_string())?;
+        let directory = crate::platform::directory_lock(lock_dir)
+            .with_context(|| lock_dir.display().to_string())?;
         directory
             .lock()
             .with_context(|| lock_dir.display().to_string())?;
@@ -2954,11 +2956,11 @@ impl Config {
     }
 
     fn save_text(path: &Path, text: &str) -> Result<()> {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         if let Ok(meta) = path.symlink_metadata()
             && meta.is_file()
-            && meta.nlink() == 1
-            && meta.mode() & 0o7777 == 0o600
+            && private_config!(meta, path)
             && meta.len() == text.len() as u64
             && fs::read(path).is_ok_and(|old| old == text.as_bytes())
         {
@@ -3551,6 +3553,7 @@ fn migrate_config(legacy: &Path, preferred: &Path) -> io::Result<()> {
     fs::create_dir_all(parent)?;
     #[cfg(unix)]
     {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         // A directory the owner made read-only is respected even when the
         // process happens to run as root, where `rename` would silently succeed.
@@ -3562,13 +3565,16 @@ fn migrate_config(legacy: &Path, preferred: &Path) -> io::Result<()> {
             ));
         }
         // The directory holds credentials; keep it private.
+        #[cfg(unix)]
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     }
     if fs::rename(legacy, preferred).is_ok() {
         #[cfg(unix)]
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
             // A hand-written legacy file may be group readable; pin 0600.
+            #[cfg(unix)]
             let _ = fs::set_permissions(preferred, fs::Permissions::from_mode(0o600));
         }
         return Ok(());
@@ -3589,7 +3595,10 @@ fn create_private(temp: &Path) -> io::Result<fs::File> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
+        #[cfg(unix)]
         use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     options.open(temp)
@@ -3610,6 +3619,7 @@ fn write_temp(temp: &Path, path: &Path, text: &str) -> io::Result<()> {
     file.write_all(text.as_bytes())?;
     #[cfg(unix)]
     {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         // `mode` above is filtered through the umask; pin the exact bits.
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -3635,6 +3645,7 @@ fn ensure_private_parent(parent: &Path) -> Result<()> {
     }
     #[cfg(unix)]
     {
+        #[cfg(unix)]
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         fs::DirBuilder::new()
             .recursive(true)
@@ -3642,6 +3653,7 @@ fn ensure_private_parent(parent: &Path) -> Result<()> {
             .create(parent)
             .with_context(|| parent.display().to_string())?;
         for dir in missing.into_iter().rev() {
+            #[cfg(unix)]
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
                 .with_context(|| dir.display().to_string())?;
         }
@@ -6052,6 +6064,7 @@ models = [{ id = "m", model_auto_compact_token_limit = 100 }]"#,
         assert_eq!(Config::load(&path).unwrap(), Some(config));
         #[cfg(unix)]
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
@@ -6195,6 +6208,7 @@ high = 8192 # custom budget
         assert_eq!(raw.matches("default_model").count(), 1);
         #[cfg(unix)]
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
@@ -7077,16 +7091,14 @@ high = 8192 # custom budget
         let suffix = [CONFIG_DIR, CONFIG_FILE];
 
         // An absolute XDG base wins.
-        let mut expected = PathBuf::from("/xdg/config");
+        let base = std::env::temp_dir().join("xdg/config");
+        let mut expected = base.clone();
         expected.extend(suffix);
-        assert_eq!(
-            resolve_config_path(Some(std::ffi::OsStr::new("/xdg/config")), home),
-            expected
-        );
+        assert_eq!(resolve_config_path(Some(base.as_os_str()), home), expected);
 
         // A trailing slash is normalised away by `join`.
         assert_eq!(
-            resolve_config_path(Some(std::ffi::OsStr::new("/xdg/config/")), home),
+            resolve_config_path(Some(base.join("").as_os_str()), home),
             expected
         );
 
@@ -7129,17 +7141,10 @@ high = 8192 # custom budget
         api = \"chat-completions\"\nbase_url = \"https://example.com/v1\"\n\
         models = [\"m1\"]\n";
 
+    #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(path).unwrap().permissions().mode() & 0o777
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            0o600
-        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     // XDG-02
@@ -7156,7 +7161,9 @@ high = 8192 # custom budget
         assert_eq!(chosen, preferred, "the XDG path is used after the move");
         assert!(!legacy.exists(), "the legacy file is gone");
         assert_eq!(fs::read_to_string(&preferred).unwrap(), SAMPLE_TOML);
+        #[cfg(unix)]
         assert_eq!(mode_of(&preferred), 0o600, "the file stays private");
+        #[cfg(unix)]
         assert_eq!(mode_of(preferred.parent().unwrap()), 0o700);
 
         // A second run is a no-op: the file already lives at the XDG path.
@@ -7301,6 +7308,7 @@ input_modalities = ["text", "image"]
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         config.save(&path).unwrap();
+        #[cfg(unix)]
         assert_eq!(mode_of(&path), 0o600);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 
@@ -8988,6 +8996,7 @@ models = ["m\u001b[2J"]
         assert!(path.exists());
         #[cfg(unix)]
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
                 fs::metadata(&missing_dir).unwrap().permissions().mode() & 0o777,

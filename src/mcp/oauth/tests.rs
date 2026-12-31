@@ -1962,7 +1962,8 @@ fn probe_transport_failure_is_reported_instead_of_missing_metadata() {
     let cancel = AtomicBool::new(false);
     let mut on_event = |_event: LoginEvent| Ok(());
     let options = LoginOptions {
-        login_timeout: Duration::from_secs(3),
+        // Allow Windows TCP to finish retrying refused connections during discovery.
+        login_timeout: Duration::from_secs(15),
         open_browser: false,
         ..LoginOptions::default()
     };

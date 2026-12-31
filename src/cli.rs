@@ -278,8 +278,14 @@ mod tests {
 
     #[test]
     fn only_leading_mcp_receives_the_raw_argument_tail() {
+        #[cfg(unix)]
         use std::os::unix::ffi::OsStringExt;
+        #[cfg(unix)]
         let raw = OsString::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        use std::os::windows::ffi::OsStringExt;
+        #[cfg(windows)]
+        let raw = OsString::from_wide(&[0xd800]);
         let args = [OsString::from("mcp"), raw.clone()];
         assert_eq!(parse(args.into_iter()).unwrap(), Invocation::Mcp(vec![raw]));
         assert!(parse_args(&["--resume=id", "mcp"]).is_err());

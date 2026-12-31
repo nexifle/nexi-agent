@@ -144,8 +144,23 @@ fn recover_short_journal_or_damaged_snapshot_to_a_new_session_only() {
 fn locked_ambiguous_outside_and_unsafe_sessions_are_not_copied() {
     let (home, path) = fixture();
     let root = home.path();
-    let lock = fs::File::open(&path).unwrap();
-    lock.try_lock().unwrap();
+    #[cfg(unix)]
+    let lock = {
+        let lock = fs::File::open(&path).unwrap();
+        lock.try_lock().unwrap();
+        lock
+    };
+    #[cfg(windows)]
+    let lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&path)
+            .unwrap()
+    };
     assert!(!run(root, &["session", "fork", ID]).status.success());
     drop(lock);
     assert!(
@@ -163,7 +178,11 @@ fn locked_ambiguous_outside_and_unsafe_sessions_are_not_copied() {
             .unwrap()
             .contains("Ambiguous")
     );
-    std::os::unix::fs::symlink(path.join("chat.jsonl"), path.join("context-0.jsonl")).unwrap();
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+    symlink(path.join("chat.jsonl"), path.join("context-0.jsonl")).unwrap();
     assert!(!run(root, &["session", "fork", ID]).status.success());
     fs::write(other.join("chat.jsonl"), "broken\n").unwrap();
     assert!(

@@ -1,5 +1,8 @@
 //! Run with cargo run --release --example render -- typing
 #![allow(dead_code)]
+#[macro_use]
+#[path = "../src/platform.rs"]
+mod platform;
 #[path = "../src/chat.rs"]
 mod chat;
 #[path = "../src/commands.rs"]
@@ -28,6 +31,9 @@ mod tool_display;
 mod usage;
 #[path = "../src/view.rs"]
 mod view;
+#[cfg(windows)]
+#[path = "../src/windows.rs"]
+mod windows;
 #[path = "../src/wizard/mod.rs"]
 mod wizard;
 

@@ -2,10 +2,12 @@
 //! `sessions/<project>/<date>/<uuid>`. Every step is idempotent, so an
 //! interrupted run can simply run again.
 use super::{SessionDir, atomic_write, parse_day, project_key};
+use crate::platform::NoFollow;
+use crate::platform::PrivateMode;
+
 use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::{BufRead, BufReader, Write},
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -78,7 +80,7 @@ pub fn run(root: &Path) {
             };
             let moved = DirBuilder::new()
                 .recursive(true)
-                .mode(0o700)
+                .private_mode(0o700)
                 .create(target.parent().unwrap())
                 .and_then(|()| fs::rename(&source, &target));
             if moved.is_err() {
@@ -149,8 +151,14 @@ fn rewrite_images(session: &Path, old: &Path, new: &Path) -> anyhow::Result<()> 
             .and_then(|m| m.get("bytes"))
             .and_then(|bytes| bytes.as_u64())
             .map_or(data.len() as u64, |bytes| bytes.min(data.len() as u64)) as usize;
-    let old = format!("{}/image-", old.display());
-    let new = format!("{}/image-", new.display());
+    // Match the JSON-escaped prefix, including Windows backslashes.
+    let image_prefix = |dir: &Path| -> anyhow::Result<String> {
+        let mut prefix = serde_json::to_string(&format!("{}/image-", dir.display()))?;
+        prefix.pop(); // exclude the closing quote before the image number
+        Ok(prefix)
+    };
+    let old = image_prefix(old)?;
+    let new = image_prefix(new)?;
     if !data[..committed]
         .windows(old.len())
         .any(|window| window == old.as_bytes())
@@ -187,12 +195,12 @@ fn append_log(root: &Path, log: &str) {
     if log.is_empty() {
         return;
     }
-    use std::os::unix::fs::OpenOptionsExt;
+
     let Ok(mut file) = OpenOptions::new()
         .create(true)
         .append(true)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .private_mode(0o600)
+        .no_follow()
         .open(root.join(LOG))
     else {
         return;

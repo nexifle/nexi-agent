@@ -21,13 +21,22 @@
 use crate::mcp::credentials::{self, Location, StoreGuard};
 use crate::mcp::oauth::{self, LoginEvent, LoginOptions, RefreshError, Session};
 use crate::mcp::store::{self, Auth, Http, MAX_SECRET_BYTES, Scheme, Server, Store};
+use crate::platform::PrivateMode;
+#[cfg(windows)]
+use crate::windows::fs_ops as platform_fs;
+#[cfg(windows)]
+use crate::windows::fs_ops::{AtFlags, Mode, OFlags};
+#[cfg(unix)]
+use rustix::fs as platform_fs;
+#[cfg(unix)]
 use rustix::fs::{AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,8 +59,11 @@ const MAX_RECORD_BYTES: usize = 48 * 1024;
 const MAX_TOKEN_BYTES: usize = MAX_SECRET_BYTES;
 /// Refresh an OAuth access token this many seconds before it expires.
 const REFRESH_SKEW_SECS: u64 = 60;
+#[cfg(unix)]
 const PRIVATE_DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
 const PRIVATE_FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
 const SHARED_WRITE_BITS: u32 = 0o022;
 
 /// Interactive OAuth login options passed from CLI/TUI callers.
@@ -1114,13 +1126,14 @@ impl Default for StateFile {
     }
 }
 
+#[cfg(unix)]
 fn current_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
 fn read_state(path: &Path) -> StateFile {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let Ok(fd) = rustix::fs::open(path, flags, Mode::empty()) else {
+    let Ok(fd) = platform_fs::open(path, flags, Mode::empty()) else {
         return StateFile::default();
     };
     let mut file = File::from(fd);
@@ -1128,9 +1141,7 @@ fn read_state(path: &Path) -> StateFile {
         return StateFile::default();
     };
     if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.uid() != current_uid()
-        || meta.mode() & SHARED_WRITE_BITS != 0
+        || !private_file!(meta, file, SHARED_WRITE_BITS)
         || meta.len() > MAX_STATE_BYTES as u64
     {
         return StateFile::default();
@@ -1228,9 +1239,11 @@ fn validate_private_dir(metadata: &fs::Metadata) -> Result<(), String> {
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err("credential state path is not a directory".to_owned());
     }
+    #[cfg(unix)]
     if metadata.uid() != current_uid() {
         return Err("credential state directory is owned by another user".to_owned());
     }
+    #[cfg(unix)]
     if metadata.mode() & SHARED_WRITE_BITS != 0 {
         return Err("credential state directory is writable by other users".to_owned());
     }
@@ -1259,9 +1272,9 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
                 }
             }
             for level in missing.iter().rev() {
-                match fs::DirBuilder::new().mode(PRIVATE_DIR_MODE).create(level) {
+                match fs::DirBuilder::new().private_mode(0o700).create(level) {
                     Ok(()) => {
-                        let fd = rustix::fs::open(
+                        let fd = platform_fs::open(
                             level,
                             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                             Mode::empty(),
@@ -1269,7 +1282,12 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
                         .map_err(|_| {
                             "could not protect the credential state directory".to_owned()
                         })?;
+                        #[cfg(windows)]
+                        crate::windows::check_private(&File::from(fd))
+                            .map_err(|e| e.to_string())?;
+                        #[cfg(unix)]
                         let file = File::from(fd);
+                        #[cfg(unix)]
                         file.set_permissions(fs::Permissions::from_mode(PRIVATE_DIR_MODE))
                             .map_err(|_| {
                                 "could not protect the credential state directory".to_owned()
@@ -1307,7 +1325,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .and_then(|name| name.to_str())
         .unwrap_or(STATE_FILE);
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let dirfd = rustix::fs::open(dir, dir_flags, Mode::empty()).map_err(|error| {
+    let dirfd = platform_fs::open(dir, dir_flags, Mode::empty()).map_err(|error| {
         format!(
             "could not open credential state directory: {}",
             std::io::Error::from(error)
@@ -1323,37 +1341,36 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temp = format!(".{name}.{}.{unique}.tmp", std::process::id());
     let temp_flags =
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::openat(
-        &dirfile,
-        temp.as_str(),
-        temp_flags,
-        Mode::from_raw_mode(PRIVATE_FILE_MODE),
-    )
-    .map_err(|error| {
-        format!(
-            "could not save credential state: {}",
-            std::io::Error::from(error)
-        )
-    })?;
+    #[cfg(windows)]
+    crate::windows::check_private(&dirfile).map_err(|e| e.to_string())?;
+    let fd = platform_fs::openat(&dirfile, temp.as_str(), temp_flags, Mode::RUSR | Mode::WUSR)
+        .map_err(|error| {
+            format!(
+                "could not save credential state: {}",
+                std::io::Error::from(error)
+            )
+        })?;
     let mut file = File::from(fd);
     let written = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
         file.write_all(bytes)?;
         file.sync_all()
     })();
     if let Err(error) = written {
         drop(file);
-        let _ = rustix::fs::unlinkat(&dirfile, temp.as_str(), AtFlags::empty());
+        let _ = platform_fs::unlinkat(&dirfile, temp.as_str(), AtFlags::empty());
         return Err(format!("could not save credential state: {error}"));
     }
     drop(file);
-    if let Err(error) = rustix::fs::renameat(&dirfile, temp.as_str(), &dirfile, name) {
-        let _ = rustix::fs::unlinkat(&dirfile, temp.as_str(), AtFlags::empty());
+    if let Err(error) = platform_fs::renameat(&dirfile, temp.as_str(), &dirfile, name) {
+        let _ = platform_fs::unlinkat(&dirfile, temp.as_str(), AtFlags::empty());
         return Err(format!(
             "could not save credential state: {}",
             std::io::Error::from(error)
         ));
     }
+    #[cfg(unix)]
     rustix::fs::fsync(&dirfile).map_err(|error| {
         format!(
             "could not sync credential state directory: {}",
@@ -2307,8 +2324,10 @@ mod tests {
         FakeBackend, with_fake_backend, with_keyring_probe,
     };
     use crate::mcp::oauth::LoginPrompt;
+    use crate::mcp::private_temp as tempfile;
     use crate::mcp::store::{Config, CredentialsStore, Endpoint};
     use std::ffi::OsString;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicUsize;
 
@@ -2334,6 +2353,7 @@ mod tests {
         config.servers.insert("docs".to_owned(), server.clone());
         let bytes = config.to_bytes().expect("config bytes");
         fs::write(path, &bytes).expect("write config");
+        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("private config file");
     }
 
@@ -2345,6 +2365,7 @@ mod tests {
     impl Harness {
         fn new(server: &Server) -> Self {
             let dir = tempfile::tempdir().expect("temp dir");
+            #[cfg(unix)]
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
                 .expect("private temp dir");
             let store_path = dir.path().join("mcp.toml");
@@ -3116,13 +3137,16 @@ mod tests {
             assert!(!text.contains("stored-secret-token-123456"));
             assert!(!text.contains("docs"));
             assert!(!text.contains("mcp.example.test"));
-            let mode = fs::symlink_metadata(&state_file).expect("meta").mode() & 0o777;
-            assert_eq!(mode, 0o600);
-            let dir_mode = fs::symlink_metadata(state_file.parent().expect("dir"))
-                .expect("meta")
-                .mode()
-                & 0o777;
-            assert_eq!(dir_mode, 0o700);
+            #[cfg(unix)]
+            {
+                let mode = fs::symlink_metadata(&state_file).expect("meta").mode() & 0o777;
+                assert_eq!(mode, 0o600);
+                let dir_mode = fs::symlink_metadata(state_file.parent().expect("dir"))
+                    .expect("meta")
+                    .mode()
+                    & 0o777;
+                assert_eq!(dir_mode, 0o700);
+            }
             fs::remove_file(&state_file).expect("remove cache");
             assert_eq!(epoch_at(&harness.store_path, &server), epoch);
             assert!(state_file.exists());
@@ -3488,12 +3512,14 @@ mod tests {
         let server = Server::with_enabled(crate::mcp::store::Transport::Http(http), true);
 
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let store_path = dir.path().join("mcp.toml");
         let mut cfg = Config::empty();
         cfg.credentials_store = CredentialsStore::File;
         cfg.servers.insert("docs".to_owned(), server.clone());
         fs::write(&store_path, cfg.to_bytes().unwrap()).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         assert!(
@@ -3552,6 +3578,7 @@ mod tests {
     #[test]
     fn store_lock_is_not_held_during_oauth_refresh() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let store_path = dir.path().join("mcp.toml");
         let oauth_srv = oauth_server(Some("client-1"));
@@ -3561,6 +3588,7 @@ mod tests {
         cfg.servers.insert("docs".to_owned(), oauth_srv.clone());
         cfg.servers.insert("other".to_owned(), other_srv);
         fs::write(&store_path, cfg.to_bytes().unwrap()).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         let old = expired("old-tok", Some("ref-1"));

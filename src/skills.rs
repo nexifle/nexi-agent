@@ -8,12 +8,20 @@
 //! below a base root are opened without following symlinks and reads are
 //! bounded.
 
+#[cfg(windows)]
+use crate::windows::fs_ops as platform_fs;
+#[cfg(windows)]
+use crate::windows::fs_ops::{Mode, OFlags};
+#[cfg(unix)]
+use rustix::fs as platform_fs;
+#[cfg(unix)]
 use rustix::fs::{Dir, Mode, OFlags};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Read,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -49,6 +57,9 @@ impl Skill {
     pub(crate) fn load(&self) -> Result<String, String> {
         let path = &self.path;
         let dir = open_skill_dir(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        if !has_exact_entry(&dir, SKILL_FILE) {
+            return Err(format!("{}: missing skill file", path.display()));
+        }
         let text =
             read_file(&dir, SKILL_FILE).map_err(|error| format!("{}: {error}", path.display()))?;
         let document = parse_document(&text);
@@ -162,8 +173,22 @@ pub(crate) fn discover_with_home(root: &Path, home: Option<&Path>) -> BTreeMap<S
     skills
 }
 
+#[cfg(windows)]
+type FileStamp = (u64, u64, u64, u32);
+#[cfg(windows)]
+fn stamp_from_meta(meta: &std::fs::Metadata) -> FileStamp {
+    use std::os::windows::fs::MetadataExt;
+    (
+        meta.creation_time(),
+        meta.last_write_time(),
+        meta.len(),
+        meta.file_attributes(),
+    )
+}
+#[cfg(unix)]
 type FileStamp = (u64, u64, i64, i64, i64, i64);
 
+#[cfg(unix)]
 fn stamp_from_meta(meta: &std::fs::Metadata) -> FileStamp {
     (
         meta.dev(),
@@ -172,6 +197,21 @@ fn stamp_from_meta(meta: &std::fs::Metadata) -> FileStamp {
         meta.mtime_nsec(),
         meta.ctime(),
         meta.ctime_nsec(),
+    )
+}
+
+#[cfg(unix)]
+fn stamp_from_stat(s: &rustix::fs::Stat) -> FileStamp {
+    // Widen platform-specific `Stat` field types via `i128` so casting to
+    // `FileStamp` matches `MetadataExt` on both macOS and Linux without
+    // triggering `clippy::unnecessary_cast` on either target.
+    (
+        i128::from(s.st_dev) as u64,
+        i128::from(s.st_ino) as u64,
+        i128::from(s.st_mtime) as i64,
+        i128::from(s.st_mtime_nsec) as i64,
+        i128::from(s.st_ctime) as i64,
+        i128::from(s.st_ctime_nsec) as i64,
     )
 }
 
@@ -221,7 +261,7 @@ fn fingerprint_root(
     };
     let dir_stamp = dir.metadata().ok().map(|m| stamp_from_meta(&m));
     roots.push((path.clone(), dir_stamp));
-    let Ok(dir_entries) = Dir::read_from(&dir) else {
+    let Ok(dir_entries) = skill_entries(&dir) else {
         return;
     };
     let mut names = Vec::new();
@@ -232,11 +272,11 @@ fn fingerprint_root(
         let Ok(entry) = entry else {
             break;
         };
-        let Ok(name) = entry.file_name().to_str() else {
+        let Some(name) = entry else {
             continue;
         };
-        if valid_name(name) {
-            names.push(name.to_owned());
+        if valid_name(&name) {
+            names.push(name);
         }
     }
     names.sort_unstable();
@@ -246,22 +286,29 @@ fn fingerprint_root(
             continue;
         };
         let child_stamp = skill_dir.metadata().ok().map(|m| stamp_from_meta(&m));
-        let skill_md_stamp = rustix::fs::statat(
-            &skill_dir,
-            SKILL_FILE,
-            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .ok()
-        .map(|s| {
-            (
-                s.st_dev,
-                s.st_ino,
-                s.st_mtime,
-                s.st_mtime_nsec as i64,
-                s.st_ctime,
-                s.st_ctime_nsec as i64,
-            )
-        });
+        let skill_md_stamp = has_exact_entry(&skill_dir, SKILL_FILE)
+            .then(|| {
+                #[cfg(unix)]
+                {
+                    rustix::fs::statat(
+                        &skill_dir,
+                        SKILL_FILE,
+                        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                    )
+                    .ok()
+                    .map(|s| stamp_from_stat(&s))
+                }
+                #[cfg(windows)]
+                {
+                    crate::windows::path(&skill_dir)
+                        .ok()?
+                        .join(SKILL_FILE)
+                        .symlink_metadata()
+                        .ok()
+                        .map(|m| stamp_from_meta(&m))
+                }
+            })
+            .flatten();
         entries.push((path.clone(), name, child_stamp, skill_md_stamp));
     }
 }
@@ -282,8 +329,21 @@ fn scan_root(
     discover_dir(&dir, &path, skills);
 }
 
+fn skill_entries(
+    dir: &File,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<Option<String>>>> {
+    #[cfg(unix)]
+    {
+        Ok(Dir::read_from(dir)?.map(|e| Ok(e?.file_name().to_str().ok().map(str::to_owned))))
+    }
+    #[cfg(windows)]
+    {
+        Ok(std::fs::read_dir(crate::windows::path(dir)?)?
+            .map(|e| Ok(e?.file_name().into_string().ok())))
+    }
+}
 fn discover_dir(dir: &File, dir_path: &Path, skills: &mut BTreeMap<String, Skill>) {
-    let Ok(entries) = Dir::read_from(dir) else {
+    let Ok(entries) = skill_entries(dir) else {
         return;
     };
     let mut names = Vec::new();
@@ -294,11 +354,11 @@ fn discover_dir(dir: &File, dir_path: &Path, skills: &mut BTreeMap<String, Skill
         let Ok(entry) = entry else {
             return;
         };
-        let Ok(name) = entry.file_name().to_str() else {
+        let Some(name) = entry else {
             continue;
         };
-        if valid_name(name) {
-            names.push(name.to_owned());
+        if valid_name(&name) {
+            names.push(name);
         }
     }
     names.sort_unstable();
@@ -312,6 +372,9 @@ fn discover_dir(dir: &File, dir_path: &Path, skills: &mut BTreeMap<String, Skill
         let Some(skill_dir) = open_child_dir(dir, &name) else {
             continue;
         };
+        if !has_exact_entry(&skill_dir, SKILL_FILE) {
+            continue;
+        }
         let Ok(text) = read_file(&skill_dir, SKILL_FILE) else {
             continue;
         };
@@ -344,15 +407,47 @@ fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+/// Confirm `dir` contains an entry whose exact byte name matches `target`,
+/// enforcing case sensitivity on case-insensitive filesystems (e.g. macOS APFS).
+#[cfg(windows)]
+fn has_exact_entry(dir: &File, target: &str) -> bool {
+    crate::windows::path(dir)
+        .and_then(std::fs::read_dir)
+        .is_ok_and(|entries| {
+            entries
+                .take(MAX_DIR_ENTRIES)
+                .flatten()
+                .any(|e| e.file_name() == target)
+        })
+}
+#[cfg(unix)]
+fn has_exact_entry(dir: &File, target: &str) -> bool {
+    let Ok(entries) = Dir::read_from(dir) else {
+        return false;
+    };
+    for (index, entry) in entries.enumerate() {
+        if index >= MAX_DIR_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry else {
+            break;
+        };
+        if entry.file_name().to_bytes() == target.as_bytes() {
+            return true;
+        }
+    }
+    false
+}
+
 fn open_dir(path: &Path) -> Option<File> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(path, flags, Mode::empty()).ok()?;
+    let fd = platform_fs::open(path, flags, Mode::empty()).ok()?;
     Some(File::from(fd))
 }
 
 fn open_child_dir(parent: &File, name: &str) -> Option<File> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::openat(parent, name, flags, Mode::empty()).ok()?;
+    let fd = platform_fs::openat(parent, name, flags, Mode::empty()).ok()?;
     Some(File::from(fd))
 }
 
@@ -408,13 +503,13 @@ fn open_skill_dir(path: &Path) -> Result<File, String> {
 fn read_file(dir: &File, name: &str) -> Result<String, String> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd =
-        rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(|error| error.to_string())?;
+        platform_fs::openat(dir, name, flags, Mode::empty()).map_err(|error| error.to_string())?;
     let mut file = File::from(fd);
     let meta = file.metadata().map_err(|error| error.to_string())?;
     if !meta.is_file() {
         return Err("not a regular file".to_owned());
     }
-    if meta.nlink() != 1 {
+    if !single!(meta, file) {
         return Err("multiple hard links".to_owned());
     }
     if meta.len() > MAX_SKILL_BYTES as u64 {
@@ -615,9 +710,12 @@ fn fallback_description(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::windows::symlink;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::{
         fs,
-        os::unix::fs::symlink,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
@@ -911,7 +1009,7 @@ mod tests {
         skill(&base, "", "empty", "");
         skill(&base, "", "whitespace", " \n\t");
         skill(&base, "", "metadata-only", "---\ndescription: meta\n---\n");
-        write(&base.join("nul/SKILL.md"), b"abc\0def");
+        write(&base.join("with-nul/SKILL.md"), b"abc\0def");
         write(&base.join("binary/SKILL.md"), &[0xff, 0xfe, 0xfd]);
         skill(&base, "", "oversized", &"x".repeat(MAX_SKILL_BYTES + 1));
         let target = root.path().join("target.md");
@@ -935,7 +1033,8 @@ mod tests {
         );
         let found = discover_with_home(root.path(), None);
         let loaded = found["loader"].load().unwrap();
-        let base = path.parent().unwrap().display();
+        let parent: PathBuf = path.parent().unwrap().components().collect();
+        let base = parent.display();
         assert_eq!(
             loaded,
             format!(
@@ -1017,12 +1116,17 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn ignores_fifos_without_blocking() {
         let root = TempDir::new();
         let base = root.path().join(".agents/skills");
         fs::create_dir_all(base.join("pipe")).unwrap();
-        let dir = open_dir(&base.join("pipe")).unwrap();
-        rustix::fs::mkfifoat(&dir, SKILL_FILE, Mode::from_raw_mode(0o600)).unwrap();
+        let fifo = base.join("pipe").join(SKILL_FILE);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
         assert!(discover_with_home(root.path(), None).is_empty());
         let error = Skill {
             description: String::new(),

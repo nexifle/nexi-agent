@@ -2,14 +2,23 @@
 //! and a private on-disk name-only cache keyed by server configuration.
 
 use crate::mcp::store::{Auth, Server, Transport};
+use crate::platform::PrivateMode;
+#[cfg(windows)]
+use crate::windows::fs_ops as platform_fs;
+#[cfg(windows)]
+use crate::windows::fs_ops::{AtFlags, Mode, OFlags};
 use ring::digest;
+#[cfg(unix)]
+use rustix::fs as platform_fs;
+#[cfg(unix)]
 use rustix::fs::{AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,8 +42,11 @@ const CACHE_VERSION: u32 = 1;
 const CACHE_KEY_DOMAIN: &[u8] = b"nexi.mcp.tools.v1";
 const MAX_CACHE_FILE_BYTES: usize = 1_048_576;
 const MAX_CACHED_NAMES: usize = 4096;
+#[cfg(unix)]
 const PRIVATE_DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
 const PRIVATE_FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
 const GROUP_OTHER_BITS: u32 = 0o077;
 const TRUNCATION_SUFFIX: &str = "\n... (more tools available via toolbox search)";
 const BM25_K1: f64 = 1.2;
@@ -335,10 +347,18 @@ fn load_names_inner(store_path: &Path, name: &str, server: &Server) -> Option<Ve
     let dirfd = open_private_dir(&dir).ok()?;
     let file_name = format!("{}.json", cache_key(name, server));
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = rustix::fs::openat(&dirfd, file_name.as_str(), flags, Mode::empty()).ok()?;
+    let fd = platform_fs::openat(&dirfd, file_name.as_str(), flags, Mode::empty()).ok()?;
     let mut file = File::from(fd);
     let meta = file.metadata().ok()?;
+    #[cfg(unix)]
     validate_private_file(&meta).ok()?;
+    #[cfg(windows)]
+    if !meta.is_file()
+        || !crate::windows::single(&file)
+        || crate::windows::check_private(&file).is_err()
+    {
+        return None;
+    }
     let mut bytes = Vec::with_capacity(meta.len().min(MAX_CACHE_FILE_BYTES as u64) as usize);
     (&mut file)
         .take((MAX_CACHE_FILE_BYTES + 1) as u64)
@@ -398,29 +418,30 @@ fn save_names_inner(
     let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temp = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::openat(
-        &dirfd,
-        temp.as_str(),
-        flags,
-        Mode::from_raw_mode(PRIVATE_FILE_MODE),
-    )
-    .map_err(|_| ())?;
+    let fd = platform_fs::openat(&dirfd, temp.as_str(), flags, Mode::RUSR | Mode::WUSR)
+        .map_err(|_| ())?;
     let mut file = File::from(fd);
     let write_result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
         file.write_all(&bytes)?;
         file.sync_all()
     })();
     drop(file);
     if write_result.is_err() {
-        let _ = rustix::fs::unlinkat(&dirfd, temp.as_str(), AtFlags::empty());
+        let _ = platform_fs::unlinkat(&dirfd, temp.as_str(), AtFlags::empty());
         return Err(());
     }
-    if rustix::fs::renameat(&dirfd, temp.as_str(), &dirfd, file_name.as_str()).is_err() {
-        let _ = rustix::fs::unlinkat(&dirfd, temp.as_str(), AtFlags::empty());
+    if platform_fs::renameat(&dirfd, temp.as_str(), &dirfd, file_name.as_str()).is_err() {
+        let _ = platform_fs::unlinkat(&dirfd, temp.as_str(), AtFlags::empty());
         return Err(());
     }
-    rustix::fs::fsync(&dirfd).map_err(|_| ())
+    #[cfg(unix)]
+    {
+        rustix::fs::fsync(&dirfd).map_err(|_| ())
+    }
+    #[cfg(windows)]
+    Ok(())
 }
 
 fn cache_dir(store_path: &Path) -> PathBuf {
@@ -532,6 +553,7 @@ fn feed_opt(ctx: &mut digest::Context, value: Option<&str>) {
     }
 }
 
+#[cfg(unix)]
 fn current_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
@@ -556,15 +578,19 @@ fn ensure_private_dir(dir: &Path) -> Result<(), ()> {
                 }
             }
             for level in missing.iter().rev() {
-                match fs::DirBuilder::new().mode(PRIVATE_DIR_MODE).create(level) {
+                match fs::DirBuilder::new().private_mode(0o700).create(level) {
                     Ok(()) => {
-                        let fd = rustix::fs::open(
+                        let fd = platform_fs::open(
                             level,
                             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                             Mode::empty(),
                         )
                         .map_err(|_| ())?;
+                        #[cfg(windows)]
+                        crate::windows::check_private(&File::from(fd)).map_err(|_| ())?;
+                        #[cfg(unix)]
                         let file = File::from(fd);
+                        #[cfg(unix)]
                         file.set_permissions(fs::Permissions::from_mode(PRIVATE_DIR_MODE))
                             .map_err(|_| ())?;
                     }
@@ -585,8 +611,7 @@ fn ensure_private_dir(dir: &Path) -> Result<(), ()> {
 fn validate_private_dir(metadata: &fs::Metadata) -> Result<(), ()> {
     if metadata.file_type().is_symlink()
         || !metadata.is_dir()
-        || metadata.uid() != current_uid()
-        || metadata.mode() & GROUP_OTHER_BITS != 0
+        || !private_dir!(metadata, GROUP_OTHER_BITS)
     {
         return Err(());
     }
@@ -595,13 +620,16 @@ fn validate_private_dir(metadata: &fs::Metadata) -> Result<(), ()> {
 
 fn open_private_dir(dir: &Path) -> Result<File, ()> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(dir, flags, Mode::empty()).map_err(|_| ())?;
+    let fd = platform_fs::open(dir, flags, Mode::empty()).map_err(|_| ())?;
     let file = File::from(fd);
+    #[cfg(windows)]
+    crate::windows::check_private(&file).map_err(|_| ())?;
     let metadata = file.metadata().map_err(|_| ())?;
     validate_private_dir(&metadata)?;
     Ok(file)
 }
 
+#[cfg(unix)]
 fn validate_private_file(metadata: &fs::Metadata) -> Result<(), ()> {
     if !metadata.is_file()
         || metadata.nlink() != 1
@@ -618,6 +646,9 @@ fn validate_private_file(metadata: &fs::Metadata) -> Result<(), ()> {
 mod tests {
     use super::*;
     use crate::mcp::store::{Http, Protocol};
+    #[cfg(windows)]
+    use crate::windows::symlink;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     fn entry(server: &str, tool: &str, description: &str) -> SearchEntry {
@@ -761,7 +792,8 @@ mod tests {
 
     #[test]
     fn name_cache_persists_privately_invalidates_on_change_and_hides_secrets() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::mcp::private_temp::tempdir().unwrap();
+        #[cfg(unix)]
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let store_path = dir.path().join("mcp.toml");
 
@@ -798,9 +830,11 @@ mod tests {
             ],
         );
         let cache_dir_path = dir.path().join(CACHE_DIR_NAME);
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&cache_dir_path).unwrap().mode() & 0o777, 0o700);
         let key_file =
             cache_dir_path.join(format!("{}.json", cache_key("api", &server_with_headers)));
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&key_file).unwrap().mode() & 0o777, 0o600);
         let raw = fs::read_to_string(&key_file).unwrap();
         assert!(!raw.contains(secret_header_value));
@@ -834,12 +868,16 @@ mod tests {
         assert!(load_names(&store_path, "other", &server_with_headers).is_empty());
 
         // Open permissions fail closed.
-        fs::set_permissions(&key_file, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(load_names(&store_path, "api", &server_with_headers).is_empty());
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&key_file, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_names(&store_path, "api", &server_with_headers).is_empty());
+        }
 
         // Symlink fails closed.
         let target = dir.path().join("target.json");
         fs::write(&target, &raw).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
         fs::remove_file(&key_file).unwrap();
         symlink(&target, &key_file).unwrap();

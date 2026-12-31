@@ -2087,15 +2087,16 @@ fn config_path_resolution_table() {
     let home = home.path();
     let fallback = home.join(".config").join("nexi-agent").join("config.toml");
 
-    let absolute = OsStr::new("/xdg");
+    let base = home.join("xdg");
+    let absolute = base.as_os_str();
     assert_eq!(
         crate::config::resolve_config_path(Some(absolute), home),
-        PathBuf::from("/xdg/nexi-agent/config.toml")
+        base.join("nexi-agent/config.toml")
     );
     // A trailing slash collapses the same way.
     assert_eq!(
-        crate::config::resolve_config_path(Some(OsStr::new("/xdg/")), home),
-        PathBuf::from("/xdg/nexi-agent/config.toml")
+        crate::config::resolve_config_path(Some(base.join("").as_os_str()), home),
+        base.join("nexi-agent/config.toml")
     );
     // Relative and empty values are ignored: XDG_CONFIG_HOME must be absolute.
     for ignored in [OsStr::new("xdg"), OsStr::new("")] {
@@ -2202,6 +2203,12 @@ fn config_path_unwritable_xdg_falls_back_to_legacy() {
     write_config(&legacy, &base_config());
     let legacy_bytes = fs::read(&legacy).expect("legacy readable");
 
+    // Windows directory read-only flags do not prevent file creation.
+    #[cfg(windows)]
+    {
+        fs::remove_dir(&xdg_dir).unwrap();
+        fs::write(&xdg_dir, b"blocked").unwrap();
+    }
     // Make the destination read-only: the migration cannot create its file.
     #[cfg(unix)]
     {

@@ -2585,7 +2585,7 @@ mod tests {
     #[test]
     fn legacy_logs_migrate_once_and_ignore_uncommitted_data() {
         use std::io::Write;
-        use std::os::unix::fs::MetadataExt;
+
         let f = Fixture::new(false);
         let root = f._dir.path();
         let dir = crate::storage::SessionDir::pending(root, chrono::Local::now().date_naive());
@@ -2596,7 +2596,7 @@ mod tests {
         attach(&f.team);
         f.team.save(true).unwrap();
         let first = std::fs::read(&log).unwrap();
-        let inode = log.metadata().unwrap().ino();
+        let inode = crate::platform::test_id(&log);
         assert!(!std::fs::read_to_string(&path).unwrap().contains("original"));
         f.team.0.state.lock().unwrap().agents[0]
             .log
@@ -2604,10 +2604,10 @@ mod tests {
         f.team.save(true).unwrap();
         let second = std::fs::read(&log).unwrap();
         assert!(second.starts_with(&first));
-        assert_eq!(log.metadata().unwrap().ino(), inode);
-        let snapshot = path.metadata().unwrap().ino();
+        assert_eq!(crate::platform::test_id(&log), inode);
+        let snapshot = crate::platform::test_id(&path);
         f.team.save(true).unwrap();
-        assert_eq!(path.metadata().unwrap().ino(), snapshot);
+        assert_eq!(crate::platform::test_id(&path), snapshot);
         std::fs::OpenOptions::new()
             .append(true)
             .open(&log)
@@ -2634,7 +2634,7 @@ mod tests {
     #[test]
     fn torn_agent_log_recovers_complete_records_and_repairs_agents_once() {
         use serde_json::json;
-        use std::os::unix::fs::MetadataExt;
+
         let f = Fixture::new(false);
         let root = f._dir.path();
         let dir = crate::storage::SessionDir::pending(root, chrono::Local::now().date_naive());
@@ -2668,7 +2668,7 @@ mod tests {
             + 1;
         assert!(keep < committed as usize);
         std::fs::write(&log_path, &full[..keep]).unwrap();
-        let log_inode = log_path.metadata().unwrap().ino();
+        let log_inode = crate::platform::test_id(&log_path);
 
         let team = Team::new(client.clone(), root.into());
         team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
@@ -2678,7 +2678,7 @@ mod tests {
             assert_eq!(s.agents[0].log_bytes, Some(keep as u64));
         }
         assert_eq!(std::fs::read(&log_path).unwrap(), full[..keep]);
-        assert_eq!(log_path.metadata().unwrap().ino(), log_inode);
+        assert_eq!(crate::platform::test_id(&log_path), log_inode);
         let repaired: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&agents_path).unwrap()).unwrap();
         assert_eq!(repaired[0]["log_bytes"], json!(keep as u64));
@@ -2690,12 +2690,12 @@ mod tests {
         assert_eq!(record["original"][0]["future_field"], json!({"keep": true}));
         drop(team);
 
-        let agents_inode = agents_path.metadata().unwrap().ino();
-        let backup_inode = backup_path.metadata().unwrap().ino();
+        let agents_inode = crate::platform::test_id(&agents_path);
+        let backup_inode = crate::platform::test_id(&backup_path);
         let team = Team::new(client.clone(), root.into());
         team.attach(&dir, &mut Tools::new(root).unwrap()).unwrap();
-        assert_eq!(agents_path.metadata().unwrap().ino(), agents_inode);
-        assert_eq!(backup_path.metadata().unwrap().ino(), backup_inode);
+        assert_eq!(crate::platform::test_id(&agents_path), agents_inode);
+        assert_eq!(crate::platform::test_id(&backup_path), backup_inode);
         assert_eq!(team.0.state.lock().unwrap().agents[0].log, ["first"]);
 
         team.0.state.lock().unwrap().agents[0]
@@ -6579,6 +6579,7 @@ thinking.support = "disabled"
 
     #[test]
     fn detail_snapshots_written_for_outcomes_turns_modes_and_lazy_dir() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
 
         // Without an attached SessionDir, no detail note is appended.
@@ -6623,11 +6624,14 @@ thinking.support = "disabled"
         assert!(first_mail.completed);
         let p1 = extract_path(&first_mail.text);
         assert!(p1.is_file());
+        #[cfg(unix)]
         let agents_dir = dir.path().join(AGENTS_DIR);
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&agents_dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&p1).unwrap().permissions().mode() & 0o777,
             0o600
@@ -6740,7 +6744,7 @@ thinking.support = "disabled"
         std::fs::create_dir(&sym_target).unwrap();
         let sym_dir =
             crate::storage::SessionDir::pending(sess_tmp.path(), chrono::Local::now().date_naive());
-        std::os::unix::fs::symlink(
+        crate::platform::symlink(
             &sym_target,
             sym_dir.writable_path().unwrap().join(AGENTS_DIR),
         )

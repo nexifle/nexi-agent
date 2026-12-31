@@ -5,17 +5,19 @@
 //! `'$'` role so prompt indexing and tool activity stay untouched.
 
 use super::{Body, Chat, History, Scroll, slash};
+#[cfg(unix)]
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_setfl},
     process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, setsid, waitid},
 };
+#[cfg(unix)]
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::{
     io::{self, PipeReader, Read},
     ops::Range,
-    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -31,6 +33,7 @@ const TRUNCATION_NOTICE: &str = "[Output truncated; showing last 32 KB]";
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ShellOutcome {
     Exited(i32),
+    #[cfg(unix)]
     Signaled(i32),
     Stopped,
     SpawnFailed(String),
@@ -208,6 +211,8 @@ impl Runner {
 }
 
 struct Process {
+    #[cfg(windows)]
+    job: crate::windows::Job,
     child: Child,
     pipe: PipeReader,
     eof: bool,
@@ -217,11 +222,15 @@ struct Process {
 impl Process {
     fn spawn(command: &str, cwd: &Path) -> io::Result<Self> {
         let (pipe, writer) = io::pipe()?;
+        #[cfg(unix)]
         fcntl_setfl(&pipe, OFlags::NONBLOCK)?;
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(command)
-            .current_dir(cwd)
+        #[cfg(unix)]
+        let mut cmd = std::process::Command::new("/bin/sh");
+        #[cfg(windows)]
+        let mut cmd = crate::windows::shell(command);
+        #[cfg(unix)]
+        cmd.arg("-c").arg(command);
+        cmd.current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
             .stderr(writer);
@@ -229,12 +238,20 @@ impl Process {
         // no parent state; it starts a new session/process group (pgid == pid)
         // and detaches the child from the host's controlling terminal (/dev/tty)
         // so interactive subshells cannot steal the TTY and trigger SIGTTIN.
+        #[cfg(unix)]
         unsafe {
             cmd.pre_exec(|| setsid().map(|_| ()).map_err(io::Error::from));
         }
+        #[cfg(unix)]
         let child = cmd.spawn()?;
+        #[cfg(windows)]
+        let mut child = cmd.spawn()?;
+        #[cfg(windows)]
+        let job = crate::windows::Job::attach(&mut child)?;
         Ok(Self {
             child,
+            #[cfg(windows)]
+            job,
             pipe,
             eof: false,
             reaped: false,
@@ -243,17 +260,33 @@ impl Process {
 
     fn exited(&self) -> io::Result<bool> {
         // Keep the leader waitable until its process group has been signalled.
+        #[cfg(unix)]
         let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-        Ok(waitid(WaitId::Pid(Pid::from_child(&self.child)), flags)?.is_some())
+        #[cfg(unix)]
+        {
+            Ok(waitid(WaitId::Pid(Pid::from_child(&self.child)), flags)?.is_some())
+        }
+        #[cfg(windows)]
+        {
+            crate::windows::exited(&self.child)
+        }
     }
 
     fn reap(&mut self) -> io::Result<ExitStatus> {
+        #[cfg(unix)]
         let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
+        #[cfg(windows)]
+        self.job.kill();
         let status = self.child.wait()?;
         self.reaped = true;
         Ok(status)
     }
 
+    #[cfg(windows)]
+    fn wait_for_output(&self, delay: Duration) {
+        std::thread::sleep(delay)
+    }
+    #[cfg(unix)]
     fn wait_for_output(&self, delay: Duration) {
         if self.eof {
             thread::sleep(delay);
@@ -271,6 +304,10 @@ impl Process {
         let mut buf = [0u8; 16 * 1024];
         let mut progress = false;
         for _ in 0..32 {
+            #[cfg(windows)]
+            if !crate::windows::pipe_ready(&self.pipe)? {
+                return Ok(false);
+            }
             match self.pipe.read(&mut buf) {
                 Ok(0) => {
                     self.eof = true;
@@ -324,10 +361,17 @@ fn supervise(mut process: Process, cancel: Arc<AtomicBool>, state: Arc<Mutex<Job
     } else if let Some(status) = exit {
         if let Some(code) = status.code() {
             ShellOutcome::Exited(code)
-        } else if let Some(sig) = status.signal() {
-            ShellOutcome::Signaled(sig)
         } else {
-            ShellOutcome::Exited(1)
+            #[cfg(unix)]
+            if let Some(sig) = status.signal() {
+                ShellOutcome::Signaled(sig)
+            } else {
+                ShellOutcome::Exited(1)
+            }
+            #[cfg(windows)]
+            {
+                ShellOutcome::Exited(1)
+            }
         }
     } else {
         ShellOutcome::Exited(1)
@@ -374,6 +418,7 @@ fn format_message(
         Some(ShellOutcome::Exited(code)) => {
             out.push_str(&format!("\nExited with status {code}"));
         }
+        #[cfg(unix)]
         Some(ShellOutcome::Signaled(sig)) => {
             out.push_str(&format!("\nTerminated by signal {sig}"));
         }
@@ -767,14 +812,25 @@ mod tests {
         assert_eq!(restored.messages[3], ('$', "sleep 30\nInterrupted".into()));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn shell_process_runs_in_its_own_job() {
+        let mut process = Process::spawn("sleep 30", &std::env::current_dir().unwrap()).unwrap();
+        assert!(process.job.contains(&process.child));
+        process.job.kill();
+        assert!(!process.child.wait().unwrap().success());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn shell_process_is_session_leader_without_controlling_tty() {
         let cwd = std::env::current_dir().unwrap();
-        let process = Process::spawn(
-            "ps -o sid=,pgid=,pid= -p $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi",
-            &cwd,
-        )
-        .unwrap();
+        let command = if cfg!(target_os = "macos") {
+            "python3 -c 'import os, sys; p = int(sys.argv[1]); print(os.getsid(p), os.getpgid(p), p)' $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi"
+        } else {
+            "ps -o sid=,pgid=,pid= -p $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi"
+        };
+        let process = Process::spawn(command, &cwd).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(JobState::new()));
         supervise(process, cancel, state.clone());

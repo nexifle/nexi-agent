@@ -56,6 +56,7 @@ fn clone_image(root: &Path, bytes: &[u8], out: &std::fs::File) -> bool {
         if let Ok(source) = fs::File::open(entry.path())
             && rustix::fs::ioctl_ficlone(out, source).is_ok()
         {
+            #[cfg(unix)]
             use std::os::unix::fs::FileExt;
             let mut cloned = vec![0; bytes.len()];
             if out.metadata().is_ok_and(|m| m.len() == bytes.len() as u64)
@@ -174,7 +175,8 @@ pub fn decode<T: DeserializeOwned>(root: &Path, raw: &[u8]) -> Result<T> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn shared_strings_round_trip_and_missing_or_damaged_blobs_fail_closed() {
@@ -190,10 +192,13 @@ mod tests {
         let bytes = encode(root, &value).unwrap();
         assert!(bytes.len() < 256);
         assert_eq!(decode::<Vec<String>>(root, &bytes).unwrap(), value);
+        let before_id = crate::platform::test_id(&path);
+        #[cfg(unix)]
         let before = path.metadata().unwrap();
+        #[cfg(unix)]
         assert_eq!(before.permissions().mode() & 0o077, 0);
         encode(root, &[text]).unwrap();
-        assert_eq!(path.metadata().unwrap().ino(), before.ino());
+        assert_eq!(crate::platform::test_id(&path), before_id);
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
         fs::write(&path, "changed").unwrap();
         assert!(decode::<Vec<String>>(root, &bytes).is_err());

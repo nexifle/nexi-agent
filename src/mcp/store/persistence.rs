@@ -6,13 +6,25 @@
 //! live in the parent module.
 
 use super::{Auth, Config, CredentialsStore, Error, Server, apply_operation};
+use crate::platform::PrivateMode;
+#[cfg(windows)]
+use crate::windows::fs_ops as platform_fs;
+#[cfg(windows)]
+use crate::windows::fs_ops::Errno;
+#[cfg(windows)]
+use crate::windows::fs_ops::{AtFlags, FlockOperation, Mode, OFlags};
+#[cfg(unix)]
+use rustix::fs as platform_fs;
+#[cfg(unix)]
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
+#[cfg(unix)]
 use rustix::io::Errno;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -24,9 +36,12 @@ const MAX_FILE_BYTES: usize = 1 << 20;
 /// Bounded wait for the cooperating writer lock.
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 const LOCK_STEP: Duration = Duration::from_millis(10);
+#[cfg(unix)]
 const PRIVATE_FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
 const PRIVATE_DIR_MODE: u32 = 0o700;
 /// Bits that make an object writable by group or others.
+#[cfg(unix)]
 const SHARED_WRITE_BITS: u32 = 0o022;
 
 /// Typed configuration operation. This module defines the shape; validation
@@ -376,6 +391,7 @@ fn limit_error(path: &Path) -> Error {
     }
 }
 
+#[cfg(unix)]
 fn current_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
@@ -399,12 +415,14 @@ fn validate_dir(dir: &Path, meta: &fs::Metadata) -> Result<(), Error> {
     if !meta.is_dir() {
         return Err(unsafe_at(dir, "configuration path is not a directory"));
     }
+    #[cfg(unix)]
     if meta.uid() != current_uid() {
         return Err(unsafe_at(
             dir,
             "configuration directory is owned by another user",
         ));
     }
+    #[cfg(unix)]
     if meta.mode() & SHARED_WRITE_BITS != 0 {
         return Err(unsafe_at(
             dir,
@@ -417,7 +435,7 @@ fn validate_dir(dir: &Path, meta: &fs::Metadata) -> Result<(), Error> {
 /// Open the directory and check the object actually opened, not the name.
 fn open_dir_fd(dir: &Path) -> Result<File, Error> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(dir, flags, Mode::empty()).map_err(|err| {
+    let fd = platform_fs::open(dir, flags, Mode::empty()).map_err(|err| {
         if err == Errno::LOOP {
             unsafe_at(dir, "configuration directory is a symbolic link")
         } else if err == Errno::NOTDIR {
@@ -427,6 +445,9 @@ fn open_dir_fd(dir: &Path) -> Result<File, Error> {
         }
     })?;
     let file = File::from(fd);
+    #[cfg(windows)]
+    crate::windows::check_private(&file)
+        .map_err(|_| unsafe_at(dir, "insecure directory permissions"))?;
     let meta = file.metadata().map_err(|err| io_at(dir, err))?;
     validate_dir(dir, &meta)?;
     Ok(file)
@@ -438,7 +459,7 @@ fn read_with(dirfd: &File, path: &Path) -> Result<Baseline, Error> {
     // `NONBLOCK` keeps a pre-created FIFO from blocking the open; the file
     // type is rejected below.
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = match rustix::fs::openat(dirfd, name, flags, Mode::empty()) {
+    let fd = match platform_fs::openat(dirfd, name, flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(Baseline::default()),
         Err(Errno::LOOP) => return Err(unsafe_at(path, "is a symbolic link")),
@@ -446,6 +467,10 @@ fn read_with(dirfd: &File, path: &Path) -> Result<Baseline, Error> {
     };
     let mut file = File::from(fd);
     let meta = file.metadata().map_err(|err| io_at(path, err))?;
+    #[cfg(windows)]
+    if !crate::windows::single(&file) || crate::windows::check_private(&file).is_err() {
+        return Err(unsafe_at(path, "not a private regular file"));
+    }
     validate_file(path, &meta)?;
     let mut bytes = Vec::with_capacity(meta.len().min(MAX_FILE_BYTES as u64) as usize);
     (&mut file)
@@ -455,10 +480,7 @@ fn read_with(dirfd: &File, path: &Path) -> Result<Baseline, Error> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(limit_error(path));
     }
-    let identity = Identity {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    };
+    let identity = file_identity(&file).map_err(|e| io_at(path, e))?;
     Ok(Baseline {
         present: true,
         bytes,
@@ -470,12 +492,15 @@ fn validate_file(path: &Path, meta: &fs::Metadata) -> Result<(), Error> {
     if !meta.is_file() {
         return Err(unsafe_at(path, "is not a regular file"));
     }
+    #[cfg(unix)]
     if meta.nlink() != 1 {
         return Err(unsafe_at(path, "has multiple hard links"));
     }
+    #[cfg(unix)]
     if meta.uid() != current_uid() {
         return Err(unsafe_at(path, "is owned by another user"));
     }
+    #[cfg(unix)]
     if meta.mode() & SHARED_WRITE_BITS != 0 {
         return Err(unsafe_at(path, "is writable by other users"));
     }
@@ -516,12 +541,13 @@ fn ensure_private_dir(path: &Path) -> Result<(), Error> {
         }
     }
     for level in missing.iter().rev() {
-        match fs::DirBuilder::new().mode(PRIVATE_DIR_MODE).create(level) {
+        match fs::DirBuilder::new().private_mode(0o700).create(level) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
             Err(err) => return Err(io_at(level, err)),
         }
         // Pin the exact bits: the mode is filtered through the umask.
+        #[cfg(unix)]
         fs::set_permissions(level, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
             .map_err(|err| io_at(level, err))?;
     }
@@ -541,28 +567,29 @@ impl Lock {
     fn acquire(dirfd: &File, path: &Path) -> Result<Self, Error> {
         let lock_path = parent_dir(path).join(lock_name(path));
         let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = match rustix::fs::openat(
-            dirfd,
-            lock_name(path).as_str(),
-            flags,
-            Mode::from_raw_mode(PRIVATE_FILE_MODE),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::LOOP) => return Err(unsafe_at(&lock_path, "is a symbolic link")),
-            Err(err) => return Err(io_at(&lock_path, std::io::Error::from(err))),
+        let lock = lock_name(path);
+        let mut attempt = 0;
+        let fd = loop {
+            match platform_fs::openat(dirfd, lock.as_str(), flags, Mode::RUSR | Mode::WUSR) {
+                Ok(fd) => break fd,
+                // macOS/APFS can spuriously return `ENOENT` when concurrent callers
+                // race on `openat(..., O_CREAT | O_NOFOLLOW)` for the same file.
+                Err(Errno::NOENT) if attempt < 8 => {
+                    attempt += 1;
+                    std::thread::yield_now();
+                }
+                Err(Errno::LOOP) => return Err(unsafe_at(&lock_path, "is a symbolic link")),
+                Err(err) => return Err(io_at(&lock_path, std::io::Error::from(err))),
+            }
         };
         let file = File::from(fd);
         let meta = file.metadata().map_err(|err| io_at(&lock_path, err))?;
-        if !meta.is_file()
-            || meta.nlink() != 1
-            || meta.uid() != current_uid()
-            || meta.mode() & SHARED_WRITE_BITS != 0
-        {
+        if !meta.is_file() || !private_file!(meta, file, SHARED_WRITE_BITS) {
             return Err(unsafe_at(&lock_path, "is not a private regular file"));
         }
         let deadline = Instant::now() + LOCK_WAIT;
         loop {
-            match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            match platform_fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(err) if err == Errno::WOULDBLOCK || err == Errno::AGAIN => {
                     if Instant::now() >= deadline {
@@ -604,16 +631,26 @@ fn temp_name(base: &OsStr) -> String {
 /// it over the target and sync the directory. Before the rename no partial
 /// file is left behind; after the rename a sync failure is reported as
 /// uncertain durability instead of retried blindly.
+fn file_identity(file: &File) -> std::io::Result<Identity> {
+    #[cfg(unix)]
+    {
+        let meta = file.metadata()?;
+        Ok(Identity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let (dev, ino) = crate::windows::identity(file)?;
+        Ok(Identity { dev, ino })
+    }
+}
 fn write_replacement(dirfd: &File, path: &Path, bytes: &[u8]) -> Result<Identity, Error> {
     let base = file_name(path)?;
     let temp = temp_name(base);
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = match rustix::fs::openat(
-        dirfd,
-        temp.as_str(),
-        flags,
-        Mode::from_raw_mode(PRIVATE_FILE_MODE),
-    ) {
+    let fd = match platform_fs::openat(dirfd, temp.as_str(), flags, Mode::RUSR | Mode::WUSR) {
         Ok(fd) => fd,
         Err(err) => return Err(io_at(path, std::io::Error::from(err))),
     };
@@ -622,21 +659,19 @@ fn write_replacement(dirfd: &File, path: &Path, bytes: &[u8]) -> Result<Identity
         unlink_quiet(dirfd, &temp);
         return Err(err);
     }
-    let identity = match file.metadata() {
-        Ok(meta) => Identity {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        },
+    let identity = match file_identity(&file) {
+        Ok(identity) => identity,
         Err(err) => {
             unlink_quiet(dirfd, &temp);
             return Err(io_at(path, err));
         }
     };
     drop(file);
-    if let Err(err) = rustix::fs::renameat(dirfd, temp.as_str(), dirfd, base) {
+    if let Err(err) = platform_fs::renameat(dirfd, temp.as_str(), dirfd, base) {
         unlink_quiet(dirfd, &temp);
         return Err(io_at(path, std::io::Error::from(err)));
     }
+    #[cfg(unix)]
     if let Err(err) = rustix::fs::fsync(dirfd) {
         return Err(Error::Durability {
             message: format!(
@@ -651,6 +686,7 @@ fn write_replacement(dirfd: &File, path: &Path, bytes: &[u8]) -> Result<Identity
 
 fn prepare_temp(file: &mut File, path: &Path, bytes: &[u8]) -> Result<(), Error> {
     // The mode passed to `openat` is filtered through the umask.
+    #[cfg(unix)]
     file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))
         .map_err(|err| io_at(path, err))?;
     file.write_all(bytes).map_err(|err| io_at(path, err))?;
@@ -659,12 +695,13 @@ fn prepare_temp(file: &mut File, path: &Path, bytes: &[u8]) -> Result<(), Error>
 }
 
 fn unlink_quiet(dirfd: &File, name: &str) {
-    let _ = rustix::fs::unlinkat(dirfd, name, AtFlags::empty());
+    let _ = platform_fs::unlinkat(dirfd, name, AtFlags::empty());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::private_temp as tempfile;
     use crate::mcp::store::{Endpoint, STORED_ENV_SOURCE};
     use tempfile::TempDir;
 
@@ -682,6 +719,7 @@ mod tests {
         Server::new_http(url, endpoint, Auth::None, true)
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).expect("metadata").mode() & 0o777
     }
@@ -690,9 +728,11 @@ mod tests {
     fn install(path: &Path, bytes: &[u8]) {
         let dir = path.parent().expect("parent");
         fs::create_dir_all(dir).expect("dir");
+        #[cfg(unix)]
         fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE)).expect("dir mode");
         let mut file = fs::File::create(path).expect("create");
         file.write_all(bytes).expect("write");
+        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_FILE_MODE))
             .expect("file mode");
     }
@@ -709,9 +749,10 @@ mod tests {
     #[test]
     fn resolve_path_uses_the_xdg_rules() {
         let home = Path::new("/home/user");
-        let base = Path::new("/xdg/config").join("nexi-agent").join("mcp.toml");
-        assert_eq!(resolve_path(Some(OsStr::new("/xdg/config")), home), base);
-        assert_eq!(resolve_path(Some(OsStr::new("/xdg/config/")), home), base);
+        let xdg = std::env::temp_dir().join("xdg/config");
+        let base = xdg.join("nexi-agent").join("mcp.toml");
+        assert_eq!(resolve_path(Some(xdg.as_os_str()), home), base);
+        assert_eq!(resolve_path(Some(xdg.join("").as_os_str()), home), base);
         let fallback = home.join(".config").join("nexi-agent").join("mcp.toml");
         // Relative and empty XDG bases are ignored.
         assert_eq!(resolve_path(Some(OsStr::new("relative")), home), fallback);
@@ -732,6 +773,7 @@ mod tests {
         // A present private directory stays untouched too.
         let parent = path.parent().unwrap();
         fs::create_dir(parent).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(parent, fs::Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
         assert!(store.load().expect("missing file").missing());
         assert!(siblings(&path).is_empty());
@@ -751,9 +793,12 @@ mod tests {
         assert!(second.generation() > first.generation());
         let names: Vec<&str> = second.entries().map(|(name, _)| name).collect();
         assert_eq!(names, ["alpha", "zeta"]);
+        #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
+        #[cfg(unix)]
         assert_eq!(mode(path.parent().unwrap()), 0o700);
         assert_eq!(siblings(&path), ["mcp.toml", "mcp.toml.lock"]);
+        #[cfg(unix)]
         assert_eq!(mode(&path.with_file_name("mcp.toml.lock")), 0o600);
         let reloaded = store.load().expect("reload");
         assert_eq!(reloaded, second);
@@ -872,6 +917,7 @@ mod tests {
         let edited = text.replace("docs.example.org", "docs2.example.org");
         assert_ne!(edited, text);
         fs::write(&path, edited.as_bytes()).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let error = store
             .commit(Some(&baseline), enable())
@@ -903,7 +949,7 @@ mod tests {
         let target = parent.join("elsewhere.toml");
         install(&target, &bytes);
         fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&target, &path).unwrap();
+        crate::platform::symlink(&target, &path).unwrap();
         assert!(matches!(store.load(), Err(Error::Unsafe { .. })));
         assert!(matches!(
             store.add("other", stdio("/opt/bin/x")),
@@ -913,6 +959,7 @@ mod tests {
         // Directory in place of the document.
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(store.load(), Err(Error::Unsafe { .. })));
         fs::remove_dir(&path).unwrap();
@@ -924,41 +971,51 @@ mod tests {
         assert!(matches!(store.load(), Err(Error::Unsafe { .. })));
         fs::remove_file(&link).unwrap();
 
-        // Group-writable document (0o640 is only group-readable).
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(store.load().is_ok(), "a readable group mode stays private");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
-        assert!(matches!(store.load(), Err(Error::Unsafe { .. })));
+        #[cfg(unix)]
+        {
+            // Group-writable document (0o640 is only group-readable).
+            #[cfg(unix)]
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(store.load().is_ok(), "a readable group mode stays private");
+            #[cfg(unix)]
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+            assert!(matches!(store.load(), Err(Error::Unsafe { .. })));
 
-        // Shared-writable configuration directory.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(matches!(store.load(), Err(Error::Unsafe { .. })));
-        assert!(matches!(
-            store.add("other", stdio("/opt/bin/x")),
-            Err(Error::Unsafe { .. })
-        ));
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(
-            store.load().is_ok(),
-            "safe again once permissions are private"
-        );
+            // Shared-writable configuration directory.
+            #[cfg(unix)]
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o770)).unwrap();
+            assert!(matches!(store.load(), Err(Error::Unsafe { .. })));
+            assert!(matches!(
+                store.add("other", stdio("/opt/bin/x")),
+                Err(Error::Unsafe { .. })
+            ));
+            #[cfg(unix)]
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                store.load().is_ok(),
+                "safe again once permissions are private"
+            );
+        }
 
         // Symlinked configuration directory.
         let linked = dir.path().join("linked");
-        std::os::unix::fs::symlink(&parent, &linked).unwrap();
+        crate::platform::symlink(&parent, &linked).unwrap();
         assert!(matches!(
             Store::new(linked.join(FILE_NAME)).load(),
             Err(Error::Unsafe { .. })
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn fifo_document_is_refused_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let (store, path) = layout(&dir);
         let parent = path.parent().unwrap();
         fs::create_dir(parent).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(parent, fs::Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
         let made = std::process::Command::new("mkfifo").arg(&path).status();
         if !made.is_ok_and(|status| status.success()) {
@@ -1009,6 +1066,7 @@ mod tests {
         assert!(snapshot.get("local").unwrap().enabled);
     }
 
+    #[cfg(unix)]
     #[test]
     fn pre_rename_failure_leaves_the_file_intact() {
         if current_uid() == 0 {
@@ -1022,10 +1080,12 @@ mod tests {
         let before = fs::read(&path).unwrap();
         let parent = path.parent().unwrap();
         // The existing lock file still opens; creating the temp file fails.
+        #[cfg(unix)]
         fs::set_permissions(parent, fs::Permissions::from_mode(0o500)).unwrap();
         let error = store
             .add("local", stdio("/opt/bin/docs-mcp"))
             .expect_err("read-only directory");
+        #[cfg(unix)]
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(error, Error::Io { .. }), "{error:?}");
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -1075,7 +1135,7 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        rustix::fs::flock(&held, FlockOperation::LockExclusive).expect("hold lock");
+        platform_fs::flock(&held, FlockOperation::LockExclusive).expect("hold lock");
         let started = Instant::now();
         let error = store
             .add("local", stdio("/opt/bin/docs-mcp"))

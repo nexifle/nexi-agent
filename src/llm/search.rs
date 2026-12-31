@@ -300,7 +300,8 @@ pub(super) fn run(tools: &Tools, input: Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink, sync::atomic::Ordering};
+    use crate::platform::symlink;
+    use std::{fs, sync::atomic::Ordering};
 
     fn search(tools: &Tools, args: Value) -> String {
         let result = tools.call("s", "search", &args.to_string());

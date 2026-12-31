@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::net::Ipv6Addr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 use toml_edit::{
     Array, Document, DocumentMut, InlineTable, Item, Key, Table, TableLike, TomlError, Value,
@@ -70,6 +69,7 @@ pub(crate) enum Error {
         message: String,
     },
     /// Rename succeeded but the parent directory sync failed.
+    #[cfg(any(unix, test))]
     Durability {
         message: String,
     },
@@ -114,10 +114,11 @@ impl fmt::Display for Error {
             | Self::Unsafe { path, message } => write!(f, "{path}: {message}"),
             Self::NotFound { name } => write!(f, "MCP server {name} not found"),
             Self::AlreadyExists { name } => write!(f, "MCP server {name} already exists"),
-            Self::Limit { message }
-            | Self::Busy { message }
-            | Self::Io { message }
-            | Self::Durability { message } => f.write_str(message),
+            Self::Limit { message } | Self::Busy { message } | Self::Io { message } => {
+                f.write_str(message)
+            }
+            #[cfg(any(unix, test))]
+            Self::Durability { message } => f.write_str(message),
         }
     }
 }
@@ -703,7 +704,9 @@ pub(crate) fn validate_credentials_path(path: &str) -> Result<(), Error> {
     if path.chars().any(char::is_control) {
         return Err(err("credentials_path must not contain control characters"));
     }
-    let rooted = path.starts_with('/') || (path.starts_with("~/") && path.len() > 2);
+    let rooted = Path::new(path).is_absolute()
+        || path.starts_with('/')
+        || (path.starts_with("~/") && path.len() > 2);
     if !rooted {
         return Err(err(
             "credentials_path must be an absolute path or start with ~/",
@@ -1306,7 +1309,7 @@ pub(crate) fn validate_cwd(raw: &str) -> Result<(), Error> {
     let home_relative = raw
         .strip_prefix("~/")
         .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
-    if !raw.starts_with('/') && !home_relative {
+    if !Path::new(raw).is_absolute() && !raw.starts_with('/') && !home_relative {
         return Err(err("cwd must be an absolute path or start with ~/"));
     }
     if raw != "/" && raw.ends_with('/') {
@@ -1334,11 +1337,11 @@ fn validate_command(command: &str) -> Result<(), Error> {
             "program must not contain control characters",
         ));
     }
-    if command.contains('/') {
+    if command.contains(std::path::is_separator) {
         let home_relative = command
             .strip_prefix("~/")
             .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
-        if !command.starts_with('/') && !home_relative {
+        if !Path::new(command).is_absolute() && !command.starts_with('/') && !home_relative {
             return Err(Error::usage(
                 "command",
                 "relative program paths containing '/' are not allowed",
@@ -1648,7 +1651,7 @@ pub(crate) fn health(server: &Server, lookup: &dyn Fn(&str) -> Option<OsString>)
                     };
                 }
                 Some(value) => {
-                    let bytes = value.as_os_str().as_bytes();
+                    let bytes = value.as_os_str().as_encoded_bytes();
                     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
                         return Health::MissingCredential {
                             reference: source.clone(),
@@ -1668,7 +1671,7 @@ pub(crate) fn health(server: &Server, lookup: &dyn Fn(&str) -> Option<OsString>)
                     };
                 }
                 Some(value) => {
-                    let bytes = value.as_os_str().as_bytes();
+                    let bytes = value.as_os_str().as_encoded_bytes();
                     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
                         return Health::MissingCredential {
                             reference: source.clone(),
@@ -1691,7 +1694,7 @@ pub(crate) fn health(server: &Server, lookup: &dyn Fn(&str) -> Option<OsString>)
                     };
                 }
                 Some(value) => {
-                    let bytes = value.as_os_str().as_bytes();
+                    let bytes = value.as_os_str().as_encoded_bytes();
                     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
                         return Health::BlankEnvironment {
                             child: header.clone(),
@@ -1721,7 +1724,7 @@ pub(crate) fn health(server: &Server, lookup: &dyn Fn(&str) -> Option<OsString>)
                     };
                 }
                 Some(value) => {
-                    let bytes = value.as_os_str().as_bytes();
+                    let bytes = value.as_os_str().as_encoded_bytes();
                     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
                         return Health::BlankEnvironment {
                             child: child.clone(),

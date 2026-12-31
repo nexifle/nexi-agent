@@ -14,12 +14,17 @@ use crate::mcp::protocol::{
     sanitize_line,
 };
 use crate::mcp::store::{self, Stdio as StoreStdio};
+#[cfg(unix)]
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{Access, OFlags, access, fcntl_setfl},
     process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, setsid, waitid},
 };
 use serde_json::Value;
+#[cfg(unix)]
+use std::os::fd::AsFd;
+#[cfg(unix)]
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::{
@@ -27,8 +32,6 @@ use std::{
     ffi::OsStr,
     fmt,
     io::{self, Read, Write},
-    os::fd::AsFd,
-    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Component, Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
@@ -41,7 +44,13 @@ use std::{
 
 /// Fallback system search path used when the parent `PATH` is unset or yields
 /// no safe absolute directories.
+#[cfg(unix)]
 pub(crate) const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+#[cfg(windows)]
+pub(crate) const SYSTEM_PATH: &str = r"C:\Windows\System32;C:\Windows";
+#[cfg(windows)]
+const SYSTEM_DIRS: [&str; 2] = [r"C:\Windows\System32", r"C:\Windows"];
+#[cfg(unix)]
 const SYSTEM_DIRS: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
 /// Safe runtime variables inherited from the parent process.
 const INHERITED_ENV_VARS: [&str; 6] = ["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"];
@@ -462,7 +471,7 @@ fn resolve_program_with_env(
     resolve_program_in_with_home(command, &refs, home)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn resolve_program_in(command: &str, search_dirs: &[&Path]) -> Result<PathBuf, String> {
     resolve_program_in_with_home(command, search_dirs, None)
 }
@@ -487,7 +496,7 @@ fn resolve_program_in_with_home(
     if let Some(expanded) = expand_tilde(command, home, "command")? {
         return checked_executable(&expanded);
     }
-    if command.contains('/') {
+    if command.contains('/') || (cfg!(windows) && command.contains('\\')) {
         let path = Path::new(command);
         if !path.is_absolute() {
             return Err(
@@ -509,6 +518,12 @@ fn resolve_program_in_with_home(
     let mut first_error: Option<String> = None;
     for dir in search_dirs {
         let candidate = dir.join(command);
+        #[cfg(windows)]
+        let candidate = if candidate.extension().is_none() {
+            candidate.with_extension("exe")
+        } else {
+            candidate
+        };
         match std::fs::symlink_metadata(&candidate) {
             Ok(meta) => {
                 if meta.is_dir()
@@ -568,6 +583,14 @@ fn checked_executable(path: &Path) -> Result<PathBuf, String> {
             "MCP server command '{shown}' is not a regular file"
         ));
     }
+    #[cfg(windows)]
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com"))
+    {
+        return Err(format!("MCP server command '{shown}' is not executable"));
+    }
+    #[cfg(unix)]
     access(path, Access::EXEC_OK).map_err(|error| {
         format!(
             "MCP server command '{shown}' is not executable: {}",
@@ -891,6 +914,7 @@ enum WriteFailure {
     Broken(String),
 }
 
+#[cfg(unix)]
 fn poll_fd(fd: &impl AsFd, events: PollFlags, timeout: Duration) -> Result<PollFlags, String> {
     let mut fds = [PollFd::new(fd, events)];
     let timeout = Timespec {
@@ -909,7 +933,10 @@ fn poll_fd(fd: &impl AsFd, events: PollFlags, timeout: Duration) -> Result<PollF
 
 struct StdioProcess {
     child: Child,
+    #[cfg(unix)]
     pgid: Pid,
+    #[cfg(windows)]
+    pgid: crate::windows::Job,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     pending: Vec<u8>,
@@ -935,9 +962,13 @@ impl StdioProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // MSYS otherwise expands literal wildcard arguments before main().
+        #[cfg(windows)]
+        command.env("MSYS", "noglob");
         // SAFETY: setsid() is async-signal-safe, allocates nothing and touches
         // no Rust state. It detaches the child from any controlling terminal
         // and gives it its own process group so shutdown only signals its tree.
+        #[cfg(unix)]
         unsafe {
             command.pre_exec(|| setsid().map(|_| ()).map_err(io::Error::from));
         }
@@ -948,10 +979,16 @@ impl StdioProcess {
                 error.kind()
             )
         })?;
+        #[cfg(unix)]
         let pgid = Pid::from_child(&child);
+        #[cfg(windows)]
+        let pgid = crate::windows::Job::attach(&mut child).map_err(|e| e.to_string())?;
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
+            #[cfg(unix)]
             let _ = kill_process_group(pgid, Signal::KILL);
+            #[cfg(windows)]
+            pgid.kill();
             let _ = child.wait();
             return Err("Failed to create MCP stdio pipes".to_owned());
         };
@@ -973,6 +1010,25 @@ impl StdioProcess {
         Ok(process)
     }
 
+    #[cfg(windows)]
+    fn configure_pipes(&mut self) -> Result<(), String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, SetNamedPipeHandleState};
+        if let Some(stdin) = &self.stdin
+            && unsafe {
+                SetNamedPipeHandleState(
+                    stdin.as_raw_handle(),
+                    &PIPE_NOWAIT,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            } == 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
     fn configure_pipes(&mut self) -> Result<(), String> {
         if let Some(stdin) = self.stdin.as_ref() {
             fcntl_setfl(stdin, OFlags::NONBLOCK).map_err(|error| {
@@ -1034,9 +1090,18 @@ impl StdioProcess {
                 return Ok(ReadEvent::Timeout);
             }
             let slice = POLL_SLICE.min(deadline.saturating_duration_since(now));
+            #[cfg(unix)]
             let revents =
                 poll_fd(&self.stdout, PollFlags::IN, slice).map_err(ReadFailure::Transport)?;
+            #[cfg(unix)]
             if revents.is_empty() {
+                continue;
+            }
+            #[cfg(windows)]
+            if !crate::windows::pipe_ready(&self.stdout)
+                .map_err(|e| ReadFailure::Transport(e.to_string()))?
+            {
+                thread::sleep(slice);
                 continue;
             }
             let mut chunk = [0u8; READ_CHUNK];
@@ -1117,14 +1182,19 @@ impl StdioProcess {
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let slice = POLL_SLICE.min(deadline.saturating_duration_since(now));
-                    let revents = poll_fd(stdin, PollFlags::OUT, slice)
-                        .map_err(|reason| write_failure(offset, reason))?;
-                    if revents.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) {
-                        return Err(write_failure(
-                            offset,
-                            "MCP stdio server closed its input".to_owned(),
-                        ));
+                    #[cfg(unix)]
+                    {
+                        let revents = poll_fd(stdin, PollFlags::OUT, slice)
+                            .map_err(|reason| write_failure(offset, reason))?;
+                        if revents.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) {
+                            return Err(write_failure(
+                                offset,
+                                "MCP stdio server closed its input".to_owned(),
+                            ));
+                        }
                     }
+                    #[cfg(windows)]
+                    thread::sleep(slice);
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
@@ -1137,6 +1207,11 @@ impl StdioProcess {
         }
     }
 
+    #[cfg(windows)]
+    fn exited(&self) -> bool {
+        crate::windows::exited(&self.child).unwrap_or(true)
+    }
+    #[cfg(unix)]
     fn exited(&self) -> bool {
         // Keep the leader waitable until its process group has been signalled;
         // reaping first would allow the PID to be reused.
@@ -1167,7 +1242,10 @@ impl StdioProcess {
         let deadline = Instant::now() + Duration::from_millis(20);
         loop {
             if self.exited() {
+                #[cfg(unix)]
                 let _ = kill_process_group(self.pgid, Signal::KILL);
+                #[cfg(windows)]
+                self.pgid.kill();
                 let status = self.child.try_wait().ok().flatten();
                 if status.is_some() {
                     self.stdin.take();
@@ -1190,7 +1268,9 @@ impl StdioProcess {
         if let Some(status) = status {
             if let Some(code) = status.code() {
                 message.push_str(&format!("; exited with status {code}"));
-            } else if let Some(signal) = status.signal() {
+            }
+            #[cfg(unix)]
+            if let Some(signal) = status.signal() {
                 message.push_str(&format!("; terminated by signal {signal}"));
             }
         }
@@ -1208,15 +1288,24 @@ impl StdioProcess {
         }
         self.stdin.take();
         if !self.wait_exit(SHUTDOWN_GRACE) {
+            #[cfg(unix)]
             let _ = kill_process_group(self.pgid, Signal::TERM);
+            #[cfg(windows)]
+            self.pgid.kill();
             if !self.wait_exit(KILL_GRACE) {
+                #[cfg(unix)]
                 let _ = kill_process_group(self.pgid, Signal::KILL);
+                #[cfg(windows)]
+                self.pgid.kill();
             }
         }
         // Clean up any member of the owned process group still alive. The
         // group cannot outlive the unreaped leader, so this never hits an
         // unrelated process; ESRCH is expected when the group is already gone.
+        #[cfg(unix)]
         let _ = kill_process_group(self.pgid, Signal::KILL);
+        #[cfg(windows)]
+        self.pgid.kill();
         let _ = self.child.wait();
         self.reaped = true;
         self.pending.clear();
@@ -1827,10 +1916,12 @@ mod tests {
     use crate::mcp::credentials::test_support::{FakeBackend, with_fake_backend};
     use crate::mcp::protocol::{RouteMeta, RpcPayload};
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     /// Child identifier for process-tree assertions. Never persisted and never
     /// used to signal a process.
+    #[cfg(unix)]
     fn child_pid(transport: &StdioTransport) -> u32 {
         transport
             .shared
@@ -1855,6 +1946,11 @@ mod tests {
             .load(Ordering::Relaxed)
     }
 
+    // Git for Windows initializes these variables even with a cleared environment.
+    fn msys_variable(key: &str) -> bool {
+        cfg!(windows) && matches!(key, "HOME" | "TERM" | "SYSTEMROOT" | "WINDIR" | "MSYS")
+    }
+
     struct Script {
         _dir: tempfile::TempDir,
         command: String,
@@ -1864,12 +1960,32 @@ mod tests {
         fn new(body: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("peer.sh");
+            #[cfg(windows)]
+            let body = format!("export PATH=/usr/bin:/bin\npwd() {{ builtin pwd -W; }}\n{body}");
             fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            #[cfg(unix)]
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
             Self {
                 _dir: dir,
+                #[cfg(unix)]
                 command: path.to_str().unwrap().to_owned(),
+                #[cfg(windows)]
+                command: std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                    .filter(|dir| dir.is_absolute())
+                    .map(|dir| dir.join("sh.exe"))
+                    .find(|p| p.is_file())
+                    .expect("Windows stdio tests require Git for Windows sh.exe")
+                    .display()
+                    .to_string(),
             }
+        }
+
+        fn args(&self, args: Vec<String>) -> Vec<String> {
+            #[cfg(windows)]
+            let args = std::iter::once(self._dir.path().join("peer.sh").display().to_string())
+                .chain(args)
+                .collect();
+            args
         }
     }
 
@@ -1885,7 +2001,7 @@ mod tests {
     ) -> Result<Arc<StdioTransport>, McpError> {
         let config = StdioConfig {
             command: script.command.clone(),
-            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            args: script.args(args.iter().map(|arg| (*arg).to_owned()).collect()),
             env: env
                 .iter()
                 .map(|(child, parent)| ((*child).to_owned(), (*parent).to_owned()))
@@ -2011,14 +2127,17 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn program_resolution_rules() {
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("peer-prog");
         fs::write(&executable, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let plain = dir.path().join("plain");
         fs::write(&plain, "x").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
 
         assert!(resolve_program("").is_err());
@@ -2227,7 +2346,7 @@ printf '%s\n' "$pid" > "$out/pid"
 
         wait_until("peer metadata files", || {
             out.path().join("pid").exists()
-                && out.path().join("ids").exists()
+                && (!cfg!(target_os = "linux") || out.path().join("ids").exists())
                 && out.path().join("count").exists()
                 && out.path().join("args").exists()
                 && out.path().join("env").exists()
@@ -2248,14 +2367,22 @@ printf '%s\n' "$pid" > "$out/pid"
                 env_map.insert(key.to_owned(), value.to_owned());
             }
         }
+        #[cfg(unix)]
         assert_eq!(env_map.get("PATH").map(String::as_str), Some(SYSTEM_PATH));
+        #[cfg(windows)]
+        assert_eq!(
+            env_map.get("PATH").map(String::as_str),
+            Some("/usr/bin:/bin")
+        );
         assert_eq!(env_map.get("APP_KEY").map(String::as_str), Some(canary));
         for key in env_map.keys() {
             assert!(
-                matches!(key.as_str(), "PATH" | "APP_KEY" | "PWD" | "SHLVL" | "_"),
+                matches!(key.as_str(), "PATH" | "APP_KEY" | "PWD" | "SHLVL" | "_")
+                    || msys_variable(key),
                 "unexpected inherited variable: {key}"
             );
         }
+        #[cfg(unix)]
         assert!(!env_map.contains_key("HOME"));
         let cwd = fs::read_to_string(out.path().join("cwd")).unwrap();
         let expected_cwd = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
@@ -2700,6 +2827,7 @@ sleep 5
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn close_terminates_stubborn_process_group_and_reaps() {
         let dir = tempfile::tempdir().unwrap();
@@ -2747,6 +2875,7 @@ sleep 30
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn dropping_transport_reaps_child_and_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -2920,7 +3049,7 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
         let out_text = out.path().to_str().unwrap().to_owned();
         let config = StdioConfig {
             command: script.command.clone(),
-            args: vec![out_text.clone()],
+            args: script.args(vec![out_text.clone()]),
             env: [("APP_KEY".to_owned(), "@stored".to_owned())]
                 .into_iter()
                 .collect(),
@@ -2933,6 +3062,10 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
             assert_eq!(stored_revision("docs").unwrap(), 1);
             let prepared = prepare_for("docs", &config).unwrap();
             assert_eq!(prepared.secrets(), &[canary.to_owned()]);
+            assert!(prepared.target.env.vars().contains(&(
+                "PATH".to_owned(),
+                sanitize_path(std::env::var("PATH").ok().as_deref())
+            )));
             let rendered = format!("{:?}", prepared.target.env);
             assert!(rendered.contains("APP_KEY"));
             assert!(!rendered.contains(canary), "{rendered}");
@@ -2948,7 +3081,10 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
                 }
             }
             assert_eq!(env_map.get("APP_KEY").map(String::as_str), Some(canary));
+            #[cfg(unix)]
             let expected_path = sanitize_path(std::env::var("PATH").ok().as_deref());
+            #[cfg(windows)]
+            let expected_path = "/usr/bin:/bin".to_owned();
             assert_eq!(
                 env_map.get("PATH").map(String::as_str),
                 Some(expected_path.as_str())
@@ -2967,7 +3103,7 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
                             | "PWD"
                             | "SHLVL"
                             | "_"
-                    ),
+                    ) || msys_variable(key),
                     "unexpected inherited variable: {key}"
                 );
             }
@@ -3118,6 +3254,7 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_program_searches_user_path_skips_unsafe_entries_and_expands_tilde() {
         let root = tempfile::tempdir().unwrap();
@@ -3137,12 +3274,14 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
         fs::create_dir(first.join("tool-dir")).unwrap();
         let real_exec = real_dir.join("real-tool");
         fs::write(&real_exec, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&real_exec, fs::Permissions::from_mode(0o755)).unwrap();
-        std::os::unix::fs::symlink(&real_exec, second.join("tool-dir")).unwrap();
-        std::os::unix::fs::symlink(&real_exec, second.join("tool-link")).unwrap();
+        crate::platform::symlink(&real_exec, second.join("tool-dir")).unwrap();
+        crate::platform::symlink(&real_exec, second.join("tool-link")).unwrap();
 
         let non_exec = first.join("tool-link");
         fs::write(&non_exec, "not exec").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
 
         let only_dir_dir = first.join("only-dir");
@@ -3150,6 +3289,7 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
 
         let only_non_exec = first.join("only-non-exec");
         fs::write(&only_non_exec, "x").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&only_non_exec, fs::Permissions::from_mode(0o644)).unwrap();
 
         let joined = std::env::join_paths([
@@ -3188,6 +3328,7 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
         // Leading `~/` expands against home; traversal and missing home fail closed.
         let tilde_exec = home_bin.join("fff-mcp");
         fs::write(&tilde_exec, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&tilde_exec, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             resolve_program_with_env("~/.local/bin/fff-mcp", None, Some(&home)).unwrap(),
@@ -3206,6 +3347,7 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
             let value = match name {
                 "HOME" => "/home/alice",
                 "LOGNAME" => "alice",
+                "PATH" if cfg!(windows) => r"C:\opt\bin;.;C:\opt\bin;relative;C:\usr\bin",
                 "PATH" => "/opt/bin:.:/opt/bin:relative:/usr/bin",
                 "SHELL" => "/bin/zsh",
                 "TERM" => "xterm-256color",
@@ -3234,7 +3376,12 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
             .collect();
         assert_eq!(map.get("HOME"), Some(&"/home/alice"));
         assert_eq!(map.get("LOGNAME"), Some(&"alice"));
-        assert_eq!(map.get("PATH"), Some(&"/opt/bin:/usr/bin"));
+        let expected = if cfg!(windows) {
+            r"C:\opt\bin;C:\usr\bin"
+        } else {
+            "/opt/bin:/usr/bin"
+        };
+        assert_eq!(map.get("PATH"), Some(&expected));
         assert_eq!(map.get("SHELL"), Some(&"/bin/zsh"));
         assert_eq!(map.get("TERM"), Some(&"xterm-256color"));
         assert_eq!(map.get("USER"), Some(&"alice"));
@@ -3356,7 +3503,7 @@ printf '%s\n' "$APP_KEY" > "$out/secret"
         let script = Script::new("pwd > \"$1/cwd\"\nwhile IFS= read -r _; do :; done");
         let config = StdioConfig {
             command: script.command.clone(),
-            args: vec![out.path().to_str().unwrap().to_owned()],
+            args: script.args(vec![out.path().to_str().unwrap().to_owned()]),
             env: BTreeMap::new(),
             cwd: Some(work.to_str().unwrap().to_owned()),
         };

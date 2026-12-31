@@ -9,7 +9,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rustix = { version = "1", features = ["termios", "event", "fs", "process"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 anyhow = "1"
@@ -24,7 +23,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "net", "
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "gzip", "json", "rustls-tls"] }
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 png = "0.18"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "tiff"] }
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -39,9 +38,31 @@ nexi_file_index = { path = "crates/file_index" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString", "NSURL"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios", "event", "fs", "process"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["pty"] }
+
+[target.'cfg(windows)'.dependencies]
+bitflags = "2"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
-rustix = { version = "1", features = ["pty"] }
 tiny_http = "0.12"
 
 [profile.release]

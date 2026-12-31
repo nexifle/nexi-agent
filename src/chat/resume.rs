@@ -1039,7 +1039,6 @@ mod tests {
 
     #[test]
     fn transcript_appends_updates_and_recovers_only_committed_rows() {
-        use std::os::unix::fs::MetadataExt;
         let root = tempfile::tempdir().unwrap();
         let mut chat = new_chat(root.path());
         chat.input(b"first prompt\r");
@@ -1047,16 +1046,16 @@ mod tests {
         let dir = chat.directory.as_ref().unwrap().path().to_owned();
         let path = dir.join("chat.jsonl");
         let first = std::fs::read(&path).unwrap();
-        let inode = path.metadata().unwrap().ino();
+        let inode = crate::platform::test_id(&path);
         chat.append_delta("partial");
         chat.save_chat().unwrap();
         chat.append_delta(" answer");
         chat.save_chat().unwrap();
         let meta = dir.join("metadata.json");
-        let snapshot = meta.metadata().unwrap().ino();
+        let snapshot = crate::platform::test_id(&meta);
         chat.save_chat().unwrap();
-        assert_eq!(meta.metadata().unwrap().ino(), snapshot);
-        assert_eq!(path.metadata().unwrap().ino(), inode);
+        assert_eq!(crate::platform::test_id(&meta), snapshot);
+        assert_eq!(crate::platform::test_id(&path), inode);
         let committed = std::fs::read(&path).unwrap();
         assert!(committed.starts_with(&first));
         drop(chat);
@@ -1082,7 +1081,7 @@ mod tests {
     #[test]
     fn torn_chat_journal_recovers_complete_rows_and_repairs_metadata_once() {
         use serde_json::json;
-        use std::os::unix::fs::MetadataExt;
+
         let root = tempfile::tempdir().unwrap();
         let mut chat = new_chat(root.path());
         chat.input(b"first prompt\r");
@@ -1110,7 +1109,7 @@ mod tests {
             + 1;
         assert!(keep < committed as usize);
         std::fs::write(&journal, &full[..keep]).unwrap();
-        let journal_inode = journal.metadata().unwrap().ino();
+        let journal_inode = crate::platform::test_id(&journal);
 
         let mut chat = Chat::default();
         chat.restore_chat(SessionDir::resume(dir.clone()).unwrap())
@@ -1123,7 +1122,7 @@ mod tests {
             ]
         );
         assert_eq!(std::fs::read(&journal).unwrap(), full[..keep]);
-        assert_eq!(journal.metadata().unwrap().ino(), journal_inode);
+        assert_eq!(crate::platform::test_id(&journal), journal_inode);
         let repaired: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
         assert_eq!(repaired["bytes"], json!(keep as u64));
@@ -1137,13 +1136,13 @@ mod tests {
         assert_eq!(record["original"]["unknown_future"], json!({"keep": true}));
         drop(chat);
 
-        let meta_inode = meta.metadata().unwrap().ino();
-        let backup_inode = backup.metadata().unwrap().ino();
+        let meta_inode = crate::platform::test_id(&meta);
+        let backup_inode = crate::platform::test_id(&backup);
         let mut chat = Chat::default();
         chat.restore_chat(SessionDir::resume(dir.clone()).unwrap())
             .unwrap();
-        assert_eq!(meta.metadata().unwrap().ino(), meta_inode);
-        assert_eq!(backup.metadata().unwrap().ino(), backup_inode);
+        assert_eq!(crate::platform::test_id(&meta), meta_inode);
+        assert_eq!(crate::platform::test_id(&backup), backup_inode);
         assert_eq!(chat.messages.len(), 2);
 
         chat.messages.push(('●', "after recovery".into()));
@@ -1166,7 +1165,7 @@ mod tests {
     #[test]
     fn torn_chat_journal_drops_a_partial_line_without_rewriting_it_on_open() {
         use serde_json::json;
-        use std::os::unix::fs::MetadataExt;
+
         let root = tempfile::tempdir().unwrap();
         let mut chat = new_chat(root.path());
         chat.input(b"first prompt\r");
@@ -1200,11 +1199,11 @@ mod tests {
         assert!(backup.is_file());
         drop(chat);
 
-        let meta_inode = meta.metadata().unwrap().ino();
+        let meta_inode = crate::platform::test_id(&meta);
         let mut chat = Chat::default();
         chat.restore_chat(SessionDir::resume(dir.clone()).unwrap())
             .unwrap();
-        assert_eq!(meta.metadata().unwrap().ino(), meta_inode);
+        assert_eq!(crate::platform::test_id(&meta), meta_inode);
         assert_eq!(chat.messages.len(), 1);
 
         chat.messages.push(('●', "fresh answer".into()));

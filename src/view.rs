@@ -4905,7 +4905,7 @@ mod tests {
         assert!(frame.contains(&format!("{COMMAND}ider{COMPOSER_SURFACE}")));
         assert!(!frame.contains("Manage providers"));
         chat.input(b" arg ");
-        chat.attach_image(1, "/tmp/s.png".into());
+        chat.attach_image(1, std::env::temp_dir().join("s.png"));
         let frame = renderer.render(&mut chat, (80, 24));
         assert!(frame.contains(&format!("{COMMAND}/provider{COMPOSER_SURFACE} arg ")));
         assert_eq!(
@@ -5089,7 +5089,7 @@ mod tests {
         let mut chat = Chat::default();
         let mut r = Renderer::default();
         chat.messages.push(('●', "line\n".repeat(30)));
-        chat.attach_image(1, "/tmp/image.png".into());
+        chat.attach_image(1, std::env::temp_dir().join("image.png"));
         chat.input(b"\r");
         r.render(&mut chat, (60, 24));
         let row = r.links[0].row;
@@ -5099,7 +5099,7 @@ mod tests {
         assert_eq!(r.link_at(4, row + 1), None);
         assert_eq!(
             r.link_at(6, row + 1),
-            Some(&LinkTarget::Image("/tmp/image.png".into()))
+            Some(&LinkTarget::Image(std::env::temp_dir().join("image.png")))
         );
     }
 
@@ -5127,7 +5127,7 @@ mod tests {
         let mut chat = Chat::default();
         let mut r = Renderer::default();
         chat.input(b"- see this image ");
-        chat.attach_image(1, "/tmp/list.png".into());
+        chat.attach_image(1, std::env::temp_dir().join("list.png"));
         chat.input(b"\r");
         r.render(&mut chat, (26, 24));
         assert_eq!(r.links[0].columns.start, TEXT_COL + 2);
@@ -5135,7 +5135,7 @@ mod tests {
         assert_eq!(r.link_at(TEXT_COL, row), None);
         assert_eq!(
             r.link_at(TEXT_COL + 2, row),
-            Some(&LinkTarget::Image("/tmp/list.png".into()))
+            Some(&LinkTarget::Image(std::env::temp_dir().join("list.png")))
         );
     }
 
@@ -5144,13 +5144,14 @@ mod tests {
         let mut chat = Chat::default();
         let mut r = Renderer::default();
         r.set_background([0; 3]);
-        let path = Path::new("/tmp/a #b.png");
+        let file = std::env::temp_dir().join("a #b.png");
+        let path = file.as_path();
         chat.input("**界** ".as_bytes());
         chat.attach_image(1, path.into());
         chat.input(b" [#image 1]");
         assert!(
             r.render(&mut chat, (60, 24))
-                .contains("file:///tmp/a%20%23b.png")
+                .contains(reqwest::Url::from_file_path(path).unwrap().as_str())
         );
         assert_eq!(r.links.len(), 1);
         assert_eq!(r.frame.matches("\x1b[4m").count(), 1);
@@ -9531,10 +9532,12 @@ mod tests {
     fn read_image_path_keeps_its_full_click_target_after_resize() {
         use crate::llm::Progress;
         let mut chat = Chat::default();
-        chat.root = "/work/launch".into();
+        chat.root = std::env::temp_dir().join("work/launch");
         chat.waiting = true;
         let path = "../images/a long directory/画 面 #2.png";
-        let expected = LinkTarget::Image("/work/images/a long directory/画 面 #2.png".into());
+        let expected = LinkTarget::Image(
+            std::env::temp_dir().join("work/images/a long directory/画 面 #2.png"),
+        );
         let mut renderer = Renderer::default();
         for (target, name) in [("plain.png", None), (path, Some("read_image"))] {
             chat.progress(Progress::Started {

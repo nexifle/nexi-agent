@@ -8,12 +8,20 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::symlink as symlink_file;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use tempfile::TempDir;
+#[path = "support/private_temp.rs"]
+mod private_temp;
+use private_temp::TempDir;
 
 /// Canary token value that must never appear in CLI output.
 const SECRET: &str = "canary-secret-5f2a9c";
@@ -78,7 +86,7 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_temp::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let home = root.join("home");
         fs::create_dir_all(&home).expect("home");
@@ -92,6 +100,8 @@ impl Sandbox {
     /// Process builder with an isolated HOME and no inherited overrides.
     fn cmd(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_nexi"));
+        #[cfg(windows)]
+        cmd.env("USERPROFILE", &self.home);
         cmd.env_remove("XDG_CONFIG_HOME")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env("NEXI_DISABLE_KEYCHAIN", "1")
@@ -147,8 +157,10 @@ impl Sandbox {
 fn write_private(path: &Path, text: &str) {
     let dir = path.parent().expect("config parent");
     fs::create_dir_all(dir).expect("config dir");
+    #[cfg(unix)]
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("dir mode");
     fs::write(path, text).expect("write config");
+    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("file mode");
 }
 
@@ -162,6 +174,15 @@ fn entry<'a>(doc: &'a toml::Value, name: &str) -> &'a toml::Value {
     doc.get("servers")
         .and_then(|servers| servers.get(name))
         .unwrap_or_else(|| panic!("missing server {name}"))
+}
+
+#[cfg(windows)]
+fn test_shell() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("sh.exe"))
+        .find(|path| path.is_file())
+        .expect("Git for Windows sh.exe")
 }
 
 /// Minimal modern-profile stdio peer that records that it was started and
@@ -183,8 +204,11 @@ while IFS= read -r line; do
 done
 "#
     .replace("__MARKER__", &marker.display().to_string());
+    #[cfg(windows)]
+    let script = format!("export PATH=/usr/bin:/bin\n{script}");
     let path = dir.join("mock-mcp");
     fs::write(&path, script).expect("write mock");
+    #[cfg(unix)]
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mock mode");
     path
 }
@@ -353,8 +377,13 @@ fn diagnostics_never_echo_escape_sequences_or_invalid_utf8() {
     );
 
     let mut cmd = sandbox.cmd();
-    cmd.args(["mcp", "show"])
-        .arg(OsString::from_vec(vec![b'd', b'o', b'c', 0xff, b's']));
+    cmd.args(["mcp", "show"]);
+    #[cfg(unix)]
+    cmd.arg(OsString::from_vec(vec![100, 111, 99, 0xff, 115]));
+    #[cfg(windows)]
+    cmd.arg(<OsString as std::os::windows::ffi::OsStringExt>::from_wide(
+        &[100, 111, 99, 0xd800, 115],
+    ));
     let outcome = output_of(&mut cmd);
     outcome.expect_usage("invalid UTF-8");
     assert!(
@@ -463,11 +492,14 @@ fn add_writes_the_documented_file_contract_and_lists_sorted_rows() {
     assert_eq!(local["env"]["APP_KEY"].as_str(), Some("LOCAL_MCP_KEY"));
     assert_eq!(local["enabled"].as_bool(), Some(false));
 
-    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "config file must be private");
-    let parent = path.parent().unwrap();
-    let dir_mode = fs::metadata(parent).unwrap().permissions().mode() & 0o777;
-    assert_eq!(dir_mode, 0o700, "config directory must be private");
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config file must be private");
+        let parent = path.parent().unwrap();
+        let dir_mode = fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "config directory must be private");
+    }
 
     let list = sandbox.run_ok(&["list"]);
     let lines: Vec<&str> = list.stdout.lines().collect();
@@ -758,8 +790,9 @@ fn symlinked_or_shared_configuration_is_refused() {
     let original = "version = 1\n\n[servers.alpha]\ntransport = \"http\"\nurl = \"https://docs.example.org/mcp\"\n";
     write_private(&target, original);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
-    std::os::unix::fs::symlink(&target, &path).unwrap();
+    symlink_file(&target, &path).unwrap();
 
     for args in [vec!["list"], vec!["add", "beta", "--", "/bin/true"]] {
         let outcome = sandbox.run(&args);
@@ -773,10 +806,13 @@ fn symlinked_or_shared_configuration_is_refused() {
 
     fs::remove_file(&path).unwrap();
     write_private(&path, original);
-    fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o777)).unwrap();
-    let shared = sandbox.run(&["add", "beta", "--", "/bin/true"]);
-    shared.expect(1, "shared-writable config directory");
-    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o777)).unwrap();
+        let shared = sandbox.run(&["add", "beta", "--", "/bin/true"]);
+        shared.expect(1, "shared-writable config directory");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
 }
 
 #[test]
@@ -831,12 +867,16 @@ fn test_probes_mock_stdio_server_with_modern_discovery() {
     let marker = sandbox.root.join("mock-started");
     let mock = write_mock(&sandbox.root, &marker);
     let mock_path = mock.to_str().unwrap();
+    #[cfg(windows)]
+    let shell = test_shell();
     sandbox.run_ok(&[
         "add",
         "mock",
         "--env",
         "MOCK_TOKEN=TEST_MCP_SECRET",
         "--",
+        #[cfg(windows)]
+        shell.to_str().unwrap(),
         mock_path,
         "--read-only",
         "",
@@ -896,8 +936,11 @@ while IFS= read -r line; do
 done
 "#
     .replace("__MARKER__", &marker.display().to_string());
+    #[cfg(windows)]
+    let script = format!("export PATH=/usr/bin:/bin\n{script}");
     let path = dir.join("mock-mcp-exclusions");
     fs::write(&path, script).expect("write mock");
+    #[cfg(unix)]
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mock mode");
     path
 }
@@ -908,7 +951,14 @@ fn test_reports_excluded_tools_on_stderr_and_keeps_stdout() {
     let marker = sandbox.root.join("mock-started");
     let mock = write_exclusion_mock(&sandbox.root, &marker);
     let mock_path = mock.to_str().unwrap();
-    sandbox.run_ok(&["add", "excl", "--", mock_path]);
+    sandbox.run_ok(&[
+        "add",
+        "excl",
+        "--",
+        #[cfg(windows)]
+        test_shell().to_str().unwrap(),
+        mock_path,
+    ]);
     assert!(!marker.exists(), "add must not start the server");
 
     let mut cmd = sandbox.cmd();
@@ -1004,8 +1054,11 @@ fn stored_and_oauth_add_and_auth_write_the_documented_file_contract() {
     assert_eq!(local["env"]["APP_KEY"].as_str(), Some("@stored"));
     let text = fs::read_to_string(&path).unwrap();
     assert!(!text.contains(SECRET), "secret leaked into config");
-    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "config file must be private");
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config file must be private");
+    }
 
     // Switching modes rewrites only the auth object and drops stale client_id.
     sandbox.run_ok(&["auth", "docs", "--oauth", "--client-id=switched"]);
@@ -1315,8 +1368,11 @@ fn auto_store_falls_back_to_private_file_for_login_show_and_logout() {
         .unwrap()
         .join("mcp-auth/credentials.json");
     assert!(creds_file.is_file(), "missing {}", creds_file.display());
-    let mode = fs::metadata(&creds_file).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "credentials.json must be mode 0600");
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&creds_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "credentials.json must be mode 0600");
+    }
 
     let show = sandbox.run_ok(&["show", "docs"]);
     assert!(show.stdout.contains("health: signed in"), "{}", show.stdout);
@@ -1395,6 +1451,7 @@ fn credentials_verb_configures_custom_path_and_default_reset() {
     assert_no_secret(&login, "login --from-env");
     let custom_file = sandbox.home.join("vault/mcp-creds.json");
     assert!(custom_file.is_file(), "missing {}", custom_file.display());
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&custom_file).unwrap().permissions().mode() & 0o777,
         0o600
@@ -1629,8 +1686,16 @@ fn test_resolves_bare_command_from_user_path() {
     let marker = sandbox.root.join("path-mock-started");
     let _mock = write_mock(&bin_dir, &marker);
 
+    #[cfg(unix)]
     sandbox.run_ok(&["add", "mockpath", "--", "mock-mcp"]);
-    let missing = sandbox.run(&["test", "mockpath"]);
+    #[cfg(windows)]
+    sandbox.run_ok(&["add", "mockpath", "--", "sh.exe", _mock.to_str().unwrap()]);
+    let missing = output_of(
+        sandbox
+            .cmd()
+            .env("PATH", &sandbox.home)
+            .args(["mcp", "test", "mockpath"]),
+    );
     missing.expect(1, "bare command absent from PATH");
     assert!(
         missing.stderr.contains("was not found on PATH"),
@@ -1638,6 +1703,9 @@ fn test_resolves_bare_command_from_user_path() {
         missing.stderr
     );
 
+    #[cfg(windows)]
+    let custom_path = test_shell().parent().unwrap().to_path_buf();
+    #[cfg(unix)]
     let custom_path =
         std::env::join_paths([bin_dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
             .expect("join PATH");
