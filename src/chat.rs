@@ -233,7 +233,7 @@ fn command(sequence: &[u8]) -> Option<Command> {
     }
 }
 
-// Normalize Kitty CSI-u and xterm modifyOtherKeys to the same control
+// Normalize Kitty CSI-u and xterm modifyOtherKeys to the same input
 // bytes as legacy terminals. Lock state is independent of the shortcut.
 fn modified_key(sequence: &[u8]) -> Option<(u8, u16)> {
     let params = std::str::from_utf8(sequence.strip_prefix(b"\x1b[")?).ok()?;
@@ -282,6 +282,7 @@ fn control_byte(sequence: &[u8]) -> Option<u8> {
     let (key, modifiers) = modified_key(sequence)?;
     match (key, modifiers) {
         (9 | 27, 0) => Some(key),
+        (b' ', 0 | 1) => Some(b' '),
         (13, 0) => Some(b'\r'),
         (13, 1) | (10, 0) => Some(b'\n'),
         (b'v' | b'V', 2) => Some(22),
@@ -4281,6 +4282,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shift_space_inserts_one_space() {
+        for seq in [
+            " ",
+            "\x1b[32u",
+            "\x1b[32;2u",
+            "\x1b[32;130:2u",
+            "\x1b[27;2;32~",
+        ] {
+            let mut chat = Chat::default();
+            chat.input(b"A");
+            for byte in seq.bytes() {
+                assert!(chat.input(&[byte]));
+            }
+            chat.input(b"\x1b[32;2:3u\x1b[32;5uB");
+            assert_eq!(chat.draft, "A B", "{seq:?}");
+        }
+    }
     #[test]
     fn extended_newlines() {
         for seq in [
