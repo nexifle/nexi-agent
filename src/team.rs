@@ -406,7 +406,7 @@ fn write_detail_snapshot(
 /// subagent context journals) into `dst_dir` so a Latest fork runs independently
 /// of `src_dir`.
 pub(crate) fn copy_team_state(src_dir: &std::path::Path, dst_dir: &std::path::Path) -> Result<()> {
-    use std::io::{BufRead, Write};
+    use std::io::Write;
     let src_agents_dir = src_dir.join(AGENTS_DIR);
     if src_agents_dir
         .symlink_metadata()
@@ -426,32 +426,52 @@ pub(crate) fn copy_team_state(src_dir: &std::path::Path, dst_dir: &std::path::Pa
             if !entry.file_type()?.is_file() {
                 continue;
             }
-            let data = std::fs::read(entry.path())?;
+            let data = crate::storage::read_regular(&entry.path())?;
             crate::storage::atomic_write(&dst_agents_dir.join(entry.file_name()), |out| {
                 Ok(out.write_all(&data)?)
             })?;
         }
     }
     let agents_path = src_dir.join("agents.json");
-    if !agents_path
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.file_type().is_file())
-    {
+    if !agents_path.try_exists()? {
         return Ok(());
     }
-    let mut agents: Vec<Agent> = serde_json::from_reader(std::fs::File::open(&agents_path)?)?;
-    ensure!(!agents.is_empty(), "Invalid session team");
+    let mut agents: Vec<Agent> =
+        serde_json::from_reader(crate::storage::open_regular(&agents_path)?)?;
+    ensure!(
+        !agents.is_empty() && agents[0].parent.is_none(),
+        "Invalid session team"
+    );
+    for (id, agent) in agents.iter().enumerate().skip(1) {
+        ensure!(
+            agent.parent.is_some_and(|parent| parent < id),
+            "Invalid agent parent"
+        );
+    }
+    // Older teams kept log lines inside the snapshot. Agent serialization skips
+    // those lines, so move them to the new journal before writing the snapshot.
+    let mut dst_data = Vec::new();
+    for (id, agent) in agents.iter().enumerate() {
+        if !agent.log.is_empty() {
+            dst_data.extend(crate::storage::record::encode(dst_dir, &(id, &agent.log))?);
+            dst_data.push(b'\n');
+        }
+    }
     if let Some(bytes) = agents[0].log_bytes
         && bytes > 0
     {
         let src_log = src_dir.join("agent-log.jsonl");
-        let mut dst_data = Vec::new();
-        for line in crate::storage::journal_reader(&src_log, bytes)?.lines() {
+        let mut journal = crate::storage::recovery::Journal::open(&src_log, bytes)?;
+        let mut end = 0;
+        while let Some(line) = journal.next_committed(&mut end)? {
             let (id, entries): (usize, Vec<String>) =
-                crate::storage::record::decode(src_dir, line?.as_bytes())?;
+                crate::storage::record::decode(src_dir, line.as_bytes())?;
+            ensure!(id < agents.len(), "Unknown agent in log");
             dst_data.extend(crate::storage::record::encode(dst_dir, &(id, entries))?);
             dst_data.push(b'\n');
         }
+    }
+    if !dst_data.is_empty() || agents[0].log_bytes.is_some() {
         crate::storage::durable_write(&dst_dir.join("agent-log.jsonl"), |out| {
             Ok(out.write_all(&dst_data)?)
         })?;

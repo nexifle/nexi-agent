@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{fs, io::Write, path::Path};
+use std::{io::Write, path::Path};
 
 const LIMIT: usize = 16 * 1024;
 const PNG: &str = "data:image/png;base64,";
@@ -25,7 +25,7 @@ fn load(root: &Path, id: &str) -> Result<Vec<u8>> {
     );
     let path = root.join(format!("blob-{id}"));
     ensure!(path.symlink_metadata()?.is_file(), "Invalid session blob");
-    let bytes = fs::read(path)?;
+    let bytes = super::read_regular(&path)?;
     ensure!(digest(&bytes) == id, "Damaged session blob");
     Ok(bytes)
 }
@@ -36,7 +36,8 @@ fn load(root: &Path, id: &str) -> Result<Vec<u8>> {
     target_os = "linux",
     not(any(target_arch = "sparc", target_arch = "sparc64"))
 ))]
-fn clone_image(root: &Path, bytes: &[u8], out: &fs::File) -> bool {
+fn clone_image(root: &Path, bytes: &[u8], out: &std::fs::File) -> bool {
+    use std::fs;
     let Ok(entries) = fs::read_dir(root) else {
         return false;
     };
@@ -172,6 +173,7 @@ pub fn decode<T: DeserializeOwned>(root: &Path, raw: &[u8]) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[test]

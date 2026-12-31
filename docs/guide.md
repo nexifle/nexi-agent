@@ -8,6 +8,22 @@ cargo run
 
 Without a configuration file, Nexi runs locally and saves messages without sending them to a model. Press Enter to send, Ctrl+D to quit, or Ctrl+C to clear the draft. Ctrl+C exits when the draft is empty.
 
+## Command-line quick reference
+
+Run `nexi --help` for an overview, `nexi COMMAND --help` for command details, or `nexi -v` for the installed version.
+
+- `nexi "Explain the project layout"` opens chat and submits the prompt. Use `--` before literal text that resembles a command or flag. Add `--image FILE` before the prompt for each attachment.
+- `nexi models` lists enabled models. Start a chat with `nexi --model provider/model --effort high` to override the model and thinking effort for this run. A unique model ID also works.
+- `nexi ask "Summarize the changes"` prints a Markdown reply without opening chat. Omit the prompt to read standard input. Choose `--json` for one result, `--stream-events` for newline-delimited JSON, or `--quiet` to suppress standard output. Tools can still run commands and change files.
+- `nexi config list` shows global preferences. Read one with `nexi config get scroll_lines`, change it with `nexi config set scroll_lines 5`, or restore the default with `nexi config unset scroll_lines`.
+- `nexi sessions` lists saved conversations. Use `nexi session inspect`, `fork`, `recover`, or `resume` with a target. See `nexi session --help` for details.
+
+### Noninteractive runs
+
+`nexi ask` saves the conversation by default. Use `--resume last` or `--resume TARGET` to continue one. For a disposable session, use `--no-save` instead. These options are mutually exclusive, and disposable storage does not undo workspace edits. `--system TEXT` replaces the base system prompt. `--timeout SECONDS` caps each shell command, including background commands, not the entire run. MCP servers are disabled because there is no interactive approval step.
+
+The `--json` result includes `output` (all assistant text), `final_output` (the final reply), `partial` (whether an error left an unfinished reply), and `usage` (token counts and estimation flags). It may also include `session_id`, `subagents`, and `error`. With `--stream-events`, the last line contains the same result with `type` set to `result`.
+
 ## Workspace
 
 The chat header groups the project, Git branch, and session title in a breadcrumb. Turn status and elapsed time appear in the Workspace title row while the sidebar is open. At 120 columns or wider, the workspace sidebar opens beside the chat. In a narrower terminal it opens across the full width on demand.
@@ -96,7 +112,7 @@ Use `/new` or its alias `/clear` to start a fresh conversation with the same wor
 
 ## Resume a conversation
 
-Run `nexi --resume` or `nexi resume` to continue the most recently updated conversation in the current working directory. Supply a session ID or a unique prefix with `nexi --resume ID` or `nexi resume ID`. Empty sessions are skipped. A session can only be open in one process at a time.
+Run `nexi -c`, `nexi -r last`, `nexi --resume`, or `nexi resume` to continue the most recently updated conversation in the current working directory. Use `nexi -r` or `nexi session resume` to open the picker. To resume a specific conversation, pass a session ID, unique prefix, or folder to `nexi -r TARGET` or `nexi resume TARGET`. Empty sessions are skipped. A session can only be open in one process at a time.
 
 In chat, type `/resume` to see sessions from this directory, newest first. Nexi automatically names each session from the first meaningful user request, skipping greetings and attachment labels when possible. It generates the name locally without another model request. Type to filter by session name, opening prompt, model label or ID. You can also start with `/resume query`. Navigate with ↑/↓, Page Up/Down, Home/End or the mouse wheel. Press Enter to continue or Esc to go back. The picker shows the last update time, message and subagent counts, model and session ID.
 

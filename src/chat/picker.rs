@@ -275,7 +275,7 @@ impl Chat {
         self.open_picker(Source::Fork(choices));
     }
 
-    pub(super) fn open_resume(&mut self) {
+    pub(crate) fn open_resume(&mut self) {
         use anyhow::Context;
         match self
             .directory

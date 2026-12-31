@@ -237,6 +237,7 @@ struct Shared {
     // One cap for every agent of the session, children included: they all
     // share this registry.
     limit: AtomicUsize,
+    timeout_limit_ms: AtomicU64,
 }
 
 impl Default for Shared {
@@ -247,6 +248,7 @@ impl Default for Shared {
             revision: AtomicU64::new(0),
             running_count: AtomicUsize::new(0),
             limit: AtomicUsize::new(log::READ_LIMIT),
+            timeout_limit_ms: AtomicU64::new(0),
         }
     }
 }
@@ -324,6 +326,11 @@ impl Registry {
             .limit
             .load(Ordering::Relaxed)
             .clamp(log::MIN_OUTPUT_LIMIT, log::MAX_OUTPUT_LIMIT)
+    }
+
+    /// CLI ceiling shared by foreground and background jobs of every agent.
+    pub fn set_timeout_limit(&self, ms: u64) {
+        self.0.shared.timeout_limit_ms.store(ms, Ordering::Relaxed);
     }
 
     /// Sets the cap for one model-facing command result. Every agent of this
@@ -484,9 +491,14 @@ impl Registry {
                 Err(e) => return Err(e.into()),
             }
         };
-        let timeout_ms = timeout_ms
-            .or((!background).then_some(30_000))
-            .filter(|&n| n != 0);
+        let limit = shared.timeout_limit_ms.load(Ordering::Relaxed);
+        let timeout_ms = if limit == 0 {
+            timeout_ms
+                .or((!background).then_some(30_000))
+                .filter(|&n| n != 0)
+        } else {
+            Some(timeout_ms.filter(|&n| n != 0).unwrap_or(limit).min(limit))
+        };
         let started = Instant::now();
         let process = Process::spawn(command, cwd).inspect_err(|_| {
             let _ = fs::remove_file(&path);

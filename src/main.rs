@@ -1,3 +1,4 @@
+mod ask;
 mod chat;
 mod cli;
 mod commands;
@@ -649,6 +650,11 @@ fn current_mcp(
         .or_else(|| local.handle())
 }
 
+fn show(text: &str) -> anyhow::Result<ExitCode> {
+    writeln!(stdout().lock(), "{text}")?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     configure_allocator();
     match run() {
@@ -660,15 +666,42 @@ fn main() -> ExitCode {
     }
 }
 
+fn submit_initial_prompt(
+    chat: &mut Chat,
+    session: Option<&session::Session>,
+    text: String,
+) -> anyhow::Result<()> {
+    chat.submit_prompt(text);
+    chat.save_chat()?;
+    if let (Some(session), Some(prompt)) = (session, chat.submission.take()) {
+        session.send(prompt)?;
+    }
+    Ok(())
+}
+
 fn run() -> anyhow::Result<ExitCode> {
-    let options = match cli::parse(std::env::args_os().skip(1))? {
-        cli::Invocation::Help => {
-            println!("{}", cli::help());
+    use cli::Invocation;
+    let cli::Launch {
+        mut options,
+        mut prompt,
+        picker,
+    } = match cli::parse(std::env::args_os().skip(1))? {
+        Invocation::Help => return show(cli::HELP),
+        Invocation::ResumeHelp => return show(cli::RESUME_HELP),
+        Invocation::Version => return show(concat!("nexi ", env!("CARGO_PKG_VERSION"))),
+        Invocation::Mcp(args) => return Ok(ExitCode::from(mcp::cli::run(&args) as u8)),
+        Invocation::Ask(args) => return ask::run(&args),
+        Invocation::Sessions(command, args) => {
+            storage::cli::run(&command, args)?;
             return Ok(ExitCode::SUCCESS);
         }
-        cli::Invocation::Mcp(args) => return Ok(ExitCode::from(mcp::cli::run(&args) as u8)),
-        cli::Invocation::Session(options) => options,
+        Invocation::Models(args) => return show(&config::cli::models(&args)?),
+        Invocation::Config(args) => return show(&config::cli::preferences(&args)?),
+        Invocation::Session(launch) => launch,
     };
+    // A picker target may supply its own model. Apply launch overrides only
+    // after the user selects a session, never to an interim conversation.
+    let mut picker_options = picker.then(|| std::mem::take(&mut options));
     let shutdown = SignalWatcher::install()?;
     let mut directory = storage::SessionDir::open()?;
     let start = session::Session::load(&mut directory, options)?;
@@ -731,6 +764,11 @@ fn run() -> anyhow::Result<ExitCode> {
     chat.inline_images_supported = renderer.inline_images_supported();
     if let Some(active) = &session {
         active.set_inline_images(chat.inline_images_supported);
+    }
+    if picker {
+        chat.open_resume();
+    } else if let Some(text) = prompt.take() {
+        submit_initial_prompt(&mut chat, session.as_ref(), text)?;
     }
     let mut shimmer_clock = view::shimmer::ShimmerClock::default();
     // X11 owns clipboard data only while the handle stays alive.
@@ -1146,6 +1184,9 @@ fn run() -> anyhow::Result<ExitCode> {
         };
         if count == 0 {
             if chat.expire_escape() {
+                if chat.picker.is_none() {
+                    picker_options = None;
+                }
                 previous_size = None;
             }
         } else {
@@ -1249,27 +1290,39 @@ fn run() -> anyhow::Result<ExitCode> {
                     if let Some(team) = &chat.team {
                         team.save(chat.waiting || chat.running_agents > 0)?;
                     }
-                    let dir = match path {
+                    let mut dir = match path {
                         None => storage::SessionDir::open()?,
                         Some(path) => storage::SessionDir::resume(path)?,
                     };
-                    let next_config = config::Config::load(&chat.config_path)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| chat.config.clone());
-                    let requested = if new_session {
-                        None
+                    let (next, next_config) = if let Some(options) = &picker_options {
+                        let next = session::Session::load(&mut dir, options.clone())?;
+                        let config = next
+                            .session
+                            .as_ref()
+                            .map(session::Session::config)
+                            .or_else(|| next.config.clone())
+                            .unwrap_or_default();
+                        (next, config)
                     } else {
-                        dir.saved_model()
-                            .filter(|id| session::can_build_client(&next_config, id))
+                        let next_config = config::Config::load(&chat.config_path)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| chat.config.clone());
+                        let requested = if new_session {
+                            None
+                        } else {
+                            dir.saved_model()
+                                .filter(|id| session::can_build_client(&next_config, id))
+                        };
+                        let next = session::Session::start_in(
+                            next_config.clone(),
+                            chat.config_path.clone(),
+                            requested,
+                            Vec::new(),
+                            Some(&dir),
+                        )?;
+                        (next, next_config)
                     };
-                    let next = session::Session::start_in(
-                        next_config.clone(),
-                        chat.config_path.clone(),
-                        requested,
-                        Vec::new(),
-                        Some(&dir),
-                    )?;
                     chat.switch_chat(dir)?;
                     chat.config = next_config;
                     chat.model_override = next.pinned;
@@ -1297,8 +1350,16 @@ fn run() -> anyhow::Result<ExitCode> {
                 }
                 if replaced {
                     attach_fresh_mcp(&mut chat, session.as_ref(), &mut local_mcp);
+                    if picker_options.take().is_some()
+                        && let Some(text) = prompt.take()
+                    {
+                        submit_initial_prompt(&mut chat, session.as_ref(), text)?;
+                    }
                     maybe_trim(&mut last_trim, false);
                 }
+            }
+            if chat.picker.is_none() {
+                picker_options = None;
             }
             if let Some(bg) = chat.background.take() {
                 renderer.set_background(bg);

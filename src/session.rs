@@ -94,9 +94,16 @@ pub struct Session {
 #[allow(unused_imports, reason = "re-exported for the startup tests")]
 pub(crate) use crate::view::LOCAL_NOTE;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
+pub(crate) struct AskRuntime {
+    pub system: Option<String>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SessionOptions {
     pub resume: Option<String>,
+    pub effort: Option<crate::config::Effort>,
     pub model: Option<String>,
     pub image_paths: Vec<String>,
 }
@@ -287,9 +294,18 @@ impl Session {
         directory: &mut crate::storage::SessionDir,
         options: SessionOptions,
     ) -> Result<Start> {
+        Self::load_for(directory, options, None)
+    }
+
+    pub(crate) fn load_for(
+        directory: &mut crate::storage::SessionDir,
+        options: SessionOptions,
+        ask: Option<AskRuntime>,
+    ) -> Result<Start> {
         let SessionOptions {
             resume,
             mut model,
+            effort,
             image_paths: paths,
         } = options;
         if let Some(id) = resume {
@@ -297,10 +313,12 @@ impl Session {
         }
         // One resolution for both the path and the content: a legacy file is
         // migrated once here, before anything else touches the disk.
-        let (loaded, path) = Config::load_default()?;
-        let Some(config) = loaded else {
+        // A TOML error chain may contain a source line with provider credentials.
+        let (loaded, path) = Config::load_default()
+            .map_err(|err| anyhow::anyhow!("Cannot load configuration: {err}"))?;
+        let Some(mut config) = loaded else {
             ensure!(
-                model.is_none() && paths.is_empty(),
+                model.is_none() && effort.is_none() && paths.is_empty(),
                 "Create {} first",
                 path.display()
             );
@@ -312,12 +330,18 @@ impl Session {
         {
             model = Some(saved);
         }
+        if let Some(name) = &model {
+            model = Some(config.resolve_cli_model(name)?.canonical);
+        }
+        if let Some(level) = effort {
+            config.apply_effort(model.as_deref(), level)?;
+        }
         let mut images = Vec::new();
         for path in paths {
             let bytes = fs::read(&path).with_context(|| path.clone())?;
             images.push(Image::from_bytes(&bytes).context(path)?);
         }
-        Self::start_in(config, path, model, images, Some(directory))
+        Self::start_for(config, path, model, images, Some(directory), ask)
     }
 
     /// Start from supplied configuration and images without reading the default
@@ -336,6 +360,17 @@ impl Session {
         requested: Option<String>,
         images: Vec<Image>,
         directory: Option<&crate::storage::SessionDir>,
+    ) -> Result<Start> {
+        Self::start_for(config, path, requested, images, directory, None)
+    }
+
+    fn start_for(
+        config: Config,
+        path: PathBuf,
+        requested: Option<String>,
+        images: Vec<Image>,
+        directory: Option<&crate::storage::SessionDir>,
+        ask: Option<AskRuntime>,
     ) -> Result<Start> {
         let runtime = config.with_efforts();
         let Some((provider_key, provider, id)) =
@@ -370,6 +405,12 @@ impl Session {
             .unwrap_or(config.memory_enabled);
         team.set_memory_enabled(memory_enabled);
         tools.commands = team.background().clone();
+        if let Some(options) = &ask {
+            tools.system_override = options.system.clone();
+            if let Some(limit) = options.timeout_ms {
+                tools.commands.set_timeout_limit(limit);
+            }
+        }
         tools.results = team.results().clone();
         tools
             .results
@@ -394,7 +435,11 @@ impl Session {
         // One MCP manager per live supervisor session. It starts no server on
         // its own and inherits no trust from an earlier session; children,
         // restored agents and standalone completions keep inert `Tools::new`.
-        tools.mcp = Some(crate::mcp::manager::start());
+        // One-shot sessions have no approval UI. Never leave a worker
+        // waiting for a decision that cannot arrive.
+        if ask.is_none() {
+            tools.mcp = Some(crate::mcp::manager::start());
+        }
         let session = Self::spawn(
             Live {
                 status,

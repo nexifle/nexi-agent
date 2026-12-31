@@ -1,108 +1,67 @@
 use crate::session::SessionOptions;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
-use std::fmt::Write;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Launch {
+    pub options: SessionOptions,
+    pub prompt: Option<String>,
+    pub picker: bool,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Invocation {
-    Session(SessionOptions),
+    Session(Launch),
     Help,
+    ResumeHelp,
+    Version,
     Mcp(Vec<OsString>),
+    Ask(Vec<OsString>),
+    Sessions(String, Vec<OsString>),
+    Models(Vec<String>),
+    Config(Vec<String>),
 }
 
-#[derive(Clone, Copy)]
-enum Action {
-    Resume,
-    Model,
-    Image,
-    Help,
-    Mcp,
-}
+pub const RESUME_HELP: &str = "Usage:
+  nexi resume [last|ID|FOLDER] [OPTIONS]
+  nexi session resume [last|ID|FOLDER] [OPTIONS]
 
-struct Entry {
-    name: &'static str,
-    short: Option<&'static str>,
-    argument: &'static str,
-    description: &'static str,
-    action: Action,
-}
+Use last for the latest session, a unique ID prefix, or a session folder.
+Without a target, nexi resume continues the latest session in this directory.
+Use nexi session resume or nexi -r to open the picker.
 
-const ROOT: &[Entry] = &[
-    Entry {
-        name: "resume",
-        short: None,
-        argument: "[ID]",
-        description: "Resume the latest session here or by unique ID prefix.",
-        action: Action::Resume,
-    },
-    Entry {
-        name: "mcp",
-        short: None,
-        argument: "<command>",
-        description: "Manage tool servers. See 'nexi mcp --help'.",
-        action: Action::Mcp,
-    },
-    Entry {
-        name: "--resume",
-        short: None,
-        argument: "[ID]",
-        description: "Same as 'nexi resume [ID]'.",
-        action: Action::Resume,
-    },
-    Entry {
-        name: "--model",
-        short: None,
-        argument: "provider/model",
-        description: "Use a registered model for this session.",
-        action: Action::Model,
-    },
-    Entry {
-        name: "--image",
-        short: None,
-        argument: "FILE",
-        description: "Attach an image to the first prompt. Repeatable.",
-        action: Action::Image,
-    },
-    Entry {
-        name: "--help",
-        short: Some("-h"),
-        argument: "",
-        description: "Show this help and exit.",
-        action: Action::Help,
-    },
-];
+Options:
+  --model ID        Override the session model.
+  --effort LEVEL    Override the model's thinking effort.
+  --image FILE      Attach an image to the next prompt. Repeatable.
+  -h, --help        Show this help.";
 
-impl Entry {
-    fn is_option(&self) -> bool {
-        self.name.starts_with('-')
-    }
+pub const HELP: &str = "Usage:
+  nexi [OPTIONS] [PROMPT]
+  nexi COMMAND [ARGS]
 
-    fn label(&self) -> String {
-        let mut label = String::new();
-        if let Some(short) = self.short {
-            write!(label, "{short}, ").unwrap();
-        }
-        label.push_str(self.name);
-        if !self.argument.is_empty() {
-            write!(label, " {}", self.argument).unwrap();
-        }
-        label
-    }
-}
+Start an interactive chat. Quote the initial prompt to send it as one message.
+Use -- before a prompt that starts with a dash or matches a command.
 
-pub fn help() -> String {
-    let mut text = String::from("Usage:\n  nexi [OPTIONS]\n");
-    for entry in ROOT.iter().filter(|entry| !entry.is_option()) {
-        writeln!(text, "  nexi {}", entry.label()).unwrap();
-    }
-    for (heading, options) in [("Commands", false), ("Options", true)] {
-        writeln!(text, "\n{heading}:").unwrap();
-        for entry in ROOT.iter().filter(|entry| entry.is_option() == options) {
-            writeln!(text, "  {:24}{}", entry.label(), entry.description).unwrap();
-        }
-    }
-    text.push_str(
-        "
+Commands:
+  ask          Run a prompt without opening the interactive chat.
+  resume       Continue the latest session or specify an ID or folder.
+  sessions     Browse saved sessions.
+  session      Manage an individual session.
+  models       List registered models and supported thinking efforts.
+  config       Read or change preferences.
+  mcp          Manage tool servers.
+
+Options:
+  -c, --continue   Continue the latest session in this directory.
+  -r [TARGET]      Choose a session or specify last, an ID, or a folder.
+  --resume [ID]    Resume the latest session or the specified target.
+  --model ID       Use provider/model or a unique registered model ID.
+  --effort LEVEL   Set thinking effort for this launch only.
+  --image FILE     Attach an image to the first prompt. Repeatable.
+  -v, --version    Print the version and exit.
+  -h, --help       Show this help or use nexi COMMAND --help.
+
 Configuration:
   Agent   $XDG_CONFIG_HOME/nexi-agent/config.toml
   MCP     $XDG_CONFIG_HOME/nexi-agent/mcp.toml
@@ -110,10 +69,7 @@ Configuration:
 
 Safety:
   Models can read any file you can access, change workspace files, and run
-  unrestricted shell commands automatically.",
-    );
-    text
-}
+  unrestricted shell commands automatically.";
 
 fn text(arg: OsString) -> Result<String> {
     arg.into_string()
@@ -121,48 +77,98 @@ fn text(arg: OsString) -> Result<String> {
 }
 
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Invocation> {
-    let mut args = args.enumerate().peekable();
-    let mut options = SessionOptions::default();
-    while let Some((index, arg)) = args.next() {
+    let mut args = args.peekable();
+    let mut launch = Launch::default();
+    let first = args.peek().and_then(|s| s.to_str());
+    let resume_command = first == Some("resume");
+    let mut session_resume = false;
+    match first {
+        // Only the leading command delegates. Preserve raw argument tails.
+        Some("mcp") => return Ok(Invocation::Mcp(args.skip(1).collect())),
+        Some("ask") => return Ok(Invocation::Ask(args.skip(1).collect())),
+        Some("config") => {
+            return Ok(Invocation::Config(
+                args.skip(1).map(text).collect::<Result<_>>()?,
+            ));
+        }
+        Some("models") => {
+            return Ok(Invocation::Models(
+                args.skip(1).map(text).collect::<Result<_>>()?,
+            ));
+        }
+        Some("session" | "sessions") => {
+            let command = text(args.next().unwrap())?;
+            if command != "session" || args.peek().is_none_or(|a| a != "resume") {
+                return Ok(Invocation::Sessions(command, args.collect()));
+            }
+            session_resume = true;
+        }
+        _ => {}
+    }
+    let mut literal = false;
+    while let Some(arg) = args.next() {
         let arg = text(arg)?;
-        let (name, inline) = arg
-            .split_once('=')
-            .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
-        let Some(entry) = ROOT
-            .iter()
-            .find(|entry| entry.name == name || entry.short == Some(name))
-        else {
-            bail!("Unknown argument: {arg}");
-        };
-        match (entry.action, inline) {
-            // Only a literal first token delegates. Never decode the MCP argument tail.
-            (Action::Mcp, None) if index == 0 => {
-                return Ok(Invocation::Mcp(args.map(|(_, arg)| arg).collect()));
+        let options = &mut launch.options;
+        if literal {
+            launch.prompt = Some(arg);
+        } else {
+            match arg.as_str() {
+                "--" => {
+                    literal = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    return Ok(if resume_command || session_resume {
+                        Invocation::ResumeHelp
+                    } else {
+                        Invocation::Help
+                    });
+                }
+                "-v" | "--version" => return Ok(Invocation::Version),
+                "-c" | "--continue" => {
+                    launch.picker = false;
+                    options.resume = Some(String::new());
+                }
+                "resume" | "-r" | "--resume" => {
+                    let target = args
+                        .next_if(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
+                        .map(text)
+                        .transpose()?;
+                    launch.picker = target.is_none() && (arg == "-r" || session_resume);
+                    options.resume = (!launch.picker).then(|| target.unwrap_or_default());
+                }
+                _ if arg.starts_with("--resume=") => {
+                    launch.picker = false;
+                    options.resume = Some(arg[9..].to_owned());
+                }
+                "--model" => {
+                    options.model = Some(text(
+                        args.next()
+                            .context("--model requires a provider/model argument")?,
+                    )?)
+                }
+                "--effort" => {
+                    let value = text(args.next().context("--effort requires a level")?)?;
+                    options.effort = Some(crate::config::Config::parse_effort(&value)?);
+                }
+                "--image" => options
+                    .image_paths
+                    .push(text(args.next().context("--image requires a file path")?)?),
+                "mcp" => bail!("The mcp command must come first"),
+                _ if arg.starts_with('-')
+                    || arg.starts_with("resume=")
+                    || arg.starts_with("mcp=") =>
+                {
+                    bail!("Unknown argument: {arg}")
+                }
+                _ => launch.prompt = Some(arg),
             }
-            (Action::Resume, Some(id)) if entry.is_option() => options.resume = Some(id.to_owned()),
-            (Action::Resume, None) => {
-                let id = args.next_if(|(_, arg)| !arg.as_encoded_bytes().starts_with(b"-"));
-                options.resume = Some(
-                    id.map(|(_, arg)| text(arg))
-                        .transpose()?
-                        .unwrap_or_default(),
-                );
-            }
-            (Action::Model, None) => {
-                let (_, model) = args
-                    .next()
-                    .context("--model requires a provider/model argument")?;
-                options.model = Some(text(model)?);
-            }
-            (Action::Image, None) => {
-                let (_, path) = args.next().context("--image requires a file path")?;
-                options.image_paths.push(text(path)?);
-            }
-            (Action::Help, None) => return Ok(Invocation::Help),
-            _ => bail!("Unknown argument: {arg}"),
+        }
+        if launch.prompt.is_some() && args.peek().is_some() {
+            bail!("Expected a single quoted prompt after the options");
         }
     }
-    Ok(Invocation::Session(options))
+    Ok(Invocation::Session(launch))
 }
 
 #[cfg(test)]
@@ -177,9 +183,55 @@ mod tests {
         let Invocation::Session(options) = parse_args(args).unwrap() else {
             panic!("Expected a session")
         };
-        options
+        options.options
     }
 
+    #[test]
+    fn launch_distinguishes_the_picker_from_the_latest_session() {
+        for args in [&["-r"][..], &["session", "resume"]] {
+            assert_eq!(
+                parse_args(args).unwrap(),
+                Invocation::Session(Launch {
+                    picker: true,
+                    ..Launch::default()
+                })
+            );
+        }
+        for flag in ["resume", "-c", "--continue", "--resume"] {
+            assert_eq!(session(&[flag]).resume.as_deref(), Some(""));
+        }
+        for target in ["last", "abc", "/tmp/project/session"] {
+            assert_eq!(session(&["-r", target]).resume.as_deref(), Some(target));
+            assert_eq!(
+                session(&["session", "resume", target]).resume.as_deref(),
+                Some(target)
+            );
+        }
+    }
+
+    #[test]
+    fn prompts_do_not_invoke_commands_or_simulate_keystrokes() {
+        for prompt in [
+            "!echo hello",
+            "/exit",
+            "ask",
+            "--help",
+            "line one\nline two",
+        ] {
+            let Invocation::Session(launch) =
+                parse_args(&["--model", "p/m", "--effort", "high", "--", prompt]).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(launch.options.effort, Some(crate::config::Effort::High));
+            let mut chat = crate::chat::Chat::default();
+            chat.status = Some("p/m".into());
+            chat.submit_prompt(launch.prompt.unwrap());
+            assert_eq!(chat.submission.unwrap().text, prompt);
+            assert!(chat.session_action.is_none());
+        }
+        assert!(parse_args(&["--effort", "unknown"]).is_err());
+    }
     #[test]
     fn resume_is_optional_and_only_the_long_flag_accepts_inline_ids() {
         for (args, id) in [
@@ -218,7 +270,7 @@ mod tests {
         for flag in ["--help", "-h"] {
             assert_eq!(
                 parse_args(&["resume", flag, "unknown"]).unwrap(),
-                Invocation::Help
+                Invocation::ResumeHelp
             );
             assert!(parse_args(&["unknown", flag]).is_err());
         }

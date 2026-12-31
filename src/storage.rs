@@ -1,3 +1,5 @@
+#[path = "storage/cli.rs"]
+pub(crate) mod cli;
 #[path = "storage/migrate.rs"]
 pub(crate) mod migrate;
 #[path = "storage/record.rs"]
@@ -57,7 +59,6 @@ impl SessionDir {
         Ok(Self::pending_for(&root, &env::current_dir()?, today))
     }
 
-    #[cfg(test)]
     pub(crate) fn pending(root: &Path, today: NaiveDate) -> Self {
         let cwd = env::current_dir().unwrap_or_default();
         Self::pending_for(root, &cwd, today)
@@ -82,6 +83,15 @@ impl SessionDir {
         let mut lock = self.lock.lock().unwrap();
         if lock.is_none() {
             let parent = self.path.parent().unwrap();
+            for dir in [self.project.as_path(), parent] {
+                if let Ok(meta) = dir.symlink_metadata() {
+                    ensure!(
+                        meta.is_dir(),
+                        "Invalid session directory: {}",
+                        dir.display()
+                    );
+                }
+            }
             // Sync the session entry, project and store on every attempt, plus
             // any store ancestor this creation has to make, but stop at the
             // first one that already exists.
@@ -134,7 +144,10 @@ impl SessionDir {
 
     fn save_image(&mut self, image: ImageData<'_>) -> Result<Paste> {
         use std::io::Write;
-        let number = self.images + 1;
+        let number = self
+            .images
+            .checked_add(1)
+            .context("No free image numbers")?;
         let path = self.writable_path()?.join(format!("image-{number}.png"));
         let file = OpenOptions::new()
             .create_new(true)
@@ -332,17 +345,6 @@ pub fn append_journal(path: &Path, committed: u64, data: &[u8]) -> Result<u64> {
     Ok(committed + data.len() as u64)
 }
 
-pub fn journal_reader(
-    path: &Path,
-    committed: u64,
-) -> Result<std::io::BufReader<std::io::Take<fs::File>>> {
-    use std::io::Read;
-    ensure!(path.symlink_metadata()?.is_file(), "Invalid journal file");
-    let file = fs::File::open(path)?;
-    ensure!(file.metadata()?.len() >= committed, "Incomplete journal");
-    Ok(std::io::BufReader::new(file.take(committed)))
-}
-
 pub fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<&fs::File>) -> Result<()>,
@@ -467,19 +469,30 @@ impl SessionDir {
     }
 
     fn saved_summary(&self) -> Option<Summary> {
+        Self::read_summary(&self.path, false)
+    }
+
+    fn read_summary(dir: &Path, recover: bool) -> Option<Summary> {
         use std::io::{BufRead, BufReader};
-        let metadata = self.path.join("metadata.json");
-        let path = if metadata.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            metadata
-        } else {
-            self.path.join("chat.jsonl")
+        let read = |path: &Path| {
+            let file = open_regular(path).ok()?;
+            let line = BufReader::new(file).lines().next()?.ok()?;
+            serde_json::from_str::<Summary>(&line).ok()
         };
-        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        let journal = dir.join("chat.jsonl");
+        if !journal.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
             return None;
         }
-        let file = fs::File::open(path).ok()?;
-        let line = BufReader::new(file).lines().next()?.ok()?;
-        serde_json::from_str::<Summary>(&line).ok()
+        let metadata = dir.join("metadata.json");
+        let mut summary = match metadata.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                read(&metadata).or_else(|| recover.then(|| read(&journal)).flatten())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => read(&journal),
+            _ => None,
+        }?;
+        summary.path = dir.to_owned();
+        Some(summary)
     }
 
     pub fn saved_model(&self) -> Option<String> {
@@ -491,7 +504,13 @@ impl SessionDir {
     }
 
     pub fn list(&self) -> Result<Vec<Summary>> {
-        use std::io::{BufRead, BufReader};
+        self.summaries(false)
+    }
+
+    fn summaries(&self, recover: bool) -> Result<Vec<Summary>> {
+        if let Ok(meta) = self.project.symlink_metadata() {
+            ensure!(meta.is_dir(), "Invalid session project directory");
+        }
         let mut list = Vec::new();
         let days = match fs::read_dir(&self.project) {
             Ok(days) => days,
@@ -516,55 +535,74 @@ impl SessionDir {
                 {
                     continue;
                 }
-                let path = dir.path().join("chat.jsonl");
-                if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                    continue;
-                }
-                let metadata = dir.path().join("metadata.json");
-                let path = if metadata.try_exists()? {
-                    metadata
-                } else {
-                    path
-                };
-                if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                    continue;
-                }
-                let Ok(file) = fs::File::open(path) else {
-                    continue;
-                };
-                let Some(Ok(line)) = BufReader::new(file).lines().next() else {
-                    continue;
-                };
-                if let Ok(mut info) = serde_json::from_str::<Summary>(&line)
+                if let Some(info) = Self::read_summary(&dir.path(), recover)
                     && same_directory(&info.cwd, &self.cwd)
                     && info.messages > 0
                 {
-                    info.path = dir.path();
                     list.push(info);
                 }
             }
         }
-        list.sort_by_key(|s| std::cmp::Reverse(s.updated));
+        list.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.path.cmp(&b.path)));
         Ok(list)
     }
 
-    pub fn select(&self, prefix: &str) -> Result<Self> {
-        let mut matches = self
-            .list()?
-            .into_iter()
-            .filter(|s| s.id().starts_with(prefix));
+    fn resolve(&self, selector: &str, recover: bool) -> Result<Summary> {
+        let latest = matches!(selector, "" | "last");
+        let folder = selector
+            .contains('/')
+            .then(|| fs::canonicalize(selector).context("Cannot resolve session folder"))
+            .transpose()?;
+        let mut matches = self.summaries(recover)?.into_iter().filter(|info| {
+            if let Some(path) = &folder {
+                same_directory(path, &info.path)
+            } else {
+                latest || info.id().starts_with(selector)
+            }
+        });
         let info = matches
             .next()
             .context("No matching session in this working directory")?;
-        anyhow::ensure!(
-            prefix.is_empty() || matches.next().is_none(),
-            "Ambiguous session ID"
+        anyhow::ensure!(latest || matches.next().is_none(), "Ambiguous session ID");
+        Ok(info)
+    }
+
+    pub fn select(&self, selector: &str) -> Result<Self> {
+        self.select_locked(selector, false)
+    }
+
+    fn select_locked(&self, selector: &str, recover: bool) -> Result<Self> {
+        let info = self.resolve(selector, recover)?;
+        let dir = Self::resume(info.path)?;
+        ensure!(
+            Self::read_summary(dir.path(), recover)
+                .is_some_and(|s| { s.messages > 0 && same_directory(&s.cwd, &self.cwd) }),
+            "Session changed during selection"
         );
-        Self::resume(info.path)
+        Ok(dir)
+    }
+
+    fn copy_snapshot(&self, recover: bool) -> Result<Self> {
+        ensure!(
+            self.lock.lock().unwrap().is_some(),
+            "Session must be locked before copying"
+        );
+        let mut target = self.sibling();
+        let summary =
+            Self::read_summary(self.path(), recover).context("Missing session summary")?;
+        let chat = crate::chat::Chat::snapshot(self.clone(), recover)?;
+        if let Err(error) = chat.copy_snapshot(&mut target, &summary, !recover) {
+            target.discard_created();
+            return Err(error);
+        }
+        Ok(target)
     }
 
     fn acquire_lock(path: &Path) -> Result<SessionLock> {
-        let lock = fs::File::open(path)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(path)?;
         lock.try_lock()
             .context("Session is already open or cannot be locked")?;
         Ok(SessionLock(lock))
@@ -596,6 +634,34 @@ impl SessionDir {
             lock: std::sync::Mutex::new(Some(lock)).into(),
         })
     }
+
+    /// Roll back only a sibling whose directory we actually created and locked.
+    pub(crate) fn discard_created(&self) {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(lock) = self.lock.lock().unwrap().as_ref()
+            && let Ok(owned) = lock.0.metadata()
+            && let Ok(current) = self.path.symlink_metadata()
+            && (owned.dev(), owned.ino()) == (current.dev(), current.ino())
+        {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    open_regular(path)?.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+pub(crate) fn open_regular(path: &Path) -> Result<fs::File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "Invalid session file");
+    Ok(file)
 }
 
 #[cfg(test)]

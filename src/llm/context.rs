@@ -2885,7 +2885,7 @@ pub(crate) fn copy_journal(
     if cut.is_some_and(|(_, target_idx)| target_idx == 0) {
         return Ok(());
     }
-    let file = File::open(&src_path)?;
+    let file = crate::storage::open_regular(&src_path)?;
     let mut reader = std::io::BufReader::new(file);
     let mut buf = Vec::new();
     let mut lines = Vec::new();

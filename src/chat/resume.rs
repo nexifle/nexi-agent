@@ -107,6 +107,18 @@ pub struct ForkedSession {
     attachments: Vec<Attachment>,
 }
 
+fn copy_supporting_files(src: &Path, dst: &Path, cut: Option<(&[String], usize)>) -> Result<()> {
+    crate::llm::context::copy_journal(src, dst, "context-0.jsonl", cut)?;
+    for file in ["workspace-guide.json", "project-memory.json"] {
+        copy_regular_file(&src.join(file), &dst.join(file))?;
+    }
+    copy_tool_results(src, dst)?;
+    if cut.is_none() {
+        crate::team::copy_team_state(src, dst)?;
+    }
+    Ok(())
+}
+
 fn copy_regular_file(src: &Path, dst: &Path) -> Result<()> {
     if !src
         .symlink_metadata()
@@ -114,7 +126,7 @@ fn copy_regular_file(src: &Path, dst: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    let data = std::fs::read(src)?;
+    let data = crate::storage::read_regular(src)?;
     atomic_write(dst, |out| Ok(out.write_all(&data)?))
 }
 
@@ -140,7 +152,7 @@ fn copy_tool_results(src_dir: &Path, dst_dir: &Path) -> Result<()> {
         if !entry.file_type()?.is_file() {
             continue;
         }
-        let data = std::fs::read(entry.path())?;
+        let data = crate::storage::read_regular(&entry.path())?;
         atomic_write(&dst_root.join(entry.file_name()), |out| {
             Ok(out.write_all(&data)?)
         })?;
@@ -154,12 +166,8 @@ fn copy_image_into(target_dir: &mut SessionDir, old_path: &Path) -> Result<PathB
         .context("Image attachment has no file name")?;
     let dst_root = target_dir.writable_path()?.to_owned();
     let dst_path = dst_root.join(file_name);
-    if !dst_path.try_exists()?
-        && old_path
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_file())
-    {
-        let data = std::fs::read(old_path)?;
+    if !dst_path.try_exists()? {
+        let data = crate::storage::read_regular(old_path)?;
         durable_write(&dst_path, |out| Ok(out.write_all(&data)?))?;
     }
     if let Some(number) = file_name
@@ -282,6 +290,10 @@ impl Chat {
     }
 
     pub fn save_chat(&mut self) -> Result<()> {
+        self.save_transcript(self.team.as_ref().map_or(0, |t| t.count()))
+    }
+
+    fn save_transcript(&mut self, agents: usize) -> Result<()> {
         let Some(dir) = &self.directory else {
             return Ok(());
         };
@@ -296,7 +308,7 @@ impl Chat {
             forked: self.forked,
             opening,
             messages: self.messages.len(),
-            agents: self.team.as_ref().map_or(0, |t| t.count()),
+            agents,
             model: self.status.clone(),
             session_model: self
                 .model_override
@@ -397,6 +409,18 @@ impl Chat {
     }
 
     pub fn restore_chat(&mut self, dir: SessionDir) -> Result<()> {
+        self.load_transcript(dir, true, false)
+    }
+
+    /// Offline readers validate the same rows as resume, but never repair the source.
+    pub(crate) fn snapshot(dir: SessionDir, recover: bool) -> Result<Self> {
+        let mut chat = Self::default();
+        chat.load_transcript(dir, false, recover)?;
+        ensure!(!chat.messages.is_empty(), "No complete session messages");
+        Ok(chat)
+    }
+
+    fn load_transcript(&mut self, dir: SessionDir, repair: bool, recover: bool) -> Result<()> {
         let path = dir.path().join("chat.jsonl");
         let meta_path = dir.path().join("metadata.json");
         let meta_raw = if meta_path.try_exists()? {
@@ -404,7 +428,7 @@ impl Chat {
                 meta_path.symlink_metadata().is_ok_and(|m| m.is_file()),
                 "Invalid session metadata"
             );
-            Some(std::fs::read(&meta_path)?)
+            Some(crate::storage::read_regular(&meta_path)?)
         } else {
             None
         };
@@ -414,9 +438,12 @@ impl Chat {
                 "Missing session journal"
             );
             let meta = match &meta_raw {
-                Some(raw) => Some(
-                    serde_json::from_slice::<Metadata>(raw).context("Damaged session metadata")?,
-                ),
+                Some(raw) => match serde_json::from_slice::<Metadata>(raw) {
+                    Ok(value) => Some(value),
+                    // Without a usable commit offset only the initial snapshot is safe.
+                    Err(_) if recover => None,
+                    Err(error) => return Err(error).context("Damaged session metadata"),
+                },
                 None => None,
             };
             let committed = match &meta {
@@ -541,7 +568,8 @@ impl Chat {
                 ),
             };
             let bytes = if indexed { valid_end } else { base_end };
-            if let Some(raw) = &meta_raw
+            if repair
+                && let Some(raw) = &meta_raw
                 && (bytes != committed || summary.messages != original_messages)
             {
                 let original: serde_json::Value = serde_json::from_slice(raw)?;
@@ -593,6 +621,34 @@ impl Chat {
         }
         self.directory = Some(dir);
         Ok(())
+    }
+
+    /// Write supporting files first. A copy becomes selectable only when the
+    /// complete transcript has been durably published in the new directory.
+    pub(crate) fn copy_snapshot(
+        mut self,
+        target: &mut SessionDir,
+        summary: &Summary,
+        fork: bool,
+    ) -> Result<()> {
+        let source = self.directory.take().context("Missing session source")?;
+        let dst = target.writable_path()?.to_owned();
+        for items in self.message_attachments.values_mut() {
+            *items = copy_attachments_into(target, items)?;
+        }
+        copy_supporting_files(source.path(), &dst, None)?;
+        if fork {
+            self.forked = true;
+            self.manual_title = self.manual_title.as_deref().map(with_fork_suffix);
+        }
+        self.status = summary.model.clone();
+        self.directory = Some(target.clone());
+        self.journal = Transcript::default();
+        ensure!(
+            self.session_opening().is_some(),
+            "No recoverable conversation"
+        );
+        self.save_transcript(summary.agents)
     }
 
     /// Persist a new sibling session copied up to `target` without modifying
@@ -716,23 +772,15 @@ impl Chat {
                     ..Default::default()
                 };
                 snapshot.save_chat()?;
-                crate::llm::context::copy_journal(
+                copy_supporting_files(
                     source_dir.path(),
                     &dst_root,
-                    "context-0.jsonl",
                     if is_latest {
                         None
                     } else {
                         Some((&expanded_prompts, prompt_index))
                     },
                 )?;
-                for file in ["workspace-guide.json", "project-memory.json"] {
-                    copy_regular_file(&source_dir.path().join(file), &dst_root.join(file))?;
-                }
-                copy_tool_results(source_dir.path(), &dst_root)?;
-                if is_latest {
-                    crate::team::copy_team_state(source_dir.path(), &dst_root)?;
-                }
             }
             Ok(ForkedSession {
                 dir: target_dir.clone(),
@@ -744,8 +792,8 @@ impl Chat {
                 attachments: composer_attachments,
             })
         })();
-        if build.is_err() && target_dir.path().exists() {
-            let _ = std::fs::remove_dir_all(target_dir.path());
+        if build.is_err() {
+            target_dir.discard_created();
         }
         build
     }

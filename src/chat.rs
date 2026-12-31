@@ -2132,6 +2132,17 @@ impl Chat {
             self.cursor = 0;
             return;
         }
+        self.submit_message();
+    }
+
+    /// Submit literal startup text without interpreting shell or slash commands.
+    pub(crate) fn submit_prompt(&mut self, text: String) {
+        self.draft = clean(&text);
+        self.attachments.clear();
+        self.submit_message();
+    }
+
+    fn submit_message(&mut self) {
         let message = self.draft.as_str();
         if !message.trim().is_empty() {
             self.scroll.push(Scroll::Bottom);

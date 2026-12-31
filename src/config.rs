@@ -1,3 +1,4 @@
+pub(crate) mod cli;
 use crate::chat::clean;
 use crate::llm::Api;
 use anyhow::{Context, Result, bail, ensure};
@@ -1730,6 +1731,10 @@ impl Config {
         if self.setting_is_default_for(id, SettingContext::default()) {
             return String::new();
         }
+        self.setting_text(id)
+    }
+
+    fn setting_text(&self, id: SettingId) -> String {
         match self.setting_value(id) {
             SettingPatch::AutoCompactThresholdPercent(None) => String::new(),
             SettingPatch::AutoCompactThresholdPercent(Some(percent)) => percent.to_string(),
@@ -1851,6 +1856,8 @@ impl Config {
                 bail!("Unknown provider: {provider_key}");
             }
             remove_legacy_effort_key(&mut doc, id);
+        } else if self.default_model.is_empty() {
+            doc.remove("default_model");
         } else {
             set_string_preserving_decor(&mut doc["default_model"], &self.default_model);
         }
@@ -3044,6 +3051,14 @@ impl Config {
         })
     }
 
+    /// Apply a launch override to this in-memory configuration only.
+    pub(crate) fn apply_effort(&mut self, model: Option<&str>, level: Effort) -> Result<()> {
+        let target = self.resolve_cli_model(model.unwrap_or(&self.default_model))?;
+        self.validate_effort(&target.provider_key, &target.model_id, level)?;
+        self.effort_overrides.insert(target.canonical, level);
+        Ok(())
+    }
+
     /// Validates that `level` is selectable for `(provider_key, model_id)` under
     /// its effective (preset-merged) thinking settings.
     pub(crate) fn validate_effort(
@@ -3228,10 +3243,18 @@ impl Config {
     /// Resolves a requested canonical (`provider/model`) or unique bare model ID
     /// against enabled registered models.
     pub(crate) fn resolve_model(&self, requested: &str) -> Result<ResolvedModel> {
+        self.resolve_model_with_hint(requested, "Call list_models")
+    }
+
+    pub(crate) fn resolve_cli_model(&self, requested: &str) -> Result<ResolvedModel> {
+        self.resolve_model_with_hint(requested, "Run 'nexi models'")
+    }
+
+    fn resolve_model_with_hint(&self, requested: &str, hint: &str) -> Result<ResolvedModel> {
         let trimmed = requested.trim();
         ensure!(
             !trimmed.is_empty(),
-            "Model name must not be empty. Call list_models to see available models."
+            "Model name must not be empty. {hint} to see available models."
         );
         if let Ok((_, model)) = self.select(Some(trimmed))
             && let Some((key, _)) = trimmed.split_once('/')
@@ -3279,9 +3302,7 @@ impl Config {
                 candidates.join(", ")
             );
         }
-        bail!(
-            "Model '{trimmed}' is not registered in config.toml. Call list_models to see available models."
-        )
+        bail!("Model '{trimmed}' is not registered in config.toml. {hint} to see available models.")
     }
 
     /// Canonical model new subagents use when `spawn_agent` omits `model`.

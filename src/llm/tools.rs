@@ -322,6 +322,7 @@ pub struct Tools {
     pub(crate) applied_client_revision: std::cell::Cell<u64>,
     /// Session directory path, when attached, used to defer pending notices.
     pub(crate) session_dir: Option<PathBuf>,
+    pub(crate) system_override: Option<String>,
     guide: std::cell::OnceCell<String>,
     /// Guide text last delivered to the model, so a mid-session edit is sent once.
     guide_seen: std::cell::RefCell<Option<String>>,
@@ -519,6 +520,7 @@ impl Tools {
             pending_client: Default::default(),
             applied_client_revision: std::cell::Cell::new(0),
             session_dir: None,
+            system_override: None,
             guide: Default::default(),
             guide_seen: Default::default(),
             revision: Default::default(),
@@ -595,7 +597,9 @@ impl Tools {
 
     // Only shared instructions belong in the system message or tool schemas.
     pub(super) fn instructions(&self) -> String {
-        self.instructions_with(rg_available())
+        self.system_override
+            .clone()
+            .unwrap_or_else(|| self.instructions_with(rg_available()))
     }
 
     /// One bullet depends on the machine, so callers and tests can pin it.
