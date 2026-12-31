@@ -237,11 +237,12 @@ impl Terminal {
         stdout().write_all(tab::ENTER)?;
         // Request distinct modified Enter keys via xterm modifyOtherKeys and Kitty.
         stdout().write_all(b"\x1b[?1049h\x1b[?2004h\x1b[>4;1m\x1b[>1u\x1b[?1006h\x1b[?1002h")?;
-        // Query background (OSC 11) and ANSI yellow/accent (OSC 4;3) only when
-        // we can render the returned RGB accurately. Never wait for a response
-        // or change the terminal's configured palette.
+        // Probe asynchronously; indexed terminals can also report their background.
+        if color_level.supports_tint() {
+            stdout().write_all(b"\x1b]11;?\x1b\\")?;
+        }
         if color_level == view::shimmer::ColorLevel::TrueColor {
-            stdout().write_all(b"\x1b]11;?\x1b\\\x1b]4;3;?\x1b\\")?;
+            stdout().write_all(b"\x1b]4;3;?\x1b\\")?;
         }
         // Query cell pixel size (XTWINOPS CSI 16t) when graphics are supported
         // so Sixel and Kitty previews can fit cells accurately even when the PTY
@@ -819,7 +820,7 @@ fn run() -> anyhow::Result<ExitCode> {
     let mut local_mcp = LocalMcp(None);
     attach_fresh_mcp(&mut chat, session.as_ref(), &mut local_mcp);
     let mut renderer = view::Renderer::default();
-    renderer.set_color_level(color_level);
+    renderer.init_colors(color_level, std::env::var("COLORFGBG").ok().as_deref());
     renderer.set_graphics(graphics);
     if let Ok(initial_size) = window_size() {
         let cell = view::images::protocol::checked_cell_size(
@@ -1430,7 +1431,9 @@ fn run() -> anyhow::Result<ExitCode> {
             if chat.picker.is_none() {
                 picker_options = None;
             }
-            if let Some(bg) = chat.background.take() {
+            if let Some(bg) = chat.background.take()
+                && color_level.supports_tint()
+            {
                 renderer.set_background(bg);
             }
             if let Some(accent) = chat.accent.take() {

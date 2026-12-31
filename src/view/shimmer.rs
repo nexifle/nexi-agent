@@ -62,13 +62,20 @@ pub enum ColorLevel {
 }
 
 impl ColorLevel {
-    /// Detect color capability from `NO_COLOR`, `TERM`, and `COLORTERM`.
+    /// Some modern VT hosts omit both TERM and COLORTERM.
     pub fn from_env() -> Self {
         let no_color = std::env::var_os("NO_COLOR");
         let no_color = no_color.filter(|value| !value.is_empty()).map(|_| "1");
         let term = std::env::var("TERM").ok();
         let colorterm = std::env::var("COLORTERM").ok();
-        detect_color_level(no_color, term.as_deref(), colorterm.as_deref())
+        let modern_host = cfg!(windows) && term.is_none()
+            || std::env::var_os("WT_SESSION").is_some()
+            || std::env::var_os("TERMUX_VERSION").is_some();
+        detect_color_level(no_color, term.as_deref(), colorterm.as_deref(), modern_host)
+    }
+
+    pub fn supports_tint(self) -> bool {
+        matches!(self, Self::TrueColor | Self::Ansi256)
     }
 
     /// Return `true` when shimmer frames visually differ across ticks.
@@ -83,13 +90,16 @@ pub fn detect_color_level(
     no_color: Option<&str>,
     term: Option<&str>,
     colorterm: Option<&str>,
+    modern_host: bool,
 ) -> ColorLevel {
     if no_color.is_some_and(|value| !value.is_empty()) || term == Some("dumb") {
         return ColorLevel::NoColor;
     }
-    if colorterm.is_some_and(|value| {
-        value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
-    }) || term.is_some_and(|value| value.ends_with("-direct") || value == "xterm-kitty")
+    if modern_host
+        || colorterm.is_some_and(|value| {
+            value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
+        })
+        || term.is_some_and(|value| value.ends_with("-direct") || value == "xterm-kitty")
     {
         return ColorLevel::TrueColor;
     }
@@ -340,6 +350,22 @@ mod tests {
 
     #[test]
     fn detect_color_level_respects_precedence() {
+        assert_eq!(
+            detect_color_level(None, None, None, true),
+            ColorLevel::TrueColor
+        );
+        assert_eq!(
+            detect_color_level(None, Some("xterm-256color"), None, true),
+            ColorLevel::TrueColor
+        );
+        assert_eq!(
+            detect_color_level(Some("1"), None, None, true),
+            ColorLevel::NoColor
+        );
+        assert_eq!(
+            detect_color_level(None, Some("dumb"), None, true),
+            ColorLevel::NoColor
+        );
         let cases = [
             (
                 Some("1"),
@@ -376,7 +402,7 @@ mod tests {
         ];
         for (no_color, term, colorterm, expected) in cases {
             assert_eq!(
-                detect_color_level(no_color, term, colorterm),
+                detect_color_level(no_color, term, colorterm, false),
                 expected,
                 "no_color={no_color:?} term={term:?} colorterm={colorterm:?}"
             );

@@ -95,6 +95,23 @@ fn background_tint(background: [u8; 3], light: bool, amount: u16) -> [u8; 3] {
     })
 }
 
+// Keep the same blend on indexed terminals, then approximate the result
+// with the xterm gray ramp (232..255, intensities 8..238 in steps of 10).
+fn tint_sgr(
+    style: shimmer::ShimmerStyle,
+    background: [u8; 3],
+    amount: u16,
+    prefix: &str,
+) -> String {
+    let rgb = background_tint(background, style.light, amount);
+    if style.level == shimmer::ColorLevel::Ansi256 {
+        let gray = (shimmer::rgb_luminance(rgb) / 1000).saturating_sub(3) / 10;
+        format!("\x1b[{prefix};5;{}m", 232 + gray.min(23))
+    } else {
+        let [r, g, b] = rgb;
+        format!("\x1b[{prefix};2;{r};{g};{b}m")
+    }
+}
 fn draw_logo(
     frame: &mut String,
     (width, height): (usize, usize),
@@ -3175,6 +3192,16 @@ impl Renderer {
         self.overlay_refresh_pending || self.image_cache.is_loading()
     }
 
+    // Some VT hosts never answer OSC 11. Seed the same tint pipeline with
+    // a neutral base until an actual background arrives.
+    pub fn init_colors(&mut self, level: shimmer::ColorLevel, colorfgbg: Option<&str>) {
+        self.set_color_level(level);
+        if level.supports_tint() {
+            let index = colorfgbg.and_then(|s| s.rsplit(';').next()?.parse::<u8>().ok());
+            let light = matches!(index, Some(7 | 15 | 231 | 245..=255));
+            self.set_background(if light { [245; 3] } else { [24; 3] });
+        }
+    }
     pub fn set_color_level(&mut self, level: shimmer::ColorLevel) {
         if self.shimmer_style.level != level {
             self.shimmer_style.level = level;
@@ -3214,10 +3241,7 @@ impl Renderer {
         self.workspace.background = Some(background);
         let light = shimmer::is_light_rgb(background);
         self.shimmer_style.light = light;
-        let tint = |amount: u16| {
-            let [r, g, b] = background_tint(background, light, amount);
-            format!("\x1b[0;48;2;{r};{g};{b}m")
-        };
+        let tint = |amount| tint_sgr(self.shimmer_style, background, amount, "0;48");
         self.history.surface = Some(tint(if light { 4 } else { 12 }));
         self.composer_surface = Some(tint(if light { 2 } else { 6 }));
         self.history.images_dirty = true;
@@ -4915,6 +4939,43 @@ mod tests {
         assert_eq!(chat.draft, "/provider arg [#image 1]");
     }
 
+    #[test]
+    fn initial_surfaces_work_without_osc_and_follow_late_replies() {
+        use shimmer::ColorLevel::*;
+        let mut renderer = Renderer::default();
+        renderer.init_colors(TrueColor, None);
+        assert_eq!(
+            renderer.composer_surface.as_deref(),
+            Some("\x1b[0;48;2;37;37;37m")
+        );
+        renderer.set_background([40, 44, 52]);
+        assert_eq!(
+            renderer.composer_surface.as_deref(),
+            Some("\x1b[0;48;2;52;56;64m")
+        );
+        assert_eq!(renderer.workspace.background, Some([40, 44, 52]));
+        renderer.init_colors(Ansi256, Some("0;default;15"));
+        assert!(renderer.shimmer_style.light);
+        assert_eq!(
+            renderer.composer_surface.as_deref(),
+            Some("\x1b[0;48;5;255m")
+        );
+        renderer.set_background([0; 3]);
+        assert_eq!(
+            renderer.composer_surface.as_deref(),
+            Some("\x1b[0;48;5;233m")
+        );
+        assert_eq!(
+            renderer.history.surface.as_deref(),
+            Some("\x1b[0;48;5;234m")
+        );
+        for level in [NoColor, Ansi16] {
+            let mut plain = Renderer::default();
+            plain.init_colors(level, None);
+            assert!(plain.composer_surface.is_none());
+            assert!(plain.history.surface.is_none());
+        }
+    }
     #[test]
     fn terminal_background_tints_user_messages_and_the_inset_composer_field() {
         let mut chat = Chat::default();

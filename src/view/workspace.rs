@@ -50,21 +50,15 @@ impl Colors {
                 bad: BOLD,
             };
         }
-        let (surface, rule) =
-            if let (shimmer::ColorLevel::TrueColor, Some(rgb)) = (style.level, background) {
-                let tint = if style.light { 0 } else { 255 };
-                let blend = |amount: u16| {
-                    rgb.map(|channel| ((100 - amount) * u16::from(channel) + amount * tint) / 100)
-                };
-                let [r, g, b] = blend(6);
-                let [rr, rg, rb] = blend(19);
-                (
-                    format!("\x1b[0;48;2;{r};{g};{b}m"),
-                    format!("\x1b[22;38;2;{rr};{rg};{rb}m"),
-                )
-            } else {
-                (RESET.into(), FAINT.into())
-            };
+        let (surface, rule) = if let Some(rgb) = background.filter(|_| style.level.supports_tint())
+        {
+            (
+                super::tint_sgr(style, rgb, 6, "0;48"),
+                super::tint_sgr(style, rgb, 19, "22;38"),
+            )
+        } else {
+            (RESET.into(), FAINT.into())
+        };
         Self {
             surface,
             rule,
