@@ -1418,8 +1418,15 @@ mod tests {
         assert!(chat.messages.is_empty());
         assert!(read_input(&input, &mut chat, b"\r").unwrap());
         assert_eq!(chat.messages.len(), 1);
-        writer.write_all(&b"more\r".repeat(2000)).unwrap();
+        let payload = b"more\r".repeat(2000);
+        writer.write_all(&payload[..1000]).unwrap();
+        let rest = payload[1000..].to_vec();
+        let pump = std::thread::spawn(move || {
+            writer.write_all(&rest).unwrap();
+            writer
+        });
         assert!(read_input(&input, &mut chat, b"first\r").unwrap());
+        let _writer = pump.join().unwrap();
         assert_eq!(chat.draft, "[#2001 lines]");
         assert!(read_input(&input, &mut chat, b"\x7f").unwrap());
         assert!(chat.draft.is_empty());

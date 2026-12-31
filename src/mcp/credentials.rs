@@ -780,12 +780,7 @@ mod file_backend {
         );
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = match rustix::fs::openat(
-            &dirfd,
-            temp.as_str(),
-            flags,
-            Mode::from_raw_mode(PRIVATE_FILE_MODE),
-        ) {
+        let fd = match rustix::fs::openat(&dirfd, temp.as_str(), flags, Mode::RUSR | Mode::WUSR) {
             Ok(fd) => fd,
             Err(err) => {
                 zeroize_bytes(&mut bytes);
@@ -1527,14 +1522,31 @@ fn open_dir(dir: &Path) -> Result<File, String> {
 
 fn open_lock_file(dirfd: &File, dir: &Path, name: &str) -> Result<File, String> {
     let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::openat(dirfd, name, flags, Mode::from_raw_mode(PRIVATE_FILE_MODE))
-        .map_err(|error| match error {
-            Errno::LOOP => format!(
-                "credential lock file {} is a symbolic link",
-                dir.join(name).display()
-            ),
-            error => lock_io("open", &dir.join(name), &std::io::Error::from(error)),
-        })?;
+    let mut attempt = 0;
+    let fd = loop {
+        match rustix::fs::openat(dirfd, name, flags, Mode::RUSR | Mode::WUSR) {
+            Ok(fd) => break fd,
+            // macOS/APFS can spuriously return `ENOENT` when concurrent callers
+            // race on `openat(..., O_CREAT | O_NOFOLLOW)` for the same file.
+            Err(Errno::NOENT) if attempt < 8 => {
+                attempt += 1;
+                std::thread::yield_now();
+            }
+            Err(Errno::LOOP) => {
+                return Err(format!(
+                    "credential lock file {} is a symbolic link",
+                    dir.join(name).display()
+                ));
+            }
+            Err(error) => {
+                return Err(lock_io(
+                    "open",
+                    &dir.join(name),
+                    &std::io::Error::from(error),
+                ));
+            }
+        }
+    };
     let file = File::from(fd);
     let path = dir.join(name);
     let metadata = file

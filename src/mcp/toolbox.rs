@@ -398,13 +398,8 @@ fn save_names_inner(
     let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temp = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::openat(
-        &dirfd,
-        temp.as_str(),
-        flags,
-        Mode::from_raw_mode(PRIVATE_FILE_MODE),
-    )
-    .map_err(|_| ())?;
+    let fd = rustix::fs::openat(&dirfd, temp.as_str(), flags, Mode::RUSR | Mode::WUSR)
+        .map_err(|_| ())?;
     let mut file = File::from(fd);
     let write_result = (|| -> std::io::Result<()> {
         file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;

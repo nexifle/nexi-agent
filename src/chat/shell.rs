@@ -770,11 +770,12 @@ mod tests {
     #[test]
     fn shell_process_is_session_leader_without_controlling_tty() {
         let cwd = std::env::current_dir().unwrap();
-        let process = Process::spawn(
-            "ps -o sid=,pgid=,pid= -p $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi",
-            &cwd,
-        )
-        .unwrap();
+        let command = if cfg!(target_os = "macos") {
+            "python3 -c 'import os, sys; p = int(sys.argv[1]); print(os.getsid(p), os.getpgid(p), p)' $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi"
+        } else {
+            "ps -o sid=,pgid=,pid= -p $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi"
+        };
+        let process = Process::spawn(command, &cwd).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(JobState::new()));
         supervise(process, cancel, state.clone());

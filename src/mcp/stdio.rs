@@ -2227,7 +2227,7 @@ printf '%s\n' "$pid" > "$out/pid"
 
         wait_until("peer metadata files", || {
             out.path().join("pid").exists()
-                && out.path().join("ids").exists()
+                && (!cfg!(target_os = "linux") || out.path().join("ids").exists())
                 && out.path().join("count").exists()
                 && out.path().join("args").exists()
                 && out.path().join("env").exists()

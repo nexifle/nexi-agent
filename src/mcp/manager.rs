@@ -3479,8 +3479,16 @@ mod tests {
         })
     }
 
+    fn true_program() -> &'static str {
+        if std::path::Path::new("/bin/true").is_file() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        }
+    }
+
     fn stdio_server() -> Server {
-        Server::new_stdio("/bin/true", Vec::new(), BTreeMap::new(), true)
+        Server::new_stdio(true_program(), Vec::new(), BTreeMap::new(), true)
     }
 
     fn manager(path: &std::path::Path, peer: &Arc<Peer>, env: Lookup) -> Handle {
@@ -3562,7 +3570,7 @@ mod tests {
         store
             .add(
                 "local",
-                Server::new_stdio("/bin/true", Vec::new(), BTreeMap::new(), false),
+                Server::new_stdio(true_program(), Vec::new(), BTreeMap::new(), false),
             )
             .unwrap();
         let http = crate::mcp::store::Http::new(
@@ -4330,7 +4338,7 @@ mod tests {
         let env = [("APP_KEY".to_owned(), "@stored".to_owned())]
             .into_iter()
             .collect();
-        Server::new_stdio("/bin/true", Vec::new(), env, true)
+        Server::new_stdio(true_program(), Vec::new(), env, true)
     }
 
     fn wait_failed(handle: &Handle, name: &str) -> String {

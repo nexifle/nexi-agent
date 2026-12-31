@@ -1117,10 +1117,15 @@ mod tests {
     fn spawned_command_is_session_leader_without_controlling_tty() {
         let registry = Registry::default();
         let cwd = std::env::current_dir().unwrap();
+        let command = if cfg!(target_os = "macos") {
+            "python3 -c 'import os, sys; p = int(sys.argv[1]); print(os.getsid(p), os.getpgid(p), p)' $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi"
+        } else {
+            "ps -o sid=,pgid=,pid= -p $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi"
+        };
         let info = registry
             .run(
                 ROOT,
-                "ps -o sid=,pgid=,pid= -p $$; if ( : < /dev/tty ) 2>/dev/null; then echo TTY_OPEN; else echo TTY_CLOSED; fi",
+                command,
                 &cwd,
                 false,
                 None,

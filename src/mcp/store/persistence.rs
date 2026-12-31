@@ -541,15 +541,20 @@ impl Lock {
     fn acquire(dirfd: &File, path: &Path) -> Result<Self, Error> {
         let lock_path = parent_dir(path).join(lock_name(path));
         let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = match rustix::fs::openat(
-            dirfd,
-            lock_name(path).as_str(),
-            flags,
-            Mode::from_raw_mode(PRIVATE_FILE_MODE),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::LOOP) => return Err(unsafe_at(&lock_path, "is a symbolic link")),
-            Err(err) => return Err(io_at(&lock_path, std::io::Error::from(err))),
+        let lock = lock_name(path);
+        let mut attempt = 0;
+        let fd = loop {
+            match rustix::fs::openat(dirfd, lock.as_str(), flags, Mode::RUSR | Mode::WUSR) {
+                Ok(fd) => break fd,
+                // macOS/APFS can spuriously return `ENOENT` when concurrent callers
+                // race on `openat(..., O_CREAT | O_NOFOLLOW)` for the same file.
+                Err(Errno::NOENT) if attempt < 8 => {
+                    attempt += 1;
+                    std::thread::yield_now();
+                }
+                Err(Errno::LOOP) => return Err(unsafe_at(&lock_path, "is a symbolic link")),
+                Err(err) => return Err(io_at(&lock_path, std::io::Error::from(err))),
+            }
         };
         let file = File::from(fd);
         let meta = file.metadata().map_err(|err| io_at(&lock_path, err))?;
@@ -608,12 +613,7 @@ fn write_replacement(dirfd: &File, path: &Path, bytes: &[u8]) -> Result<Identity
     let base = file_name(path)?;
     let temp = temp_name(base);
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = match rustix::fs::openat(
-        dirfd,
-        temp.as_str(),
-        flags,
-        Mode::from_raw_mode(PRIVATE_FILE_MODE),
-    ) {
+    let fd = match rustix::fs::openat(dirfd, temp.as_str(), flags, Mode::RUSR | Mode::WUSR) {
         Ok(fd) => fd,
         Err(err) => return Err(io_at(path, std::io::Error::from(err))),
     };

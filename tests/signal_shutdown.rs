@@ -171,8 +171,11 @@ impl PtyChild {
             restored.control_modes, self.original.control_modes,
             "control_modes"
         );
+        // macOS/BSD PTY drivers may transiently set `PENDIN` when returning from
+        // raw mode to canonical mode.
         assert_eq!(
-            restored.local_modes, self.original.local_modes,
+            restored.local_modes - termios::LocalModes::PENDIN,
+            self.original.local_modes - termios::LocalModes::PENDIN,
             "local_modes"
         );
         assert_eq!(

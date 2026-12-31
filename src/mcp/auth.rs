@@ -1323,18 +1323,13 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temp = format!(".{name}.{}.{unique}.tmp", std::process::id());
     let temp_flags =
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::openat(
-        &dirfile,
-        temp.as_str(),
-        temp_flags,
-        Mode::from_raw_mode(PRIVATE_FILE_MODE),
-    )
-    .map_err(|error| {
-        format!(
-            "could not save credential state: {}",
-            std::io::Error::from(error)
-        )
-    })?;
+    let fd = rustix::fs::openat(&dirfile, temp.as_str(), temp_flags, Mode::RUSR | Mode::WUSR)
+        .map_err(|error| {
+            format!(
+                "could not save credential state: {}",
+                std::io::Error::from(error)
+            )
+        })?;
     let mut file = File::from(fd);
     let written = (|| -> std::io::Result<()> {
         file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;

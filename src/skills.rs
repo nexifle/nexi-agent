@@ -49,6 +49,9 @@ impl Skill {
     pub(crate) fn load(&self) -> Result<String, String> {
         let path = &self.path;
         let dir = open_skill_dir(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        if !has_exact_entry(&dir, SKILL_FILE) {
+            return Err(format!("{}: missing skill file", path.display()));
+        }
         let text =
             read_file(&dir, SKILL_FILE).map_err(|error| format!("{}: {error}", path.display()))?;
         let document = parse_document(&text);
@@ -175,6 +178,20 @@ fn stamp_from_meta(meta: &std::fs::Metadata) -> FileStamp {
     )
 }
 
+fn stamp_from_stat(s: &rustix::fs::Stat) -> FileStamp {
+    // Widen platform-specific `Stat` field types via `i128` so casting to
+    // `FileStamp` matches `MetadataExt` on both macOS and Linux without
+    // triggering `clippy::unnecessary_cast` on either target.
+    (
+        i128::from(s.st_dev) as u64,
+        i128::from(s.st_ino) as u64,
+        i128::from(s.st_mtime) as i64,
+        i128::from(s.st_mtime_nsec) as i64,
+        i128::from(s.st_ctime) as i64,
+        i128::from(s.st_ctime_nsec) as i64,
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Fingerprint {
     roots: Vec<(PathBuf, Option<FileStamp>)>,
@@ -246,22 +263,17 @@ fn fingerprint_root(
             continue;
         };
         let child_stamp = skill_dir.metadata().ok().map(|m| stamp_from_meta(&m));
-        let skill_md_stamp = rustix::fs::statat(
-            &skill_dir,
-            SKILL_FILE,
-            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .ok()
-        .map(|s| {
-            (
-                s.st_dev,
-                s.st_ino,
-                s.st_mtime,
-                s.st_mtime_nsec as i64,
-                s.st_ctime,
-                s.st_ctime_nsec as i64,
-            )
-        });
+        let skill_md_stamp = has_exact_entry(&skill_dir, SKILL_FILE)
+            .then(|| {
+                rustix::fs::statat(
+                    &skill_dir,
+                    SKILL_FILE,
+                    rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                )
+                .ok()
+                .map(|s| stamp_from_stat(&s))
+            })
+            .flatten();
         entries.push((path.clone(), name, child_stamp, skill_md_stamp));
     }
 }
@@ -312,6 +324,9 @@ fn discover_dir(dir: &File, dir_path: &Path, skills: &mut BTreeMap<String, Skill
         let Some(skill_dir) = open_child_dir(dir, &name) else {
             continue;
         };
+        if !has_exact_entry(&skill_dir, SKILL_FILE) {
+            continue;
+        }
         let Ok(text) = read_file(&skill_dir, SKILL_FILE) else {
             continue;
         };
@@ -342,6 +357,26 @@ fn valid_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Confirm `dir` contains an entry whose exact byte name matches `target`,
+/// enforcing case sensitivity on case-insensitive filesystems (e.g. macOS APFS).
+fn has_exact_entry(dir: &File, target: &str) -> bool {
+    let Ok(entries) = Dir::read_from(dir) else {
+        return false;
+    };
+    for (index, entry) in entries.enumerate() {
+        if index >= MAX_DIR_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry else {
+            break;
+        };
+        if entry.file_name().to_bytes() == target.as_bytes() {
+            return true;
+        }
+    }
+    false
 }
 
 fn open_dir(path: &Path) -> Option<File> {
@@ -1021,8 +1056,12 @@ mod tests {
         let root = TempDir::new();
         let base = root.path().join(".agents/skills");
         fs::create_dir_all(base.join("pipe")).unwrap();
-        let dir = open_dir(&base.join("pipe")).unwrap();
-        rustix::fs::mkfifoat(&dir, SKILL_FILE, Mode::from_raw_mode(0o600)).unwrap();
+        let fifo = base.join("pipe").join(SKILL_FILE);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
         assert!(discover_with_home(root.path(), None).is_empty());
         let error = Skill {
             description: String::new(),

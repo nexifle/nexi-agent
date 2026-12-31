@@ -1609,8 +1609,16 @@ impl ReadSource for PreparedRead {
     }
 }
 
-fn tmp_root() -> Option<PathBuf> {
-    Path::new("/tmp").canonicalize().ok()
+fn system_symlink_root(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    // /tmp and /var are system symlinks on macOS (/private/tmp, /private/var).
+    for prefix in ["/tmp", "/var"] {
+        if let Ok(relative) = path.strip_prefix(prefix)
+            && let Ok(root) = Path::new(prefix).canonicalize()
+        {
+            return Some((root, relative.to_path_buf()));
+        }
+    }
+    None
 }
 
 // Reject links in every path component, including dangling links on create.
@@ -1662,11 +1670,8 @@ impl Workspace {
 
     fn resolve(&self, raw: &str) -> io::Result<PathBuf> {
         let path = self.expand(raw)?;
-        // /tmp is a system symlink on macOS.
-        if let Ok(relative) = path.strip_prefix("/tmp")
-            && let Some(tmp) = tmp_root()
-        {
-            return resolve_under(&tmp, relative);
+        if let Some((root, relative)) = system_symlink_root(&path) {
+            return resolve_under(&root, &relative);
         }
         let relative = path
             .strip_prefix("/")
@@ -2240,7 +2245,11 @@ models = ["m"]
             exec.content()
         );
         assert_eq!(
-            Workspace(launch).expand("~/projects/me/fx/").unwrap(),
+            Workspace(launch.clone()).expand("~/").unwrap(),
+            std::env::home_dir().unwrap()
+        );
+        assert_eq!(
+            Workspace(launch).expand("~/projects/me/fx").unwrap(),
             std::env::home_dir().unwrap().join("projects/me/fx")
         );
     }

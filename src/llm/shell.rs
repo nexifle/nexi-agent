@@ -660,8 +660,17 @@ mod tests {
         assert!(page.is_error(), "{}", page.content());
         let page = tools.call("3", "command_output", &json!({"command_id":id}).to_string());
         assert!(!page.is_error(), "{}", page.content());
+        let body = page
+            .content()
+            .split_once('\n')
+            .unwrap()
+            .1
+            .rsplit_once("\n[Output truncated.")
+            .unwrap()
+            .0;
+        assert!(body.len() <= limit, "{}", body.len());
         assert!(
-            page.content().len() <= limit + 512,
+            page.content().len() <= limit + 1024,
             "{}",
             page.content().len()
         );
