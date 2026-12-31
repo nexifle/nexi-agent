@@ -5,17 +5,22 @@
 //! session prefix as `<project_memory>`. Additional topic files are flat
 //! lowercase `.md` files with optional YAML frontmatter (`description`, `tags`).
 
+use crate::platform::PrivateMode;
+#[cfg(windows)]
+use crate::windows::fs_ops::{Mode, OFlags, open};
 use chrono::{DateTime, Local};
 use rust_agent_tool::{
     ApplyError, EditRefusal, EditSink, FileBody, FileMeta, FileVersion, Newline, PrepareError,
     ReadNode, ReadSource, SinkFailure, SourceFailure, WritePermit, WriteRefusal, WriteSink,
     async_trait,
 };
+#[cfg(unix)]
 use rustix::fs::{Mode, OFlags, open};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     fs::{self, DirBuilder, File, Metadata},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -68,7 +73,7 @@ impl Memory {
         check_optional_real_dir(&self.dir)?;
         DirBuilder::new()
             .recursive(true)
-            .mode(0o700)
+            .private_mode(0o700)
             .create(&self.dir)?;
         let meta = self.dir.symlink_metadata()?;
         if !meta.file_type().is_dir() {
@@ -85,7 +90,7 @@ impl Memory {
         let path = self.dir.join(&name);
         match path.symlink_metadata() {
             Ok(meta) => {
-                if meta.is_symlink() || !meta.is_file() || meta.nlink() != 1 {
+                if meta.is_symlink() || !meta.is_file() || !single_path!(meta, path) {
                     return Err("memory path must be a regular file without links");
                 }
             }
@@ -112,7 +117,7 @@ impl Memory {
             if entry
                 .path()
                 .symlink_metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.nlink() == 1)
+                .is_ok_and(|meta| meta.is_file() && single_path!(meta, entry.path()))
             {
                 count += 1;
             }
@@ -121,7 +126,7 @@ impl Memory {
     }
 
     fn lock_dir(&self) -> io::Result<File> {
-        let lock = File::open(&self.dir)?;
+        let lock = crate::platform::directory_lock(&self.dir)?;
         lock.lock()?;
         Ok(lock)
     }
@@ -153,6 +158,7 @@ impl Memory {
     fn write_atomic(&self, path: &Path, content: &str) -> io::Result<File> {
         let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
         temp.write_all(content.as_bytes())?;
+        #[cfg(unix)]
         temp.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
         temp.as_file().flush()?;
@@ -181,7 +187,7 @@ impl Memory {
         let path = self.dir.join(&name);
         match path.symlink_metadata() {
             Ok(meta) => {
-                if meta.is_symlink() || !meta.is_file() || meta.nlink() != 1 {
+                if meta.is_symlink() || !meta.is_file() || !single_path!(meta, path) {
                     return Err(format!("Refusing to delete unsafe memory path: {name}"));
                 }
             }
@@ -223,7 +229,7 @@ impl Memory {
             let path = self.dir.join(&name);
             if path
                 .symlink_metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.nlink() == 1)
+                .is_ok_and(|meta| meta.is_file() && single_path!(meta, path))
             {
                 names.push(name);
             }
@@ -285,7 +291,7 @@ impl Memory {
         let fd = open(&path, flags, Mode::empty()).ok()?;
         let file = File::from(fd);
         let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_READ_SNAPSHOT_BYTES {
+        if !meta.is_file() || !single!(meta, file) || meta.len() > MAX_READ_SNAPSHOT_BYTES {
             return None;
         }
         let mut bytes = Vec::new();
@@ -314,7 +320,7 @@ impl Memory {
     pub fn summary_bytes(&self) -> Option<usize> {
         let (_, path) = self.resolve_path(SUMMARY_FILE).ok()?;
         let meta = path.symlink_metadata().ok()?;
-        (meta.is_file() && meta.nlink() == 1).then_some(meta.len() as usize)
+        (meta.is_file() && single_path!(meta, path)).then_some(meta.len() as usize)
     }
 
     /// Harness block appended to the initial context; empty when `MEMORY.md`
@@ -397,6 +403,14 @@ fn check_optional_real_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn version(path: &Path, m: &Metadata) -> FileVersion {
+    FileVersion::new(
+        path.to_string_lossy(),
+        format!("{:?}:{:?}:{}", m.created(), m.modified(), m.len()),
+    )
+}
+#[cfg(unix)]
 fn version(path: &Path, meta: &Metadata) -> FileVersion {
     FileVersion::new(
         path.to_string_lossy(),
@@ -422,7 +436,7 @@ fn snapshot_file(file: &Path) -> io::Result<MemorySnapshot> {
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     let handle = File::from(open(file, flags, Mode::empty())?);
     let metadata = handle.metadata()?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
+    if !metadata.is_file() || !single!(metadata, handle) {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     let initial = version(file, &metadata);
@@ -447,7 +461,7 @@ fn read_prefix(file: &Path, limit: u64) -> io::Result<(Metadata, String)> {
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     let handle = File::from(open(file, flags, Mode::empty())?);
     let meta = handle.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
+    if !meta.is_file() || !single!(meta, handle) {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     let mut bytes = Vec::new();
@@ -487,7 +501,7 @@ impl ReadSource for Memory {
         let file = self.dir.join(name);
         match file.symlink_metadata() {
             Ok(meta) if meta.is_dir() => return Ok(ReadNode::Directory),
-            Ok(meta) if meta.is_symlink() || !meta.is_file() || meta.nlink() != 1 => {
+            Ok(meta) if meta.is_symlink() || !meta.is_file() || !single_path!(meta, file) => {
                 return Ok(ReadNode::Forbidden);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ReadNode::Absent),
@@ -519,7 +533,7 @@ impl WriteSink for Memory {
         }
         let existed = match file.symlink_metadata() {
             Ok(meta) => {
-                if !meta.is_file() || meta.nlink() != 1 {
+                if !meta.is_file() || !single_path!(meta, file) {
                     return Err(PrepareError::Refusal(WriteRefusal::Forbidden));
                 }
                 true
@@ -820,6 +834,9 @@ fn fallback_description(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::windows::symlink;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     fn test_memory(temp: &tempfile::TempDir) -> Memory {
@@ -892,14 +909,17 @@ mod tests {
         assert!(!permit.existed);
         futures_executor::block_on(mem.write("MEMORY.md", "# Summary\n")).unwrap();
 
-        let dir_mode = fs::metadata(mem.dir()).unwrap().permissions().mode() & 0o777;
-        let file_mode = fs::metadata(mem.dir().join("MEMORY.md"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(dir_mode, 0o700);
-        assert_eq!(file_mode, 0o600);
+        #[cfg(unix)]
+        {
+            let dir_mode = fs::metadata(mem.dir()).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(mem.dir().join("MEMORY.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
         assert!(mem.project_dir.join("project.json").is_file());
     }
 

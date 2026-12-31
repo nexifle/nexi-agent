@@ -503,6 +503,8 @@ mod tests {
         write_file(tmp.path(), "src/main.zig", "");
         write_file(tmp.path(), "src/lib.zig", "");
         write_file(tmp.path(), "notes.txt", "");
+        // Windows forbids control characters in file names.
+        #[cfg(unix)]
         write_file(tmp.path(), "unsafe-\u{1b}.txt", "");
         let root = fs::canonicalize(tmp.path()).expect("canonicalize");
         let root = root.to_str().expect("utf-8 root");

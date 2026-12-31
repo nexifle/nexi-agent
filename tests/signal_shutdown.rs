@@ -1,6 +1,8 @@
 //! Real-PTY integration tests verifying graceful terminal restoration on
 //! SIGTERM, SIGINT, SIGHUP, and normal raw-mode Ctrl+C exit.
 
+#![cfg(unix)]
+
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::process::ExitStatusExt;

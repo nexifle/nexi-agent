@@ -7,10 +7,11 @@ mod shell;
 use crate::mcp::manager::{Handle, Invoke, Outcome, PREFIX, TOOLBOX};
 use rust_agent_tool::*;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     fs::{self, File, Metadata},
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -39,7 +40,13 @@ pub(super) fn tagged_block(tag: &str, body: &str) -> String {
 
 /// Whether a PATH-like list holds an executable `rg`. `exec` passes the same
 /// PATH to `/bin/sh`, so a hit here is a hit in the shell.
+#[cfg(windows)]
 pub(super) fn rg_in_path(path: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(path).any(|dir| dir.join("rg.exe").is_file())
+}
+#[cfg(unix)]
+pub(super) fn rg_in_path(path: &std::ffi::OsStr) -> bool {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(path).any(|dir| {
         std::fs::metadata(dir.join("rg"))
@@ -146,6 +153,9 @@ const GUIDE_REMOVED: &str = "The workspace no longer provides an AGENTS.md file.
 struct WorkspaceGuide(Vec<String>);
 
 fn guide_blocks(root: &Path) -> Vec<String> {
+    #[cfg(windows)]
+    use crate::windows::fs_ops::{Mode, OFlags, open};
+    #[cfg(unix)]
     use rustix::fs::{Mode, OFlags, open};
     const LIMIT: usize = 32 * 1024;
     let base = root
@@ -159,7 +169,7 @@ fn guide_blocks(root: &Path) -> Vec<String> {
         let path = dir.join("AGENTS.md");
         if !path
             .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.nlink() == 1)
+            .is_ok_and(|m| m.is_file() && single_path!(m, path))
         {
             continue;
         }
@@ -170,7 +180,7 @@ fn guide_blocks(root: &Path) -> Vec<String> {
         let file = File::from(fd);
         if !file
             .metadata()
-            .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.len() <= remaining as u64)
+            .is_ok_and(|m| m.is_file() && single!(m, file) && m.len() <= remaining as u64)
         {
             continue;
         }
@@ -189,8 +199,12 @@ fn guide_blocks(root: &Path) -> Vec<String> {
             continue;
         }
         remaining -= text.len();
-        let source =
-            serde_json::Value::from(path.strip_prefix(base).unwrap().to_string_lossy().as_ref());
+        let source = serde_json::Value::from(
+            path.strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/"),
+        );
         blocks.push(escape_tag(&format!("### {source}\n{text}"), GUIDE_TAG));
     }
     blocks.reverse();
@@ -1621,6 +1635,18 @@ fn system_symlink_root(path: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+fn is_link(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    }
+    #[cfg(unix)]
+    meta.is_symlink()
+}
+
 // Reject links in every path component, including dangling links on create.
 fn resolve_under(base: &Path, relative: &Path) -> io::Result<PathBuf> {
     let mut file = base.to_path_buf();
@@ -1631,7 +1657,7 @@ fn resolve_under(base: &Path, relative: &Path) -> io::Result<PathBuf> {
             _ => return Err(io::ErrorKind::PermissionDenied.into()),
         }
         match file.symlink_metadata() {
-            Ok(m) if m.is_symlink() || (!m.is_dir() && (!m.is_file() || m.nlink() != 1)) => {
+            Ok(m) if is_link(&m) || (!m.is_dir() && (!m.is_file() || !single_path!(m, file))) => {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -1669,14 +1695,29 @@ impl Workspace {
     }
 
     fn resolve(&self, raw: &str) -> io::Result<PathBuf> {
+        // Windows verbatim joins normalize parent components before the
+        // no-follow walk. Only leading parents are safe to expand for writes.
+        #[cfg(windows)]
+        if Path::new(raw)
+            .components()
+            .skip_while(|c| *c == Component::ParentDir)
+            .any(|c| c == Component::ParentDir)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let path = self.expand(raw)?;
         if let Some((root, relative)) = system_symlink_root(&path) {
             return resolve_under(&root, &relative);
         }
+        let root = path
+            .ancestors()
+            .last()
+            .filter(|p| p.is_absolute())
+            .ok_or(io::ErrorKind::InvalidInput)?;
         let relative = path
-            .strip_prefix("/")
+            .strip_prefix(root)
             .map_err(|_| io::ErrorKind::InvalidInput)?;
-        resolve_under(Path::new("/"), relative)
+        resolve_under(root, relative)
     }
 
     // Coordinate writers even when they launched from different workspaces.
@@ -1691,7 +1732,7 @@ impl Workspace {
         if expected.is_none() {
             fs::create_dir_all(parent).map_err(|_| ApplyError::Io)?;
         }
-        let lock = File::open(parent).map_err(|_| ApplyError::Io)?;
+        let lock = crate::platform::directory_lock(parent).map_err(|_| ApplyError::Io)?;
         lock.lock().map_err(|_| ApplyError::Io)?;
         let possibly_unchanged = expected.is_some_and(|(_, before)| before == content)
             || (expected.is_none()
@@ -1716,13 +1757,9 @@ impl Workspace {
         }
         if file.try_exists().map_err(|_| ApplyError::Io)? {
             let old = file.symlink_metadata().map_err(|_| ApplyError::Io)?;
+            #[cfg(unix)]
             let new = temp.as_file().metadata().map_err(|_| ApplyError::Io)?;
-            if !old.is_file()
-                || old.nlink() != 1
-                || old.uid() != new.uid()
-                || old.gid() != new.gid()
-                || old.mode() & 0o6000 != 0
-            {
+            if !old.is_file() || !single_path!(old, file) || unsafe_replacement!(old, new) {
                 return Err(ApplyError::Metadata);
             }
             temp.as_file()
@@ -1739,6 +1776,14 @@ impl Workspace {
     }
 }
 
+#[cfg(windows)]
+fn version(path: &Path, m: &Metadata) -> FileVersion {
+    FileVersion::new(
+        path.to_string_lossy(),
+        format!("{:?}:{:?}:{}", m.created(), m.modified(), m.len()),
+    )
+}
+#[cfg(unix)]
 fn version(path: &Path, m: &Metadata) -> FileVersion {
     FileVersion::new(
         path.to_string_lossy(),
@@ -1756,6 +1801,9 @@ fn version(path: &Path, m: &Metadata) -> FileVersion {
 
 struct Snapshot(FileVersion, Vec<u8>);
 fn snapshot(file: &Path, editable: bool) -> io::Result<Snapshot> {
+    #[cfg(windows)]
+    use crate::windows::fs_ops::{Mode, OFlags, open};
+    #[cfg(unix)]
     use rustix::fs::{Mode, OFlags, open};
     // Avoid blocking on FIFOs, including when a link changes during lookup.
     let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
@@ -1764,7 +1812,7 @@ fn snapshot(file: &Path, editable: bool) -> io::Result<Snapshot> {
     }
     let handle = File::from(open(file, flags, Mode::empty())?);
     let metadata = handle.metadata()?;
-    if !metadata.is_file() || (editable && metadata.nlink() != 1) {
+    if !metadata.is_file() || (editable && !single!(metadata, handle)) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     const LIMIT: u64 = 32 * 1024 * 1024;
@@ -1937,7 +1985,7 @@ mod tests {
         fs::hard_link(&path, &other).unwrap();
         assert!(workspace_guide(root).is_empty());
         fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(other, path).unwrap();
+        crate::platform::symlink(other, path).unwrap();
         assert!(workspace_guide(root).is_empty());
     }
 
@@ -2107,8 +2155,10 @@ models = ["m"]
         assert!(on.contains("![alt](path)"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_search_bullet_follows_the_rg_probe() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let bullet = "- Search with `rg` or `rg --files` through exec; it is faster than grep.\n";
         // The bullet is the only difference between a machine with and without rg.
@@ -2126,8 +2176,10 @@ models = ["m"]
         let candidate = dir.path().join("rg");
         fs::write(&candidate, "#!/bin/sh\n").unwrap();
         assert!(!rg_in_path(path), "plain file is not executable");
+        #[cfg(unix)]
         fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(rg_in_path(path));
+        #[cfg(unix)]
         fs::set_permissions(&candidate, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(
             !rg_in_path(path),
@@ -2136,12 +2188,14 @@ models = ["m"]
         // A directory named rg is not a binary.
         fs::remove_file(&candidate).unwrap();
         fs::create_dir(&candidate).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!rg_in_path(path));
         // A later PATH entry still counts when the first one has none.
         let second = tempfile::tempdir().unwrap();
         let binary = second.path().join("rg");
         fs::write(&binary, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
         let joined = std::env::join_paths([dir.path(), second.path()]).unwrap();
         assert!(rg_in_path(&joined));
@@ -2204,7 +2258,7 @@ models = ["m"]
         let nested = root.join("nested");
         fs::create_dir(&nested).unwrap();
         let tools = Tools::new(&nested).unwrap();
-        std::os::unix::fs::symlink("../README.md", nested.join("link")).unwrap();
+        crate::platform::symlink("../README.md", nested.join("link")).unwrap();
         for path in [root.join("README.md"), "../README.md".into(), "link".into()] {
             let out = tools.call("r", "read", &json!({"path":path}).to_string());
             assert!(out.content().contains("project"), "{}", out.content());
@@ -2469,7 +2523,7 @@ models = ["m"]
     fn unsafe_paths_and_invalid_calls() {
         let dir = external_tempdir();
         let other = external_tempdir();
-        std::os::unix::fs::symlink(other.path(), dir.path().join("link")).unwrap();
+        crate::platform::symlink(other.path(), dir.path().join("link")).unwrap();
         let tools = Tools::new(dir.path()).unwrap();
         for path in ["../nonexistent/../missing", "link/file", "link/missing"] {
             assert!(
@@ -2532,7 +2586,7 @@ models = ["m"]
         let real_agents = real_session.join("agents");
         let link_agents = link_home.join("session/agents");
         fs::create_dir_all(&real_session).unwrap();
-        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+        crate::platform::symlink(&real_home, &link_home).unwrap();
 
         let tools = Tools::new(ws_dir.path()).unwrap();
 
@@ -2569,7 +2623,7 @@ models = ["m"]
         fs::write(real_session.join("chat.jsonl"), "secret").unwrap();
         fs::write(real_session.join("agents.json"), "secret").unwrap();
         fs::write(real_session.join("context-1.jsonl"), "secret").unwrap();
-        std::os::unix::fs::symlink(&snapshot, real_agents.join("link.json")).unwrap();
+        crate::platform::symlink(&snapshot, real_agents.join("link.json")).unwrap();
         let outside = sess_base.path().join("outside.json");
         fs::write(&outside, "{}").unwrap();
         fs::hard_link(&outside, real_agents.join("hard.json")).unwrap();
@@ -2644,9 +2698,9 @@ models = ["m"]
 
         let ws_link = sess_base.path().join("ws-link");
         let sym_root = real_session.join("sym-agents");
-        std::os::unix::fs::symlink(&real_agents, ws_dir.path().join("escape")).unwrap();
-        std::os::unix::fs::symlink(ws_dir.path(), &ws_link).unwrap();
-        std::os::unix::fs::symlink(&real_agents, &sym_root).unwrap();
+        crate::platform::symlink(&real_agents, ws_dir.path().join("escape")).unwrap();
+        crate::platform::symlink(ws_dir.path(), &ws_link).unwrap();
+        crate::platform::symlink(&real_agents, &sym_root).unwrap();
         for path in [
             ws_dir.path().join("escape/worker-1.json"),
             ws_link.join("escape/worker-1.json"),
@@ -2726,8 +2780,9 @@ models = ["m"]
         };
         let rev = read_rev(nested.to_str().unwrap());
         let dotted = format!(
-            "/tmp/./{}",
-            nested.strip_prefix("/tmp").unwrap().to_string_lossy()
+            "{}/./{}",
+            nested.parent().unwrap().display(),
+            nested.file_name().unwrap().to_string_lossy()
         );
         assert_eq!(read_rev(&dotted), rev);
 
@@ -2805,9 +2860,9 @@ models = ["m"]
         let outside = ws_dir.path().join("target.txt");
         fs::write(&outside, "target\n").unwrap();
         let symlink_file = tmp_dir.path().join("sym.txt");
-        std::os::unix::fs::symlink(&outside, &symlink_file).unwrap();
+        crate::platform::symlink(&outside, &symlink_file).unwrap();
         let dangling_link = tmp_dir.path().join("dangling.txt");
-        std::os::unix::fs::symlink(tmp_dir.path().join("missing.txt"), &dangling_link).unwrap();
+        crate::platform::symlink(tmp_dir.path().join("missing.txt"), &dangling_link).unwrap();
         let sym_read = tools.call("rs", "read", &json!({"path": symlink_file}).to_string());
         assert!(!sym_read.is_error(), "{}", sym_read.content());
         assert!(sym_read.content().contains("target"));

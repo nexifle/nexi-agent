@@ -412,7 +412,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let tools = Tools::new(root.path()).unwrap();
         fs::create_dir(root.path().join("dir")).unwrap();
-        std::os::unix::fs::symlink("dir", root.path().join("link")).unwrap();
+        crate::platform::symlink("dir", root.path().join("link")).unwrap();
         for args in [
             json!({"command":" "}),
             json!({"command":"true", "timeout_ms":-1}),
@@ -493,11 +493,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert!(
-            output
-                .content()
-                .contains(&page.paths[0].to_string_lossy().to_string())
-        );
+        assert!(output.content().contains(&json!(page.paths[0]).to_string()));
 
         // Every offset the result names pages the output exactly.
         let page = |args: Value| tools.call("2", "command_output", &args.to_string());

@@ -1,3 +1,15 @@
+#[macro_use]
+mod platform;
+#[cfg(windows)]
+mod console;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use console::{SignalWatcher, wait_input, window_size};
+#[cfg(unix)]
+fn window_size() -> io::Result<termios::Winsize> {
+    retry_intr(|| termios::tcgetwinsize(stdout()))
+}
 mod chat;
 mod commands;
 mod config;
@@ -15,12 +27,17 @@ mod view;
 mod wizard;
 
 use chat::{Chat, SessionAction};
+#[cfg(unix)]
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+#[cfg(unix)]
 use rustix::fs::{OFlags, fcntl_setfl};
+#[cfg(unix)]
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 use std::io::{self, IsTerminal, Write, stdin, stdout};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -45,6 +62,7 @@ fn trim_heap() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn trim_heap() {}
 
+#[cfg(unix)]
 fn retry_intr<T>(mut op: impl FnMut() -> rustix::io::Result<T>) -> io::Result<T> {
     loop {
         match op() {
@@ -59,14 +77,20 @@ fn signal_exit_code(sig: i32) -> ExitCode {
     ExitCode::from(u8::try_from(128 + sig).unwrap_or(1))
 }
 
+#[cfg(unix)]
 static SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
+#[cfg(unix)]
 static TERMINAL_RESTORED: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 static RESIZED: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
+#[cfg(unix)]
 const WATCHED_SIGNALS: [libc::c_int; 4] =
     [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGWINCH];
 
+#[cfg(unix)]
 extern "C" fn handle_signal(sig: libc::c_int) {
     if sig == libc::SIGWINCH {
         RESIZED.store(true, Ordering::Release);
@@ -98,12 +122,14 @@ extern "C" fn handle_signal(sig: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
 struct SignalWatcher {
     wake: std::io::PipeReader,
     _wake_write: std::io::PipeWriter,
     previous: Vec<(libc::c_int, libc::sigaction)>,
 }
 
+#[cfg(unix)]
 impl SignalWatcher {
     fn install() -> io::Result<Self> {
         let (wake_read, wake_write) = io::pipe()?;
@@ -158,6 +184,7 @@ impl SignalWatcher {
     }
 }
 
+#[cfg(unix)]
 impl Drop for SignalWatcher {
     fn drop(&mut self) {
         WAKE_WRITE_FD.store(-1, Ordering::Release);
@@ -170,7 +197,10 @@ impl Drop for SignalWatcher {
 }
 
 struct Terminal {
+    #[cfg(unix)]
     original: Termios,
+    #[cfg(windows)]
+    original: console::Modes,
     graphics: Option<view::images::TerminalGraphics>,
     restored: bool,
 }
@@ -183,13 +213,19 @@ impl Terminal {
         if !stdin().is_terminal() || !stdout().is_terminal() {
             return Err(io::Error::other("Run nexi in an interactive terminal."));
         }
-        let original = retry_intr(|| termios::tcgetattr(stdin()))?;
-        let mut raw = original.clone();
-        raw.make_raw();
-        // Wake periodically to detect resizes even without keyboard input.
-        raw.special_codes[SpecialCodeIndex::VMIN] = 0;
-        raw.special_codes[SpecialCodeIndex::VTIME] = 2;
-        retry_intr(|| termios::tcsetattr(stdin(), OptionalActions::Now, &raw))?;
+        #[cfg(unix)]
+        let original = {
+            let original = retry_intr(|| termios::tcgetattr(stdin()))?;
+            let mut raw = original.clone();
+            raw.make_raw();
+            // Wake periodically to detect resizes even without keyboard input.
+            raw.special_codes[SpecialCodeIndex::VMIN] = 0;
+            raw.special_codes[SpecialCodeIndex::VTIME] = 2;
+            retry_intr(|| termios::tcsetattr(stdin(), OptionalActions::Now, &raw))?;
+            original
+        };
+        #[cfg(windows)]
+        let original = console::Modes::enter()?;
         let terminal = Self {
             original,
             graphics,
@@ -219,6 +255,7 @@ impl Terminal {
             return;
         }
         self.restored = true;
+        #[cfg(unix)]
         let _ = retry_intr(|| termios::tcsetattr(stdin(), OptionalActions::Now, &self.original));
         if let Some(graphics) = self.graphics
             && matches!(
@@ -234,6 +271,9 @@ impl Terminal {
         );
         let _ = stdout().write_all(tab::LEAVE);
         let _ = stdout().flush();
+        #[cfg(windows)]
+        self.original.restore();
+        #[cfg(unix)]
         TERMINAL_RESTORED.store(true, Ordering::Release);
     }
 }
@@ -304,7 +344,12 @@ fn plain_text(bytes: &[u8]) -> bool {
 
 // Older terminals can send an unmarked paste over multiple reads. Only
 // coalesce plain-text bursts, never wait on ordinary single key presses.
-fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> io::Result<bool> {
+fn read_input(
+    #[cfg(unix)] input: &impl std::os::fd::AsFd,
+    #[cfg(windows)] input: &std::io::Stdin,
+    chat: &mut Chat,
+    bytes: &[u8],
+) -> io::Result<bool> {
     // While a panel owns the composer every byte is a key press: never
     // coalesce a burst into a composer paste.
     if chat.has_composer_panel() || chat.workspace_focused() {
@@ -315,30 +360,44 @@ fn read_input(input: &impl std::os::fd::AsFd, chat: &mut Chat, bytes: &[u8]) -> 
     }
     let mut burst = bytes.to_vec();
     let mut buffer = [0; 4096];
-    let timeout = Timespec {
-        tv_sec: 0,
-        tv_nsec: 8_000_000,
-    };
-    let mut fds = [PollFd::new(input, PollFlags::IN)];
-    loop {
-        match poll(&mut fds, Some(&timeout)) {
-            Ok(0) | Err(rustix::io::Errno::INTR) => break,
-            Ok(_) => {}
-            Err(err) => return Err(err.into()),
-        }
-        let count = match rustix::io::read(input, &mut buffer[..]) {
-            Ok(count) => count,
-            Err(rustix::io::Errno::INTR) => break,
-            Err(err) => return Err(err.into()),
+    #[cfg(unix)]
+    {
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 8_000_000,
         };
+        let mut fds = [PollFd::new(input, PollFlags::IN)];
+        loop {
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => break,
+                Ok(_) => {}
+                Err(err) => return Err(err.into()),
+            }
+            let count = match rustix::io::read(input, &mut buffer[..]) {
+                Ok(count) => count,
+                Err(rustix::io::Errno::INTR) => break,
+                Err(err) => return Err(err.into()),
+            };
+            let next = &buffer[..count];
+            if count == 0 || !plain_text(next) {
+                chat.insert_paste(burst);
+                return Ok(chat.input(next));
+            }
+            burst.extend_from_slice(next);
+        }
+        // A slow source can split a UTF-8 character across bursts.
+    }
+    #[cfg(windows)]
+    while let InputWait::Read(count) =
+        wait_input(input, &(), &mut buffer, std::time::Duration::from_millis(8))?
+    {
         let next = &buffer[..count];
-        if count == 0 || !plain_text(next) {
+        if !plain_text(next) {
             chat.insert_paste(burst);
             return Ok(chat.input(next));
         }
         burst.extend_from_slice(next);
     }
-    // A slow source can split a UTF-8 character across bursts.
     if let Err(err) = std::str::from_utf8(&burst)
         && err.error_len().is_none()
     {
@@ -360,6 +419,7 @@ enum InputWait {
 
 // Wait for terminal input or a shutdown signal without blocking indefinitely,
 // so `chat.tick()`, resizes, and termination signals are all handled promptly.
+#[cfg(unix)]
 fn wait_input(
     input: &impl std::os::fd::AsFd,
     wake: &impl std::os::fd::AsFd,
@@ -452,7 +512,9 @@ fn handle_link_target(
 
 fn open_target(target: &std::ffi::OsStr) -> io::Result<()> {
     use std::process::{Command, Stdio};
-    let opener = if cfg!(target_os = "macos") {
+    let opener = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
@@ -687,7 +749,14 @@ fn run() -> anyhow::Result<ExitCode> {
     if start.pinned.is_some() {
         chat.model_override = start.pinned;
     }
-    chat.backspace_is_bs = terminal.original.special_codes[SpecialCodeIndex::VERASE] == 8;
+    #[cfg(unix)]
+    {
+        chat.backspace_is_bs = terminal.original.special_codes[SpecialCodeIndex::VERASE] == 8;
+    }
+    #[cfg(windows)]
+    {
+        chat.backspace_is_bs = true;
+    }
     let cwd = std::env::current_dir()?;
     chat.root = cwd.clone();
     chat.attach_skill_root(&cwd);
@@ -718,7 +787,7 @@ fn run() -> anyhow::Result<ExitCode> {
     let mut renderer = view::Renderer::default();
     renderer.set_color_level(color_level);
     renderer.set_graphics(graphics);
-    if let Ok(initial_size) = retry_intr(|| termios::tcgetwinsize(stdout())) {
+    if let Ok(initial_size) = window_size() {
         let cell = view::images::protocol::checked_cell_size(
             initial_size.ws_col,
             initial_size.ws_row,
@@ -1033,7 +1102,7 @@ fn run() -> anyhow::Result<ExitCode> {
             shimmer_clock.reset();
             renderer.set_shimmer_tick(0);
         }
-        let size = retry_intr(|| termios::tcgetwinsize(stdout()))?;
+        let size = window_size()?;
         let dimensions = (size.ws_col as usize, size.ws_row as usize);
         if let Some(cell) = view::images::protocol::checked_cell_size(
             size.ws_col,
@@ -1406,8 +1475,10 @@ fn run() -> anyhow::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::net::UnixStream;
 
+    #[cfg(unix)]
     #[test]
     fn unmarked_paste_across_reads_and_separate_enter() {
         let (input, mut writer) = UnixStream::pair().unwrap();
@@ -1432,6 +1503,7 @@ mod tests {
         assert!(chat.draft.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn fragmented_unicode_and_bracketed_input() {
         let (input, _writer) = UnixStream::pair().unwrap();
@@ -2083,6 +2155,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn wait_input_wakes_immediately_on_shutdown_pipe() {
         let (input, _writer) = UnixStream::pair().unwrap();
@@ -2113,6 +2186,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn wait_input_reads_input_and_detects_eof() {
         let (input, mut writer) = UnixStream::pair().unwrap();
@@ -2151,6 +2225,7 @@ mod tests {
         assert_eq!(eof, InputWait::Eof);
     }
 
+    #[cfg(unix)]
     #[test]
     fn signal_exit_code_maps_unix_signals() {
         use tokio::signal::unix::SignalKind;

@@ -1535,11 +1535,14 @@ fn candidates_from_trees(roots: &[String], trees: &[Tree]) -> Vec<Candidate> {
                 indexer::Kind::File => CandidateKind::File,
                 indexer::Kind::Directory => CandidateKind::Directory,
             };
-            let (display, absolute) = if primary {
-                (entry.path.clone(), format!("{}/{}", tree.root, entry.path))
+            let absolute = Path::new(&tree.root)
+                .join(&entry.path)
+                .to_string_lossy()
+                .into_owned();
+            let display = if primary {
+                entry.path.clone()
             } else {
-                let absolute = format!("{}/{}", tree.root, entry.path);
-                (absolute.clone(), absolute)
+                absolute.clone()
             };
             let candidate = match accepted_candidate(Candidate {
                 path: display,

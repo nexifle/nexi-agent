@@ -16,14 +16,26 @@
 //! - `refresh-<sha256>.lock` serializes per-key OAuth network refresh.
 
 use crate::mcp::store::{CredentialsStore, Store, validate_credentials_path};
+use crate::platform::PrivateMode;
+#[cfg(windows)]
+use crate::windows::fs_ops as platform_fs;
+#[cfg(windows)]
+use crate::windows::fs_ops::Errno;
+#[cfg(windows)]
+use crate::windows::fs_ops::{AtFlags, FlockOperation, Mode, OFlags};
+#[cfg(unix)]
+use rustix::fs as platform_fs;
+#[cfg(unix)]
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
+#[cfg(unix)]
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::Arc;
@@ -31,6 +43,7 @@ use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 use std::time::{Duration, Instant};
 
 /// Keyring service name shared by every Nexi credential.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const SERVICE: &str = "nexi-agent";
 
 /// Inclusive key length bound.
@@ -54,11 +67,15 @@ const STORE_LOCK_WAIT: Duration = Duration::from_secs(10);
 /// Bounded wait for a per-key OAuth network refresh lock.
 const REFRESH_LOCK_WAIT: Duration = Duration::from_secs(20);
 const LOCK_STEP: Duration = Duration::from_millis(10);
+#[cfg(unix)]
 const PRIVATE_DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
 const PRIVATE_FILE_MODE: u32 = 0o600;
 /// Bits that make an object writable by group or others.
+#[cfg(unix)]
 const SHARED_WRITE_BITS: u32 = 0o022;
 /// Bits that make a credential file accessible to group or others.
+#[cfg(unix)]
 const GROUP_OTHER_BITS: u32 = 0o077;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -662,7 +679,7 @@ mod file_backend {
         }
         let dirfd = open_dir(dir)?;
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let fd = match rustix::fs::openat(&dirfd, name, flags, Mode::empty()) {
+        let fd = match platform_fs::openat(&dirfd, name, flags, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(None),
             Err(Errno::LOOP) => {
@@ -686,6 +703,12 @@ mod file_backend {
                 path.display()
             )
         })?;
+        #[cfg(windows)]
+        if !crate::windows::single(&file) {
+            return Err("credential file has multiple hard links".into());
+        }
+        #[cfg(windows)]
+        crate::windows::check_private(&file).map_err(|e| e.to_string())?;
         validate_file(path, &meta)?;
         let mut bytes = Vec::with_capacity(meta.len().min(MAX_STORE_FILE_BYTES as u64) as usize);
         let read_result = (&mut file)
@@ -729,19 +752,23 @@ mod file_backend {
                 path.display()
             ));
         }
+        #[cfg(unix)]
         if meta.nlink() != 1 {
             return Err(format!(
                 "credential file {} has multiple hard links",
                 path.display()
             ));
         }
+        #[cfg(unix)]
         if meta.uid() != current_uid() {
             return Err(format!(
                 "credential file {} is owned by another user",
                 path.display()
             ));
         }
+        #[cfg(unix)]
         let mode = meta.mode() & 0o777;
+        #[cfg(unix)]
         if mode & GROUP_OTHER_BITS != 0 {
             return Err(format!(
                 "credential file {} has insecure permissions ({mode:04o}); run chmod 600 {}",
@@ -780,7 +807,7 @@ mod file_backend {
         );
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = match rustix::fs::openat(&dirfd, temp.as_str(), flags, Mode::RUSR | Mode::WUSR) {
+        let fd = match platform_fs::openat(&dirfd, temp.as_str(), flags, Mode::RUSR | Mode::WUSR) {
             Ok(fd) => fd,
             Err(err) => {
                 zeroize_bytes(&mut bytes);
@@ -793,6 +820,7 @@ mod file_backend {
         };
         let mut file = File::from(fd);
         let write_result = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
             file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
             file.write_all(&bytes)?;
             file.sync_all()
@@ -800,28 +828,30 @@ mod file_backend {
         zeroize_bytes(&mut bytes);
         if let Err(err) = write_result {
             drop(file);
-            let _ = rustix::fs::unlinkat(&dirfd, temp.as_str(), AtFlags::empty());
+            let _ = platform_fs::unlinkat(&dirfd, temp.as_str(), AtFlags::empty());
             return Err(format!(
                 "could not write credential file {}: {err}",
                 path.display()
             ));
         }
         drop(file);
-        if let Err(err) = rustix::fs::renameat(&dirfd, temp.as_str(), &dirfd, name) {
-            let _ = rustix::fs::unlinkat(&dirfd, temp.as_str(), AtFlags::empty());
+        if let Err(err) = platform_fs::renameat(&dirfd, temp.as_str(), &dirfd, name) {
+            let _ = platform_fs::unlinkat(&dirfd, temp.as_str(), AtFlags::empty());
             return Err(format!(
                 "could not replace credential file {}: {}",
                 path.display(),
                 std::io::Error::from(err)
             ));
         }
+        #[cfg(unix)]
         rustix::fs::fsync(&dirfd).map_err(|err| {
             format!(
                 "could not sync credential directory {}: {}",
                 dir.display(),
                 std::io::Error::from(err)
             )
-        })
+        })?;
+        Ok(())
     }
 }
 
@@ -832,6 +862,7 @@ mod secret_tool {
     use super::{MAX_VALUE_BYTES, SERVICE, SHARED_WRITE_BITS, store_unavailable, zeroize_bytes};
     use std::fs;
     use std::io::{Read, Write};
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Stdio};
@@ -1182,7 +1213,9 @@ mod secret_tool {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
         use std::os::unix::process::ExitStatusExt;
 
         fn status(code: i32) -> ExitStatus {
@@ -1267,6 +1300,7 @@ mod secret_tool {
             let dir = tempfile::tempdir().unwrap();
             let script = dir.path().join("secret-tool");
             fs::write(&script, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(!trusted_executable(&script));
             assert!(!trusted_executable(&dir.path().join("missing")));
@@ -1285,6 +1319,7 @@ mod secret_tool {
                  /bin/cat\n",
             )
             .unwrap();
+            #[cfg(unix)]
             fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
             let output = run(
                 &script,
@@ -1315,6 +1350,7 @@ mod secret_tool {
             let dir = tempfile::tempdir().unwrap();
             let script = dir.path().join("slow-secret-tool");
             fs::write(&script, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
+            #[cfg(unix)]
             fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
             let started = Instant::now();
             let error = run_with_timeout(&script, &["lookup"], None, Duration::from_millis(80))
@@ -1434,6 +1470,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+#[cfg(unix)]
 fn current_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
@@ -1458,15 +1495,20 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
                 }
             }
             for level in missing.iter().rev() {
-                match fs::DirBuilder::new().mode(PRIVATE_DIR_MODE).create(level) {
+                match fs::DirBuilder::new().private_mode(0o700).create(level) {
                     Ok(()) => {
-                        let fd = rustix::fs::open(
+                        let fd = platform_fs::open(
                             level,
                             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                             Mode::empty(),
                         )
                         .map_err(|error| lock_io("protect", level, &std::io::Error::from(error)))?;
+                        #[cfg(windows)]
+                        crate::windows::check_private(&File::from(fd))
+                            .map_err(|e| e.to_string())?;
+                        #[cfg(unix)]
                         let file = File::from(fd);
+                        #[cfg(unix)]
                         file.set_permissions(fs::Permissions::from_mode(PRIVATE_DIR_MODE))
                             .map_err(|error| lock_io("protect", level, &error))?;
                     }
@@ -1493,12 +1535,14 @@ fn validate_private_dir(dir: &Path, metadata: &fs::Metadata) -> Result<(), Strin
             dir.display()
         ));
     }
+    #[cfg(unix)]
     if metadata.uid() != current_uid() {
         return Err(format!(
             "credential directory {} is owned by another user",
             dir.display()
         ));
     }
+    #[cfg(unix)]
     if metadata.mode() & SHARED_WRITE_BITS != 0 {
         return Err(format!(
             "credential directory {} is writable by other users",
@@ -1510,9 +1554,11 @@ fn validate_private_dir(dir: &Path, metadata: &fs::Metadata) -> Result<(), Strin
 
 fn open_dir(dir: &Path) -> Result<File, String> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(dir, flags, Mode::empty())
+    let fd = platform_fs::open(dir, flags, Mode::empty())
         .map_err(|error| lock_io("open", dir, &std::io::Error::from(error)))?;
     let file = File::from(fd);
+    #[cfg(windows)]
+    crate::windows::check_private(&file).map_err(|e| e.to_string())?;
     let metadata = file
         .metadata()
         .map_err(|error| lock_io("inspect", dir, &error))?;
@@ -1524,7 +1570,7 @@ fn open_lock_file(dirfd: &File, dir: &Path, name: &str) -> Result<File, String> 
     let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut attempt = 0;
     let fd = loop {
-        match rustix::fs::openat(dirfd, name, flags, Mode::RUSR | Mode::WUSR) {
+        match platform_fs::openat(dirfd, name, flags, Mode::RUSR | Mode::WUSR) {
             Ok(fd) => break fd,
             // macOS/APFS can spuriously return `ENOENT` when concurrent callers
             // race on `openat(..., O_CREAT | O_NOFOLLOW)` for the same file.
@@ -1552,11 +1598,7 @@ fn open_lock_file(dirfd: &File, dir: &Path, name: &str) -> Result<File, String> 
     let metadata = file
         .metadata()
         .map_err(|error| lock_io("inspect", &path, &error))?;
-    if !metadata.is_file()
-        || metadata.nlink() != 1
-        || metadata.uid() != current_uid()
-        || metadata.mode() & SHARED_WRITE_BITS != 0
-    {
+    if !metadata.is_file() || !private_file!(metadata, file, SHARED_WRITE_BITS) {
         return Err(format!(
             "credential lock file {} is not a private regular file",
             path.display()
@@ -1568,7 +1610,7 @@ fn open_lock_file(dirfd: &File, dir: &Path, name: &str) -> Result<File, String> 
 fn acquire_lock(file: &File, wait: Duration) -> Result<(), String> {
     let deadline = Instant::now() + wait;
     loop {
-        match rustix::fs::flock(file, FlockOperation::NonBlockingLockExclusive) {
+        match platform_fs::flock(file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => return Ok(()),
             Err(error) if error == Errno::WOULDBLOCK || error == Errno::AGAIN => {
                 if Instant::now() >= deadline {
@@ -1695,7 +1737,7 @@ pub(crate) mod test_support {
     /// Overrides both `auto` and `keyring` modes directly so existing
     /// unavailable-store tests continue to observe `backend`.
     pub(crate) fn with_fake_backend<T>(backend: Arc<FakeBackend>, f: impl FnOnce() -> T) -> T {
-        let dir = tempfile::tempdir().expect("credential test directory");
+        let dir = crate::mcp::private_temp::tempdir().expect("credential test directory");
         with_fake_backend_in(dir.path().join("credential-locks"), backend, f)
     }
 
@@ -1785,10 +1827,12 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{FakeBackend, with_fake_backend, with_fake_backend_in};
     use super::*;
+    use crate::mcp::private_temp as tempfile;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).expect("metadata").mode() & 0o777
     }
@@ -1879,6 +1923,7 @@ mod tests {
             assert_eq!(with_lock("mcp-auth-abc", || Ok::<_, String>(7)).unwrap(), 7);
             with_lock("mcp-auth-def", || Ok::<_, String>(())).unwrap();
         });
+        #[cfg(unix)]
         assert_eq!(mode(&lock_dir), 0o700);
         let names: Vec<String> = fs::read_dir(&lock_dir)
             .unwrap()
@@ -1894,6 +1939,7 @@ mod tests {
                     .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()),
                 "{name}"
             );
+            #[cfg(unix)]
             assert_eq!(mode(&lock_dir.join(name)), 0o600);
         }
     }
@@ -1952,20 +1998,26 @@ mod tests {
     #[test]
     fn lock_paths_must_stay_private() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
         let shared = dir.path().join("shared-locks");
-        fs::create_dir(&shared).unwrap();
-        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
-        let error = with_lock_at(&shared, "mcp-auth-abc", Duration::from_millis(50), || {
-            Ok::<_, String>(())
-        })
-        .unwrap_err();
-        assert!(error.contains("writable by other users"), "{error}");
+        #[cfg(unix)]
+        {
+            fs::create_dir(&shared).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+            let error = with_lock_at(&shared, "mcp-auth-abc", Duration::from_millis(50), || {
+                Ok::<_, String>(())
+            })
+            .unwrap_err();
+            assert!(error.contains("writable by other users"), "{error}");
+        }
 
         let real = dir.path().join("real-locks");
         fs::create_dir(&real).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
         let link = dir.path().join("link-locks");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        crate::platform::symlink(&real, &link).unwrap();
         let error = with_lock_at(&link, "mcp-auth-abc", Duration::from_millis(50), || {
             Ok::<_, String>(())
         })
@@ -2040,7 +2092,9 @@ mod tests {
 
         // Write creates 0700 dirs and 0600 file, no temp left behind.
         set_at(&loc, "mcp-auth-1", "secret-val-1").unwrap();
+        #[cfg(unix)]
         assert_eq!(mode(loc.file_path.parent().unwrap()), 0o700);
+        #[cfg(unix)]
         assert_eq!(mode(&loc.file_path), 0o600);
         assert_eq!(
             get_at(&loc, "mcp-auth-1").unwrap().as_deref(),
@@ -2053,11 +2107,14 @@ mod tests {
         );
 
         // Overly permissive mode is rejected with a chmod 600 hint.
-        fs::set_permissions(&loc.file_path, fs::Permissions::from_mode(0o640)).unwrap();
-        let err = get_at(&loc, "mcp-auth-1").unwrap_err();
-        assert!(err.contains("chmod 600"), "{err}");
-        assert!(set_at(&loc, "mcp-auth-2", "v2").is_err());
-        fs::set_permissions(&loc.file_path, fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&loc.file_path, fs::Permissions::from_mode(0o640)).unwrap();
+            let err = get_at(&loc, "mcp-auth-1").unwrap_err();
+            assert!(err.contains("chmod 600"), "{err}");
+            assert!(set_at(&loc, "mcp-auth-2", "v2").is_err());
+            fs::set_permissions(&loc.file_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
 
         // Hard link is rejected.
         let hard = loc.file_path.with_file_name("hard.json");
@@ -2072,7 +2129,7 @@ mod tests {
         // Symlink is rejected.
         let real = loc.file_path.with_file_name("real.json");
         fs::rename(&loc.file_path, &real).unwrap();
-        std::os::unix::fs::symlink(&real, &loc.file_path).unwrap();
+        crate::platform::symlink(&real, &loc.file_path).unwrap();
         assert!(
             get_at(&loc, "mcp-auth-1")
                 .unwrap_err()

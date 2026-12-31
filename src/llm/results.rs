@@ -5,13 +5,15 @@
 //! handle it can page or search with `read_result`.
 
 use crate::commands::log::{MAX_OUTPUT_LIMIT as MAX_LIMIT, MIN_OUTPUT_LIMIT as MIN_LIMIT};
+use crate::platform::NoFollow;
+use crate::platform::PrivateMode;
 use anyhow::{Context, Result, bail, ensure};
 use rust_agent_tool::{ImagePart, ToolError, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
+
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -130,7 +132,7 @@ impl ResultStore {
         let directory = self.0.state.lock().unwrap().directory.clone()?;
         let root = directory.writable_path().ok()?.join(DIRECTORY);
         if !root.try_exists().ok()? {
-            match fs::DirBuilder::new().mode(0o700).create(&root) {
+            match fs::DirBuilder::new().private_mode(0o700).create(&root) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return None,
@@ -151,7 +153,7 @@ impl ResultStore {
             let mut file = match OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .mode(0o600)
+                .private_mode(0o600)
                 .open(&path)
             {
                 Ok(file) => file,
@@ -249,13 +251,7 @@ impl ResultStore {
             bail!("Unknown result handle: {handle}");
         }
         let path = root.join(handle);
-        let mut file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            )
-            .open(&path)
-        {
+        let mut file = match OpenOptions::new().read(true).no_follow().open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 bail!("Unknown result handle: {handle}")
@@ -496,6 +492,7 @@ mod tests {
     use super::*;
     use crate::llm::tools::{ReadLimits, Tools};
     use serde_json::json;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
     fn session(root: &std::path::Path) -> crate::storage::SessionDir {
@@ -575,8 +572,10 @@ mod tests {
 
         // The store directory and file are private.
         let root = session.path().join("tool-results");
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
         let file = root.join(&handle);
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
         assert_eq!(fs::read_to_string(&file).unwrap(), text);
     }
@@ -886,7 +885,10 @@ mod tests {
         let session = session(dir.path());
         store.attach(&session).unwrap();
         let root = session.writable_path().unwrap().join("tool-results");
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fs::DirBuilder::new()
+            .private_mode(0o700)
+            .create(&root)
+            .unwrap();
         let big = root.join("result-big");
         fs::write(&big, vec![b'a'; MAX_STORED as usize + 1]).unwrap();
         let result = store.read(&json!({"handle": "result-big"}));
@@ -899,7 +901,7 @@ mod tests {
         // A symlink where a stored result belongs is refused too.
         let target = dir.path().join("outside");
         fs::write(&target, "secret").unwrap();
-        std::os::unix::fs::symlink(&target, root.join("result-link")).unwrap();
+        crate::platform::symlink(&target, root.join("result-link")).unwrap();
         assert!(store.read(&json!({"handle": "result-link"})).is_error());
     }
 

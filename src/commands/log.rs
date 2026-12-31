@@ -1,8 +1,11 @@
+use crate::platform::NoFollow;
+use crate::platform::PrivateMode;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -97,15 +100,12 @@ fn create(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create_new(true)
         .write(true)
-        .mode(0o600)
+        .private_mode(0o600)
         .open(path)
 }
 
 fn reader(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path)?;
+    let file = OpenOptions::new().read(true).no_follow().open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("Not a command log file"));
     }
@@ -250,7 +250,10 @@ impl CommandLog {
             let age = self.older - offset / SEGMENT;
             let pos = offset % SEGMENT;
             let (chunk, rest) = out.split_at_mut(out.len().min(SEGMENT - pos));
+            #[cfg(unix)]
             reader(&self.segment(age))?.read_exact_at(chunk, pos as u64)?;
+            #[cfg(windows)]
+            crate::windows::read_exact_at(&reader(&self.segment(age))?, chunk, pos as u64)?;
             offset += chunk.len();
             out = rest;
         }
@@ -514,6 +517,7 @@ fn display_line(line: &[u8], cap: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
     #[test]
@@ -521,14 +525,18 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("cmd-id.log");
         let mut log = CommandLog::new(path.clone())?;
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
         // Prepare sparse segments so the test doesn't write 100 MiB.
         for age in 1..SEGMENTS {
             let file = create(&log.segment(age))?;
             file.set_len(SEGMENT as u64)?;
+            #[cfg(unix)]
             file.write_all_at(&[age as u8], 0)?;
+            #[cfg(windows)]
+            std::io::Write::write_all(&mut &file, &[age as u8])?;
         }
-        let original = fs::metadata(&path)?.ino();
+        let original = crate::platform::test_id(&path);
         log.file.as_ref().unwrap().set_len((SEGMENT - 1) as u64)?;
         use std::io::{Seek, SeekFrom};
         log.file.as_mut().unwrap().seek(SeekFrom::End(0))?;
@@ -539,7 +547,7 @@ mod tests {
             .unwrap()
             .resize(log.len.div_ceil(BLOCK), 0);
         log.append(b"A\nB")?;
-        assert_eq!(fs::metadata(log.segment(1))?.ino(), original);
+        assert_eq!(crate::platform::test_id(&log.segment(1)), original);
         let result = log.read(9 * SEGMENT - 1, 3, false)?;
         assert_eq!(result.output, "A\nB");
         assert_eq!(result.total, 9 * SEGMENT + 2);

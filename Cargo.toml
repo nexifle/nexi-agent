@@ -9,7 +9,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rustix = { version = "1", features = ["termios", "event", "fs", "process"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 anyhow = "1"
@@ -41,8 +40,27 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString", "NSURL"] }
 
-[dev-dependencies]
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios", "event", "fs", "process"] }
+
+[target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["pty"] }
+
+[target.'cfg(windows)'.dependencies]
+bitflags = "2"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
 tiny_http = "0.12"
 
 [profile.release]

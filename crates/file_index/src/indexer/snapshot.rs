@@ -75,9 +75,6 @@ pub fn load(path: &Path, roots: &[&str]) -> Option<Snapshot> {
 }
 
 fn admissible(meta: &fs::Metadata, size: usize) -> bool {
-    if !meta.is_file() || size > MAX_BYTES {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -85,7 +82,7 @@ fn admissible(meta: &fs::Metadata, size: usize) -> bool {
             return false;
         }
     }
-    true
+    meta.is_file() && size <= MAX_BYTES
 }
 
 /// Saves `trees` to the absolute `path`, replacing it atomically. When every

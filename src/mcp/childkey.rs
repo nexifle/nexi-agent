@@ -891,11 +891,14 @@ mod tests {
             ChildKeyError::Unavailable(_)
         ));
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::mcp::private_temp::tempdir().unwrap();
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let store_path = dir.path().join("mcp.toml");
         std::fs::write(&store_path, "version = 1\ncredentials_store = \"file\"\n").unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let entry = config("/opt/bin/docs-mcp", &[], &[("APP_KEY", "@stored")]);

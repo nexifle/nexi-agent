@@ -9,11 +9,11 @@
 //! position and the draft that was in the composer, so leaving the history
 //! restores that draft.
 
+use crate::platform::PrivateMode;
 use crate::storage::{ROOT, atomic_write};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs, io,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -164,7 +164,7 @@ fn update(path: &Path, local: &[String], prompt: &str) -> anyhow::Result<Vec<Str
         .ok_or_else(|| anyhow::anyhow!("History path has no directory"))?;
     fs::DirBuilder::new()
         .recursive(true)
-        .mode(0o700)
+        .private_mode(0o700)
         .create(parent)?;
     // Held until this function returns, which also releases it on error.
     let lock = fs::OpenOptions::new()
@@ -172,7 +172,7 @@ fn update(path: &Path, local: &[String], prompt: &str) -> anyhow::Result<Vec<Str
         .write(true)
         // Never truncate: every process must lock the same inode.
         .truncate(false)
-        .mode(0o600)
+        .private_mode(0o600)
         .open(path.with_file_name(LOCK))?;
     lock.lock()?;
     let prompts = PromptHistory::merged(&read(path), local, prompt);
@@ -192,6 +192,7 @@ fn write(path: &Path, prompts: &[String]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -228,8 +229,11 @@ mod tests {
         let reopened = PromptHistory::load(&path);
         assert_eq!(reopened.entries(), history.entries());
         assert_eq!(reopened.len(), LIMIT);
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "{mode:o}");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
     }
 
     #[test]
@@ -282,8 +286,11 @@ mod tests {
             ["second one", "first two", "first one"],
             "local prompts survive a missing file"
         );
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "{mode:o}");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
     }
 
     #[test]

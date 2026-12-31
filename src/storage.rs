@@ -7,19 +7,18 @@ pub(crate) mod migrate;
 pub mod record;
 #[path = "storage/recovery.rs"]
 pub(crate) mod recovery;
+use crate::platform::NoFollow;
+use crate::platform::PrivateMode;
 use anyhow::{Context, Result, ensure};
 #[cfg(not(target_os = "macos"))]
 use arboard::Clipboard;
 use arboard::ImageData;
 use chrono::{Local, NaiveDate};
+
 use std::{
     env,
     fs::{self, DirBuilder, OpenOptions},
     io::BufWriter,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, OpenOptionsExt},
-    },
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -103,10 +102,10 @@ impl SessionDir {
             }
             DirBuilder::new()
                 .recursive(true)
-                .mode(0o700)
+                .private_mode(0o700)
                 .create(parent)?;
             DirBuilder::new()
-                .mode(0o700)
+                .private_mode(0o700)
                 .create(&self.path)
                 .with_context(|| format!("Failed to create session at {}", self.path.display()))?;
             for dir in &syncs {
@@ -182,7 +181,7 @@ impl SessionDir {
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
-            .mode(0o600)
+            .private_mode(0o600)
             .open(&path)?;
         let result = (|| -> Result<()> {
             let mut buffered = BufWriter::new(&file);
@@ -275,7 +274,7 @@ pub fn project_key(cwd: &Path) -> String {
         .map(|n| clean_component(&n.to_string_lossy()))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "project".to_owned());
-    let digest = ring::digest::digest(&ring::digest::SHA256, path.as_os_str().as_bytes());
+    let digest = ring::digest::digest(&ring::digest::SHA256, path.as_os_str().as_encoded_bytes());
     let hash: String = digest
         .as_ref()
         .iter()
@@ -338,22 +337,27 @@ impl Summary {
 /// an uncommitted suffix, which readers ignore and the next writer removes.
 pub fn append_journal(path: &Path, committed: u64, data: &[u8]) -> Result<u64> {
     use std::io::Write;
-    use std::os::unix::fs::MetadataExt;
     if data.is_empty() {
         return Ok(committed);
     }
     let mut file = OpenOptions::new()
         .create(committed == 0)
-        .append(true)
-        .mode(0o600)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .append(cfg!(unix))
+        .write(true)
+        .private_mode(0o600)
+        .no_follow()
         .open(path)?;
     let meta = file.metadata()?;
-    ensure!(meta.is_file() && meta.nlink() == 1, "Invalid journal file");
+    ensure!(
+        meta.is_file() && single!(meta, file),
+        "Invalid journal file"
+    );
     ensure!(meta.len() >= committed, "Incomplete journal");
     if meta.len() > committed {
         file.set_len(committed)?;
     }
+    #[cfg(windows)]
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(committed))?;
     file.write_all(data)?;
     note_sync()?;
     file.sync_data()?;
@@ -425,6 +429,11 @@ fn stage_write(
 /// in a power loss until the directory itself is synced.
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     note_sync()?;
+    #[cfg(windows)]
+    {
+        dir.metadata()?;
+    }
+    #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
@@ -595,7 +604,7 @@ impl SessionDir {
     }
 
     fn acquire_lock(path: &Path) -> Result<SessionLock> {
-        let lock = fs::File::open(path)?;
+        let lock = crate::platform::directory_lock(path)?;
         lock.try_lock()
             .context("Session is already open or cannot be locked")?;
         Ok(SessionLock(lock))
@@ -632,6 +641,9 @@ impl SessionDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::windows::symlink;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
@@ -710,6 +722,7 @@ mod tests {
             };
             assert_eq!(number, usize::from(i));
             assert_eq!(path, session.path.join(format!("image-{i}.png")));
+            #[cfg(unix)]
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
             let data = fs::read(&path).unwrap();
             let mut reader = png::Decoder::new(std::io::Cursor::new(data))
@@ -743,6 +756,7 @@ mod tests {
             json["cwd"],
             serde_json::json!(fs::canonicalize(&project).unwrap())
         );
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&marker).unwrap().permissions().mode() & 0o077,
             0
@@ -870,11 +884,15 @@ mod tests {
             let moved = root.join(project_key(&project_cwd)).join(date).join(id);
             assert!(moved.is_dir());
             let transcript = fs::read_to_string(moved.join("chat.jsonl")).unwrap();
-            assert!(
-                transcript.contains(&format!("{}/image-1.png", moved.display())),
-                "{transcript}"
+            let row: serde_json::Value =
+                serde_json::from_str(transcript.lines().nth(2).unwrap()).unwrap();
+            assert_eq!(
+                row[1][0]["body"]["Image"],
+                format!("{}/image-1.png", moved.display())
             );
-            assert!(!transcript.contains(&format!("{}/image-", legacy.display())));
+            assert!(!transcript.contains(
+                &serde_json::to_string(&format!("{}/image-1.png", legacy.display())).unwrap()
+            ));
             if metadata {
                 let json: serde_json::Value =
                     serde_json::from_slice(&fs::read(moved.join("metadata.json")).unwrap())
@@ -891,7 +909,8 @@ mod tests {
         let moved_marker =
             fs::read_to_string(root.join(project_key(&project_cwd)).join("project.json")).unwrap();
         let cwd = fs::canonicalize(&project_cwd).unwrap();
-        assert!(moved_marker.contains(&cwd.display().to_string()));
+        let marker: serde_json::Value = serde_json::from_str(&moved_marker).unwrap();
+        assert_eq!(marker["cwd"], serde_json::json!(cwd));
         let listed = SessionDir::pending_for(
             &root,
             &project_cwd,

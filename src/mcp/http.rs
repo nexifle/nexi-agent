@@ -4469,7 +4469,8 @@ mod tests {
         drop(listener);
         let url = format!("http://127.0.0.1:{port}/mcp");
         let client = transport(&url, None);
-        let error = run(client.request(wire(1, ProtocolMode::Modern, "tools/list", None, 2000)))
+        // Windows retries refused loopback connections before returning WSAECONNREFUSED.
+        let error = run(client.request(wire(1, ProtocolMode::Modern, "tools/list", None, 8000)))
             .expect_err("connection refused");
         assert!(matches!(error, McpError::Transport(_)), "{error:?}");
 

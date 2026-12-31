@@ -11,9 +11,11 @@ use crate::mcp::store::{
     self, Auth, CredentialsStore, Error as StoreError, Http, Server, Snapshot, Stdio, Store,
     Transport,
 };
+#[cfg(unix)]
 use rustix::termios::{self, LocalModes, OptionalActions, SpecialCodeIndex, Termios};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::fs::OpenOptions;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1485,11 +1487,13 @@ fn single_token_line(bytes: &[u8]) -> Result<String, CliError> {
 }
 
 /// Restores the terminal settings when a hidden prompt ends for any reason.
+#[cfg(unix)]
 struct EchoRestore {
     tty: std::fs::File,
     original: Termios,
 }
 
+#[cfg(unix)]
 impl Drop for EchoRestore {
     fn drop(&mut self) {
         let _ = termios::tcsetattr(&self.tty, OptionalActions::Now, &self.original);
@@ -1507,26 +1511,31 @@ fn read_tty_secret(prompt: &str) -> Result<String, CliError> {
     if !std::io::stdin().is_terminal() {
         return Err(tty_prompt_unavailable());
     }
-    let tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .map_err(|_| tty_prompt_unavailable())?;
-    let original = termios::tcgetattr(&tty)
-        .map_err(|error| failure(format!("could not read terminal settings: {error}")))?;
-    let mut raw = original.clone();
-    raw.local_modes.remove(
-        LocalModes::ECHO
-            | LocalModes::ECHONL
-            | LocalModes::ICANON
-            | LocalModes::ISIG
-            | LocalModes::IEXTEN,
-    );
-    raw.special_codes[SpecialCodeIndex::VMIN] = 1;
-    raw.special_codes[SpecialCodeIndex::VTIME] = 0;
-    termios::tcsetattr(&tty, OptionalActions::Now, &raw)
-        .map_err(|error| failure(format!("could not configure the terminal: {error}")))?;
-    let mut guard = EchoRestore { tty, original };
+    #[cfg(unix)]
+    let mut guard = {
+        let tty = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|_| tty_prompt_unavailable())?;
+        let original = termios::tcgetattr(&tty)
+            .map_err(|error| failure(format!("could not read terminal settings: {error}")))?;
+        let mut raw = original.clone();
+        raw.local_modes.remove(
+            LocalModes::ECHO
+                | LocalModes::ECHONL
+                | LocalModes::ICANON
+                | LocalModes::ISIG
+                | LocalModes::IEXTEN,
+        );
+        raw.special_codes[SpecialCodeIndex::VMIN] = 1;
+        raw.special_codes[SpecialCodeIndex::VTIME] = 0;
+        termios::tcsetattr(&tty, OptionalActions::Now, &raw)
+            .map_err(|error| failure(format!("could not configure the terminal: {error}")))?;
+        EchoRestore { tty, original }
+    };
+    #[cfg(windows)]
+    let mut guard = crate::windows::SecretInput::new().map_err(|_| tty_prompt_unavailable())?;
     guard
         .tty
         .write_all(prompt.as_bytes())
@@ -1830,17 +1839,28 @@ fn spawn_signal_watcher(cancel: Arc<AtomicBool>) {
         .name("nexi-mcp-cancel".to_owned())
         .spawn(move || {
             runtime.block_on(async move {
-                use tokio::signal::unix::{SignalKind, signal};
-                let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
-                    return;
-                };
-                let Ok(mut terminate) = signal(SignalKind::terminate()) else {
-                    return;
-                };
-                let _ = ready_tx.send(());
-                tokio::select! {
-                    _ = interrupt.recv() => {}
-                    _ = terminate.recv() => {}
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
+                        return;
+                    };
+                    let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+                        return;
+                    };
+                    let _ = ready_tx.send(());
+                    tokio::select! {
+                        _ = interrupt.recv() => {}
+                        _ = terminate.recv() => {}
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let Ok(mut interrupt) = tokio::signal::windows::ctrl_c() else {
+                        return;
+                    };
+                    let _ = ready_tx.send(());
+                    interrupt.recv().await;
                 }
                 cancel.store(true, Ordering::SeqCst);
             });
@@ -1993,6 +2013,7 @@ impl Prober for LiveProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::private_temp as tempfile;
     use std::ffi::OsString;
 
     fn store_path(env: &dyn Environment) -> PathBuf {
@@ -2393,8 +2414,14 @@ mod tests {
 
     #[test]
     fn invalid_utf8_is_rejected_without_echoing_input() {
+        #[cfg(unix)]
         use std::os::unix::ffi::OsStringExt;
+        #[cfg(unix)]
         let bad = OsString::from_vec(vec![b'd', b'o', b'c', 0xff, b's']);
+        #[cfg(windows)]
+        let bad = <OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[
+            100, 111, 99, 0xd800, 115,
+        ]);
         let args = [OsString::from("show"), bad.clone()];
         let error = parse(&args).unwrap_err();
         assert!(matches!(error, CliError::Usage(_)));
@@ -2421,11 +2448,9 @@ mod tests {
             store_path(&env),
             temp.path().join("home/.config/nexi-agent/mcp.toml")
         );
-        env.xdg = Some(OsString::from("/xdg/config"));
-        assert_eq!(
-            store_path(&env),
-            PathBuf::from("/xdg/config/nexi-agent/mcp.toml")
-        );
+        let xdg = std::env::temp_dir().join("xdg/config");
+        env.xdg = Some(xdg.clone().into_os_string());
+        assert_eq!(store_path(&env), xdg.join("nexi-agent/mcp.toml"));
         env.xdg = Some(OsString::from("relative"));
         assert_eq!(
             store_path(&env),
@@ -3446,9 +3471,11 @@ mod tests {
     }
 
     fn seed_indexed_credential(env: &dyn Environment, name: &str, key: &str) {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let dir = store_path(env).parent().unwrap().join("mcp-auth");
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let state = dir.join("state.json");
         let text = format!(
@@ -3457,6 +3484,7 @@ mod tests {
             key
         );
         std::fs::write(&state, text).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
