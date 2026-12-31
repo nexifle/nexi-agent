@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+#[path = "storage/macos_clipboard.rs"]
+mod macos_clipboard;
 #[path = "storage/migrate.rs"]
 pub(crate) mod migrate;
 #[path = "storage/record.rs"]
@@ -5,7 +8,9 @@ pub mod record;
 #[path = "storage/recovery.rs"]
 pub(crate) mod recovery;
 use anyhow::{Context, Result, ensure};
-use arboard::{Clipboard, ImageData};
+#[cfg(not(target_os = "macos"))]
+use arboard::Clipboard;
+use arboard::ImageData;
 use chrono::{Local, NaiveDate};
 use std::{
     env,
@@ -119,20 +124,58 @@ impl SessionDir {
     }
 
     pub fn paste(&mut self) -> Result<Paste> {
-        let mut clipboard = Clipboard::new().context("Desktop clipboard unavailable")?;
-        match clipboard.get_image() {
-            Ok(image) => self
-                .save_image(image)
-                .context("Failed to save clipboard image"),
-            Err(_) => Ok(Paste::Text(
-                clipboard
-                    .get_text()
-                    .context("The clipboard contains no image or text")?,
-            )),
+        #[cfg(target_os = "macos")]
+        {
+            match macos_clipboard::read()? {
+                macos_clipboard::ClipboardPayload::Png(bytes) => self
+                    .save_png_bytes(&bytes)
+                    .context("Failed to save clipboard image"),
+                macos_clipboard::ClipboardPayload::Rgba(image) => self
+                    .save_image(image)
+                    .context("Failed to save clipboard image"),
+                macos_clipboard::ClipboardPayload::Text(text) => Ok(Paste::Text(text)),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut clipboard = Clipboard::new().context("Desktop clipboard unavailable")?;
+            match clipboard.get_image() {
+                Ok(image) => self
+                    .save_image(image)
+                    .context("Failed to save clipboard image"),
+                Err(_) => Ok(Paste::Text(
+                    clipboard
+                        .get_text()
+                        .context("The clipboard contains no image or text")?,
+                )),
+            }
         }
     }
 
     fn save_image(&mut self, image: ImageData<'_>) -> Result<Paste> {
+        self.write_image_file(|buffered| {
+            let mut encoder =
+                png::Encoder::new(buffered, image.width.try_into()?, image.height.try_into()?);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(&image.bytes)?;
+            writer.finish()?;
+            Ok(())
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn save_png_bytes(&mut self, bytes: &[u8]) -> Result<Paste> {
+        use std::io::Write;
+        self.write_image_file(|buffered| Ok(buffered.write_all(bytes)?))
+    }
+
+    fn write_image_file(
+        &mut self,
+        write: impl FnOnce(&mut BufWriter<&fs::File>) -> Result<()>,
+    ) -> Result<Paste> {
         use std::io::Write;
         let number = self.images + 1;
         let path = self.writable_path()?.join(format!("image-{number}.png"));
@@ -143,19 +186,7 @@ impl SessionDir {
             .open(&path)?;
         let result = (|| -> Result<()> {
             let mut buffered = BufWriter::new(&file);
-            {
-                let mut encoder = png::Encoder::new(
-                    &mut buffered,
-                    image.width.try_into()?,
-                    image.height.try_into()?,
-                );
-                encoder.set_color(png::ColorType::Rgba);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder.set_compression(png::Compression::Fast);
-                let mut writer = encoder.write_header()?;
-                writer.write_image_data(&image.bytes)?;
-                writer.finish()?;
-            }
+            write(&mut buffered)?;
             buffered.flush()?;
             note_sync()?;
             file.sync_all()?;
